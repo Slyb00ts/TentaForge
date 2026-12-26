@@ -2247,6 +2247,117 @@ fn a_seat_the_gate_let_go_is_drafted_no_more() {
     assert!(!again.is_empty(), "the next request proposes nothing");
 }
 
+/// **Seats whose tokens are drawn draft in one pass**, as greedy ones do: behind a step whose rows are drawn on the device,
+/// the first seat's ask drafts for the second too, behind the token its draw named, and what the second is answered at its
+/// own ask is what a pass of its request alone proposes, token for token. One seat greedy beside a drawn one is the same.
+///
+/// **Mutation.** Let `PassAnswers::token` name no token for a drawn row: no draft is made ahead, and this fails.
+#[test]
+#[ignore = "opens the Metal device"]
+fn seats_whose_tokens_are_drawn_draft_in_one_pass() {
+    use crate::hybrid::DflashDrive as _;
+    use tenta_device::plugin::repr::SamplingParamsRepr;
+    const SEATS: usize = 2;
+    const OTHER: usize = 1;
+    let Some(image) = Image::get() else { return };
+    let Opened { device, .. } = &open!();
+    let hidden = image.hidden();
+    let (drafter_shape, drafter_image) = crate::real_model_tests::synthetic_dflash_of(
+        image.vocabulary(),
+        crate::real_model_tests::SyntheticHead::Finite,
+        hidden,
+    );
+    let length = 26;
+    let window =
+        (length + 64_usize).next_multiple_of(crate::placement::METAL_BLOCK_POSITIONS as usize);
+    let (mut engine, weights) = load(device, image, SEATS, window);
+    let arena = arena(&weights);
+    engine
+        .attach_dflash_image(
+            device,
+            crate::hybrid::DflashImage::Bytes(&drafter_image),
+            &drafter_shape,
+            tenta_execution_artifact::DFlashEncoding::Q8_0,
+        )
+        .expect("the drafter attached");
+    let drawn = |seat: usize, position: usize| {
+        Pick::Sampled(SamplingParamsRepr {
+            temperature: 1.0,
+            top_p: 1.0,
+            top_k: 0,
+            soft_cap: 0.0,
+            seed: 7 + seat as u64,
+            position: position as u64,
+        })
+    };
+    for seat in 0..SEATS {
+        prompt_from(
+            &mut engine,
+            device,
+            &arena,
+            seat,
+            0,
+            &prompt(97 + seat as u32, length),
+            PASS,
+            Pick::Logits,
+        )
+        .expect("the prompt");
+        engine
+            .dflash_draft_one(device, &arena, seat, prompt(300 + seat as u32, 1)[0], 7)
+            .expect("a draft");
+    }
+    for (round, first_is_drawn) in [true, false].into_iter().enumerate() {
+        let position = length + round;
+        let steps: Vec<(usize, usize, u32)> = (0..SEATS)
+            .map(|seat| (seat, position, prompt(200 + seat as u32, 1)[0]))
+            .collect();
+        let first = if first_is_drawn {
+            drawn(0, position)
+        } else {
+            Pick::Greedy
+        };
+        let answers = engine
+            .step_batch(
+                device,
+                &arena,
+                &steps,
+                PASS,
+                &[first, drawn(OTHER, position)],
+            )
+            .expect("a step of both seats");
+        let token = |row: usize| answers.token(row).expect("a row with a number");
+        let own = answers
+            .samples
+            .last()
+            .expect("the second seat's draw")
+            .token;
+        assert_eq!(token(OTHER), own, "the second seat's token is not its draw");
+        engine
+            .dflash_draft_one(device, &arena, 0, token(0), 7)
+            .expect("the first seat's draft");
+        let ahead = engine
+            .dflash_slot()
+            .as_ref()
+            .is_some_and(|state| state.has_prefetched(OTHER));
+        assert!(
+            ahead,
+            "no draft was made ahead for a seat whose token was drawn (round {round})"
+        );
+        let asked = engine
+            .dflash_draft_one(device, &arena, OTHER, own, 7)
+            .expect("the second seat's draft");
+        let request = crate::hybrid::DflashRequest {
+            seat: OTHER,
+            anchor: own,
+        };
+        let alone = engine
+            .dflash_draft(device, &arena, &[request], 7)
+            .expect("a pass of its request alone");
+        assert!(!asked.is_empty(), "the second seat proposes nothing");
+        assert_eq!(asked, alone[0], "the draft made ahead is another");
+    }
+}
+
 /// **A seat whose last step the host discards drafts on from where it was cut** (2026-12-26): two seats step together, a
 /// step more runs, and one seat is cut back over it, as the host cuts a chained step when the seat beside it ends. The
 /// seat's drafter context stands where the seat stands, its next draft and the context after its next step are bit for

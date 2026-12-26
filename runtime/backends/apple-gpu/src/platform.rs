@@ -90,6 +90,11 @@ impl Pick {
         matches!(self, Self::Greedy)
     }
 
+    /// Whether the row's token is drawn.
+    pub(crate) const fn is_sampled(self) -> bool {
+        matches!(self, Self::Sampled(_))
+    }
+
     /// **Whether a pass that answers `picked` (one entry an answered row) runs no head**: it answers
     /// at least one row and every one is [`Self::Nothing`].
     pub(crate) fn none_answered(picked: &[Self]) -> bool {
@@ -142,14 +147,14 @@ pub(crate) fn count_headless(headless: bool) {
 /// the device by `pick_rows_f32` (`crate::engine::read_answers`) so its logits never reach the host.
 #[derive(Debug, Default)]
 pub(crate) struct PassAnswers {
-    /// One flag an answered row (shorter, or empty: the rows past it are not picked).
-    pub(crate) picked: Vec<bool>,
+    /// How each answered row was answered (shorter, or empty: the rows past it answer their logits).
+    pub(crate) picked: Vec<Pick>,
     /// The unflagged rows' logits, one after another.
     pub(crate) rows: Vec<f32>,
     /// The greedy-picked rows' picks, one after another.
     pub(crate) picks: Vec<tenta_device::plugin::repr::GreedyPickRepr>,
     /// The sampled rows' picks (ABI 45), one after another. A row answered so is in neither of the
-    /// lists above and its flag in `picked` is false.
+    /// lists above.
     pub(crate) samples: Vec<tenta_device::plugin::repr::SampledPickRepr>,
     pub(crate) vocabulary: usize,
     /// The bytes the host copied out of the device's buffers for these answers (read by the tests).
@@ -170,7 +175,7 @@ impl PassAnswers {
     /// logits are `rows`, and the flagged ones are picked on the host by the same rule.
     pub(crate) fn picked_on_the_host(rows: &[f32], vocabulary: usize, picked: &[Pick]) -> Self {
         let mut answers = Self {
-            picked: picked.iter().map(|pick| pick.is_greedy()).collect(),
+            picked: picked.to_vec(),
             vocabulary,
             read_bytes: rows.len() * 4,
             ..Self::default()
@@ -201,7 +206,7 @@ impl PassAnswers {
     pub(crate) fn extend(&mut self, next: Self) {
         let answered = self.answered();
         if !next.picked.is_empty() {
-            self.picked.resize(answered, false);
+            self.picked.resize(answered, Pick::Logits);
             self.picked.extend(next.picked);
         }
         self.rows.extend(next.rows);
@@ -234,19 +239,27 @@ impl PassAnswers {
         self.rows
     }
 
-    /// **The greedy token of answered row `row`**: its pick's, or `GreedyPickRepr::of_row`'s of its
-    /// logits, as `GreedyPickRepr::chosen` reads it; `None` for a row that held no number or no candidate above negative
-    /// infinity (a masked word is never a draft's anchor), or past the answers.
+    /// **The token the target chose at answered row `row`**, behind which its seat drafts next: the row's greedy pick or
+    /// its draw, or `GreedyPickRepr::of_row`'s of its logits; `None` for a row that held no number or no candidate above
+    /// negative infinity (a masked word is never a draft's anchor), or past the answers.
     pub(crate) fn token(&self, row: usize) -> Option<u32> {
-        let before = self.picked.iter().take(row).filter(|flag| **flag).count();
-        if self.picked.get(row).copied().unwrap_or(false) {
-            self.picks.get(before)?.chosen()
-        } else {
-            let at = (row - before) * self.vocabulary;
-            tenta_device::plugin::repr::GreedyPickRepr::of_row(
-                self.rows.get(at..at + self.vocabulary)?,
-            )
-            .chosen()
+        let kind = |at: usize| self.picked.get(at).copied().unwrap_or_default();
+        let before = |same: fn(Pick) -> bool| (0..row).filter(|at| same(kind(*at))).count();
+        match kind(row) {
+            Pick::Greedy => self.picks.get(before(Pick::is_greedy))?.chosen(),
+            Pick::Sampled(_) => {
+                let draw = self.samples.get(before(Pick::is_sampled))?;
+                (draw.token != tenta_device::plugin::repr::SampledPickRepr::NONE_TOKEN)
+                    .then_some(draw.token)
+            }
+            Pick::Logits => {
+                let at = before(Pick::answers_logits) * self.vocabulary;
+                tenta_device::plugin::repr::GreedyPickRepr::of_row(
+                    self.rows.get(at..at + self.vocabulary)?,
+                )
+                .chosen()
+            }
+            Pick::Nothing => None,
         }
     }
 }
@@ -269,7 +282,13 @@ mod pass_answers_tests {
         let vocabulary = 3;
         // Rows: 0 picked (a number), 1 logits [NaN, 2, 2], 2 picked all-NaN, 3 logits all NaN,
         // 4 logits [1, NaN, 4].
-        let picked = vec![true, false, true, false, false];
+        let picked = vec![
+            Pick::Greedy,
+            Pick::Logits,
+            Pick::Greedy,
+            Pick::Logits,
+            Pick::Logits,
+        ];
         let rows = [[nan, 2.0, 2.0], [nan, nan, nan], [1.0, nan, 4.0]].concat();
         let picks = vec![
             GreedyPickRepr::of_row(&[0.5, 7.0, 7.0]),
@@ -287,6 +306,52 @@ mod pass_answers_tests {
         assert_eq!(
             (0..6).map(|row| answers.token(row)).collect::<Vec<_>>(),
             vec![Some(1), Some(1), None, None, Some(2), None]
+        );
+    }
+
+    /// **A drawn row answers its draw, and the rows behind it are read from their own places**: what a seat above
+    /// temperature zero drafts next behind, so a round of such seats drafts in one pass. A draw of nothing answers `None`,
+    /// and a row that answers nothing takes no place.
+    ///
+    /// **Mutation.** Read a drawn row as logits, or count it among them: this fails.
+    #[test]
+    fn a_drawn_row_answers_its_draw_and_moves_no_other_row() {
+        use tenta_device::plugin::repr::{SampledPickRepr, SamplingParamsRepr};
+        let drawn = |token| SampledPickRepr {
+            token,
+            candidates: 1,
+            draws: 1,
+            reserved: 0,
+        };
+        let sampled = Pick::Sampled(SamplingParamsRepr::default());
+        let answers = PassAnswers {
+            picked: vec![
+                sampled,
+                Pick::Logits,
+                sampled,
+                Pick::Nothing,
+                Pick::Greedy,
+                Pick::Logits,
+                sampled,
+            ],
+            rows: [[0.0, 5.0, 1.0], [0.0, 1.0, 5.0]].concat(),
+            picks: vec![GreedyPickRepr::of_row(&[9.0, 0.0, 0.0])],
+            samples: vec![drawn(2), drawn(1), drawn(SampledPickRepr::NONE_TOKEN)],
+            vocabulary: 3,
+            read_bytes: 0,
+        };
+        assert_eq!(
+            (0..8).map(|row| answers.token(row)).collect::<Vec<_>>(),
+            vec![
+                Some(2),
+                Some(1),
+                Some(1),
+                None,
+                Some(0),
+                Some(2),
+                None,
+                None
+            ]
         );
     }
 

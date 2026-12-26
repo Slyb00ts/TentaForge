@@ -1567,6 +1567,10 @@ pub(crate) trait StepEngine {
     fn dflash_start_at(&mut self, slot: usize, position: usize);
     /// Ends seat `slot`'s drafting sequence: its ring goes back to the drafter's pool.
     fn dflash_release(&mut self, _slot: usize) {}
+    /// **Seat `slot` was cut back to `positions`** (a step on the device that the host threw away, a warm seat whose next
+    /// prompt leaves its last one early): its drafter's context ends there too, or the next draft, which begins where the
+    /// seat stands, is refused and the request drafts no more. Nothing for an engine whose seats are not cut.
+    fn dflash_cut_to(&mut self, _slot: usize, _positions: usize) {}
     /// **The host's gate let seat `slot`'s request go for good** (ABI 86's `let_go_drafting`): from now on the drafter
     /// feeds the seat nothing and lets its context (or ring) go now, where it waited out the shared idle passes
     /// (`tenta_pool_runtime::draft_contexts::DRAFTER_IDLE_PASSES`); a run from position zero (the seat's next request)
@@ -4549,6 +4553,8 @@ impl<E: StepEngine> ServedModel<E> {
                     .drop_cross(seat)
                     .map_err(engine_failed("engine-drop-cross"))?;
             }
+        } else {
+            self.engine.dflash_cut_to(seat, self.seats.held(seat));
         }
         self.trim_released()?;
         Ok(returned as u64)
@@ -7009,6 +7015,8 @@ mod tests {
         forgotten: Vec<usize>,
         /// Where the fake drafter was told to start a seat's context: `(seat, position)`.
         drafter_starts: Vec<(usize, usize)>,
+        /// The cuts of a seat's drafter context, each a seat and where it stands behind it.
+        drafter_cuts: Vec<(usize, usize)>,
         /// Seats whose request drafts nothing (`drafter_leave_out`): the fake drafter starts no context for them.
         left_out: std::collections::BTreeSet<usize>,
         /// Seats promised undrafted (`state_draft`).
@@ -8070,6 +8078,10 @@ mod tests {
 
         fn dflash_block(&self) -> usize {
             7
+        }
+
+        fn dflash_cut_to(&mut self, slot: usize, positions: usize) {
+            self.drafter_cuts.push((slot, positions));
         }
 
         fn dflash_start_at(&mut self, slot: usize, position: usize) {
@@ -14480,7 +14492,8 @@ mod tests {
     /// card's check (the fake folds a history, not rows).
     ///
     /// **Mutation.** Build the pool with `rewinds` false for every model: this fails (the host's partial
-    /// cut answered `INVALID`, HTTP 500 on a repeated prompt).
+    /// cut answered `INVALID`, HTTP 500 on a repeated prompt). Cut the seat alone: the drafter hears of no cut, and this
+    /// fails.
     #[test]
     fn a_rewinding_engines_seat_takes_a_partial_cut() {
         let mut served = served(2, 8, 16);
@@ -14489,6 +14502,9 @@ mod tests {
         served.prefill(0, 0, &[1; 20], row).expect("a chunk");
         assert_eq!(served.truncate_seat(0, 10).expect("a partial cut"), 1);
         assert_eq!(served.seats().held(0), 10);
+        // the drafter's context is cut with the seat, and let go with a seat cut to nothing
+        served.truncate_seat(0, 0).expect("cut to nothing");
+        assert_eq!(served.engine.drafter_cuts, [(0, 10)]);
     }
 
     /// **Release gives every block back, zeroes the seat's state and its occupancy**; truncation

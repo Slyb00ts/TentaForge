@@ -1697,6 +1697,24 @@ impl LayeredDrafter {
         self.drop_waiting(seat);
     }
 
+    /// **A seat cut back to `positions`**: its context ends there too, as behind a verify's commit
+    /// ([`DraftContexts::keep`]); the row of a step thrown away is written over by the seat's next one. A context that
+    /// begins past the cut is let go, as the seat's next run would let it go.
+    pub(crate) fn cut_to(&mut self, seat: usize, positions: usize) {
+        if self
+            .contexts
+            .held(seat)
+            .is_none_or(|held| held <= positions)
+        {
+            return;
+        }
+        if self.contexts.base(seat) <= positions {
+            self.contexts.keep(seat, positions);
+        } else {
+            self.forget(seat);
+        }
+    }
+
     /// **A seat attached to a prefix the drafter never saw** ([`DraftContexts::start_at`]): its context starts at
     /// `position`, and its waiting appends, of a context it no longer holds, are dropped.
     pub(crate) fn start_at(&mut self, seat: usize, position: usize) {

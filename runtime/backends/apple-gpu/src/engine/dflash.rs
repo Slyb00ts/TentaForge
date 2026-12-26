@@ -179,7 +179,7 @@ impl DenseEngine {
         self.draft_gate.reset(seat);
     }
 
-    /// **Notes what the target chose after each row of a pass** (greedy: the row's largest logit),
+    /// **Notes what the target chose after each row of a pass** (its greedy pick or its draw),
     /// per seat, replacing the seat's last record, so a round of seats drafts in one pass before they
     /// ask. Only worth the scan beside other seats.
     pub(super) fn note_selected(&mut self, runs: &[(usize, usize, usize)], answers: &PassAnswers) {

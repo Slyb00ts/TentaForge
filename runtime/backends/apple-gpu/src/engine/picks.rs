@@ -370,9 +370,7 @@ pub(crate) fn read_answers(
         picked: picked
             .get(..answered.min(picked.len()))
             .unwrap_or(&[])
-            .iter()
-            .map(|pick| pick.is_greedy())
-            .collect(),
+            .to_vec(),
         rows,
         picks: answers,
         samples,

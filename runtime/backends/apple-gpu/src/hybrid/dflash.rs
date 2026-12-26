@@ -296,7 +296,7 @@ pub(crate) struct DflashState {
     /// The logical position each seat's physical zero holds.
     base: Vec<usize>,
     /// **What the target's last pass chose after each row of each seat**, `(position, token)`: a
-    /// greedy request's next anchor is the token its last committed row chose, which is how a
+    /// request's next anchor is the token its last committed row chose, picked or drawn, which is how a
     /// round of seats drafts in one pass before they ask.
     selected: Vec<Vec<(usize, u32)>>,
     /// A draft made ahead for a seat: where it stands, its anchor and the proposals.
@@ -3140,8 +3140,8 @@ impl HybridEngine {
         self.release_drafter_rings(false);
     }
 
-    /// **Notes what the target chose after each row of a pass** (greedy: the row's largest
-    /// logit), per seat, replacing the seat's last record, for every drafter that drafts ahead.
+    /// **Notes what the target chose after each row of a pass** (its greedy pick or its
+    /// draw), per seat, replacing the seat's last record, for every drafter that drafts ahead.
     /// Only worth the scan beside other seats.
     pub(super) fn note_selected(&mut self, runs: &[(usize, usize, usize)], answers: &PassAnswers) {
         if self.pool.seats() < 2
@@ -3153,8 +3153,8 @@ impl HybridEngine {
         let mut row = 0;
         for &(seat, first, count) in runs {
             let mut record = Vec::with_capacity(count);
-            // Each row's greedy token (`GreedyPickRepr::of_row`): its device pick where the row
-            // was flagged, else the rule over its logits; a row that held no number chose nothing.
+            // Each row's token as the pass answered it (`PassAnswers::token`): its pick, its draw, or the greedy
+            // rule over its logits; a row that held no number chose nothing.
             for offset in 0..count {
                 let Some(token) = answers.token(row + offset) else {
                     break;

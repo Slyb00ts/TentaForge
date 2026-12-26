@@ -3791,6 +3791,16 @@ impl StepEngine for NvidiaResidentEngine {
         }
     }
 
+    fn dflash_cut_to(&mut self, slot: usize, positions: usize) {
+        match self {
+            Self::Dense(engine) => StepEngine::dflash_cut_to(&mut **engine, slot, positions),
+            Self::DenseGroup(group) => group
+                .engine
+                .every_drafter(|rank| StepEngine::dflash_cut_to(rank, slot, positions)),
+            _ => {}
+        }
+    }
+
     fn dflash_let_go(&mut self, slot: usize) {
         match self {
             Self::Card(engine) => StepEngine::dflash_let_go(&mut **engine, slot),

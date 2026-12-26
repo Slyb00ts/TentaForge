@@ -355,7 +355,7 @@ impl RowPicks {
         let mut word = || words.next().map_or(0, |word| u32::from_le_bytes(*word));
         let [token, candidates, value, reserved] = [word(), word(), word(), word()];
         let mut own = PassAnswers {
-            picked: vec![pick.is_greedy()],
+            picked: vec![pick],
             vocabulary: VOCABULARY,
             read_bytes: PICK_RECORD_BYTES,
             ..PassAnswers::default()

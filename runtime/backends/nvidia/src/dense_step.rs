@@ -525,6 +525,12 @@ impl StepEngine for DenseEngine {
         }
     }
 
+    fn dflash_cut_to(&mut self, slot: usize, positions: usize) {
+        if let Some(drafter) = self.layered_drafter_mut() {
+            drafter.cut_to(slot, positions);
+        }
+    }
+
     fn dflash_let_go(&mut self, slot: usize) {
         if let Some(drafter) = self.layered_drafter_mut() {
             drafter.let_go_for_good(slot);
@@ -2157,6 +2163,83 @@ mod tests {
             "gemma4 31b drafter: {} context bytes a seat equal on both roads",
             waiting[0].len()
         );
+    }
+
+    /// **A seat cut back over a step that the host threw away drafts on** (2026-12-26): two seats step together, a step more
+    /// runs with other tokens, and the seats are cut back over it. They may draft where they stand, and behind their next
+    /// step the drafter's keys and values are the bytes of two seats that never took the step.
+    ///
+    /// **Mutation.** Leave the context as long as it was: no draft begins at the seat's position, and this fails.
+    #[test]
+    #[ignore = "a GPU process: opens card 0 and reads the Gemma 4 31B file"]
+    fn a_seat_cut_back_over_a_discarded_step_drafts_on() {
+        let path = tenta_test_models::path("bench/gemma-4-31B_q4_0-it.gguf");
+        let (seats, chunk, prompt_rows, steps) = (4_usize, 112_usize, 80_usize, 3_usize);
+        let length = prompt_rows + steps;
+        let blocks = 2 * length.div_ceil(CUDA_POOL_BLOCK_POSITIONS as usize) + 2;
+        let Some(mut engine) = gemma4_card_engine(path, seats, blocks, chunk) else {
+            skipped!("{path} is not here");
+            return;
+        };
+        let (model_dim, vocabulary) = (engine.shape().hidden as usize, engine.shape().vocabulary);
+        let (shape, image) = crate::dense::test_drafter(model_dim, vocabulary);
+        engine
+            .attach_layered_drafter(&shape, DFlashEncoding::Q8_0, &image)
+            .unwrap();
+        let token = |seed: u64, i: usize| 1_000 + token_of(seed, i, vocabulary - 1_000);
+        let mut contexts = |pair: [u32; 2], discards: bool| -> Vec<Vec<u8>> {
+            for (n, &slot) in pair.iter().enumerate() {
+                let rows: Vec<StepRow> = (0..prompt_rows)
+                    .map(|i| StepRow {
+                        slot,
+                        token: if i == 0 { 2 } else { token(40 + n as u64, i) },
+                        position: i as u32,
+                    })
+                    .collect();
+                engine.step_prompt(&rows, rows.len()).unwrap();
+            }
+            let step = |engine: &mut DenseEngine, seed: u64, position: usize| {
+                let row = |(n, &slot): (usize, &u32)| StepRow {
+                    slot,
+                    token: token(seed + n as u64, position),
+                    position: position as u32,
+                };
+                let rows: Vec<StepRow> = pair.iter().enumerate().map(row).collect();
+                engine.step(&rows, 1).unwrap();
+            };
+            for position in prompt_rows..length - 1 {
+                step(&mut engine, 80, position);
+            }
+            if discards {
+                step(&mut engine, 90, length - 1);
+                for slot in pair {
+                    // the fault itself: a context a position longer than its seat drafts nothing
+                    assert!(!engine.dflash_can_draft(slot as usize, length - 1));
+                    engine.dflash_cut_to(slot as usize, length - 1);
+                }
+            }
+            for slot in pair {
+                assert!(
+                    engine.dflash_can_draft(slot as usize, length - 1),
+                    "seat {slot} drafts no more"
+                );
+            }
+            step(&mut engine, 80, length - 1);
+            engine.layered_drafter_queue_waiting().unwrap();
+            engine.settle().unwrap();
+            let drafter = engine.layered_drafter_mut().unwrap();
+            pair.iter()
+                .map(|&slot| {
+                    let slot = slot as usize;
+                    assert_eq!(drafter.contexts().held(slot), Some(length), "seat {slot}");
+                    drafter.context_rows(slot, length).unwrap()
+                })
+                .collect()
+        };
+        let never = contexts([0, 1], false);
+        let cut = contexts([2, 3], true);
+        assert!(never[0].iter().any(|byte| *byte != 0), "a context of zeros");
+        assert!(never == cut, "the context behind a discarded step moved");
     }
 
     /// [`gemma4_verify_answers_the_sequential_steps`] on Gemma 4 31B (sliding window 1,024, the DFlash drafter's target).
