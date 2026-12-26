@@ -2319,9 +2319,16 @@ pub(crate) const fn gives_gdp_snapshots(backend: Backend) -> bool {
 
 /// **Whether `backend` parks a GDP model's seat whole in host memory** (group 16 on such a seat, ADR-0055), so the host has a
 /// swap store for its requests and one that grows past the pool waits for blocks instead of ending. A backend joins with the
-/// words that park a seat and bring it back. No backend gives an image of such a seat (groups 43 and 44).
-pub(crate) const fn parks_gdp_seats(backend: Backend) -> bool {
-    matches!(backend, Backend::Amd)
+/// words that park a seat and bring it back. No backend gives an image of such a seat (groups 43 and 44). A card that shares
+/// the host's memory (a GB10) plans no such store: a seat there would leave one part of the budget for another of the same
+/// memory. A written `--swap-ram` stands there too.
+pub(crate) fn parks_gdp_seats(backend: Backend) -> bool {
+    match backend {
+        Backend::Amd => true,
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        Backend::Nvidia => !nvidia_unified(),
+        _ => false,
+    }
 }
 
 /// **Whether `backend` draws a model's recurrent snapshot pages from the one byte budget `P`** (the coordinator's ruling of

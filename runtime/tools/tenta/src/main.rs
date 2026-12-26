@@ -2531,8 +2531,9 @@ fn default_snapshot_host_bytes(arguments: &Arguments) -> u64 {
 /// **Tells the run that no seat of a model it serves has an image**, before anything is planned beside the models: the seats
 /// of a GDP model (NemoChonk Nano) have no image on any backend, so the tiers below a prefix cache would hold nothing, and
 /// the host memory they and their move pool (plan role 20) take would be taken for nothing. AMD's pair refuses a plan that
-/// names the pool. **The swap store stays where the backend parks such a seat** ([`backend::parks_gdp_seats`]), and is none
-/// elsewhere (8 GiB page-locked on the GB10 for seats that never came). **The prefix cache itself stays where the backend
+/// names the pool. **The swap store stays where the backend parks such a seat** ([`backend::parks_gdp_seats`]: AMD, and
+/// NVIDIA on a card with a memory of its own), and is none elsewhere (8 GiB page-locked on the GB10 for seats that never
+/// came). **The prefix cache itself stays where the backend
 /// takes a snapshot of such a seat** ([`backend::gives_gdp_snapshots`]), and is off elsewhere. A run with one other model
 /// keeps all of it for that model.
 fn note_models_without_a_seat_image(

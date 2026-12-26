@@ -3296,6 +3296,13 @@ impl StepEngine for NvidiaResidentEngine {
         }
     }
 
+    fn seat_copies(&mut self) -> Option<&mut dyn crate::plugin::serving::park::SeatCopies> {
+        match self {
+            Self::Nano(engine) => StepEngine::seat_copies(&mut **engine),
+            _ => None,
+        }
+    }
+
     fn snapshot_page_bytes(&self) -> u64 {
         match self {
             Self::Card(engine) => StepEngine::snapshot_page_bytes(&**engine),

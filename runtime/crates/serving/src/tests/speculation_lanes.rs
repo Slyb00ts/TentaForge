@@ -48,6 +48,8 @@ struct Laned {
     let_go_told: Vec<u32>,
     /// The runtime's counters.
     counts: Option<SpeculationCounts>,
+    /// How often room came back that no request's end tells of (`room_gives`).
+    room_gives: u64,
     /// Why each request did not speculate, by slot.
     off_reasons: Vec<Option<&'static str>>,
 }
@@ -161,6 +163,7 @@ fn laned(scripts: &[Vec<u32>], wrong: &[usize], setup: &Setup, speculating: bool
         draft_asks: steps.draft_limits.len(),
         let_go_told: steps.let_go_told.clone(),
         counts: world.runtime.speculation_counts(),
+        room_gives: world.runtime.room_gives(),
         off_reasons,
     }
 }
@@ -743,7 +746,7 @@ fn the_runs_that_fit_are_read_off_the_bytes() {
 ///
 /// **Mutation.** Price every seat at a yield of one in `round_gate`: the six seats are given drafts, none is let go,
 /// and the let-go assertion fails. Drop the gate's `let_go_drafting` beside its `stop_drafting`: the told seats fall
-/// short of the count and this fails.
+/// short of the count and this fails. Answer `device_room_gives` alone in `room_gives`: the queue's wake fails.
 #[test]
 fn the_gate_lets_go_of_seats_that_propose_nothing() {
     let scripts: Vec<Vec<u32>> = (0..8).map(|seat| script(seat, 120)).collect();
@@ -816,6 +819,9 @@ fn the_gate_lets_go_of_seats_that_propose_nothing() {
         let_go(&mixed),
         "the device was not told every seat let go: {told:?}"
     );
+    // what wakes the head of a serve loop's queue: every seat let go, and nothing where none was
+    assert_eq!(mixed.room_gives, let_go(&mixed), "the queue is not woken");
+    assert_eq!((all.room_gives, plain.room_gives), (0, 0));
 }
 
 /// **Only requests that may draft compete for the lanes**: twenty seats, twelve of whose requests

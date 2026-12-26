@@ -283,6 +283,22 @@ impl<E: StepEngine> ServedModel<E> {
         }
     }
 
+    /// What a seat that is parked takes along of its pictures: nothing where it holds none, and `None` where it cannot
+    /// leave. A seat whose rows turn at the ids of an image run is not copied with them. One whose image rows stand at
+    /// ordinary positions ([`ImageLink::placed`]) has them in its state and its cache, once its prompt has read them all, and
+    /// only the count goes with it: no prefix is published from it afterwards either.
+    pub(crate) fn images_that_leave(&self, seat: usize) -> Option<SeatImages> {
+        if !self.seat_has_images(seat) {
+            return Some(SeatImages::default());
+        }
+        let images = self.images.as_ref().filter(|images| images.link.placed)?;
+        let held = images.seats.get(seat)?;
+        let windows = images.link.source.windows(seat).ok()?;
+        let rows: usize = windows.iter().map(|&(x, y)| x as usize * y as usize).sum();
+        let read = windows.is_empty() || held.consumed == rows;
+        (held.open == 0 && read).then(|| held.clone())
+    }
+
     /// Whether `seat` holds image rows or an image run, which no prefix is published from or attached to and no seat is
     /// parked with.
     pub(crate) fn seat_has_images(&self, seat: usize) -> bool {

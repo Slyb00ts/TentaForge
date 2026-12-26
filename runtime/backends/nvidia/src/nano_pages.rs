@@ -212,7 +212,7 @@ impl Copies {
 }
 
 /// Where the part of a stage of `layers` lies in a page.
-fn part(layers: &Range<usize>) -> Result<Range<usize>, EngineError> {
+pub(super) fn part(layers: &Range<usize>) -> Result<Range<usize>, EngineError> {
     let before = match layers.start {
         0 => 0,
         start => record_bytes(&(0..start))?,
@@ -258,7 +258,7 @@ impl StageCard {
 
 impl Stage {
     /// The prompt pass that a seat which ends `behind` so many still waits for here.
-    fn waits_for(&mut self, behind: usize) -> Option<usize> {
+    pub(super) fn waits_for(&mut self, behind: usize) -> Option<usize> {
         behind
             .checked_sub(1)
             .filter(|&last| self.passes.pass(last).is_some())
@@ -284,7 +284,7 @@ impl NanoSpan {
     }
 
     /// The seat, which has to hold a record, and the page of so many `bytes`.
-    fn admit_page(&self, seat: usize, bytes: usize) -> Result<Seat, EngineError> {
+    pub(super) fn admit_page(&self, seat: usize, bytes: usize) -> Result<Seat, EngineError> {
         let known = *self.seats()?.get(seat).ok_or_else(invalid)?;
         let holds = self.memory().records().page(seat).is_some();
         if !holds || bytes != self.page_bytes() {

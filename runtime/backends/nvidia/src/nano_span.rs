@@ -47,6 +47,8 @@ mod drafts;
 pub use drafts::{HeadInput, Readout};
 #[path = "nano_pages.rs"]
 mod pages;
+#[path = "nano_parked.rs"]
+mod parked;
 pub(crate) use pages::PageCopy;
 #[path = "nano_verify.rs"]
 mod verify;
@@ -2615,6 +2617,137 @@ mod tests {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    /// The keys, the values and the index rows of so many blocks, stage by stage.
+    fn cached(span: &NanoSpan, blocks: &[u32]) -> Vec<Vec<u8>> {
+        let blocks = blocks.to_vec();
+        let read = move |stage: &mut Stage| {
+            let session = &stage.card.session;
+            let bytes = crate::nano_seats::block_bytes(&session.layers());
+            let mut rows = vec![0; blocks.len() * bytes];
+            if let Some(cache) = session.seats().cache() {
+                for (row, &id) in rows.chunks_exact_mut(bytes).zip(&blocks) {
+                    cache.view(id as usize * bytes, bytes)?.read(row)?;
+                }
+            }
+            Ok(rows)
+        };
+        span.queues.ask(read).unwrap()
+    }
+
+    /// The positions of the seats that leave their cards: a few, both sides of a block, a part of the last one, and many.
+    const LEAVING: [usize; 5] = [1, 32, 33, 1059, 2603];
+
+    /// **A seat that waited in host memory goes on as if it had stayed.** It leaves wherever it stands, while the end of its
+    /// prompt still waits on the later stages too. Another seat gets its blocks and its record and writes them, and it comes
+    /// back under another number, in blocks that lie elsewhere and in another order. Its record and its cache have the bits
+    /// that they had, and its next rows those of a seat that never left.
+    #[test]
+    #[ignore = "opens cards 0 to 2 and reads the retained Nano Q3 target"]
+    fn a_seat_that_waited_in_host_memory_goes_on_as_if_it_had_stayed() {
+        use tenta_pool_runtime::transfer::CopyDirection;
+        let [stays, leaves, other, back] = [0, 1, 2, 3];
+        // the prompt of one seat for the two that are compared, and another one's
+        let ids = |seat: usize, rows: Range<usize>| -> Vec<_> {
+            rows.map(|at| RowToken::Id(token(seat, at))).collect()
+        };
+        let window = WINDOW as u32;
+        let own: Vec<u32> = (window..2 * window).collect();
+        let elsewhere: Vec<u32> = (2 * window..3 * window).rev().collect();
+        let elsewhere: Vec<u32> = elsewhere
+            .chunks(5)
+            .flat_map(|few| few.iter().rev().copied())
+            .collect();
+        for span in &mut targets(&[&[8], &[4, 8], &[2, 5, 8]]) {
+            let card = Arc::clone(span.card(0).unwrap());
+            let at = 3 * 4096;
+            let store = Arc::new(card.alloc_pinned(at + span.seat_bytes(WINDOW)).unwrap());
+            for positions in LEAVING {
+                let blocks = positions.div_ceil(POSITIONS);
+                start(span);
+                let first: Vec<u32> = (0..window).rev().collect();
+                for (seat, blocks) in [(stays, &first), (leaves, &own), (back, &elsewhere)] {
+                    span.place_seat(seat, blocks).unwrap();
+                }
+                for (seat, budget) in [(stays, None), (leaves, Some(Duration::ZERO))] {
+                    let tokens = ids(0, 0..positions);
+                    let chunk = [SeatRows {
+                        seat,
+                        tokens: &tokens,
+                    }];
+                    while span.prompt(&chunk, &[], budget).unwrap() {}
+                }
+                let clock = Instant::now();
+                let away = |span: &NanoSpan, seat, blocks: &[u32], way| {
+                    span.move_seat(seat, blocks, (&store, at), way)
+                };
+                away(span, leaves, &own[..blocks], CopyDirection::Out).unwrap();
+                let left = clock.elapsed();
+                let page = span.page(leaves).unwrap();
+                assert!(page == span.page(stays).unwrap());
+                let rows = cached(span, &own[..blocks]);
+                span.give_back(leaves).unwrap();
+                // whoever takes the record and the blocks writes them
+                span.place_seat(other, &own).unwrap();
+                span.reset(other).unwrap();
+                let tokens = ids(2, 0..positions + 40);
+                let chunk = [SeatRows {
+                    seat: other,
+                    tokens: &tokens,
+                }];
+                assert!(!span.prompt(&chunk, &[], None).unwrap());
+                assert!(cached(span, &own[..blocks]) != rows);
+                // a place that the store does not have is refused before any effect
+                let past = span.seat_bytes(WINDOW) - span.seat_bytes(blocks) + at + 1;
+                span.start_at(back, positions).unwrap();
+                let refused = span.move_seat(
+                    back,
+                    &elsewhere[..blocks],
+                    (&store, past),
+                    CopyDirection::In,
+                );
+                assert!(refused.is_err());
+                let clock = Instant::now();
+                away(span, back, &elsewhere[..blocks], CopyDirection::In).unwrap();
+                eprintln!(
+                    "{} stages, a seat of {positions}: {} bytes, left in {left:?}, came back in {:?}",
+                    span.queues.len(),
+                    span.seat_bytes(blocks),
+                    clock.elapsed()
+                );
+                assert_eq!(span.position(back), positions);
+                assert!(
+                    span.page(back).unwrap() == page,
+                    "the record of {positions}"
+                );
+                assert!(
+                    cached(span, &elsewhere[..blocks]) == rows,
+                    "the cache of {positions}"
+                );
+                let mut goes_on = |seat: usize| {
+                    let next = |at| SpanRow {
+                        seat,
+                        position: at,
+                        token: SpanToken::Id(token(0, at)),
+                    };
+                    let streams = (positions..positions + 4).map(|at| {
+                        span.step(&[next(at)]).unwrap();
+                        assert!(!span.is_sick(span.life(seat).unwrap()).unwrap());
+                        let read = |session: &mut NanoSession| {
+                            let streams = session.streams(NanoSession::decode_pass(1))?;
+                            let mut bytes = vec![0; STREAMS];
+                            streams.view(0, STREAMS)?.read(&mut bytes)?;
+                            Ok(bytes)
+                        };
+                        span.ask(read).unwrap().pop().unwrap()
+                    });
+                    let streams: Vec<_> = streams.collect();
+                    (streams, span.page(seat).unwrap())
+                };
+                assert!(goes_on(back) == goes_on(stays), "behind {positions}");
             }
         }
     }

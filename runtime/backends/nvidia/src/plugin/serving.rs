@@ -41,7 +41,7 @@ pub(crate) mod chained;
 mod encode;
 pub(crate) mod flight;
 mod images;
-mod park;
+pub(crate) mod park;
 mod pass_scratch;
 mod pool_views;
 mod seat_image;
@@ -1219,6 +1219,12 @@ pub(crate) trait StepEngine {
     fn image_stream(&mut self) -> Option<Box<dyn crate::engine::transfer::LentBankStream + '_>> {
         self.card_transfer()
             .map(|lender| Box::new(lender) as Box<dyn crate::engine::transfer::LentBankStream + '_>)
+    }
+    /// **The engine's own copies of a seat that is swapped out** ([`park::SeatCopies`]), for an engine whose seats have no
+    /// image and still leave the cards (NemoChonk Nano, on one card or several). `None` where a seat is parked over
+    /// [`Self::image_stream`], or not at all.
+    fn seat_copies(&mut self) -> Option<&mut dyn park::SeatCopies> {
+        None
     }
     /// **The card ranges of seat `slot`'s state page** in the snapshot page's order, `None` for a seat that holds no
     /// page or an engine with no recurrence.
@@ -2759,6 +2765,8 @@ pub(crate) struct ServedModel<E: StepEngine> {
     /// Seats with a verified run waiting for its commit: the position the run started at, its length and the verify
     /// pass it was verified in (group 22).
     pending: BTreeMap<usize, (usize, usize, u64)>,
+    /// Seats whose drafts the host let go while a run of theirs waited for its commit ([`Self::let_go_drafting`]).
+    let_go_due: std::collections::BTreeSet<usize>,
     /// The verify passes run so far, which number the pending runs' passes.
     verify_passes: u64,
     /// The verify lanes the engine allocated at the seal and its seats share (`limits.verify_lanes`), or `None` for an
@@ -2898,6 +2906,7 @@ impl<E: StepEngine> ServedModel<E> {
             flight_marks: Vec::new(),
             chained: chained::ChainedBook::default(),
             pending: BTreeMap::new(),
+            let_go_due: std::collections::BTreeSet::new(),
             verify_passes: 0,
             verify_lanes,
             transfer: transfer::NvidiaTransferState::default(),
@@ -4992,9 +5001,47 @@ impl<E: StepEngine> ServedModel<E> {
 
     /// **ABI 86's `let_go_drafting`**: the host's gate let seat `slot`'s request go for good, so the model's drafters (every
     /// rank's of a group) let it go now ([`StepEngine::dflash_let_go`]). Nothing where no drafter is attached.
+    ///
+    /// **Its draft records leave the promise** (ADR-0013 amendment of 2026-12-26): its drafter context goes back, and its
+    /// verify shadow is held ahead for it no longer, once no run of it waits for its commit. The next request's first
+    /// promise takes both in again ([`Self::reserve_backed`]). On one RTX 3090 a seat of Qwen4-35B-A3B that would never draft
+    /// again held 31 MB of shadow and 12.6 of ring of a pool of 648 while clients waited for a seat.
     pub(crate) fn let_go_drafting(&mut self, slot: u32) -> NvidiaResult<()> {
-        self.engine.dflash_let_go(index(slot)?);
+        let seat = index(slot)?;
+        self.engine.dflash_let_go(seat);
+        if self.pending.get(&seat).is_some_and(|&(_, len, _)| len > 1) {
+            self.let_go_due.insert(seat);
+        } else {
+            self.give_the_draft_records_back(seat);
+        }
         Ok(())
+    }
+
+    /// **Seat `seat`'s request drafts no more**: its context goes back and the promises are held without its shadow.
+    fn give_the_draft_records_back(&mut self, seat: usize) {
+        self.engine.drafter_leave_out(seat, true);
+        self.engine.state_draft(seat, false);
+        // (a smaller hold always fits)
+        let _ = self.hold_promises();
+    }
+
+    /// **Whether the budget's free bytes hold the verify shadows of `undrafted` beside every standing promise**: a seat whose
+    /// request drafts no more is promised no shadow, so a copy of its own text is verified in room nobody waits for. Asked
+    /// as the promise would ask it: what every promise still wants of `P`, had these seats been promised theirs.
+    fn undrafted_runs_have_room(&self, undrafted: &[usize]) -> bool {
+        let Some(account) = self.account().filter(|_| self.seats.in_extents()) else {
+            return false;
+        };
+        let marked = |drafts: bool| {
+            for &seat in undrafted {
+                self.engine.state_draft(seat, drafts);
+            }
+        };
+        marked(true);
+        let wanted = tenta_pool_runtime::RecordDemand::records_still_wanted(self, None, false);
+        marked(false);
+        tenta_pool_runtime::budget_free(Some(account))
+            >= self.seats.shared().with_stored_hold(wanted)
     }
 
     pub(crate) fn release_seat(&mut self, slot: u32) -> NvidiaResult<()> {
@@ -7021,6 +7068,8 @@ mod tests {
         left_out: std::collections::BTreeSet<usize>,
         /// Seats promised undrafted (`state_draft`).
         undrafted: RefCell<std::collections::BTreeSet<usize>>,
+        /// The bytes a promised, drafting seat's verify shadow wants of the one budget (zero: a verify takes no record).
+        shadow_bytes: u64,
         /// A speech model: the seats that hold a cross region, which a step needs (ABI 31 group 32).
         speech: bool,
         cross: Vec<bool>,
@@ -7155,6 +7204,10 @@ mod tests {
         one_verify_record: u64,
         /// The fake card's staging banks and its stream through them (groups 30 and 43).
         image_banks: FakeBanks,
+        /// The store of an engine that copies its seats by itself ([`park::SeatCopies`]).
+        own_store: Option<Vec<u8>>,
+        /// Its next copy fails.
+        own_copy_fails: bool,
         /// The grid its prompt may be cut on (`StepEngine::prompt_cut_grid`; zero: none).
         cut_grid: u64,
         /// Picks greedily on its card the way a card engine does (`GreedyPickRepr::of_row` of the last rows), else
@@ -7466,6 +7519,58 @@ mod tests {
         }
     }
 
+    /// The bytes of the fake's snapshot page.
+    const FAKE_PAGE: usize = 64;
+
+    /// The page of the seat first, then four bytes a block.
+    impl park::SeatCopies for FakeEngine {
+        fn seat_bytes(&self, blocks: usize) -> u64 {
+            (FAKE_PAGE + 4 * blocks) as u64
+        }
+
+        fn hold_store(&mut self, bytes: usize) -> Result<(), EngineError> {
+            self.own_store = Some(vec![0; bytes]);
+            Ok(())
+        }
+
+        fn copy_seat(
+            &mut self,
+            seat: usize,
+            blocks: &[u32],
+            at: u64,
+            way: tenta_pool_runtime::transfer::CopyDirection,
+        ) -> Result<(), EngineError> {
+            use tenta_pool_runtime::transfer::CopyDirection;
+            if std::mem::take(&mut self.own_copy_fails) {
+                return Err("a copy that the card refused".into());
+            }
+            let mut kv = self.kv.borrow_mut();
+            let own = blocks.iter().map(|block| {
+                let held = kv.get(block).cloned();
+                held.unwrap_or_else(|| block.to_le_bytes().to_vec())
+            });
+            let own: Vec<u8> = own.flatten().collect();
+            let page = match way {
+                CopyDirection::Out => self.snapshot_slot(seat)?,
+                CopyDirection::In => Vec::new(),
+            };
+            let bytes = FAKE_PAGE + own.len();
+            let store = self.own_store.as_mut().ok_or("no store")?;
+            let part = store.get_mut(at as usize..at as usize + bytes);
+            let (state, rows) = part.ok_or("past the store")?.split_at_mut(FAKE_PAGE);
+            if way == CopyDirection::Out {
+                state.copy_from_slice(&page);
+                rows.copy_from_slice(&own);
+                return Ok(());
+            }
+            for (block, row) in blocks.iter().zip(rows.chunks(4)) {
+                kv.insert(*block, row.to_vec());
+            }
+            let state = state.to_vec();
+            self.restore_slot(seat, &state)
+        }
+    }
+
     impl FakeEngine {
         /// The spare rings standing now: the ones the releases left less the ones a take reused or a give-back unmapped
         /// (the give-back road takes `&self`, as the engine's, so its count is a cell).
@@ -7631,6 +7736,29 @@ mod tests {
 
         fn state_drafts(&self, seat: usize) -> bool {
             !self.undrafted.borrow().contains(&seat)
+        }
+
+        fn state_records_still_wanted(&self, promised: &[usize]) -> u64 {
+            let pages = self
+                .state_pages_missing(promised)
+                .saturating_sub(self.state_pages_spare()) as u64;
+            let shadows = promised
+                .iter()
+                .filter(|&&seat| self.state_drafts(seat) && !self.runs.contains_key(&(seat as u32)))
+                .count() as u64;
+            pages * self.state_page_bytes() + shadows * self.shadow_bytes
+        }
+
+        fn state_verify_records_of(&self, _promised: &[usize], seat: usize) -> u64 {
+            if self.state_drafts(seat) {
+                self.shadow_bytes
+            } else {
+                0
+            }
+        }
+
+        fn dflash_let_go(&mut self, slot: usize) {
+            self.dflash_release(slot);
         }
 
         fn card_steps(&self) -> Option<&crate::driver::CardSteps> {
@@ -8240,6 +8368,10 @@ mod tests {
                     bytes: 4,
                 })
                 .collect())
+        }
+
+        fn seat_copies(&mut self) -> Option<&mut dyn park::SeatCopies> {
+            self.own_store.is_some().then_some(self as _)
         }
 
         fn image_stream(
@@ -14993,6 +15125,18 @@ mod tests {
         let text = [chunk_of(1, true, 3, 4, 5)];
         assert_eq!(served.prefill_rows(&text, &mut views), Ok(1));
         assert_eq!(served.engine.placed_passes.last(), Some(&Vec::new()));
+        // swapped out, it takes the count of its picture along: it steps, and is no text's prefix, under another number too
+        served.engine.own_store = Some(Vec::new());
+        served.set_prefix_store_budget(0, 1 << 12).expect("budget");
+        assert_eq!(served.park_prefix(0, 7, 11), Ok(true));
+        served.release_seat(0).expect("release");
+        assert!(!served.seat_has_images(3));
+        assert_eq!(served.unpark_prefix(3, 11), Ok(7));
+        assert!(served.seat_has_images(3));
+        let step = [StepRow { slot: 3, ..step[0] }];
+        assert!(served.precheck_images(&[&step], &[], true).is_ok());
+        served.release_seat(3).expect("release");
+        assert!(!served.seat_has_images(3));
     }
 
     /// **Chunks of different lengths on an engine that folds runs in place run as one pass; each deciding chunk's row
@@ -16724,6 +16868,55 @@ mod tests {
         assert_eq!(served.park_prefix(2, 257, 12), Ok(false));
     }
 
+    /// **An engine that copies its seats by itself parks them over its own store** (NemoChonk Nano): the state lies in the
+    /// range with the blocks, nothing goes over the card's banks, and the seat comes back into other blocks standing where it
+    /// stood. The log names a full store once until a seat is parked again. A range that a failed copy may still write is
+    /// given to nobody.
+    ///
+    /// **Mutation.** Take the page beside the range, leave the state out of the store's figure, or give a failed copy's range
+    /// back: this fails.
+    #[test]
+    fn a_seat_that_its_engine_copies_by_itself_comes_back_standing_where_it_stood() {
+        let mut served = served_with_prompt(250);
+        let row = served.row_bytes();
+        served.engine.own_store = Some(Vec::new());
+        assert_eq!(served.park_prefix(0, 250, 11), Ok(false), "no budget");
+        assert!(!served.parked.is_full(), "nothing was asked for");
+        let one = (FAKE_PAGE + 4 * 16) as u64;
+        served.set_prefix_store_budget(0, 2 * one).expect("budget");
+        assert_eq!(served.park_prefix(0, 249, 11), Ok(false));
+        assert_eq!(served.park_prefix(0, 250, 11), Ok(true));
+        assert_eq!(served.parked.bytes(), one, "the state is in the range");
+        assert_eq!(served.park_prefix(0, 250, 12), Ok(true));
+        assert_eq!(served.park_prefix(0, 250, 13), Ok(false));
+        assert!(served.parked.is_full());
+        assert_eq!(served.drop_parked_prefix(0, 12), Ok(true));
+        served.engine.own_copy_fails = true;
+        assert!(served.park_prefix(0, 250, 13).is_err());
+        assert_eq!(served.parked.free_store_bytes(), 0);
+        let held = served.seats().blocks_of(0, 16).expect("blocks");
+        let stood = served.engine.snapshot_slot(0).expect("the page");
+        served.release_seat(0).expect("release");
+        assert_eq!(served.unpark_prefix(2, 11), Ok(250));
+        assert_eq!(served.seats().held(2), 250);
+        assert_eq!(served.engine.snapshot_slot(2).expect("the page"), stood);
+        let kv = served.engine.kv.borrow();
+        let blocks = served.seats().blocks_of(2, 16).expect("blocks");
+        for (own, was) in blocks.iter().zip(&held) {
+            assert_eq!(kv[own], was.to_le_bytes());
+        }
+        drop(kv);
+        let mut presence = [0_u8; 1];
+        let next = served
+            .decode_batched(&[step(2, 3, 250)], &mut presence, row)
+            .expect("the restored seat steps");
+        assert_eq!(next[3], 251.0);
+        assert!(served.engine.image_banks.park.is_empty(), "no bank");
+        assert_eq!(served.drop_parked_prefix(2, 11), Ok(true));
+        assert_eq!(served.park_prefix(2, 251, 14), Ok(true));
+        assert!(!served.parked.is_full(), "the next time is told again");
+    }
+
     /// **A parked-seat store whose pages are refused never fails the start** (`hold_park_store`): a budget of 256 MiB on a
     /// card that pins at most 100 MiB holds 64 MiB (halved twice) and parks a seat into it; one that pins 10 MiB holds none
     /// (half of 64 MiB is under the least store) and every park is a miss with nothing moved; a budget set while the queue
@@ -17481,6 +17674,122 @@ mod tests {
         served
             .verify_rows(&[run_in(1, 2, &[5, 6])], 2 * row)
             .expect("a drafting seat verifies");
+    }
+
+    /// **A seat let go for good gives its verify shadow and its ring back, and its promise shrinks with them** (ABI 86;
+    /// ADR-0013 amendment of 2026-12-26): a budget that holds one seat's shadow. Seat 0 drafts; let go with no run waiting,
+    /// its shadow and its ring leave the promise at once, and seat 1's request, promised after it, drafts where it was
+    /// promised undrafted beside a seat that kept them. Seat 0's next request takes both in at its first promise.
+    /// **Mutation caught:** a let-go that keeps the shadow in the promise (seat 1 undrafted), one that keeps the ring, or a
+    /// first promise that leaves the seat undrafted.
+    #[test]
+    fn a_seat_let_go_gives_its_draft_records_to_the_next_promise() {
+        for lets_go in [false, true] {
+            let ledger = tenta_cache::device_ledger::DeviceLedger::new();
+            let (mut served, shadow, ring) = served_with_one_shadow(&ledger);
+            let account = served.engine.account.clone().expect("the pool's account");
+            assert_eq!(served.reserve_seat(0, 5 * 16).expect("asked").granted, 1);
+            assert!(served.engine.state_drafts(0));
+            assert_eq!(served.engine.drafter_ring_holders, vec![0]);
+            let (held, mapped) = (account.held_ahead(), account.own_mapped());
+            if lets_go {
+                served.let_go_drafting(0).expect("let go");
+                assert!(!served.engine.state_drafts(0));
+                assert_eq!(account.held_ahead(), held - shadow);
+                assert_eq!(account.own_mapped(), mapped - ring);
+            }
+            assert_eq!(served.reserve_seat(1, 2 * 16).expect("asked").granted, 1);
+            assert_eq!(served.engine.state_drafts(1), lets_go, "lets go {lets_go}");
+            served.release_seat(1).expect("seat 1 leaves");
+            served.release_seat(0).expect("seat 0 leaves");
+            assert_eq!(served.reserve_seat(0, 0).expect("asked").granted, 1);
+            assert_eq!(served.reserve_seat(1, 0).expect("asked").granted, 1);
+            assert_eq!(served.reserve_seat(0, 5 * 16).expect("asked").granted, 1);
+            assert!(served.engine.state_drafts(0), "a new request drafts again");
+        }
+    }
+
+    /// **A let-go while a run of the seat waits for its commit takes effect at that commit**, or at the seat's release: the
+    /// run's shadow is the pass's until then. **Mutation caught:** the records given back at once, never, or a mark that
+    /// outlives a release and undrafts the seat's next request.
+    #[test]
+    fn a_let_go_waits_for_the_seats_verify() {
+        for commits in [true, false] {
+            let ledger = tenta_cache::device_ledger::DeviceLedger::new();
+            let (mut served, ..) = served_with_one_shadow(&ledger);
+            let row = served.row_bytes();
+            assert_eq!(served.reserve_seat(0, 5 * 16).expect("asked").granted, 1);
+            served
+                .execute_payload(true, &payload(0, 0, &[5, 6]), row)
+                .expect("a prompt");
+            served
+                .verify_rows(&[run_in(0, 2, &[5, 6])], 2 * row)
+                .expect("a drafting seat verifies");
+            served.let_go_drafting(0).expect("let go");
+            assert!(served.engine.state_drafts(0), "its run waits");
+            if commits {
+                served.commit_verified(&[(0, 1)]).expect("committed");
+                assert!(!served.engine.state_drafts(0), "given back at the commit");
+            } else {
+                served.release_seat(0).expect("released");
+                assert_eq!(served.reserve_seat(0, 0).expect("asked").granted, 1);
+                assert_eq!(served.reserve_seat(0, 5 * 16).expect("asked").granted, 1);
+            }
+            assert!(served.let_go_due.is_empty());
+            assert_eq!(served.engine.state_drafts(0), !commits);
+        }
+    }
+
+    /// **A seat let go verifies a copy of its own text in room nobody is promised** (the owner's rule: prompt lookup for
+    /// every request): with the budget's shadow free its run is verified; once seat 1's promise holds that room the run
+    /// answers the ordinary `BUSY`, the promise untouched. **Mutation caught:** a run refused beside free room, or one that
+    /// takes a promised shadow's.
+    #[test]
+    fn a_seat_let_go_verifies_a_lookup_run_only_in_room_nobody_is_promised() {
+        let ledger = tenta_cache::device_ledger::DeviceLedger::new();
+        let (mut served, ..) = served_with_one_shadow(&ledger);
+        let account = served.engine.account.clone().expect("the pool's account");
+        let row = served.row_bytes();
+        assert_eq!(served.reserve_seat(0, 5 * 16).expect("asked").granted, 1);
+        served
+            .execute_payload(true, &payload(0, 0, &[5, 6]), row)
+            .expect("a prompt");
+        served.let_go_drafting(0).expect("let go");
+        served
+            .verify_rows(&[run_in(0, 2, &[5, 6])], 2 * row)
+            .expect("the room is free");
+        assert!(!served.engine.state_drafts(0), "asked, not promised");
+        served.commit_verified(&[(0, 2)]).expect("committed");
+        assert_eq!(served.reserve_seat(1, 2 * 16).expect("asked").granted, 1);
+        assert!(served.engine.state_drafts(1));
+        let held = account.held_ahead();
+        let refused = served.verify_rows(&[run_in(0, 4, &[5, 6])], 2 * row);
+        assert_eq!(refused, Err(NvidiaRefusal::VerifyUndrafted { seat: 0 }));
+        assert_eq!(account.held_ahead(), held);
+    }
+
+    /// A served model of two seats under one budget that holds two extents of blocks, both seats' pages, both rings and one
+    /// verify shadow and a half: the shadow's and the ring's bytes beside it. A promise of five blocks to seat 0 and of two to
+    /// seat 1 reaches both extents, so no backed tail makes room for a second shadow.
+    fn served_with_one_shadow(
+        ledger: &tenta_cache::device_ledger::DeviceLedger,
+    ) -> (ServedModel<FakeEngine>, u64, u64) {
+        let block = served_with_blocks(2, 8, 16, 8).seats().block_bytes();
+        let (shadow, ring) = (3 * block, block);
+        let page = FakeEngine::default().state_page_bytes();
+        let budget = 8 * block + 2 * page + 2 * ring + shadow * 3 / 2;
+        let mut served = served_on_one_budget(ledger, (8, 8), budget, page);
+        served.engine.enable_verify(2).expect("lanes");
+        served.verify_lanes = Some(2);
+        served.engine.shadow_bytes = shadow;
+        served.engine.ring_room = true;
+        served.engine.drafter_ring_bytes = ring;
+        served.engine.drafter_pool_rings = 2;
+        assert_eq!(
+            tenta_pool_runtime::back_kv(&mut served, 8),
+            Ok(tenta_pool_runtime::Backing::Backed)
+        );
+        (served, shadow, ring)
     }
 
     /// **K lanes shared by the seats**: the seal allocates the lanes the limits name; a run of more than one token

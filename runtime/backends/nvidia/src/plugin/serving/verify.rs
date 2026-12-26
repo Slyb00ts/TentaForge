@@ -166,6 +166,7 @@ impl<E: StepEngine> ServedModel<E> {
         }
         let mut reaches: Vec<(usize, usize)> = Vec::with_capacity(runs.len());
         let mut engine_runs = Vec::with_capacity(runs.len());
+        let mut undrafted = Vec::new();
         for run in runs {
             let seat = index(run.slot)?;
             self.seats.admit(seat)?;
@@ -180,11 +181,8 @@ impl<E: StepEngine> ServedModel<E> {
             if run.tokens.len() > 1 && self.seats.staged_seat() == Some(seat) {
                 return Err(NvidiaRefusal::VerifyStaged { seat });
             }
-            // **an undrafted seat verifies no run** (the series review's H2): `P` holds no shadow for it, so a run of
-            // more than one token (a prompt lookup's draft) answers the ordinary `BUSY` before any block is admitted and
-            // the host steps its tokens plain; a run of one token is a step and runs
             if run.tokens.len() > 1 && !self.engine.state_drafts(seat) {
-                return Err(NvidiaRefusal::VerifyUndrafted { seat });
+                undrafted.push(seat);
             }
             let first = position(run.first)?;
             if first != self.seats.held(seat) {
@@ -209,6 +207,21 @@ impl<E: StepEngine> ServedModel<E> {
                 first: u32::try_from(first).map_err(|_| NvidiaRefusal::TooLarge)?,
                 tokens: run.tokens.clone(),
             });
+        }
+        // a run of more than one row takes its seat's verify shadow inside the pass
+        let shadows: Vec<usize> = engine_runs
+            .iter()
+            .filter(|run| run.tokens.len() > 1)
+            .map(|run| run.slot as usize)
+            .collect();
+        // **an undrafted seat verifies a run only in room nobody is promised** (the series review's H2; ADR-0013 amendment of
+        // 2026-12-26): `P` holds no shadow for it, so a run of more than one token (a prompt lookup's draft) answers the
+        // ordinary `BUSY` before any block is admitted where the budget has none, nothing is given for it, and the host
+        // steps its tokens plain; a run of one token is a step and runs
+        if let Some(&seat) = undrafted.first()
+            && !self.undrafted_runs_have_room(&undrafted)
+        {
+            return Err(NvidiaRefusal::VerifyUndrafted { seat });
         }
         // a pass whose runs of more than one token wait for their commits keeps its saved set
         let mut waiting: Vec<u64> = self
@@ -251,12 +264,7 @@ impl<E: StepEngine> ServedModel<E> {
             self.precheck_images(&[&rows], &[], true)?;
         }
         self.admit_blocks(&reaches)?;
-        // a run of more than one row takes its seat's verify shadow inside the pass: its map is admitted with the pages
-        let shadows: Vec<usize> = engine_runs
-            .iter()
-            .filter(|run| run.tokens.len() > 1)
-            .map(|run| run.slot as usize)
-            .collect();
+        // the shadows' maps are admitted with the pages
         self.admit_state_records(&reaches, &shadows)?;
         let ring_runs: Vec<(usize, usize, usize)> = engine_runs
             .iter()
@@ -499,12 +507,16 @@ impl<E: StepEngine> ServedModel<E> {
                 self.send_lane_rows(seat)?;
             }
             self.pending.remove(&seat);
+            if self.let_go_due.remove(&seat) {
+                self.give_the_draft_records_back(seat);
+            }
         }
         Ok(plan.len() as u64)
     }
 
     /// Forgets seat `seat`'s pending run (a release): the engine's real state is as it was before the run.
     pub(super) fn forget_pending(&mut self, seat: usize) {
+        self.let_go_due.remove(&seat);
         if self.pending.remove(&seat).is_some() {
             self.engine.cancel_verify(seat as u32);
         }

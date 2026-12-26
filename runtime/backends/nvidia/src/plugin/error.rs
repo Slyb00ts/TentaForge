@@ -172,8 +172,9 @@ pub(crate) enum NvidiaRefusal {
         seat: usize,
     },
     /// **A verify run of more than one token on a seat promised undrafted** (the coordinator's rule of 2026-12-12, the
-    /// series review's H2): `P` holds no verify shadow for it. Retryable `BUSY`, nothing taken, recorded OTHER (no record
-    /// is short, so no host gives a seat for it): the host steps the run's tokens plain.
+    /// series review's H2) or let go by the host's gate (ADR-0013 amendment of 2026-12-26), where every free byte of `P` is
+    /// promised: it holds no verify shadow for the seat. Retryable `BUSY`, nothing taken, recorded OTHER (no record is
+    /// short, so no host gives a seat for it): the host steps the run's tokens plain.
     VerifyUndrafted {
         seat: usize,
     },

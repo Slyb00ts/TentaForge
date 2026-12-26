@@ -31,9 +31,10 @@
 
 use std::collections::BTreeMap;
 
-use crate::engine::CUDA_POOL_BLOCK_POSITIONS;
 use crate::engine::copy_queue::PARK_REGION;
+use crate::engine::{CUDA_POOL_BLOCK_POSITIONS, EngineError};
 use crate::plugin::error::{NvidiaRefusal, NvidiaResult};
+use crate::plugin::image_runs::SeatImages;
 use crate::plugin::serving::transfer::{IMAGE_ROWS, import_missed, missed};
 use crate::plugin::serving::{ServedModel, StepEngine};
 use tenta_pool_runtime::transfer::StreamOf;
@@ -47,14 +48,43 @@ const BLOCK: usize = CUDA_POOL_BLOCK_POSITIONS as usize;
 /// is left out, since it would hold almost no seat (one Gemma 4 E2B seat of 8,256 positions is 57,016,320 bytes).
 const PARK_STORE_LEAST_BYTES: usize = 64 << 20;
 
+/// **The copies of an engine that moves its seats by itself** ([`StepEngine::seat_copies`]): a seat whole, its state and
+/// its blocks, between the cards and one range of a store that the engine has page-locked.
+pub(crate) trait SeatCopies {
+    /// The bytes of a seat that stands in so many blocks.
+    fn seat_bytes(&self, blocks: usize) -> u64;
+
+    /// Page-lock a store of `bytes` in the place of the one before, which goes. None is held for zero, or behind a refusal.
+    ///
+    /// # Errors
+    /// The driver's refusal of the pages.
+    fn hold_store(&mut self, bytes: usize) -> Result<(), EngineError>;
+
+    /// Copy the seat's state and `blocks` out of the cards or into them, the store's bytes from `at` on, and wait for it. A
+    /// seat that comes in stands where [`StepEngine::stands_on_page`] put it.
+    ///
+    /// # Errors
+    /// A seat without a state, a place past the store, or the failure of a card.
+    fn copy_seat(
+        &mut self,
+        seat: usize,
+        blocks: &[u32],
+        at: u64,
+        way: CopyDirection,
+    ) -> Result<(), EngineError>;
+}
+
 /// One parked seat.
 struct ParkedSeat {
     /// The positions the seat stood at.
     positions: usize,
-    /// The store's range holding the key/value image of the blocks holding them.
+    /// The store's range holding the key/value image of the blocks holding them, and the state too where the engine copies
+    /// its seats by itself ([`SeatCopies`]).
     kv: ParkRange,
-    /// The seat's whole snapshot page.
+    /// The seat's whole snapshot page, empty where the range holds the state.
     page: Vec<u8>,
+    /// What the seat has read of its pictures.
+    images: SeatImages,
 }
 
 impl ParkedSeat {
@@ -69,6 +99,8 @@ pub(crate) struct NvidiaParkedStore {
     seats: BTreeMap<u64, ParkedSeat>,
     bytes: u64,
     ranges: ParkRanges,
+    /// The log has the last seat that found no room, and none was parked since.
+    full: bool,
 }
 
 /// **How a copy between the seat's blocks and the store went** ([`ServedModel::store_copy`]).
@@ -90,10 +122,28 @@ impl NvidiaParkedStore {
         self.bytes
     }
 
+    /// Name the store that has no room for a seat, once for every time it runs full.
+    fn tell_full(&mut self, wanted: u64, budget: u64) {
+        if !std::mem::replace(&mut self.full, true) {
+            eprintln!(
+                "tenta-backend-nvidia park_store_full: a seat of {wanted} bytes stays on the cards: the {} seats that wait in \
+                 host memory hold {} of the {budget} bytes of the swap store (--swap-ram)",
+                self.seats.len(),
+                self.bytes
+            );
+        }
+    }
+
     /// Copies held.
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.seats.len()
+    }
+
+    /// Whether the log has the store as full.
+    #[cfg(test)]
+    pub(crate) fn is_full(&self) -> bool {
+        self.full
     }
 
     /// The store's bytes no parked copy holds.
@@ -101,6 +151,32 @@ impl NvidiaParkedStore {
     pub(crate) fn free_store_bytes(&self) -> u64 {
         self.ranges.free_bytes()
     }
+}
+
+/// Pin a store of `size` bytes, or of the largest half, quarter and so on that the system pins
+/// ([`ServedModel::hold_park_store`]). Answers what is held.
+fn pin_store<R: std::fmt::Display>(
+    size: usize,
+    mut pin: impl FnMut(usize) -> Result<(), R>,
+) -> usize {
+    let least = PARK_STORE_LEAST_BYTES.min(size);
+    let (mut asked, mut refused) = (size, None);
+    let held = loop {
+        match pin(asked) {
+            Ok(()) => break asked,
+            Err(error) => refused = Some(error),
+        }
+        asked /= 2;
+        if asked == 0 || asked < least {
+            break 0;
+        }
+    };
+    if let Some(error) = refused {
+        eprintln!(
+            "tenta-backend-nvidia park_store_cut asked={size} held={held} refused=\"{error}\""
+        );
+    }
+    held
 }
 
 impl<E: StepEngine> ServedModel<E> {
@@ -135,6 +211,11 @@ impl<E: StepEngine> ServedModel<E> {
         let size = usize::try_from(bytes).map_err(|_| NvidiaRefusal::TooLarge)?;
         self.prefix_budget = 0;
         self.parked.ranges = ParkRanges::new(0);
+        if let Some(copies) = self.engine.seat_copies() {
+            let held = pin_store(size, |bytes| copies.hold_store(bytes));
+            self.parked.ranges = ParkRanges::new(held as u64);
+            return Ok(());
+        }
         let Some(mut lender) = self.engine.image_stream() else {
             return Ok(());
         };
@@ -145,32 +226,18 @@ impl<E: StepEngine> ServedModel<E> {
                     .to_owned(),
             ));
         }
-        let least = PARK_STORE_LEAST_BYTES.min(size);
-        let (mut asked, mut refused) = (size, None);
-        let held = loop {
-            match lender.hold_park_store(asked) {
-                Ok(()) => break asked,
-                Err(error) => refused = Some(error),
-            }
-            asked /= 2;
-            if asked == 0 || asked < least {
-                break 0;
-            }
-        };
-        if let Some(error) = refused {
-            eprintln!(
-                "tenta-backend-nvidia park_store_cut asked={size} held={held} refused=\"{error}\""
-            );
-        }
+        let held = pin_store(size, |bytes| lender.hold_park_store(bytes));
         self.parked.ranges = ParkRanges::new(held as u64);
         Ok(())
     }
 
     /// **Copies the key/value part of `blocks` between the card and `range` of the store**, `direction`
     /// [`CopyDirection::Out`] a park's, [`CopyDirection::In`] an unpark's: the card's copy straight between the blocks
-    /// and the store's page-locked range, behind the work queued on the card, waited before this answers.
+    /// and the store's page-locked range, behind the work queued on the card, waited before this answers. An engine that
+    /// copies its seats by itself copies the state of `seat` with them; where it fails, a stage may still write the range.
     fn store_copy(
         &mut self,
+        seat: usize,
         blocks: &[u32],
         range: &ParkRange,
         direction: CopyDirection,
@@ -179,6 +246,15 @@ impl<E: StepEngine> ServedModel<E> {
             error,
             uncertain: false,
         };
+        if let Some(copies) = self.engine.seat_copies() {
+            return match copies.copy_seat(seat, blocks, range.offset(), direction) {
+                Ok(()) => StoreCopy::Landed,
+                Err(error) => StoreCopy::Failed {
+                    error: std::io::Error::other(error.0),
+                    uncertain: true,
+                },
+            };
+        }
         let pieces = match self.engine.kv_pieces(blocks) {
             Ok(pieces) => pieces,
             Err(error) => return failed(error),
@@ -220,10 +296,12 @@ impl<E: StepEngine> ServedModel<E> {
         self.drop_prompt_cut(slot);
         let seat = self.seat_admitted(slot)?;
         self.not_pending(seat)?;
-        // a seat holding image runs is not parked: its rotary positions and rows are not in the copy
-        if self.seat_has_images(seat) || self.engine.region_pooled() {
+        if self.engine.region_pooled() {
             return Ok(false);
         }
+        let Some(images) = self.images_that_leave(seat) else {
+            return Ok(false);
+        };
         let Ok(positions) = usize::try_from(positions) else {
             return Ok(false);
         };
@@ -256,9 +334,20 @@ impl<E: StepEngine> ServedModel<E> {
         } else {
             held.div_ceil(BLOCK)
         };
-        let kv_bytes = self.engine.kv_image_bytes(blocks);
-        let wanted = kv_bytes.saturating_add(super::page_bytes(&self.engine));
+        let whole = self.engine.seat_copies().map(|c| c.seat_bytes(blocks));
+        let (kv_bytes, page_bytes) = match whole {
+            Some(bytes) => (bytes, 0),
+            None => (
+                self.engine.kv_image_bytes(blocks),
+                super::page_bytes(&self.engine),
+            ),
+        };
+        let wanted = kv_bytes.saturating_add(page_bytes);
         if self.parked.bytes.saturating_add(wanted) > self.prefix_budget {
+            // only requests under way are parked there, so each such miss may end an answer early
+            if whole.is_some() && self.prefix_budget > 0 {
+                self.parked.tell_full(wanted, self.prefix_budget);
+            }
             return Ok(false);
         }
         let ids = self.seats.image_blocks(seat, held)?;
@@ -272,9 +361,12 @@ impl<E: StepEngine> ServedModel<E> {
         }
         // free bytes that lie in no range long enough are the same miss as bytes the budget does not have
         let Some(kv) = self.parked.ranges.take(kv_bytes) else {
+            if whole.is_some() {
+                self.parked.tell_full(wanted, self.prefix_budget);
+            }
             return Ok(false);
         };
-        match self.store_copy(&ids, &kv, CopyDirection::Out) {
+        match self.store_copy(seat, &ids, &kv, CopyDirection::Out) {
             StoreCopy::Landed => {}
             StoreCopy::NoQueue => {
                 self.parked.ranges.give(kv);
@@ -290,7 +382,12 @@ impl<E: StepEngine> ServedModel<E> {
                 ));
             }
         }
-        let page = match super::take_page(&self.engine, seat) {
+        let page = if whole.is_some() {
+            Ok(Vec::new())
+        } else {
+            super::take_page(&self.engine, seat)
+        };
+        let page = match page {
             Ok(page) => page,
             Err(error) => {
                 self.parked.ranges.give(kv);
@@ -301,7 +398,9 @@ impl<E: StepEngine> ServedModel<E> {
             positions: held,
             kv,
             page,
+            images,
         };
+        self.parked.full = false;
         self.parked.bytes += parked.bytes();
         self.parked.seats.insert(handle, parked);
         Ok(true)
@@ -383,10 +482,19 @@ impl<E: StepEngine> ServedModel<E> {
             }
         };
         let ringed = self.seats.lanes() > 1;
+        let whole = self.engine.seat_copies().is_some();
         let written = super::write_lane_rows(&mut self.engine, &rows, ringed)
             .map_err(|(_, error)| error)
+            .and_then(|()| {
+                // the copy brings the seat's state too, so it stands there first
+                if whole {
+                    self.engine.stands_on_page(seat, positions)
+                } else {
+                    Ok(())
+                }
+            })
             .and_then(
-                |()| match self.store_copy(&blocks, &parked.kv, CopyDirection::In) {
+                |()| match self.store_copy(seat, &blocks, &parked.kv, CopyDirection::In) {
                     StoreCopy::Landed => Ok(()),
                     StoreCopy::NoQueue => Err(crate::engine::EngineError(
                         "this card's transfer queue was given up".into(),
@@ -402,6 +510,10 @@ impl<E: StepEngine> ServedModel<E> {
             // (over the model's fields, the parked copy borrowed)
             super::make_ring_room_in(&mut self.engine, &mut self.seats, in_flight, [seat])
                 .map_err(|refusal| crate::engine::EngineError(refusal.to_string()))?;
+            if whole {
+                self.engine.dflash_start_at(seat, positions);
+                return Ok(());
+            }
             super::put_page(&mut self.engine, seat, &parked.page, positions)
         });
         if written.is_err() {
@@ -415,6 +527,9 @@ impl<E: StepEngine> ServedModel<E> {
             });
         }
         self.seats.set_held(seat, positions);
+        if parked.images != SeatImages::default() {
+            self.commit_images(vec![(seat, parked.images.clone())]);
+        }
         Ok(positions as u64)
     }
 

@@ -43,6 +43,7 @@ use crate::plugin::error::{NvidiaRefusal, NvidiaResult};
 use crate::plugin::image_runs::PlacedRow;
 use crate::plugin::model_load::{NvidiaArena, NvidiaModelLoad};
 use crate::plugin::placement;
+use crate::plugin::serving::park::SeatCopies;
 use crate::plugin::serving::{
     ServedPoolDevice, SnapshotCopy, SnapshotGrid, StepEngine, WidePass, engine_failed,
 };
@@ -60,6 +61,7 @@ use tenta_device::plugin::repr::{
     SamplingParamsRepr, WorkspacePolicyRepr as Policy, precision_role as role,
 };
 use tenta_execution_artifact::{DFlashEncoding, DFlashShape, ExecutionManifest, NanoMtpHead};
+use tenta_pool_runtime::transfer::CopyDirection;
 use tenta_pool_runtime::{InFlight, SeatRecords, WorkingParts};
 use tenta_schedule::nemochonk::{SNAPSHOT_GRID as KEPT_GRID, kept_snapshot};
 
@@ -934,6 +936,34 @@ pub(crate) struct CudaNanoEngine {
     placed: Vec<PlacedRow>,
     /// What the seats have for the prediction head. A round is collected through a shared reference.
     drafting: RefCell<NanoDrafting>,
+    /// The page-locked store of the seats that wait in host memory.
+    store: Option<Arc<PinnedBuffer>>,
+}
+
+impl SeatCopies for CudaNanoEngine {
+    fn seat_bytes(&self, blocks: usize) -> u64 {
+        self.span.seat_bytes(blocks) as u64
+    }
+
+    fn hold_store(&mut self, bytes: usize) -> Result<(), EngineError> {
+        self.store = None;
+        if let Some(card) = self.span.card(0).filter(|_| bytes > 0) {
+            self.store = Some(Arc::new(card.alloc_pinned(bytes)?));
+        }
+        Ok(())
+    }
+
+    fn copy_seat(
+        &mut self,
+        seat: usize,
+        blocks: &[u32],
+        at: u64,
+        way: CopyDirection,
+    ) -> Result<(), EngineError> {
+        let store = self.store.as_ref().ok_or("no store of parked Nano seats")?;
+        let at = usize::try_from(at).map_err(|_| "a place past the store")?;
+        self.span.move_seat(seat, blocks, (store, at), way)
+    }
 }
 
 impl CudaNanoEngine {
@@ -959,6 +989,7 @@ impl CudaNanoEngine {
             held,
             rows: vec![Vec::new(); limits.seats],
             drafting: RefCell::new(NanoDrafting::new(limits.seats)),
+            store: None,
             limits,
             answered: Answered::Nothing,
             picks: Vec::new(),
@@ -1010,6 +1041,7 @@ impl CudaNanoEngine {
             picks: Vec::new(),
             placed: Vec::new(),
             drafting: RefCell::default(),
+            store: None,
         }
     }
 
@@ -1729,6 +1761,11 @@ impl StepEngine for CudaNanoEngine {
 
     fn one_budget_fixed_slack(&self) -> u64 {
         self.grown.as_ref().map_or(0, |_| FIXED_SLACK)
+    }
+
+    /// A seat has no image that another process reads, and still waits in host memory for its blocks.
+    fn seat_copies(&mut self) -> Option<&mut dyn SeatCopies> {
+        Some(self)
     }
 
     fn seat_record_bytes(&self, slot: usize) -> u64 {

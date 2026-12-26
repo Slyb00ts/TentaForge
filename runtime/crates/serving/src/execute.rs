@@ -31207,6 +31207,19 @@ impl ExecutorFlowRuntime {
             .map_or(0, crate::device_room::RoomSeat::gives)
     }
 
+    /// **How often room came back that no request's end tells of**: the device's gives ([`Self::device_room_gives`]) and the
+    /// seats the gate let go, whose draft records go back at once (ADR-0013 amendment of 2026-12-26). What a serve loop
+    /// compares to ask the head of its queue again: left to its retry of once a second, a client waited up to that long
+    /// beside room that stood free.
+    #[must_use]
+    pub fn room_gives(&self) -> u64 {
+        let let_go = self
+            .speculation
+            .as_ref()
+            .map_or(0, |tally| tally.gate_let_go.get());
+        self.device_room_gives().saturating_add(let_go)
+    }
+
     /// **Whether another model of this device holds idle room it could give back** ([`crate::device_room`]), so a request
     /// refused for room waits for it instead of a `429`.
     #[must_use]
