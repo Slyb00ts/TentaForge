@@ -24354,6 +24354,45 @@ fn a_cached_prefix_gives_its_blocks_back_before_a_request_is_refused() {
     assert!(counts.evicted >= 1, "{counts:?}");
 }
 
+/// **Room its own pool gives back wakes the queue's head** (2026-12-26): a growth of the pool's free blocks by any road and a
+/// retired seat each count once; a pool that stands, or shrinks, counts nothing.
+///
+/// **Mutations.** Leave the pool's figures out of `room_gives`: the first growth is not told. Count every call: the pool that
+/// stands is told. Leave the retire out: the last assertion fails.
+#[test]
+fn a_pool_whose_free_room_grows_or_a_retired_seat_is_told_to_the_queue() {
+    let mut steps = ScriptedSteps::new(vec![0; 64]).budgeted(1024);
+    steps.reports_pool = true;
+    let mut world = ConcurrentWorld::over(steps).expect("a one-seat world");
+    let answer = run_one(&mut world, &long_generation()).expect("the request is answered");
+    let stood = world.runtime.room_gives();
+    assert_eq!(world.runtime.room_gives(), stood, "nothing moved");
+    let budget = |world: &ConcurrentWorld, positions| {
+        world.steps.borrow_mut().budget = Some(positions);
+        world.runtime.room_gives() - stood
+    };
+    assert_eq!(budget(&world, 1536), 1);
+    assert_eq!(budget(&world, 1200), 1, "a pool that shrinks gives nothing");
+    assert_eq!(budget(&world, 1201), 2);
+    let slot = answer.slot();
+    crate::execute::ModelStepExecutor::truncate_seat(&mut *world.steps.borrow_mut(), slot, 0)
+        .expect("the idle seat is emptied");
+    assert_eq!(
+        world.runtime.room_gives() - stood,
+        3,
+        "an emptied seat's blocks"
+    );
+    let mut script = SeatLifecycleScript::default();
+    script.taken.insert(slot.get());
+    world.steps.borrow_mut().lifecycle = Some(script);
+    crate::ports::FlowRuntime::retire_seat(&world.runtime, slot).expect("retired");
+    assert_eq!(
+        world.runtime.room_gives() - stood,
+        4,
+        "a retired seat's records"
+    );
+}
+
 /// A one-seat world whose first request ran before the runtime speculated: a cached prefix, and no ring by the
 /// runtime's record; then the runtime speculates. `ring` blocks a drafting seat's records, a block one position.
 fn ring_world(ring: usize) -> ConcurrentWorld {

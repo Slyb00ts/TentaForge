@@ -7565,7 +7565,8 @@ impl ServingHost {
         let mut blocked_asked: Vec<Instant> = vec![Instant::now(); self.models.len()];
         // **The device's gives each blocked head saw when it was blocked** (AMD's two-model cell of 2026-11-20: what freed a
         // waiting request was room another model gave, read only at the once-a-second retry): a head is asked again as
-        // soon as a give has landed since, or a seat was let go and its draft records went back
+        // soon as a give has landed since, a seat was let go and its draft records went back, or its own pool shows more
+        // free blocks (`ExecutorFlowRuntime::room_gives`)
         let mut blocked_gives: Vec<u64> = vec![0; self.models.len()];
         // **Each wait for room, said once** (AMD's card check of 2026-11-17: a stuck wait showed nowhere): by model and
         // ticket, the reason last printed and when ([`note_room_wait`])
@@ -7926,7 +7927,9 @@ impl ServingHost {
                 }
                 if blocked_at[index].is_some_and(|held| open[index].len() >= held)
                     && blocked_asked[index].elapsed() < BLOCKED_ASKED_AGAIN
-                    && blocked_gives[index] == assemblies[index].runtime.room_gives()
+                    // (a ring gives blocks at every round: the head is asked at most every 10 ms)
+                    && (blocked_asked[index].elapsed() < SEAT_ROOM_RETRY_LEAST
+                        || blocked_gives[index] == assemblies[index].runtime.room_gives())
                     && waiting[index].front().is_some_and(|head| {
                         // Under the stall limit nothing is measured: no allocation a pass.
                         head.since.elapsed() < tenta_serving::drain::limits().stall

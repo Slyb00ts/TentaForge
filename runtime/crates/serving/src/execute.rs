@@ -22922,6 +22922,10 @@ pub struct ExecutorFlowRuntime {
     /// and answered the wait on purpose, so the serve loop must not read the idle device as never fits
     /// ([`Self::own_room_on_its_way`]). Set by that arm, cleared at every reservation's start.
     own_give_on_its_way: std::cell::Cell<bool>,
+    /// **The pool's free blocks at the last [`Self::room_gives`], and how often they had grown or a seat was retired since the
+    /// start**: a landed move, a dropped handle, a ring's blocks and a retired seat's records are room for the queue's head.
+    pool_free_seen: std::cell::Cell<u64>,
+    pool_gives: std::cell::Cell<u64>,
     /// What the open in flight asks its seat's first promise to tell it ([`OldContext`]).
     old_context: std::cell::Cell<OldContext>,
     /// Per seat, the cell the open flow's backend counts its writes into. See
@@ -23773,6 +23777,8 @@ impl ExecutorFlowRuntime {
             device_room: None,
             records_wanted: std::cell::Cell::new(false),
             own_give_on_its_way: std::cell::Cell::new(false),
+            pool_free_seen: std::cell::Cell::new(0),
+            pool_gives: std::cell::Cell::new(0),
             old_context: std::cell::Cell::new(OldContext::Unwatched),
             written: RefCell::new(Vec::new()),
             active: RefCell::new(Vec::new()),
@@ -31259,17 +31265,24 @@ impl ExecutorFlowRuntime {
             .map_or(0, crate::device_room::RoomSeat::gives)
     }
 
-    /// **How often room came back that no request's end tells of**: the device's gives ([`Self::device_room_gives`]) and the
+    /// **How often room came back that no request's end tells of**: the device's gives ([`Self::device_room_gives`]), the
     /// seats the gate let go or whose drafts gave way ([`crate::room_hold`]), whose draft records go back at once (ADR-0013
-    /// amendments of 2026-12-26). What a serve loop
-    /// compares to ask the head of its queue again: left to its retry of once a second, a client waited up to that long
-    /// beside room that stood free.
+    /// amendments of 2026-12-26), a growth of the pool's free blocks since the last call (a landed move, a dropped handle)
+    /// and a retired seat. What a serve loop compares to ask the head of its queue again: left to its retry of once a
+    /// second, a client waited up to that long beside room that stood free.
     #[must_use]
     pub fn room_gives(&self) -> u64 {
         let let_go = self.speculation.as_ref().map_or(0, |tally| {
             tally.gate_let_go.get() + tally.room_hold.gives.get()
         });
-        self.device_room_gives().saturating_add(let_go)
+        if let Some((_, free)) = self.kv_pool_figures()
+            && free > self.pool_free_seen.replace(free)
+        {
+            self.pool_gives.set(self.pool_gives.get() + 1);
+        }
+        self.device_room_gives()
+            .saturating_add(let_go)
+            .saturating_add(self.pool_gives.get())
     }
 
     /// **Whether another model of this device holds idle room it could give back** ([`crate::device_room`]), so a request
@@ -33819,6 +33832,8 @@ impl FlowRuntime for ExecutorFlowRuntime {
                 reason: "was running a step when a seat was retired".to_owned(),
             })?
             .retire_seat(slot)?;
+        // (its records are room no count of blocks shows)
+        self.pool_gives.set(self.pool_gives.get() + 1);
         self.forget_want_seat(slot);
         // the retire answered: a give this seat was for a record has landed ([`Self::record_gives`])
         if let Ok(mut gives) = self.record_gives.try_borrow_mut() {
