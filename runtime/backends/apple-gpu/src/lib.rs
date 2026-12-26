@@ -39,6 +39,7 @@ mod feature_dump;
 mod graph_host;
 pub mod host_alloc;
 pub mod hosting;
+mod load_check;
 mod model_load;
 mod placement;
 mod platform;
@@ -404,6 +405,9 @@ mod seats_tests;
 
 #[cfg(test)]
 mod precision_tests;
+
+#[cfg(test)]
+mod load_check_tests;
 
 #[cfg(test)]
 mod model_load_tests;

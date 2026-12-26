@@ -39,6 +39,7 @@
 //! (code 9 is source-only and its registry spelling is refused as a fixed overlap), so it is not
 //! advertised either.
 
+use crate::load_check::{Leaf, LeafCrew, MOST_BEHIND, Wrong};
 use crate::refusal::{AppleRefusal, AppleResult};
 use std::collections::BTreeMap;
 use tenta_device::plugin::repr::{
@@ -47,9 +48,9 @@ use tenta_device::plugin::repr::{
 };
 use tenta_execution_artifact::{
     AdmittedSourceDescriptor, BindingSchemaExpectation, COMPONENT_CONSTANTS, COMPONENT_METADATA,
-    COMPONENT_WEIGHTS, ExecutionManifest, MAX_RESIDENT_PROFILE_METADATA_BYTES, ResidentMetadata,
-    ResidentMetadataContext, ResidentProfile, TREE_CHUNK_BYTES, chunk_hash, chunk_leaves,
-    chunk_leaves_parallel, resident_profiles, write_tree_hash,
+    COMPONENT_WEIGHTS, ChunkDigest, ExecutionManifest, MAX_RESIDENT_PROFILE_METADATA_BYTES,
+    ResidentMetadata, ResidentMetadataContext, ResidentProfile, TREE_CHUNK_BYTES, chunk_hash,
+    chunk_leaves, chunk_leaves_parallel, resident_profiles, write_tree_hash,
 };
 use tenta_pool_runtime::weights::StreamArena;
 
@@ -981,6 +982,9 @@ pub(crate) struct ModelLoad<A: tenta_pool_runtime::weights::ArenaBuffer> {
     metadata: Vec<u8>,
     metadata_written: Written,
     constants_written: Written,
+    /// The threads that check the leaves of an arena held whole behind the writes; before the arena, so they are joined before
+    /// it is freed.
+    crew: Option<LeafCrew>,
     /// The arena: not yet placed (a model past the device's memory, placed once its disk tier is
     /// set), placed, or released when the load is poisoned — dropping it zeroes and releases it.
     arena: ArenaState<A>,
@@ -996,8 +1000,12 @@ pub(crate) struct ModelLoad<A: tenta_pool_runtime::weights::ArenaBuffer> {
     disk_directory: Option<std::path::PathBuf>,
     /// `(offset, manifest tensor index)` of every weights tensor, ordered by offset.
     starts: Vec<(u64, usize)>,
-    /// Per manifest tensor, one flag per leaf; empty outside the weights span.
+    /// Per manifest tensor, one flag per leaf, set once it was compared or, with a crew, handed over to be; empty outside the
+    /// weights span.
     verified: Vec<Vec<bool>>,
+    /// **The tensors that take an order of their own as they are written** (NemoChonk Nano's, `crate::nano_order`), by manifest
+    /// tensor, from their first write on.
+    laying: BTreeMap<usize, crate::nano_order::Laying>,
     poisoned: bool,
 }
 
@@ -1069,25 +1077,9 @@ fn in_arena(start: u64, offset: u64) -> usize {
         .unwrap_or(usize::MAX)
 }
 
-impl SealedModel<crate::platform::PlatformBuffer> {
-    /// **Puts NemoChonk Nano's MXFP4 expert banks in the order its products read** (`crate::nano_order`), once and before the
-    /// engine is cut. No other model has any.
-    pub(crate) fn lay_expert_banks(&mut self) -> AppleResult<()> {
-        let sources = self.metadata.sources.iter().zip(&self.nano_geometry);
-        let weights = sources.filter(|(source, _)| {
-            source.destination_span == tenta_execution_artifact::WEIGHTS_SPAN_KIND
-        });
-        let start = self.weights_span.0;
-        let tensors = weights.map(|(source, geometry)| {
-            let at = in_arena(start, source.destination_offset);
-            (source.name.as_str(), at, *geometry)
-        });
-        crate::nano_order::lay_banks(self.arena.resident_mut().bytes_mut(), tensors)
-    }
-}
-
 impl SealedDrafter<crate::platform::PlatformBuffer> {
-    /// The same of its prediction head's, before anything is lent the image.
+    /// **Puts the expert banks of NemoChonk Nano's prediction head in the order its products read them** (`crate::nano_order`),
+    /// before anything is lent the image. The model's own take it as they are written ([`ModelLoad::write_behind`]).
     pub(crate) fn lay_expert_banks(&mut self) -> AppleResult<()> {
         let DrafterShape::NanoMtp(head) = &self.shape else {
             return Ok(());
@@ -1229,8 +1221,26 @@ impl<A: tenta_pool_runtime::weights::ArenaBuffer> ModelLoad<A> {
             disk_directory: None,
             starts,
             verified,
+            laying: BTreeMap::new(),
+            crew: None,
             poisoned: false,
         }
+    }
+
+    /// What the crew has found so far, as a write asks it (tests only).
+    #[cfg(test)]
+    pub(crate) fn crew_word(&self) -> AppleResult<()> {
+        let word = self
+            .crew
+            .as_ref()
+            .map_or(Ok(()), |crew| crew.room(usize::MAX));
+        word.map_err(|wrong| self.refused(wrong))
+    }
+
+    /// The load with a crew over the arena it was begun with.
+    pub(crate) fn checked_by(mut self, crew: Option<LeafCrew>) -> Self {
+        self.crew = crew;
+        self
     }
 
     /// Whether a refusal has made this load unusable.
@@ -1251,6 +1261,7 @@ impl<A: tenta_pool_runtime::weights::ArenaBuffer> ModelLoad<A> {
     /// refused write placed go with it.
     fn poison(&mut self) {
         self.poisoned = true;
+        self.crew = None;
         self.arena = ArenaState::Released;
     }
 
@@ -1614,6 +1625,15 @@ impl<A: tenta_pool_runtime::weights::ArenaBuffer> ModelLoad<A> {
         {
             return Err(AppleRefusal::OutOfRange);
         }
+        if let Some(crew) = &self.crew {
+            let at = usize::try_from(at).map_err(|_| AppleRefusal::OutOfRange)?;
+            let mut place = |to: &mut [u8]| place_bytes(to, bytes);
+            return if crew.memory.fill(at, bytes.len(), &mut place) {
+                Ok(())
+            } else {
+                Err(AppleRefusal::OutOfRange)
+            };
+        }
         self.placed_mut()?.write(at, bytes).map_err(|error| {
             // a write across two parts is the caller's range; a refusal of the spill file the disk
             // tier's, its text kept
@@ -1692,6 +1712,17 @@ impl<A: tenta_pool_runtime::weights::ArenaBuffer> ModelLoad<A> {
                 "a routed-stream load's arena is reserved before its first weights write, and none was".to_owned(),
             ));
         }
+        let ordered = self.takes_an_order(index, first)?;
+        if self.crew.is_some() {
+            return self.write_behind(index, first, offset, bytes, hash, ordered);
+        }
+        if ordered {
+            return Err(AppleRefusal::NotComputed(format!(
+                "NemoChonk Nano on the Apple GPU: {} takes its order in an arena on the device whose leaves are checked on threads \
+                 of their own, and there is none",
+                self.manifest.tensors[index].name
+            )));
+        }
         let (leaves, placed) = std::thread::scope(|scope| {
             let hashing = scope.spawn(|| chunk_leaves_parallel(bytes, threads));
             let placed = if program {
@@ -1705,20 +1736,7 @@ impl<A: tenta_pool_runtime::weights::ArenaBuffer> ModelLoad<A> {
             AppleRefusal::ModelManifest("a weights hash worker panicked".to_owned())
         })?;
         placed?;
-        let node = write_tree_hash(bytes.len() as u64, &leaves)
-            .map_err(|error| AppleRefusal::ModelManifest(error.to_string()))?;
-        if hash_repr(&node)? != hash {
-            return Err(AppleRefusal::ArtifactHashMismatch);
-        }
-        let tensor = &self.manifest.tensors[index];
-        if let Some(at) =
-            (0..leaves.len()).find(|at| tensor.chunks.get(first + at) != leaves.get(*at))
-        {
-            return Err(AppleRefusal::ModelChunkMismatch {
-                tensor: tensor.name.clone(),
-                leaf: (first + at) as u64,
-            });
-        }
+        self.compare(index, first, bytes.len(), &leaves, hash)?;
         if let ArenaState::Program(weights) = &mut self.arena {
             weights.land(offset, bytes)?;
         }
@@ -1730,6 +1748,161 @@ impl<A: tenta_pool_runtime::weights::ArenaBuffer> ModelLoad<A> {
             flags.fill(true);
         }
         Ok(())
+    }
+
+    /// Compares the leaves of a write of `length` bytes at leaf `first` of tensor `index` with the host's word over it and with the
+    /// manifest's.
+    fn compare(
+        &self,
+        index: usize,
+        first: usize,
+        length: usize,
+        leaves: &[ChunkDigest],
+        hash: ContentHashRepr,
+    ) -> AppleResult<()> {
+        let node = write_tree_hash(length as u64, leaves)
+            .map_err(|error| AppleRefusal::ModelManifest(error.to_string()))?;
+        if hash_repr(&node)? != hash {
+            return Err(AppleRefusal::ArtifactHashMismatch);
+        }
+        let tensor = &self.manifest.tensors[index];
+        match (0..leaves.len()).find(|at| tensor.chunks.get(first + at) != leaves.get(*at)) {
+            Some(at) => Err(AppleRefusal::ModelChunkMismatch {
+                tensor: tensor.name.clone(),
+                leaf: (first + at) as u64,
+            }),
+            None => Ok(()),
+        }
+    }
+
+    /// The refusal of a crew's word.
+    fn refused(&self, wrong: Wrong) -> AppleRefusal {
+        match wrong {
+            Wrong::Leaf { tensor, leaf } => AppleRefusal::ModelChunkMismatch {
+                tensor: self
+                    .manifest
+                    .tensors
+                    .get(tensor)
+                    .map_or_else(String::new, |tensor| tensor.name.clone()),
+                leaf: leaf as u64,
+            },
+            Wrong::Broken => {
+                AppleRefusal::ModelManifest("a weights hash worker panicked".to_owned())
+            }
+        }
+    }
+
+    /// **A weights write whose leaves are checked behind it** (`crate::load_check`): the host's word over it is compared with
+    /// the manifest's leaves, a leaf that was written before refuses, and the bytes are placed, in the tensor's own order where
+    /// it has one, and handed to the crew. It waits only while more than [`MOST_BEHIND`] bytes would lie unchecked.
+    fn write_behind(
+        &mut self,
+        index: usize,
+        first: usize,
+        offset: u64,
+        bytes: &[u8],
+        hash: ContentHashRepr,
+        ordered: bool,
+    ) -> AppleResult<()> {
+        let leaf_bytes = TREE_CHUNK_BYTES as usize;
+        let count = bytes.len().div_ceil(leaf_bytes);
+        let (base, _) = self.span(WEIGHTS_SPAN)?;
+        if let Some(crew) = &self.crew {
+            crew.room(MOST_BEHIND.saturating_sub(bytes.len()))
+                .map_err(|wrong| self.refused(wrong))?;
+        }
+        let tensor = &self.manifest.tensors[index];
+        let leaves = tensor
+            .chunks
+            .get(first..first + count)
+            .ok_or(AppleRefusal::OutOfRange)?;
+        let node = write_tree_hash(bytes.len() as u64, leaves)
+            .map_err(|error| AppleRefusal::ModelManifest(error.to_string()))?;
+        if hash_repr(&node)? != hash {
+            // one of the two words is not the bytes': they say which
+            self.compare(index, first, bytes.len(), &chunk_leaves(bytes), hash)?;
+            return Err(AppleRefusal::ArtifactHashMismatch);
+        }
+        let written = self
+            .verified
+            .get_mut(index)
+            .and_then(|flags| flags.get_mut(first..first + count))
+            .ok_or(AppleRefusal::OutOfRange)?;
+        if let Some(at) = written.iter().position(|written| *written) {
+            return Err(AppleRefusal::ModelManifest(format!(
+                "weights leaf {} of tensor {} was written twice",
+                first + at,
+                tensor.name
+            )));
+        }
+        written.fill(true);
+        if !ordered {
+            self.place(base + offset, bytes)?;
+        }
+        let (Some(crew), start) = (&self.crew, in_arena(base, offset)) else {
+            return Err(AppleRefusal::ModelLoadPoisoned);
+        };
+        let tensor = &self.manifest.tensors[index];
+        let leaf_of = |leaf: usize, at: usize, length: usize, bands| {
+            Some(Leaf {
+                place: tensor.offset + leaf as u64 * TREE_CHUNK_BYTES,
+                tensor: index,
+                leaf,
+                digest: *tensor.chunks.get(leaf)?,
+                at,
+                length,
+                bands,
+            })
+        };
+        let Some(laying) = self.laying.get_mut(&index).filter(|_| ordered) else {
+            crew.check(bytes.chunks(leaf_bytes).enumerate().filter_map(|(i, own)| {
+                leaf_of(first + i, start + i * leaf_bytes, own.len(), None)
+            }));
+            return Ok(());
+        };
+        let start = in_arena(base, tensor.offset);
+        let laid = laying.take(bytes, |at, length, write| {
+            crew.memory.fill(start + at, length, write)
+        });
+        if !laid {
+            return Err(AppleRefusal::OutOfRange);
+        }
+        crew.check(
+            std::iter::from_fn(|| laying.next_leaf(leaf_bytes)).filter_map(|own| {
+                let bands = Some((own.bands, own.first, own.own));
+                leaf_of(own.leaf, start + own.at, own.length, bands)
+            }),
+        );
+        Ok(())
+    }
+
+    /// **Whether tensor `index` takes an order of its own while it is written** (`crate::nano_order`), asked before a write at
+    /// its leaf `first`: such a tensor's writes come one behind another, as `write_model_chunk` says.
+    fn takes_an_order(&mut self, index: usize, first: usize) -> AppleResult<bool> {
+        if self.profile.is_none() || self.manifest.schedule_class != NANO_SCHEDULE_CLASS {
+            return Ok(false);
+        }
+        let tensor = &self.manifest.tensors[index];
+        let laying = match self.laying.entry(index) {
+            std::collections::btree_map::Entry::Occupied(own) => own.into_mut(),
+            std::collections::btree_map::Entry::Vacant(room) => {
+                let geometry = tensor
+                    .nano_row_geometry()
+                    .map_err(|error| AppleRefusal::ModelManifest(error.to_string()))?;
+                match crate::nano_order::Laying::of(&tensor.name, geometry)? {
+                    Some(own) => room.insert(own),
+                    None => return Ok(false),
+                }
+            }
+        };
+        let taken = laying.taken() as u64;
+        if taken != first as u64 * TREE_CHUNK_BYTES {
+            return Err(AppleRefusal::ModelManifest(format!(
+                "a write at leaf {first} of tensor {}, whose writes stand at byte {taken}",
+                tensor.name
+            )));
+        }
+        Ok(true)
     }
 
     /// The metadata, decoded against the manifest and the load's own snapshot.
@@ -1836,7 +2009,7 @@ impl<A: tenta_pool_runtime::weights::ArenaBuffer> ModelLoad<A> {
     /// **Finishes the load**: every weights leaf verified, every constants tensor written and equal
     /// to its leaves, the metadata decoded against the manifest. The first point at which anything
     /// may read the arena.
-    pub(crate) fn seal(self) -> AppleResult<SealedModel<A>> {
+    pub(crate) fn seal(mut self) -> AppleResult<SealedModel<A>> {
         if self.poisoned {
             return Err(AppleRefusal::ModelLoadPoisoned);
         }
@@ -1853,6 +2026,15 @@ impl<A: tenta_pool_runtime::weights::ArenaBuffer> ModelLoad<A> {
                 "weights leaf {leaf} of tensor {tensor} was never written"
             )));
         }
+        if let Some(crew) = self.crew.take() {
+            let checked = crew.finish().map_err(|wrong| self.refused(wrong))?;
+            let due = self.verified.iter().map(Vec::len).sum::<usize>();
+            if checked != due {
+                return Err(AppleRefusal::ModelManifest(format!(
+                    "{checked} of {due} weights leaves were checked"
+                )));
+            }
+        }
         let metadata = self.decode_metadata()?;
         if self.is_program() {
             return self.seal_program(metadata);
@@ -1863,6 +2045,16 @@ impl<A: tenta_pool_runtime::weights::ArenaBuffer> ModelLoad<A> {
             return Err(AppleRefusal::ModelLoadPoisoned);
         };
         self.check_constants(arena)?;
+        if let Some(index) = self
+            .laying
+            .iter()
+            .find_map(|(index, own)| (!own.is_whole()).then_some(*index))
+        {
+            return Err(AppleRefusal::ModelManifest(format!(
+                "tensor {} was not written whole",
+                self.manifest.tensors[index].name
+            )));
+        }
         // A Nano source occupies one manifest tensor in source order. Keep
         // only its checked storage geometry when the manifest is released.
         let mut nano_geometry = Vec::new();

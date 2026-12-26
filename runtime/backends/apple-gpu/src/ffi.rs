@@ -1137,6 +1137,9 @@ mod metal {
     /// below the asking seat's keep tail, a fill writes blocks no row names until its commit), and every re-cut, map or
     /// unmap of the buffers waits for every job touching them first (`order_before_block_moves`). So no other `&`/`&mut`
     /// of the bytes a range names exists while the thread holds it.
+    ///
+    /// A load's arena is reached the same way (`crate::load_check`): a write fills a range no write named before, and only then
+    /// hands it to the threads that read it; nothing else reads or writes the arena until they are joined.
     pub(crate) struct SharedMemory {
         buffer: MtlBuffer,
         len: usize,
@@ -1190,6 +1193,16 @@ mod metal {
             // SAFETY: inside live shared storage; no other view of the range exists while a job holds it (the type's
             // rule).
             Some(write(unsafe { std::slice::from_raw_parts_mut(at, bytes) }))
+        }
+    }
+
+    impl crate::load_check::ArenaBytes for SharedMemory {
+        fn lend(&self, at: usize, length: usize, read: &mut dyn FnMut(&[u8])) -> bool {
+            self.read_with(at, length, read).is_some()
+        }
+
+        fn fill(&self, at: usize, length: usize, write: &mut dyn FnMut(&mut [u8])) -> bool {
+            self.write_with(at, length, write).is_some()
         }
     }
 

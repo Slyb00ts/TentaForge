@@ -1344,3 +1344,135 @@ fn a_write_placed_on_several_threads_is_the_bytes_it_was_given() {
         assert_eq!((to[0], to[length + 1]), (0xa5, 0xa5), "{length} bytes");
     }
 }
+
+/// A load whose leaves a crew checks in `room`, as long as the manifest's arena.
+fn a_checked_load(
+    weights: &[u8],
+    shut: bool,
+) -> (
+    ModelLoad<Vec<u8>>,
+    std::sync::Arc<crate::load_check_tests::Room>,
+) {
+    let load = a_load(weights, &leaf_bytes(64, 6));
+    let length = load.arena_bytes() as usize;
+    let room = crate::load_check_tests::Room::new(vec![0; length], shut);
+    let crew = crate::load_check::LeafCrew::over(room.clone());
+    assert!(crew.is_some());
+    (load.checked_by(crew), room)
+}
+
+/// **A write is taken before its leaves are checked, and a wrong one refuses the seal or a later write by the name it always had**: the
+/// first in the file's order, whichever write brought it and whatever came between.
+///
+/// **Mutation caught:** the seal that does not wait, the first leaf found told, the crew's word dropped.
+#[test]
+fn a_leaf_checked_behind_its_write_refuses_the_seal_by_name() {
+    let weights = leaf_bytes(5 * LEAF + 100, 5);
+    let pieces = || weights.chunks(LEAF).enumerate();
+    for wrong in [vec![], vec![0], vec![5], vec![3, 1], vec![0, 5]] {
+        let (mut load, room) = a_checked_load(&weights, true);
+        // the last piece first: the order of the writes is not the file's
+        for (leaf, own) in pieces().rev() {
+            let mut bytes = own.to_vec();
+            if wrong.contains(&leaf) {
+                bytes[17] ^= 0x40;
+            }
+            let at = (leaf * LEAF) as u64;
+            load.write_chunk(COMPONENT_WEIGHTS, at, &bytes, write_hash(own))
+                .expect("a write is taken before its check");
+        }
+        room.open();
+        match (
+            load.seal().err().expect("no metadata came"),
+            wrong.iter().min(),
+        ) {
+            (AppleRefusal::ModelChunkMismatch { tensor, leaf }, Some(first)) => {
+                assert_eq!(
+                    (tensor.as_str(), leaf),
+                    ("blk.0.attn_q.weight", *first as u64)
+                );
+            }
+            (AppleRefusal::ModelManifest(why), None) => {
+                assert!(!why.contains("weights"), "{why}");
+                assert!(room.bytes()[..weights.len()] == weights[..]);
+            }
+            (other, wrong) => panic!("{wrong:?}: {other:?}"),
+        }
+        assert_eq!(std::sync::Arc::strong_count(&room), 1);
+    }
+}
+
+/// **A wrong leaf refuses a write that comes behind it, and the load lets its arena go behind its threads.**
+#[test]
+fn a_wrong_leaf_refuses_a_later_write_and_poisons_the_load() {
+    let weights = leaf_bytes(3 * LEAF, 5);
+    let (mut load, room) = a_checked_load(&weights, false);
+    let mut changed = weights[..LEAF].to_vec();
+    changed[LEAF - 1] ^= 1;
+    load.write_chunk(COMPONENT_WEIGHTS, 0, &changed, write_hash(&weights[..LEAF]))
+        .expect("taken");
+    let (own, until) = (&weights[LEAF..2 * LEAF], std::time::Instant::now());
+    let refusal = loop {
+        if let Err(refusal) = load.crew_word() {
+            break refusal;
+        }
+        assert!(until.elapsed().as_secs() < 20, "the leaf was never told");
+        std::thread::yield_now();
+    };
+    let wrong = AppleRefusal::ModelChunkMismatch {
+        tensor: "blk.0.attn_q.weight".to_owned(),
+        leaf: 0,
+    };
+    assert_eq!(refusal, wrong);
+    assert_eq!(
+        load.write_chunk(COMPONENT_WEIGHTS, LEAF as u64, own, write_hash(own)),
+        Err(wrong)
+    );
+    assert!(load.poisoned() && load.arena_released());
+    assert_eq!(std::sync::Arc::strong_count(&room), 1);
+}
+
+/// **A leaf written twice is refused, a missing one refuses the seal, and the host's word over a write is compared before a byte is
+/// placed.**
+#[test]
+fn a_checked_load_takes_every_leaf_once() {
+    let weights = leaf_bytes(3 * LEAF, 5);
+    let own = &weights[..LEAF];
+    let (mut load, _) = a_checked_load(&weights, false);
+    load.write_chunk(COMPONENT_WEIGHTS, 0, own, write_hash(own))
+        .expect("leaf 0");
+    assert!(matches!(
+        load.write_chunk(COMPONENT_WEIGHTS, 0, own, write_hash(own)),
+        Err(AppleRefusal::ModelManifest(why)) if why.contains("weights leaf 0 of tensor blk.0.attn_q.weight was written twice")
+    ));
+    let (mut load, _) = a_checked_load(&weights, false);
+    load.write_chunk(COMPONENT_WEIGHTS, 0, own, write_hash(own))
+        .expect("leaf 0");
+    assert!(matches!(
+        load.seal().err(),
+        Some(AppleRefusal::ModelManifest(why)) if why.contains("weights leaf 1 of tensor blk.0.attn_q.weight was never written")
+    ));
+    // the host's word is over other bytes than the manifest's: the bytes themselves say whose is wrong
+    let mut changed = own.to_vec();
+    changed[3] ^= 1;
+    for (hash, wanted) in [
+        (
+            write_hash(&weights[LEAF..2 * LEAF]),
+            AppleRefusal::ArtifactHashMismatch,
+        ),
+        (
+            write_hash(&changed),
+            AppleRefusal::ModelChunkMismatch {
+                tensor: "blk.0.attn_q.weight".to_owned(),
+                leaf: 0,
+            },
+        ),
+    ] {
+        let (mut load, room) = a_checked_load(&weights, false);
+        assert_eq!(
+            load.write_chunk(COMPONENT_WEIGHTS, 0, &changed, hash),
+            Err(wanted)
+        );
+        assert!(room.bytes().iter().all(|byte| *byte == 0));
+    }
+}

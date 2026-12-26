@@ -1811,11 +1811,18 @@ impl AppleBackend {
         } else {
             None
         };
+        let resident = record.device.resident_soon();
         if let Some(victim) = reclaim {
             self.reclaim_slot(victim);
         }
         let (load_raw, generation) = self.raw();
         let (workspace_raw, _) = self.raw();
+        // a model's own writes are checked behind the call; a drafter's image is a few hundred megabytes and keeps the check in it
+        let crew = arena
+            .as_ref()
+            .filter(|_| admitted.profile.is_some())
+            .and_then(|arena| crate::load_check::LeafCrew::over(arena.load_memory()))
+            .map(|crew| crew.beside(resident));
         self.loads.insert(
             load_raw,
             ModelLoad::begin(
@@ -1826,7 +1833,8 @@ impl AppleBackend {
                 snapshot,
                 admitted,
                 arena,
-            ),
+            )
+            .checked_by(crew),
         );
         self.load_acks.insert(
             load_raw,
@@ -2060,10 +2068,7 @@ impl AppleBackend {
             ack.state = LoadState::Poisoned;
         }
         let model = match session.seal_any()? {
-            model_load::Sealed::Model(mut model) => {
-                model.lay_expert_banks()?;
-                model
-            }
+            model_load::Sealed::Model(model) => model,
             model_load::Sealed::Drafter(mut drafter) => {
                 drafter.lay_expert_banks()?;
                 // A drafter image has no engine: the target that is lent it reads its arena.

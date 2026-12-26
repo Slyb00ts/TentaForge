@@ -778,6 +778,17 @@ impl MetalDevice {
         Some(self.allocate_over(holding, None, bytes, Some(Arc::clone(range)), Some(old)))
     }
 
+    /// **What makes every buffer made so far resident**, for a thread beside the writes of a load's arena: behind them the first
+    /// command would wait until the whole arena is wired. Nothing where that is done, or on a system without residency sets.
+    pub(crate) fn resident_soon(&self) -> impl FnOnce() + Send + use<> {
+        let set = self.residency.clone();
+        move || {
+            if let Some(set) = set {
+                set.commit_pending();
+            }
+        }
+    }
+
     /// **The pages of `buffers` made resident now, by several threads** ([`RESIDENCY_THREADS`]), before the next command
     /// buffer asks for them one after another: each thread holds its share in a residency set of its own until the
     /// device's set holds them all. Nothing on a system without residency sets, where the first pass does it.

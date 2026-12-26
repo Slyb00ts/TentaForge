@@ -727,7 +727,8 @@ impl Draw {
                 _ => own[..2].copy_from_slice(&half(word)),
             }
         }
-        crate::nano_order::lay(part.code, part.width, &mut bytes);
+        let file = bytes.clone();
+        crate::nano_order::lay(part.code, part.width / 32, &file, &mut bytes);
         bytes
     }
 }

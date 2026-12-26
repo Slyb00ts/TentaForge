@@ -570,6 +570,11 @@ mod imp {
             self.0.backed()
         }
 
+        /// What makes the device's buffers resident ([`MetalDevice::resident_soon`]).
+        pub(crate) fn resident_soon(&self) -> impl FnOnce() + Send + use<> {
+            self.0.resident_soon()
+        }
+
         /// What the device's ledger admits now ([`MetalDevice::room_now`]).
         pub(crate) fn room_now(&self) -> u64 {
             self.0.room_now()
@@ -775,6 +780,11 @@ mod imp {
 
         pub(crate) fn bytes_mut(&mut self) -> &mut [u8] {
             self.0.as_bytes_mut()
+        }
+
+        /// The buffer as a load's writes and the crew that checks them reach it.
+        pub(crate) fn load_memory(&self) -> std::sync::Arc<dyn crate::load_check::ArenaBytes> {
+            std::sync::Arc::new(self.0.shared_memory())
         }
 
         /// The Metal buffer itself, for the engine that reads it in place.
@@ -4170,6 +4180,10 @@ mod imp {
             match *self {}
         }
 
+        pub(crate) fn resident_soon(&self) -> fn() {
+            match *self {}
+        }
+
         pub(crate) fn room_now(&self) -> u64 {
             match *self {}
         }
@@ -4299,6 +4313,10 @@ mod imp {
         }
 
         pub(crate) fn bytes_mut(&mut self) -> &mut [u8] {
+            match *self {}
+        }
+
+        pub(crate) fn load_memory(&self) -> std::sync::Arc<dyn crate::load_check::ArenaBytes> {
             match *self {}
         }
     }
