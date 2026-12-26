@@ -10037,7 +10037,7 @@ fn a_marked_seats_verify_run_is_answered_with_picks_that_equal_its_rows() {
             DecodedRow::Pick(_) => panic!("an unmarked run was answered a pick"),
         }
     }
-    // a run of one is never flagged, and the rows-only reader refuses a prepared pick by name
+    // the rows-only reader refuses a prepared pick by name
     executor.commit_verified(seats[1], 0).expect("committed");
     executor.commit_verified(seats[0], 0).expect("committed");
     assert_eq!(executor.prepare_verify_batch(&runs).expect("a pass"), 2);
@@ -10048,6 +10048,42 @@ fn a_marked_seats_verify_run_is_answered_with_picks_that_equal_its_rows() {
         refusal.to_string().contains("device picks"),
         "refused for another reason: {refusal}"
     );
+    fixture.shutdown();
+}
+
+/// **A marked seat that drafted nothing is answered with its pick beside a seat that drafts**, and its ordinary step takes
+/// the pick: a backend whose prediction head drafts for many seats in one pass knows a seat's next token only from a pick.
+///
+/// **Mutation caught.** Flag only runs of two or more tokens: the step is answered a row.
+#[test]
+fn a_marked_seats_run_of_one_is_answered_with_its_pick() {
+    use crate::execute::{DecodedRow, DraftRun};
+    use tenta_device::plugin::repr::GreedyPickRepr;
+    let (mut fixture, mut executor, _binding) = create_model_bound_executor(8);
+    let seats = two_prompted_seats(&mut executor);
+    let mut runs = greedy_verify_runs(seats);
+    runs[0] = DraftRun {
+        slot: seats[0],
+        position: 2,
+        tokens: vec![21],
+    };
+    executor.select_verify_picks(seats[0], true);
+    assert_eq!(executor.prepare_verify_batch(&runs).expect("a pass"), 2);
+    assert!(executor.holds_prepared_pick(seats[0]));
+    let want = GreedyPickRepr::of_row(&expected_row(8, 0, 21, 2));
+    match executor.decode_greedy(seats[0], 21, 2).expect("the step") {
+        DecodedRow::Pick(pick) => assert_eq!(
+            (pick.token, pick.candidates, pick.value.to_bits()),
+            (want.token, want.candidates, want.value)
+        ),
+        _ => panic!("a marked run of one was answered another way"),
+    }
+    let drafted = executor.verify_run_greedy(&runs[1]).expect("held rows");
+    assert!(drafted.iter().all(|row| matches!(row, DecodedRow::Row(_))));
+    // the seat stands behind its one row and goes on
+    executor
+        .decode(seats[0], 22, 3)
+        .expect("the seat's next step");
     fixture.shutdown();
 }
 

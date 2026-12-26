@@ -7736,9 +7736,11 @@ impl AdapterModelStepExecutor {
     /// **One verify call over `runs`**, every row into a buffer of its own, in run order, and when
     /// it was dispatched; the round is priced by the caller ([`Self::record_cost`]).
     ///
-    /// **With `picks`, a run of two or more tokens of a seat marked by
-    /// [`ModelStepExecutor::select_verify_picks`] is flagged** and answered with the device's pick
-    /// of each row (`verify_greedy`, ABI 33); every other run's rows cross as before. A backend that
+    /// **With `picks`, a run of a seat marked by [`ModelStepExecutor::select_verify_picks`] is flagged** and answered with
+    /// the device's pick of each row (`verify_greedy`, ABI 33), a run of one token too: its seat drafted nothing this round,
+    /// and a backend whose prediction head drafts for many seats in one pass takes a seat along only where it knows what the
+    /// seat's last pass picked (NemoChonk Nano on two R9700s: such a seat paid a pass of its own the round after). Every
+    /// other run's rows cross as before. A backend that
     /// turns out to have no such word is asked `verify_rows` for the same runs, nothing moved.
     fn verify_call(
         &mut self,
@@ -7784,7 +7786,6 @@ impl AdapterModelStepExecutor {
                 u8::from(
                     picks
                         && self.verify_greedy_offered != Some(false)
-                        && run.tokens.len() >= 2
                         && self
                             .verify_pick_seats
                             .get(run.slot.get() as usize)
@@ -7809,8 +7810,13 @@ impl AdapterModelStepExecutor {
                     .iter()
                     .zip(&flags)
                     .map(|(run, flag)| {
-                        if run.tokens.len() >= 2 && self.sampled_seat(run.slot).is_some() {
-                            if speculative { 3 } else { 2 }
+                        if self.sampled_seat(run.slot).is_some() {
+                            // a run of one token has no draft to judge
+                            if speculative && run.tokens.len() >= 2 {
+                                3
+                            } else {
+                                2
+                            }
                         } else {
                             *flag
                         }
