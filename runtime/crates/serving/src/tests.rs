@@ -3171,6 +3171,8 @@ struct ScriptedSteps {
     verify_passes: Vec<Vec<(u32, u64, Vec<u32>)>>,
     /// Runs a batched verify computed, until a step takes them.
     verify_stash: Vec<(crate::execute::DraftRun, Vec<Vec<f32>>)>,
+    /// Whether an offer of several seats' runs is taken by nobody and nothing is said about it.
+    silent_verify: bool,
     /// Every commit, as `(slot, kept)`.
     commits: Vec<(u32, u64)>,
     /// What it reports one extra verify row to cost, against a plain step.
@@ -3680,6 +3682,7 @@ impl ScriptedSteps {
             verify_start: Vec::new(),
             verify_passes: Vec::new(),
             verify_stash: Vec::new(),
+            silent_verify: false,
             commits: Vec::new(),
             row_cost: 0.0,
             fixed_cost: 0.0,
@@ -5443,7 +5446,7 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
         &mut self,
         runs: &[crate::execute::DraftRun],
     ) -> crate::error::ServingResult<usize> {
-        if !self.verifies || runs.len() < 2 || !self.verify_stash.is_empty() {
+        if !self.verifies || self.silent_verify || runs.len() < 2 || !self.verify_stash.is_empty() {
             return Ok(0);
         }
         let multi = crate::execute::multi_token_runs(runs);

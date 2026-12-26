@@ -1938,12 +1938,11 @@ fn read_segments(host: &mut Host, text: &Resident, segments: &[TransferSegmentRe
     let workspace = host.seat(text, 0);
     let mut image = Vec::new();
     for segment in segments {
-        let region = host
+        let part = host
             .adapter
-            .share_transfer_region(&workspace, segment.region)
-            .expect("the region's bytes");
-        let (at, length) = (segment.offset as usize, segment.length as usize);
-        image.extend_from_slice(&region.bytes()[at..at + length]);
+            .share_transfer_region(&workspace, segment.region, (segment.offset, segment.length))
+            .expect("the segment's bytes");
+        image.extend_from_slice(part.bytes());
     }
     image
 }

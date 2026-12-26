@@ -2969,8 +2969,11 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             // **a round short of records steps plain as one batch** (the review of d62617c82: its seats walked
             // alone, a row a step): the runtime dropped every seat's draft for the round, so no seat's verify starts
             // from the position before its token and the plain batch below is the round
+            // **A verify the device takes nothing of, and says nothing about, is a round of every seat's own step**: whoever has
+            // a row held takes it. A round of one step went to the seat with the fewest tokens, the newest one every time, and
+            // the others stood until it had caught up.
             if !runtime.round_steps_plain() {
-                return Ok(None);
+                return Ok(Some(steps.iter().map(|step| step.slot).collect()));
             }
         }
         // **A refused offer is not a refused round.** With a pool of a declared size the batched

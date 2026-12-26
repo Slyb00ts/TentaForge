@@ -1483,6 +1483,14 @@ impl PreparedRows {
                 .all(|held| held.ahead && steps.contains(&held.step))
     }
 
+    /// **The adopted steps held are a round's of several seats**: each takes its pick and rides no chain of its own
+    /// ([`Self::adopted_alone`]), so a seat that joined one step ahead is level with the others a round later.
+    fn answer_together(&mut self) {
+        for held in &mut self.picks {
+            held.together |= held.ahead;
+        }
+    }
+
     /// Removes the adopted pick held for exactly `step`, once a chained round answered the step
     /// from it.
     fn consume_adopted(&mut self, step: &BatchedStep) {
@@ -2219,6 +2227,13 @@ pub trait ModelStepExecutor: fmt::Debug {
     /// records are bytes, and how many runs fit is read off the bytes.
     fn verify_short(&self) -> Option<VerifyShort> {
         None
+    }
+
+    /// **Whether the last verify offered took nothing because steps a settled chain adopted answer some of its seats**: no
+    /// verify runs over a seat that already ran its next step, and the round steps plain, those seats from what is held and
+    /// the others as one pass. The offer's own reading, cleared at every offer's entry.
+    fn verify_beside_adopted(&self) -> bool {
+        false
     }
 
     /// **The seat a verify call was refused for, once**: the last refused verify's group 39 record named one seat that is
@@ -4222,6 +4237,8 @@ pub struct AdapterModelStepExecutor {
     verify_busy: bool,
     /// [`ModelStepExecutor::verify_short`]: set where the refusal's record is read, cleared at each verify call's entry.
     verify_short: std::cell::Cell<Option<VerifyShort>>,
+    /// [`ModelStepExecutor::verify_beside_adopted`].
+    verify_beside_adopted: bool,
     /// [`ModelStepExecutor::take_verify_refused_seat`]: set where the refusal's record is read, taken by its reader.
     verify_refused_seat: std::cell::Cell<Option<RequestSlotId>>,
     /// [`ModelStepExecutor::take_verify_blocks_short`]: set where the refusal's record is read, taken by its reader.
@@ -4979,6 +4996,7 @@ impl AdapterModelStepExecutor {
             verify_call_cap: 0,
             verify_busy: false,
             verify_short: std::cell::Cell::new(None),
+            verify_beside_adopted: false,
             verify_refused_seat: std::cell::Cell::new(None),
             verify_blocks_short: std::cell::Cell::new(false),
             verify_refused_for: std::cell::RefCell::new(String::new()),
@@ -11679,6 +11697,7 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
     fn prepare_verify_batch(&mut self, runs: &[DraftRun]) -> ServingResult<usize> {
         // an offer that makes no verify call answers no shortage of an earlier one
         self.verify_short.set(None);
+        self.verify_beside_adopted = false;
         self.absorb_in_flight(false);
         if !self.verify_offered || runs.len() < 2 {
             return Ok(0);
@@ -11713,9 +11732,13 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         }
         // A seat whose step a settled chain adopted (ABI 44) holds it here, so no verify round
         // starts over a seat that already ran its next step.
-        let held = !self.verified.is_empty() || self.prepared.still_held(&plain).is_some();
+        let adopted = self.prepared.still_held(&plain).is_some();
         self.settle_dropped_ahead();
-        if held {
+        if !self.verified.is_empty() || adopted {
+            if self.verified.is_empty() && self.prepared.holds_only_adopted_of(&plain) {
+                self.prepared.answer_together();
+                self.verify_beside_adopted = true;
+            }
             return Ok(0);
         }
         // **A seat the settle above or a deferred commit poisoned is left out of the round** (the review of `8bdb5ba7b`:
@@ -12254,6 +12277,10 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
 
     fn verify_short(&self) -> Option<VerifyShort> {
         self.verify_short.get()
+    }
+
+    fn verify_beside_adopted(&self) -> bool {
+        self.verify_beside_adopted
     }
 
     fn take_verify_refused_seat(&mut self) -> Option<RequestSlotId> {
@@ -13933,11 +13960,20 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         // (ABI 44): the chain answers them and runs the round after.
         let ride = self.chain_ready(steps);
         let rechain = ride == ChainRide::Ahead && self.prepared.holds_only_adopted_of(steps);
+        // **Nor does a round wait for steps a settled chain adopted** where they answer some of its seats only: the others
+        // run as one pass below, as they do behind a chain settled here. Two answers that had just begun stood one step
+        // ahead, and the 35 beside them stepped one by one, 290 ms (NemoChonk Nano on two R9700s, 37 seats, 2026-12-26)
+        let mut beside_adopted = false;
         if !rechain {
             let held = self.prepared.still_held(steps);
             self.settle_dropped_ahead();
             if let Some(held) = held {
-                return Ok(held);
+                beside_adopted = self.prepared.holds_only_adopted_of(steps)
+                    && self.prepared.unanswered(steps).len() >= BATCHED_DECODE_FLOOR
+                    && !self.any_poisoned(steps);
+                if !beside_adopted {
+                    return Ok(held);
+                }
             }
         }
         // **A poisoned seat is not stepped by a batch** (TF-P02-128 review M1): a failed mixed
@@ -13988,6 +14024,7 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         // **Through the chain** (ABI 44): every seat marked for the argmax, the round answered with
         // the device's picks while the round after already runs.
         if ride != ChainRide::Off
+            && !beside_adopted
             && let Some(picks) = self.chain_round(steps, ride)?
         {
             for (step, pick) in steps.iter().zip(picks) {
@@ -14008,6 +14045,7 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
             // 31B pair at 32 clients, 2026-12-08): after a declined chain the settle adopts the steps its pass in flight
             // ran, and the seats it did not carry (a seat seated since, one the device's chain refused) were each left to
             // step alone, a pass a seat, which set the decode gap's round cost and the prompt slices beside it.
+            self.prepared.answer_together();
             let rest = self.prepared.unanswered(steps);
             // the settle may have poisoned a seat of the rest (a chained step behind a pick that is no token, the review
             // of `9edf74d9b`): checked again right before the dispatch, each such seat's own step refusing it by name
@@ -35642,6 +35680,11 @@ impl FlowRuntime for ExecutorFlowRuntime {
                     // the record named a seat that drafts nothing here: read as any other refusal
                     _ => {}
                 }
+            }
+            // **A round some of whose seats a settled chain already stepped is plain**: the driver forms the batch of the others
+            if matches!(answer, Ok(0)) && executor.verify_beside_adopted() {
+                plain_round(&self.speculation);
+                return Ok(0);
             }
             // **A round the pool's blocks are short for is offered once more with no run past a decode word** (Gemma 4 12B on
             // an R9700, 2026-12-26): a windowed lane's ring is promised two decode words past its window, so a longer copy

@@ -5,6 +5,7 @@
 // Example: cargo test -p tenta-serving --features fixture growing_rounds
 // =============================================================================
 
+use super::speculation_policy::speculating_world;
 use super::{ConcurrentWorld, ScriptedSteps, credential};
 use crate::concurrent::{BackendRules, Turn};
 use crate::config::ConfigKey;
@@ -195,6 +196,55 @@ fn a_client_left_out_for_want_of_a_block_waits_no_second_gap() {
         assert!(
             wait <= GAP + rounds + TURN * (4 + burst as u32),
             "{decoders} beside {burst}, prompts {apart} words apart: {wait:?} in {texts:?}"
+        );
+    }
+}
+
+/// **A new answer does not step alone while the others stand**: all three seats draft, a verify is offered in every round, the
+/// device takes nothing of it and says nothing, and no seat commits twice before each has committed once, however many tokens
+/// it is behind.
+///
+/// **Mutation caught.** A round of one step where the offer was not taken: the new seat steps until it has caught up.
+#[test]
+fn a_new_answer_never_steps_alone_until_it_has_caught_up() {
+    let steps = ScriptedSteps::new(Vec::new())
+        .holding(vec![(0..900).map(|at| at * at % 6).collect(); 3])
+        .verifying()
+        .drafting(4);
+    let mut world = speculating_world(steps, 3, 800, true);
+    let request =
+        || ServingRequest::generation(credential(), MODEL, vec![PromptTurn::of("user", "Witaj")]);
+    for _ in 0..2 {
+        world.seat(&request()).expect("a seat");
+    }
+    for _ in 0..20 {
+        world.advance().expect("a turn");
+    }
+    world.steps.borrow_mut().silent_verify = true;
+    world.seat(&request()).expect("the new seat");
+    let new = world.serving.in_flight_slots()[2].1;
+    let mut stepped = Vec::new();
+    for _ in 0..60 {
+        if let Turn::Stepped { slot, .. } = world.advance().expect("a turn") {
+            stepped.push(slot);
+        }
+    }
+    let first = stepped.iter().position(|slot| *slot == new);
+    let behind = &stepped[first.expect("the new seat's first token") + 1..];
+    // whole rounds, wherever the first token fell in one
+    let whole = behind
+        .iter()
+        .position(|slot| *slot == new)
+        .expect("its second")
+        + 1;
+    let rounds = behind[whole..].as_chunks::<3>().0;
+    assert!(rounds.len() >= 8, "{stepped:?}");
+    for round in rounds {
+        let seats: std::collections::BTreeSet<u32> = round.iter().map(|slot| slot.get()).collect();
+        assert_eq!(
+            seats.len(),
+            3,
+            "a seat stepped twice before another did: {stepped:?}"
         );
     }
 }

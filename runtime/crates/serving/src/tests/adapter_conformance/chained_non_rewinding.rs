@@ -963,17 +963,133 @@ fn a_drafting_seat_never_chains_and_an_adopted_seat_is_not_offered_to_a_verify_r
     assert!(executor.stands_ahead(plain), "the step was adopted");
     let before = fixture::batched_steps().len();
     let _second = greedy(&mut executor, plain, first.token, 6);
-    // the step was answered from its pick; the call logged is the round after, enqueued behind it
+    // the step was answered from its pick, and as one of a round it rides no chain of its own
     let logged = fixture::batched_steps();
     assert_eq!(
         logged.get(before..).map(<[_]>::len),
-        Some(1),
+        Some(0),
         "the adopted step ran again: {logged:?}"
     );
     assert_each_position_once(0);
     executor.release_seat(plain).expect("released");
     executor.release_seat(drafting).expect("released");
     fixture.shutdown();
+}
+
+/// **Seats that stand one step ahead cost the others of their round nothing** (NemoChonk Nano on two R9700s, 37 seats,
+/// 2026-12-26): two answers that have just begun each step alone and chain their next step, three seats that may draft stand
+/// beside them. The round is one batched call of the three, whether a verify was offered first or not, the two take what is
+/// held for them without a device step, and the round after is one call of all five. Seats that rewind ride
+/// the chain, and none of their calls is one seat's. Every road answers the picks of the unchained one.
+///
+/// **Mutation caught.** Answering the round with the adopted count (`beside_adopted` never set): the three step one by one.
+/// Leaving the adopted steps free to ride chains of their own (`PreparedRows::answer_together` empty): each of the two runs a
+/// pass of its own in every round. A verify that says nothing of the adopted steps: `verify_beside_adopted` is false and this
+/// fails.
+#[test]
+fn two_seats_a_step_ahead_leave_the_rounds_others_one_pass() {
+    for rewinds in [false, true] {
+        let unchained = two_seats_beside_three(rewinds, false, false);
+        for verify in [false, true] {
+            assert_eq!(
+                two_seats_beside_three(rewinds, true, verify),
+                unchained,
+                "rewinds={rewinds}, verify={verify}: the unchained road's picks"
+            );
+        }
+    }
+}
+
+/// [`two_seats_a_step_ahead_leave_the_rounds_others_one_pass`]'s rounds on one road, and every pick they answered.
+fn two_seats_beside_three(rewinds: bool, chained: bool, verify: bool) -> Vec<SeatPick> {
+    let slots: Vec<RequestSlotId> = (0..5).map(RequestSlotId::new).collect();
+    let (mut fixture, mut executor) = if rewinds {
+        let (fixture, mut executor, _binding, port, workspace) = create_model_bound_parts_seated(
+            VOCAB,
+            Behaviour::conforming(),
+            conforming_tables(),
+            6,
+            &|_| {},
+        );
+        std::mem::forget((port, workspace));
+        executor.set_rewinds(true);
+        executor.set_chained_greedy(chained);
+        (fixture, executor)
+    } else {
+        non_rewinding(6, Behaviour::conforming(), chained)
+    };
+    let mut state: Vec<(u32, u64)> = (0..5).map(|seat| (seat, 4 + u64::from(seat))).collect();
+    let mut run = Vec::new();
+    for slot in &slots[2..] {
+        executor.open_request(*slot, true);
+        executor.select_row_argmax(*slot, true);
+    }
+    for (slot, next) in slots.iter().zip(&mut state).take(2) {
+        open_plain(&mut executor, *slot);
+        let pick = greedy(&mut executor, *slot, next.0, next.1);
+        run.push((slot.get(), bits(&pick)));
+        *next = (pick.token, next.1 + 1);
+    }
+    let ahead = chained && !rewinds;
+    for round in 0..4 {
+        let steps: Vec<BatchedStep> = slots
+            .iter()
+            .zip(&state)
+            .map(|(slot, (token, position))| BatchedStep {
+                slot: *slot,
+                token: *token,
+                position: *position,
+            })
+            .collect();
+        let calls = fixture::batched_steps().len();
+        if verify && ahead && round == 0 {
+            let runs: Vec<DraftRun> = steps
+                .iter()
+                .map(|step| DraftRun {
+                    slot: step.slot,
+                    position: step.position,
+                    tokens: if step.slot.get() < 2 {
+                        vec![step.token]
+                    } else {
+                        vec![step.token, 2]
+                    },
+                })
+                .collect();
+            assert_eq!(executor.prepare_verify_batch(&runs).expect("an answer"), 0);
+            assert!(executor.verify_beside_adopted());
+        }
+        assert_eq!(executor.decode_batched(&steps).expect("the batch"), 5);
+        for (step, next) in steps.iter().zip(&mut state) {
+            let pick = greedy(&mut executor, step.slot, step.token, step.position);
+            run.push((step.slot.get(), bits(&pick)));
+            *next = (pick.token, step.position + 1);
+        }
+        let widths: Vec<usize> = fixture::batched_steps()[calls..]
+            .iter()
+            .map(Vec::len)
+            .collect();
+        let road = format!("rewinds={rewinds}, chained={chained}, verify={verify}, round {round}");
+        if rewinds {
+            // (such a round rides the chain: its fresh seats' pass, and the round after in one of all five)
+            assert!(
+                !widths.is_empty() && widths.iter().all(|width| *width >= 4),
+                "{road}: {widths:?}"
+            );
+        } else {
+            let expected = if ahead && round == 0 { 3 } else { 5 };
+            assert_eq!(widths, [expected], "{road}: the round's device calls");
+        }
+    }
+    if !rewinds {
+        for seat in 0..5 {
+            assert_each_position_once(seat);
+        }
+    }
+    for slot in &slots {
+        executor.release_seat(*slot).expect("released");
+    }
+    fixture.shutdown();
+    run
 }
 
 /// **A seat the break-even held undrafted settles its chained step before it drafts again** (the review of cda89ea68,
