@@ -483,3 +483,80 @@ fn seats_share_the_blocks_of_one_handle() {
         SHARED / BLOCK_POSITIONS
     );
 }
+
+/// The positions of the seats that leave their cards, a prompt and the steps behind it each: a few, both sides of a block,
+/// a part of the walk, and many blocks.
+const LEAVING: [(usize, usize); 5] = [(1, 0), (31, 1), (32, 1), (1_052, 7), (8_160, 3)];
+
+/// A seat that leaves its cards wherever it stands and comes back to another seat, in blocks that others had, keeps every bit
+/// it had, and its next steps have those of a seat that stayed.
+#[test]
+#[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"]
+fn a_seat_that_waited_in_host_memory_goes_on_as_if_it_had_stayed() {
+    let mut target = coded(UNIT_FILE, 4 + MOST_STEP_SEATS, 9_000);
+    let next = |target: &mut NemochonkTarget, seat: usize| {
+        let rows = (0..4).map(|step| target.decode(&[(seat, 100 + step)]).unwrap().remove(0));
+        let rows = rows.collect::<Vec<_>>();
+        (rows, target.state_digests(seat).unwrap())
+    };
+    for (rows, steps) in LEAVING {
+        all_empty(&mut target);
+        // two seats whose blocks lie between each other
+        let [stays, leaves, other, back] = [0, 1, 2, 3];
+        let ids = own(7, rows);
+        for part in ids.chunks(700) {
+            for seat in [stays, leaves] {
+                target.prompt_block(seat, part, false).unwrap();
+            }
+        }
+        for step in 0..steps {
+            let token = 40 + step as u32;
+            target.decode(&[(stays, token), (leaves, token)]).unwrap();
+        }
+        let positions = target.position(leaves);
+        assert_eq!(positions, rows + steps);
+        let held = target.state_digests(leaves).unwrap();
+        assert_eq!(held, target.state_digests(stays).unwrap());
+        assert!(!target.may_leave(leaves, positions + 1) && target.may_leave(leaves, positions));
+        let bytes = target.seat_bytes(positions);
+        let cards = target.grid.cards.iter().zip(&bytes);
+        let begun = Instant::now();
+        let pages = cards.map(|(card, &bytes)| {
+            let context = card.runner.context();
+            MemoryBuffer::allocate(context, bytes as u64, MemoryKind::HostData).unwrap()
+        });
+        let pages = pages.collect::<Vec<_>>();
+        let given = begun.elapsed();
+        let places = pages.iter().map(MemoryBuffer::va).collect::<Vec<_>>();
+        let begun = Instant::now();
+        target.save_seat(leaves, positions, &places).unwrap();
+        let left = begun.elapsed();
+        assert_eq!(
+            target.state_digests(leaves).unwrap(),
+            held,
+            "the seat that is read"
+        );
+        target.retire(leaves).unwrap();
+        target
+            .prompt_block(other, &own(9, rows + 40), false)
+            .unwrap();
+        let begun = Instant::now();
+        let blocks = target.load_seat(back, (positions, false), &places).unwrap();
+        let came = begun.elapsed();
+        assert_eq!(blocks.len(), positions.div_ceil(BLOCK_POSITIONS));
+        eprintln!(
+            "a seat of {positions}: {bytes:?} bytes a card, pages in {given:?}, left in {left:?}, came back in {came:?}"
+        );
+        assert_eq!(target.position(back), positions);
+        assert_eq!(
+            target.state_digests(back).unwrap(),
+            held,
+            "{positions} back"
+        );
+        assert!(target.load_seat(back, (positions, false), &places).is_err());
+        assert!(
+            next(&mut target, back) == next(&mut target, stays),
+            "behind {positions}"
+        );
+    }
+}

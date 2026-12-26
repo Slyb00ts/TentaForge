@@ -1048,9 +1048,11 @@ struct Arguments {
     /// operator wrote `--prefix-cache off`; `--prefix-reuse off` switches it off too.
     prefix_cache: bool,
     /// **Set once the served models were read and no seat of any has an image** ([`note_models_without_a_seat_image`]): no
-    /// tier is opened below the prefix cache ([`cache_tiers_of`]), and an unwritten swap store is none
-    /// ([`default_swap_host_bytes`]).
+    /// tier is opened below the prefix cache ([`cache_tiers_of`]).
     models_keep_no_image: std::sync::OnceLock<()>,
+    /// **Set beside it where the backend also parks no such seat** ([`backend::parks_gdp_seats`]): an unwritten swap store is
+    /// none ([`default_swap_host_bytes`]).
+    models_park_no_seat: std::sync::OnceLock<()>,
     /// **Set beside it where the backend also takes no snapshot of such a seat** ([`backend::gives_gdp_snapshots`]): the run
     /// then plans and serves as under `--prefix-cache off` ([`Arguments::keeps_prefixes`]).
     models_keep_no_snapshot: std::sync::OnceLock<()>,
@@ -2483,10 +2485,10 @@ fn swap_host_bytes(arguments: &Arguments) -> io::Result<u64> {
     }
 }
 
-/// **The swap store's default for this run**: [`DEFAULT_SWAP_HOST_BYTES`], and none where no served model's seat has an
-/// image to swap out ([`note_models_without_a_seat_image`]).
+/// **The swap store's default for this run**: [`DEFAULT_SWAP_HOST_BYTES`], and none where no served model's seat can be
+/// swapped out ([`note_models_without_a_seat_image`]).
 fn default_swap_host_bytes(arguments: &Arguments) -> u64 {
-    if arguments.models_keep_no_image.get().is_some() {
+    if arguments.models_park_no_seat.get().is_some() {
         0
     } else {
         DEFAULT_SWAP_HOST_BYTES
@@ -2527,11 +2529,12 @@ fn default_snapshot_host_bytes(arguments: &Arguments) -> u64 {
 }
 
 /// **Tells the run that no seat of a model it serves has an image**, before anything is planned beside the models: the seats
-/// of a GDP model (NemoChonk Nano) have no image on any backend, so a swap store and the tiers below a prefix cache would
-/// hold nothing, and the host memory the tiers, their move pool (plan role 20) and the parked seats take would be taken for
-/// nothing (8 GiB page-locked on the GB10 for the parked seats alone). AMD's pair refuses a plan that names the pool. **The
-/// prefix cache itself stays where the backend takes a snapshot of such a seat** ([`backend::gives_gdp_snapshots`]), and is
-/// off elsewhere. A run with one other model keeps all of it for that model.
+/// of a GDP model (NemoChonk Nano) have no image on any backend, so the tiers below a prefix cache would hold nothing, and
+/// the host memory they and their move pool (plan role 20) take would be taken for nothing. AMD's pair refuses a plan that
+/// names the pool. **The swap store stays where the backend parks such a seat** ([`backend::parks_gdp_seats`]), and is none
+/// elsewhere (8 GiB page-locked on the GB10 for seats that never came). **The prefix cache itself stays where the backend
+/// takes a snapshot of such a seat** ([`backend::gives_gdp_snapshots`]), and is off elsewhere. A run with one other model
+/// keeps all of it for that model.
 fn note_models_without_a_seat_image(
     arguments: &Arguments,
     shapes: &[tenta_serving::plugin::ModelShapeRepr],
@@ -2543,6 +2546,9 @@ fn note_models_without_a_seat_image(
     if !snapshots {
         let _said = arguments.models_keep_no_snapshot.set(());
     }
+    if !backend::parks_gdp_seats(arguments.backend) {
+        let _said = arguments.models_park_no_seat.set(());
+    }
     if arguments.models_keep_no_image.set(()).is_ok() {
         println!(
             "tenta {} prefix_cache={} swap_ram={} reason=the-model-keeps-no-seat-image",
@@ -2552,7 +2558,10 @@ fn note_models_without_a_seat_image(
             } else {
                 "off"
             },
-            arguments.swap_ram.as_deref().unwrap_or("0")
+            match &arguments.swap_ram {
+                Some(written) => written.clone(),
+                None => default_swap_host_bytes(arguments).to_string(),
+            }
         );
     }
 }
@@ -5427,6 +5436,7 @@ where
     let arguments = Arguments {
         agreement_ram: std::sync::OnceLock::new(),
         models_keep_no_image: std::sync::OnceLock::new(),
+        models_park_no_seat: std::sync::OnceLock::new(),
         models_keep_no_snapshot: std::sync::OnceLock::new(),
         models: std::mem::take(&mut parser.models),
         command,
@@ -40212,8 +40222,8 @@ fn one_budget_applies(",
     /// **A run whose models' seats have no image plans as under `--prefix-cache off --swap-ram 0`** (AMD's default start of
     /// NemoChonk Nano, 2026-12-23: the plan named a 4 GiB move pool, which the pair refuses; the GB10's named 8 GiB of
     /// parked seats): no tier, so no move pool, no snapshot store and no swap store but a written one; one other model
-    /// beside it keeps them. **Where the backend takes a snapshot of such a seat the cache and its snapshot store stay**,
-    /// and only the tiers and the swap store go.
+    /// beside it keeps them. **Where the backend takes a snapshot of such a seat the cache and its snapshot store stay, and
+    /// where it parks one the swap store does.**
     ///
     /// **Mutations.** Leave the note out of [`Arguments::keeps_prefixes`], of [`cache_tiers_of`] or of
     /// [`default_swap_host_bytes`]: the cache, the tiers or the swap store stay and this fails. Leave the snapshot store out
@@ -40226,6 +40236,7 @@ fn one_budget_applies(",
         let snapshots = parsed_arguments(words(&words_of)).expect("defaults");
         // (as a backend that gives snapshots leaves it: `backend::gives_gdp_snapshots`)
         snapshots.models_keep_no_image.set(()).expect("unset");
+        snapshots.models_park_no_seat.set(()).expect("unset");
         assert!(snapshots.keeps_prefixes());
         assert!(!cache_tiers_of(&snapshots).expect("no tiers").any());
         assert_eq!(swap_host_bytes(&snapshots).expect("no swap store"), 0);
@@ -40252,7 +40263,8 @@ fn one_budget_applies(",
         assert_eq!(snapshot_store_host_bytes(&served).expect("none"), 0);
         let mut off = words_of.to_vec();
         off.extend(["--prefix-cache", "off"]);
-        let off = parsed_arguments(words(&off)).expect("the cache off");
+        let mut off = parsed_arguments(words(&off)).expect("the cache off");
+        off.backend = backend::Backend::Cpu;
         assert_eq!(tiers, cache_tiers_of(&off).expect("off"));
         assert_eq!(swap_host_bytes(&off).expect("a swap store"), 8 << 30);
         note_models_without_a_seat_image(&off, &[nano]);
@@ -40266,6 +40278,14 @@ fn one_budget_applies(",
         let written = parsed_arguments(words(&written)).expect("a written swap store");
         note_models_without_a_seat_image(&written, &[nano]);
         assert_eq!(swap_host_bytes(&written).expect("written"), 2 << 30);
+        // a backend that parks such a seat keeps the swap store, and no tier
+        let mut parks = parsed_arguments(words(&words_of)).expect("defaults");
+        parks.backend = backend::Backend::Amd;
+        note_models_without_a_seat_image(&parks, &[nano]);
+        assert_eq!(swap_host_bytes(&parks).expect("a swap store"), 8 << 30);
+        assert!(!cache_tiers_of(&parks).expect("no tiers").any());
+        let shares = host_store_shares(&parks, HostStore::Snapshots).expect("the shares");
+        assert_eq!(shares.map(|share| share.2), [8 << 30, 0, 4 << 30]);
     }
 
     /// **A persistent tier's computation identity keeps every word but budgets, addresses and the

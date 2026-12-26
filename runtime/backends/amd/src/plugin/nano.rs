@@ -13,8 +13,8 @@
 //! the plan requires, prompts of several seats in one call that may stop behind a layer, steps of several seats, and one
 //! step queued behind another with the picks made on the card. Everything else is refused by name: another count or kind
 //! of cards, a span by layers, a member of a group across processes, emulated ranks, weights or cache outside the cards,
-//! and a plan that requires arithmetic this engine does not have. A seat is not rewound or parked. A
-//! prefix handle may hold what one has read ([`snapshots`]).
+//! and a plan that requires arithmetic this engine does not have. A seat is not rewound. A
+//! prefix handle may hold what one has read ([`snapshots`]), and a seat may wait in host memory ([`parked`]).
 //! Where the plan names verify lanes and the steps read codes, seats run several tokens at once and keep as many as the host
 //! says, and the model's own prediction head may stand beside the target ([`drafting`]).
 //!
@@ -46,6 +46,7 @@ use crate::plugin::error::{AmdPluginRefusal, AmdPluginResult, device_refusal, lo
 use crate::plugin::image_rows::ImageFeed;
 use crate::submit::{DeviceMemory, NativeContext};
 use drafting::Drafting;
+use parked::ParkedSeats;
 use snapshots::HandlePages;
 pub(crate) use snapshots::SNAPSHOT_GRID;
 use std::collections::VecDeque;
@@ -595,6 +596,7 @@ impl NanoLoad {
             drafting: Drafting::default(),
             chained: VecDeque::new(),
             pages: HandlePages::of(PAIR_CARDS),
+            parked: ParkedSeats::default(),
             keeps: false,
             held,
         })
@@ -639,6 +641,8 @@ pub struct NanoResidentPair {
     chained: VecDeque<Vec<bool>>,
     /// The seats' records that prefix handles hold.
     pages: HandlePages,
+    /// The seats that wait in host memory.
+    parked: ParkedSeats,
     /// Whether the host may ask for the state inside a prompt's last pass.
     keeps: bool,
     held: Held,
@@ -1217,6 +1221,7 @@ fn lost(error: &io::Error) -> AmdPluginRefusal {
 }
 
 mod drafting;
+mod parked;
 pub(crate) mod placement;
 mod snapshots;
 

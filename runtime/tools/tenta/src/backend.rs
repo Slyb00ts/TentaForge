@@ -2317,6 +2317,13 @@ pub(crate) const fn gives_gdp_snapshots(backend: Backend) -> bool {
     backend.is_nvidia() || backend.is_apple_gpu() || matches!(backend, Backend::Amd)
 }
 
+/// **Whether `backend` parks a GDP model's seat whole in host memory** (group 16 on such a seat, ADR-0055), so the host has a
+/// swap store for its requests and one that grows past the pool waits for blocks instead of ending. A backend joins with the
+/// words that park a seat and bring it back. No backend gives an image of such a seat (groups 43 and 44).
+pub(crate) const fn parks_gdp_seats(backend: Backend) -> bool {
+    matches!(backend, Backend::Amd)
+}
+
 /// **Whether `backend` draws a model's recurrent snapshot pages from the one byte budget `P`** (the coordinator's ruling of
 /// 2026-11-22 on the page kept where weights stream on one memory): where it does, a kept page is a record of `P` and stands
 /// in the pool's floor; where it does not, the page is held beside `P` and charged there.

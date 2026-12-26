@@ -3858,8 +3858,8 @@ impl LoadedModel {
             let parked = self.cards().any(|engine| match engine {
                 ResidentEngine::Whisper(_)
                 | ResidentEngine::Vision(_)
-                | ResidentEngine::PostNorm(_)
-                | ResidentEngine::Nano(_) => false,
+                | ResidentEngine::PostNorm(_) => false,
+                ResidentEngine::Nano(pair) => pair.parked_seats().0 > 0,
                 ResidentEngine::Mixed(engine) => engine.has_parked_seats(),
                 ResidentEngine::Dense(_) => false,
             });
@@ -3868,18 +3868,21 @@ impl LoadedModel {
                 .map(|engine| match engine {
                     ResidentEngine::Whisper(_)
                     | ResidentEngine::Vision(_)
-                    | ResidentEngine::PostNorm(_)
-                    | ResidentEngine::Nano(_) => 0,
+                    | ResidentEngine::PostNorm(_) => 0,
+                    ResidentEngine::Nano(pair) => pair.parked_seats().1,
                     ResidentEngine::Mixed(engine) => engine.parked_seats().0,
                     ResidentEngine::Dense(_) => 0,
                 })
                 .sum();
             admit_prefix_store_budget(parked, used)?;
             for engine in std::iter::once(&mut self.engine).chain(self.stages.iter_mut()) {
-                if let ResidentEngine::Mixed(engine) = engine {
-                    engine
+                match engine {
+                    ResidentEngine::Mixed(engine) => engine
                         .set_parked_seat_budget(bytes / cards)
-                        .map_err(|error| device_refusal(&error))?;
+                        .map_err(|error| device_refusal(&error))?,
+                    // one engine over both cards
+                    ResidentEngine::Nano(pair) => pair.set_parked_seat_budget(bytes),
+                    _ => {}
                 }
             }
             return Ok(());
@@ -5699,8 +5702,8 @@ impl LoadedModel {
             .map(|engine| match engine {
                 ResidentEngine::Whisper(_)
                 | ResidentEngine::Vision(_)
-                | ResidentEngine::PostNorm(_)
-                | ResidentEngine::Nano(_) => None,
+                | ResidentEngine::PostNorm(_) => None,
+                ResidentEngine::Nano(pair) => Some(pair.as_mut() as &mut dyn SeatCard),
                 ResidentEngine::Mixed(engine) => Some(engine.as_mut() as &mut dyn SeatCard),
                 ResidentEngine::Dense(_) => None,
             })
@@ -5710,7 +5713,11 @@ impl LoadedModel {
     /// Whether this model's seats are parked whole on its mixed engines rather than through the
     /// dense prefix store.
     fn parks_whole_seats(&self) -> bool {
-        !self.shape.rewinds() && matches!(self.engine, ResidentEngine::Mixed(_))
+        !self.shape.rewinds()
+            && matches!(
+                self.engine,
+                ResidentEngine::Mixed(_) | ResidentEngine::Nano(_)
+            )
     }
 
     /// Selects the seat the prefix operations act on.

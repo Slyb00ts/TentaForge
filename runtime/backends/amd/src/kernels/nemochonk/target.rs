@@ -34,7 +34,7 @@ use super::{
     BLOCK_ROWS, LATENT_WORDS, NANO, PAIR_CARDS, QUERY_WORDS, STREAM_WORDS, malformed, other,
     refused,
 };
-use crate::kernels::program::{Dispatch, Program};
+use crate::kernels::program::{Dispatch, MAX_DISPATCHES, Program};
 use crate::kernels::qwen::DispatchRunner;
 use crate::memory::{ChargedAs, F32Part, MemoryBuffer, PoolLedger};
 use crate::submit::NativeContext;
@@ -2633,22 +2633,23 @@ impl NemochonkTarget {
     /// a handle is found again by its tokens, and they say nothing of a picture's rows. It changes nothing.
     pub(crate) fn admit_shared(&self, seat: usize, positions: usize) -> io::Result<()> {
         self.known(seat)?;
-        let stopped = self.stopped.as_ref().and_then(|call| call.end_of(seat));
         let held = self.held[seat];
         let stands = held.position == positions || self.seats.is_kept(seat, positions);
-        let stands = stands && positions > 0 && !held.ended && !held.pictured;
-        if self.failed
-            || !stands
-            || !positions.is_multiple_of(BLOCK_POSITIONS)
-            || self.waits(seat)
-            || stopped.is_some()
-        {
+        let whole = positions > 0 && positions.is_multiple_of(BLOCK_POSITIONS);
+        if !stands || !whole || held.pictured || !self.rests(seat) {
             return Err(refused(&format!(
                 "seat {seat} at {} cannot be kept at {positions}",
                 held.position
             )));
         }
         Ok(())
+    }
+
+    /// Whether all that a seat holds is in its record and its blocks: no call of it has stopped, no verify waits, and no value
+    /// was none.
+    fn rests(&self, seat: usize) -> bool {
+        let stopped = self.stopped.as_ref().and_then(|call| call.end_of(seat));
+        !self.failed && !self.held[seat].ended && !self.waits(seat) && stopped.is_none()
     }
 
     /// Holds the blocks of a seat's first `positions` positions for a handle. The seat goes on where it is.
@@ -2743,6 +2744,78 @@ impl NemochonkTarget {
     /// The bytes of a seat's record on each card.
     pub(crate) fn record_bytes(&self) -> Vec<usize> {
         self.seats.record_bytes()
+    }
+
+    // ---- a seat that leaves its cards ------------------------------------------------------------
+
+    /// The bytes of all that a seat of `positions` positions keeps on each card.
+    pub(crate) fn seat_bytes(&self, positions: usize) -> Vec<usize> {
+        self.seats.seat_bytes(positions)
+    }
+
+    /// Whether a seat stands at `positions` and all it holds is in its record and its blocks.
+    pub(crate) fn may_leave(&self, seat: usize, positions: usize) -> bool {
+        let stands = self.held.get(seat).map(|held| held.position) == Some(positions);
+        stands && positions > 0 && self.rests(seat)
+    }
+
+    /// Whether some of a seat's positions are a picture's rows.
+    pub(crate) fn pictured(&self, seat: usize) -> bool {
+        self.held.get(seat).is_some_and(|held| held.pictured)
+    }
+
+    /// Copies all that a seat at `positions` keeps to `pages`, an address a card in the order of their ranks. The seat stays
+    /// what it is.
+    ///
+    /// # Errors
+    ///
+    /// A seat that [`Self::may_leave`] says no of, or a card's refusal.
+    pub(crate) fn save_seat(
+        &mut self,
+        seat: usize,
+        positions: usize,
+        pages: &[u64],
+    ) -> io::Result<()> {
+        self.settle();
+        if !self.may_leave(seat, positions) {
+            return Err(refused("a seat that cannot leave its cards as it stands"));
+        }
+        self.move_seat((seat, positions), pages, false)
+    }
+
+    /// Has an empty seat hold what [`Self::save_seat`] left in `pages`, in the blocks it is promised and as many more as it
+    /// lacks. It then stands where the other one stood, `pictured` as that one was. The answer is its blocks.
+    ///
+    /// # Errors
+    ///
+    /// A seat that holds positions, no room for its blocks, or a card's refusal. The seat has to be emptied then.
+    pub(crate) fn load_seat(
+        &mut self,
+        seat: usize,
+        (positions, pictured): (usize, bool),
+        pages: &[u64],
+    ) -> io::Result<Vec<u32>> {
+        self.known(seat)?;
+        self.settle();
+        if self.failed || self.held[seat].position > 0 {
+            return Err(refused("a seat that comes back to one with positions"));
+        }
+        self.lapse(seat);
+        self.tried[seat] = None;
+        self.hold(seat, positions)?;
+        self.move_seat((seat, positions), pages, true)?;
+        self.held[seat] = Held {
+            position: positions,
+            ended: false,
+            pictured,
+        };
+        Ok(self.seats.blocks_of(seat).to_vec())
+    }
+
+    fn move_seat(&mut self, seat: (usize, usize), pages: &[u64], back: bool) -> io::Result<()> {
+        let copies = self.seats.moved(seat, pages, back)?;
+        let mut launches = copies.chunks(MAX_DISPATCHES);
+        launches.try_for_each(|copies| self.grid.copy(copies))
     }
 
     fn known(&self, seat: usize) -> io::Result<()> {

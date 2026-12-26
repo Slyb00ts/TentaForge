@@ -25,6 +25,7 @@ use super::landings::Landings;
 use super::sparse::{HEADS, NANO_CHOSEN_POSITIONS, NANO_INDEX_COLUMNS, SCORED_POSITIONS};
 use super::{NANO, PAIR_CARDS, other, refused};
 use crate::kernels::qwen::DispatchRunner;
+use crate::kernels::transfer::block_runs;
 use crate::memory::{MemoryBuffer, PoolLedger, SlotArena};
 use crate::submit::NativeContext;
 use std::io;
@@ -865,6 +866,53 @@ impl SeatRoom {
     /// The bytes of a record on each card.
     pub(super) fn record_bytes(&self) -> Vec<usize> {
         self.cards.iter().map(|card| card.record.bytes).collect()
+    }
+
+    // ---- a seat that leaves its cards ------------------------------------------------------------
+
+    /// The bytes of all that a seat of `positions` positions keeps on each card: its record, and its blocks behind it.
+    pub(super) fn seat_bytes(&self, positions: usize) -> Vec<usize> {
+        let blocks = positions.div_ceil(BLOCK_POSITIONS);
+        let cards = self.cards.iter();
+        cards
+            .map(|card| card.record.bytes + blocks * card.shape.bytes())
+            .collect()
+    }
+
+    /// The copies of all that a seat of `positions` positions keeps to `pages`, an address a card, or from there where it
+    /// comes back. Blocks that lie one behind the other move as one.
+    pub(super) fn moved(
+        &self,
+        (seat, positions): (usize, usize),
+        pages: &[u64],
+        back: bool,
+    ) -> io::Result<Vec<Vec<Option<RecordCopy>>>> {
+        let blocks = positions.div_ceil(BLOCK_POSITIONS);
+        let blocks = { self.rows[seat].get(..blocks) }
+            .filter(|_| pages.len() == self.cards.len())
+            .ok_or_else(|| {
+                refused("a seat with fewer blocks than positions, or a card without its page")
+            })?;
+        let way = |own: u64, page: u64, bytes: usize| match back {
+            false => (page, own, bytes),
+            true => (own, page, bytes),
+        };
+        let records = self.record_places(seat, false)?.into_iter().zip(pages);
+        let records = records.map(|(own, &page)| own.map(|(own, bytes)| way(own, page, bytes)));
+        let mut copies = vec![records.collect::<Vec<_>>()];
+        let mut at = 0;
+        for (block, count) in block_runs(blocks) {
+            let cards = self.cards.iter().zip(pages);
+            let run = cards.map(|(card, page)| {
+                let bytes = card.shape.bytes();
+                let own = card.blocks.va() + u64::from(block) * bytes as u64;
+                let page = page + (card.record.bytes + at * bytes) as u64;
+                Some(way(own, page, count * bytes))
+            });
+            copies.push(run.collect());
+            at += count;
+        }
+        Ok(copies)
     }
 
     // ---- the records -----------------------------------------------------------------------------
