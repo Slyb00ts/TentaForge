@@ -6,7 +6,7 @@
 
 use super::super::branches;
 use super::NanoArenas;
-use crate::driver::{Arg, Card, DeviceBuffer, DeviceView, LoadedKernel, ModuleMap};
+use crate::driver::{Arg, Card, DeviceBuffer, DeviceView, LoadedKernel, ModuleMap, Stream};
 use crate::emitter::kernels::nemochonk::sparse::{
     FEW_INDEX_ROWS, SPREAD, index_mean, index_mean_wide, index_mean_wide_grid, index_norm,
     index_norm_grids,
@@ -114,34 +114,73 @@ impl Norms {
         spread: &DeviceView<'_>,
         raised: &DeviceView<'_>,
     ) -> Result<(), EngineError> {
-        let Place { starts, width } = self.places.get(&place).ok_or_else(invalid)?;
-        let count = rows.len() / (4 * width);
-        if rows.len() != 4 * width * count || spread.len() < SPREAD * count {
-            return Err(invalid());
+        self.queue_means(place, rows, spread, None)?;
+        self.queue_scales(arena, place, rows, spread, raised)
+    }
+
+    /// Queue what [`Self::queue_scales`] reads of the rows, which stay as they are, on a stream or the default one.
+    pub(super) fn queue_means(
+        &self,
+        place: (usize, IndexSide),
+        rows: &DeviceView<'_>,
+        spread: &DeviceView<'_>,
+        stream: Option<&Stream>,
+    ) -> Result<(), EngineError> {
+        let width = self.places.get(&place).ok_or_else(invalid)?.width;
+        let (many, [mean, _]) = Self::shape(width, rows, spread)?;
+        let wide = width as u32;
+        let (values, spread) = (Arg::View(rows), Arg::View(spread));
+        if many <= FEW_INDEX_ROWS {
+            let grid = index_mean_wide_grid(many, wide).ok_or_else(invalid)?;
+            let args = [values, spread, Arg::U32(wide)];
+            launch(&self.mean_wide, &grid, &args, stream)
+        } else {
+            let args = [values, spread, Arg::U32(wide), Arg::U32(many)];
+            launch(&self.mean, &mean, &args, stream)
         }
-        let [wide, many] = [*width, count].map(|n| n as u32);
-        let [mean, scale] = index_norm_grids(many, wide).ok_or_else(invalid)?;
+    }
+
+    /// Queue the norm of rows in their place behind their [`Self::queue_means`].
+    pub(super) fn queue_scales(
+        &self,
+        arena: &DeviceBuffer,
+        place: (usize, IndexSide),
+        rows: &DeviceView<'_>,
+        spread: &DeviceView<'_>,
+        raised: &DeviceView<'_>,
+    ) -> Result<(), EngineError> {
+        let Place { starts, width } = self.places.get(&place).ok_or_else(invalid)?;
+        let (_, [_, scale]) = Self::shape(*width, rows, spread)?;
         let [gain, bias] = [
             arena.view(starts[0], 4 * width)?,
             arena.view(starts[1], 4 * width)?,
         ];
-        let launch = |program: &LoadedKernel, grid: &LaunchConfig, args: &[Arg<'_>]| {
-            let queued = program.launch(grid, args, None);
-            queued.map_err(|e| EngineError(e.to_string()))
-        };
-        let (values, spread) = (Arg::View(rows), Arg::View(spread));
-        if many <= FEW_INDEX_ROWS {
-            let grid = index_mean_wide_grid(many, wide).ok_or_else(invalid)?;
-            launch(&self.mean_wide, &grid, &[values, spread, Arg::U32(wide)])?;
-        } else {
-            let args = [values, spread, Arg::U32(wide), Arg::U32(many)];
-            launch(&self.mean, &mean, &args)?;
-        }
-        let [gain, bias, raised] = [&gain, &bias, raised].map(Arg::View);
-        launch(
-            &self.scale,
-            &scale,
-            &[values, spread, gain, bias, raised, Arg::U32(wide)],
-        )
+        let views = [rows, spread, &gain, &bias, raised].map(Arg::View);
+        let args: Vec<_> = views.into_iter().chain([Arg::U32(*width as u32)]).collect();
+        launch(&self.scale, &scale, &args, None)
     }
+
+    /// The rows of a call and the grids of its two launches.
+    fn shape(
+        width: usize,
+        rows: &DeviceView<'_>,
+        spread: &DeviceView<'_>,
+    ) -> Result<(u32, [LaunchConfig; 2]), EngineError> {
+        let count = rows.len() / (4 * width);
+        if rows.len() != 4 * width * count || spread.len() < SPREAD * count {
+            return Err(invalid());
+        }
+        let [wide, many] = [width, count].map(|n| n as u32);
+        Ok((many, index_norm_grids(many, wide).ok_or_else(invalid)?))
+    }
+}
+
+fn launch(
+    program: &LoadedKernel,
+    grid: &LaunchConfig,
+    args: &[Arg<'_>],
+    stream: Option<&Stream>,
+) -> Result<(), EngineError> {
+    let queued = program.launch(grid, args, stream);
+    queued.map_err(|e| EngineError(e.to_string()))
 }

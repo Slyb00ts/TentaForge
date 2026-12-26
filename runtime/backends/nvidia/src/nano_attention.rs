@@ -64,8 +64,9 @@ fn words(x: &[u32]) -> Vec<u8> {
     x.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
-/// Normalize one row of the index in binary64: its mean and its variance are summed in the order of the row. The program
-/// `index_norm` has the same bits.
+/// Normalize one row of the index in binary64: its mean and its variance are summed in the order of the row. It defines the bits
+/// of the programs of `index_norm`.
+#[cfg(test)]
 pub(crate) fn normalize(x: &[f32], gain: &[f32], bias: &[f32]) -> Result<Vec<f32>, EngineError> {
     if x.is_empty() || x.len() != gain.len() || x.len() != bias.len() {
         return Err("invalid Nano sparse input".into());
@@ -232,6 +233,11 @@ impl AnswerRoom {
         ring: false,
         bytes: 0,
     };
+
+    /// Whether a row can see more positions than it attends to, so that some rows pick.
+    pub(crate) const fn picks(&self) -> bool {
+        self.window > PICKS
+    }
 
     /// Whether consecutive rows of a seat from position `first` on have their room. The last one asks for the most.
     pub(crate) fn takes(&self, first: usize, rows: usize) -> bool {

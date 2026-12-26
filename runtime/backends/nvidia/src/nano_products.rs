@@ -21,7 +21,6 @@ use crate::emitter::kernels::nemochonk::router::nano_router_rows;
 use crate::emitter::{EmitError, PtxKernel};
 use crate::engine::{EngineError, target_of};
 use crate::kernel::LaunchConfig;
-use crate::nano_attention::normalize;
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::ops::Range;
@@ -43,6 +42,7 @@ use handoff::RouterHandoff;
 pub(super) use handoff::handoff_bytes;
 #[path = "nano_norms.rs"]
 mod norms;
+use crate::emitter::kernels::nemochonk::sparse::SPREAD;
 use norms::IndexSide;
 
 struct Product {
@@ -308,11 +308,13 @@ const INDEX_AT: usize = KEY_AT + 4 * (SPARSE_ROWS[1] + SPARSE_ROWS[2]) as usize;
 const WEIGHTS_AT: usize = INDEX_AT + 4 * SPARSE_ROWS[3] as usize;
 const MERGED_AT: usize = WEIGHTS_AT + 4 * INDEX_WEIGHTS as usize;
 const SPARSE_AT: usize = MERGED_AT + QUERY_BYTES;
+/// The means of the index queries' norm, which run beside the layer's products.
+const MEANS_AT: usize = SPARSE_AT + ROW_BYTES;
 const _: () = assert!(
     SHORTCUT_AT >= WORK_BYTES
         && SHORTCUT_AT >= GDP_END
         && SHORTCUT_AT >= UPDATE_AT + ROW_BYTES
-        && SHORTCUT_AT >= SPARSE_AT + ROW_BYTES
+        && SHORTCUT_AT >= MEANS_AT + SPREAD
 );
 
 /// Device views of one staged GDP row. The gated row takes the place of the
@@ -576,6 +578,8 @@ pub struct NanoFeedForward {
     /// The scratch of a prompt block, then that of a pass of several decode rows with the scores of each behind it.
     several: [block::Block; 2],
     norms: norms::Norms,
+    /// Where the means of the index queries' norm run.
+    means: SideRoad,
     arenas: Arc<NanoArenas>,
     staged: Option<(usize, Projection)>,
     /// The layer whose router is queued and whose latent row is not expanded.
@@ -925,6 +929,7 @@ impl NanoFeedForward {
         ];
         let norms = norms::Norms::bind(&arenas, tensors, card, &modules)?;
         let handoff = RouterHandoff::bind(card, prompt.rows)?;
+        let means = SideRoad::new(card)?;
         Ok((
             Self {
                 projections,
@@ -932,6 +937,7 @@ impl NanoFeedForward {
                 scratch,
                 several,
                 norms,
+                means,
                 handoff,
                 arenas,
                 staged: None,
@@ -1146,14 +1152,42 @@ impl NanoFeedForward {
         Ok(scratch.view(tokens * KEY_AT, tokens * (WEIGHTS_AT - KEY_AT))?)
     }
 
+    /// Queue the means that the index queries' norm reads of every row of a decode pass, beside what the default stream runs
+    /// up to [`Self::join_index_means`]. A mean is one long sum, which no card does faster for one row than for many, and
+    /// the products of the layer read the same rows. No position moves it, so it is part of a recorded pass.
+    pub(super) fn fork_index_means(
+        &mut self,
+        layer: usize,
+        pass: NanoTurn,
+    ) -> Result<(), EngineError> {
+        if self.failed {
+            return Err("invalid Nano product input".into());
+        }
+        self.failed = true;
+        let (scratch, tokens) = (self.scratch(pass), pass.tokens());
+        let rows = scratch.view(ROW_AT, tokens * ROW_BYTES)?;
+        let spread = scratch.view(tokens * MEANS_AT, tokens * SPREAD)?;
+        self.means.fork()?;
+        let on = self.means.stream()?;
+        let norm = (layer, IndexSide::Query);
+        self.norms
+            .queue_means(norm, &rows, &spread, on.as_deref())?;
+        drop(on);
+        self.means.end()?;
+        self.failed = false;
+        Ok(())
+    }
+
+    pub(super) fn join_index_means(&self) -> Result<(), EngineError> {
+        self.means.join()
+    }
+
     /// Queue the index queries of those rows of the pass that [`Self::queue_sparse`] left which `own` names, from the rows
-    /// at its scratch start, which they consume. The mean of a row is one long sum, which a card does no faster for one row
-    /// than for a thousand, so a row alone takes `gains` on the host.
+    /// at its scratch start, which they consume. The means of a decode pass are [`Self::fork_index_means`]'s.
     pub(super) fn queue_index_queries(
         &mut self,
         layer: usize,
         (pass, own): (NanoTurn, Range<usize>),
-        gains: [&[f32]; 2],
         raised: &DeviceView<'_>,
     ) -> Result<(), EngineError> {
         let matrices = self
@@ -1162,39 +1196,25 @@ impl NanoFeedForward {
             .filter(|m| shaped(m, WIDTH, &[INDEX_QUERIES]))
             .ok_or("missing Nano product group")?;
         let arena = &self.arenas.buffers[0];
-        match pass {
-            NanoTurn::Row => {
-                let group = Group::resolve(matrices, arena, &self.scratch, ROW_AT, ROW_BYTES)?;
-                let mut row = [0; ROW_BYTES];
-                self.failed = true;
-                group.input.read(&mut row)?;
-                let row: Vec<_> = row
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|b| f32::from_le_bytes(*b))
-                    .collect();
-                let mut row = normalize(&row, gains[0], gains[1])?;
-                // Such a row ends in no token, and the pass goes on for whoever comes behind it.
-                if !is_finite(&row) {
-                    raised.write(&1u32.to_le_bytes())?;
-                    row.fill(0.);
-                }
-                group.input.write(&row_bytes(&row))?;
-                group.submit()?;
-            }
-            NanoTurn::Rows(tokens) | NanoTurn::Block(tokens) => {
-                self.failed = true;
-                let block = &self.several[pass.place()];
-                let scratch = &block.scratch;
-                let rows = scratch.view(ROW_AT + own.start * ROW_BYTES, own.len() * ROW_BYTES)?;
-                let room = QUERY_AT - ROW_BYTES;
-                let spread = tokens * ROW_BYTES + own.start * room;
-                let spread = scratch.view(spread, own.len() * room)?;
-                self.norms
-                    .queue(arena, (layer, IndexSide::Query), &rows, &spread, raised)?;
-                block.queue_index_queries(arena, matrices, (tokens, own))?;
-            }
+        let norm = (layer, IndexSide::Query);
+        self.failed = true;
+        let (scratch, tokens) = (self.scratch(pass), pass.tokens());
+        let rows = scratch.view(ROW_AT + own.start * ROW_BYTES, own.len() * ROW_BYTES)?;
+        if let NanoTurn::Block(_) = pass {
+            let room = QUERY_AT - ROW_BYTES;
+            let spread = tokens * ROW_BYTES + own.start * room;
+            let spread = scratch.view(spread, own.len() * room)?;
+            self.norms.queue(arena, norm, &rows, &spread, raised)?;
+        } else {
+            let spread = tokens * MEANS_AT + own.start * SPREAD;
+            let spread = scratch.view(spread, own.len() * SPREAD)?;
+            self.norms
+                .queue_scales(arena, norm, &rows, &spread, raised)?;
+        }
+        if pass == NanoTurn::Row {
+            Group::resolve(matrices, arena, scratch, ROW_AT, ROW_BYTES)?.submit()?;
+        } else {
+            self.several[pass.place()].queue_index_queries(arena, matrices, (tokens, own))?;
         }
         self.failed = false;
         Ok(())

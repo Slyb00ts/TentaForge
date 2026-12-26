@@ -14,8 +14,8 @@ use std::sync::Mutex;
 
 /// Card memory that the recorded parts of a target on one card are priced at. On the GB10 the nine graphs took 3,866,624
 /// bytes for the 557 launches of an MXFP4 row and 4,128,768 for the 661 of `UD-IQ2_XXS`, whose matrices of a layer have more
-/// encodings and so share fewer launches.
-pub(super) const WORK: usize = 4 << 20;
+/// encodings and so share fewer launches. The means of the index queries are eight more.
+pub(super) const WORK: usize = (4 << 20) + (128 << 10);
 
 /// One part of a decode row. Its launches, their arguments and their order are the same for every token and position, so
 /// a card that chooses its own experts replays them as one graph. What moves with the position is the attention behind it.

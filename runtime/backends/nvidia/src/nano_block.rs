@@ -27,10 +27,10 @@
 use super::super::side::SideRoad;
 use super::super::tables::LaneTable;
 use super::{
-    BLOCK, GDP_ROWS, GateRoute, HEAD_LAYER, INDEX_QUERIES, KEY_AT, LATENT_ROW, MERGED_AT, Matrices,
-    Member, Merged, NanoFeedForward, NanoTurn, Product, Projection, QUERY_AT, QUERY_BYTES, RATED,
-    ROUTER_ROWS, ROW_AT, ROW_BYTES, SHARED_ROWS, SPARSE_AT, SPARSE_ROWS, WEIGHTS_AT, WIDEST, WIDTH,
-    handoff_bytes, is_finite, shaped, values_of,
+    BLOCK, GDP_ROWS, GateRoute, HEAD_LAYER, INDEX_QUERIES, KEY_AT, LATENT_ROW, MEANS_AT, MERGED_AT,
+    Matrices, Member, Merged, NanoFeedForward, NanoTurn, Product, Projection, QUERY_AT,
+    QUERY_BYTES, RATED, ROUTER_ROWS, ROW_AT, ROW_BYTES, SHARED_ROWS, SPARSE_AT, SPARSE_ROWS,
+    WEIGHTS_AT, WIDEST, WIDTH, handoff_bytes, is_finite, shaped, values_of,
 };
 use crate::driver::{
     Arg, CLASS_GRANULE, Card, DeviceBuffer, DeviceView, LoadedKernel, ModuleMap, Stream,
@@ -44,6 +44,7 @@ use crate::emitter::kernels::nemochonk::int8::{
 use crate::emitter::kernels::nemochonk::join::NANO_JOINED;
 use crate::emitter::kernels::nemochonk::residual::{CODE_ROW, HALF_ROW, NANO_PACKET_BYTES};
 use crate::emitter::kernels::nemochonk::router::{ROUTER_TOKENS, nano_router_rows_grid};
+use crate::emitter::kernels::nemochonk::sparse as index;
 use crate::engine::EngineError;
 use crate::kernel::{LaunchConfig, Target};
 use std::ops::Range;
@@ -293,7 +294,7 @@ pub(in crate::nano_arena) struct CodedTurn<'a> {
 
 // Behind the rows of one token: both dense planes, and the sparse planes up to the update.
 const _: () = assert!(2 * ROW_BYTES + 4 * WIDEST <= KEPT_AT);
-const _: () = assert!(SPARSE_AT + ROW_BYTES <= KEPT_AT);
+const _: () = assert!(MEANS_AT + index::SPREAD <= KEPT_AT);
 // A joined row lies behind the row that it is projected to.
 const _: () = assert!(ROW_BYTES + NANO_JOINED <= KEPT_AT);
 

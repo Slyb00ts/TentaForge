@@ -5,7 +5,7 @@
 // =============================================================================
 
 use super::super::products::NanoTurn;
-use super::{NanoOperators, debit, vector};
+use super::{NanoOperators, debit};
 use crate::driver::DeviceBuffer;
 use crate::engine::EngineError;
 use crate::nano_attention::{
@@ -88,7 +88,16 @@ impl SparseContext {
         pass: NanoTurn,
     ) -> Result<(), EngineError> {
         let raised = self.attention.faults(0..pass.tokens())?;
-        ops.products.queue_sparse(id, pass, false, &raised)
+        // no row of the head's rings picks
+        let picks = self.attention.room().picks();
+        if picks {
+            ops.products.fork_index_means(id, pass)?;
+        }
+        ops.products.queue_sparse(id, pass, false, &raised)?;
+        if picks {
+            ops.products.join_index_means()?;
+        }
+        Ok(())
     }
 
     /// Attend with the rows of the pass. The rows, their cache planes and their selections stay on the card, and nothing
@@ -116,13 +125,9 @@ impl SparseContext {
         }
         attention.store(&ops.products.cache_planes(pass)?, cache)?;
         for own in picking {
-            let gains = [
-                vector(&ops.gains, id, "indexer.q_norm.weight")?,
-                vector(&ops.gains, id, "indexer.q_norm.bias")?,
-            ];
             let raised = attention.faults(own.clone())?;
             ops.products
-                .queue_index_queries(id, (pass, own.clone()), gains, &raised)?;
+                .queue_index_queries(id, (pass, own.clone()), &raised)?;
         }
         let index = ops.products.index_places(pass)?;
         let index = (!picking.is_empty()).then(|| index.each_ref());
