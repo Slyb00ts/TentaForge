@@ -196,6 +196,8 @@ struct Seat<R: FlowRuntime> {
     /// **When this seat was swapped out to host memory, while it is** (ADR-0055): its flow is open
     /// and its turn waits for [`ConcurrentServing::advance`] to bring it back.
     swapped_at: Option<Instant>,
+    /// The position it stood at when it last came back from a swap.
+    returned_at: Option<u64>,
     /// **While this seat's step waits after the backend refused it with no effect** ([`StepBusy`]).
     step_busy: Option<StepBusy>,
     /// **When this seat last committed a step or a prompt chunk** (its seating before any): a seat that committed
@@ -381,6 +383,14 @@ impl<R: FlowRuntime> Seat<R> {
     /// flight and not swapped out.
     fn holds_blocks(&self) -> bool {
         self.flight.is_generating() && self.swapped_at.is_none()
+    }
+
+    /// **Whether it came back from a swap and has written less than one top-up since**: the last to be swapped out, so no
+    /// answer goes out and in for a few tokens while others can take its turn.
+    fn just_returned(&self) -> bool {
+        self.returned_at
+            .zip(self.flight.pending_decode())
+            .is_some_and(|(at, next)| next.position < at + crate::execute::TOP_UP_QUANTUM as u64)
     }
 }
 
@@ -689,11 +699,16 @@ const fn neighbour_live(seat: NeighbourStanding) -> bool {
     seat.generating && (seat.progressed || seat.liftable || (seat.writing_prompt && !seat.waiting))
 }
 
-pub(crate) fn victim_order(ready: &[bool], from: usize) -> Vec<usize> {
-    (from..ready.len())
+/// **Whom a shortage swaps out**: the decoding seats from the short one on, youngest first, those that have just come back
+/// from a swap last.
+pub(crate) fn victim_order(ready: &[bool], returned: &[bool], from: usize) -> Vec<usize> {
+    let is = |of: &[bool], index: usize| of.get(index).copied().unwrap_or(false);
+    let mut order: Vec<usize> = (from..ready.len())
         .rev()
-        .filter(|index| ready.get(*index).copied().unwrap_or(false))
-        .collect()
+        .filter(|index| is(ready, *index))
+        .collect();
+    order.sort_by_key(|index| is(returned, *index));
+    order
 }
 
 /// What [`ConcurrentServing::swap_out_youngest`] did.
@@ -1157,11 +1172,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
         refusal: ServingRefusal,
         runtime: &R,
     ) -> ServingResult<bool> {
-        let Some(index) = self
-            .seated
-            .iter()
-            .position(|seat| seat.flight.request() == request)
-        else {
+        let Some(index) = self.index_of(request) else {
             return Ok(false);
         };
         self.abandon_seat(index, request, refusal, runtime)?;
@@ -1710,6 +1721,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
                     prefill_passed_over: 0,
                     arrived: request.arrived(),
                     swapped_at: None,
+                    returned_at: None,
                     step_busy: None,
                     room_wait: None,
                     room_wait_spent: None,
@@ -2026,7 +2038,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             // is being written
             runtime.note_prompts_writing(self.a_prompt_is_being_written());
             runtime.move_tiers()?;
-            // **Swapped requests come back first, oldest first**, before any prompt takes a slice:
+            // **Swapped requests come back first, the longest out first**, before any prompt takes a slice:
             // they were admitted before every seat still prefilling.
             self.resume_swapped(runtime)?;
             // **a prompt chunk the card cannot hold waits for another model's give on its way** (road B), before the
@@ -2653,7 +2665,8 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
     /// abandoned: its region is in no state anything can describe.
     fn swap_out_youngest(&mut self, runtime: &R, from: usize) -> ServingResult<Preempted> {
         let ready: Vec<bool> = self.seated.iter().map(Seat::ready).collect();
-        for index in victim_order(&ready, from) {
+        let returned: Vec<bool> = self.seated.iter().map(Seat::just_returned).collect();
+        for index in victim_order(&ready, &returned, from) {
             let Some(seat) = self.seated.get(index) else {
                 continue;
             };
@@ -2689,22 +2702,28 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
         Ok(Preempted::Nobody)
     }
 
-    /// **Brings swapped requests back, in admission order, while the pool can promise them their
-    /// blocks** (ADR-0055). The oldest waits for room before a younger one is tried, so nobody is
-    /// overtaken. A swapped request the pool cannot take back with nothing else holding a block,
-    /// or whose saved copy is gone, ends by the capacity stop; one whose return the backend refused
-    /// is abandoned.
+    /// **Brings swapped requests back while the pool can promise them their blocks, the one that went out first before the
+    /// others** (ADR-0055, amendment of 2026-12-26): nobody is overtaken while a request runs that will free room. With
+    /// nothing running the next one is tried, so the device never stands idle for the first; it stays out and is asked again.
+    /// Where none comes back with nothing else holding a block, each ends by the capacity stop, as one does whose saved copy is
+    /// gone; one whose return the backend refused is abandoned.
     fn resume_swapped(&mut self, runtime: &R) -> ServingResult<()> {
-        let mut index = 0;
-        while index < self.seated.len() {
-            let Some(seat) = self.seated.get(index) else {
-                break;
-            };
-            let Some(since) = seat.swapped_at else {
-                index += 1;
+        let mut out: Vec<(Instant, RequestId)> = self
+            .seated
+            .iter()
+            .filter_map(|seat| Some((seat.swapped_at?, seat.flight.request())))
+            .collect();
+        // (stable: two of one instant by admission)
+        out.sort_by_key(|(since, _)| *since);
+        let mut unfit = Vec::new();
+        for (since, request) in out {
+            let Some(index) = self.index_of(request) else {
                 continue;
             };
-            let (slot, request) = (seat.flight.slot(), seat.flight.request());
+            let Some(seat) = self.seated.get(index) else {
+                continue;
+            };
+            let slot = seat.flight.slot();
             let beside = self
                 .seated
                 .iter()
@@ -2715,6 +2734,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
                     let waited = u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX);
                     if let Some(seat) = self.seated.get_mut(index) {
                         seat.swapped_at = None;
+                        seat.returned_at = seat.flight.pending_decode().map(|next| next.position);
                         // **live from its return** (the review of 18293af49: resumed after more than the patience it
                         // was not live until its first commit, and a seat waiting beside it could be ended at once)
                         seat.progressed = Instant::now();
@@ -2726,43 +2746,57 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
                         request.get(),
                         self.swapped_out()
                     );
-                    index += 1;
                 }
-                Ok(SwapIn::NoRoom) if beside > 0 => break,
-                Ok(SwapIn::NoRoom | SwapIn::Lost) => {
-                    // Nothing in flight will free a block for it, or its copy is gone: it ends with
-                    // what it wrote, `length`, the reason named.
-                    if let Some(seat) = self.seated.get_mut(index) {
-                        seat.swapped_at = None;
-                        cap_the_seat(
-                            seat,
-                            crate::ports::CapacityShort {
-                                tokens_left: 0,
-                                wanted_blocks: 0,
-                                room_blocks: 0,
-                                never_fits: false,
-                                within_margin: false,
-                                idle_offered: false,
-                                give_on_its_way: false,
-                            },
-                        );
-                    }
-                    eprintln!(
-                        "tenta serve request={} resumed=refused reason=capacity",
-                        request.get()
-                    );
-                    index += 1;
-                }
+                Ok(SwapIn::NoRoom) if beside > 0 => return Ok(()),
+                Ok(SwapIn::NoRoom) => unfit.push(request),
+                Ok(SwapIn::Lost) => self.end_a_swapped(request),
                 // **room is on its way** (an idle seat's image leaving on a demotion in flight): the seat waits swapped
                 // and asks again next round. Answered as a refusal, it ended a Gemma 4 request of the 32-client cell of
                 // 2026-12-07 with a 429 once a seat promised from the card alone was swapped out
-                Err(ServingRefusal::TierRoomComing { .. }) => break,
+                Err(ServingRefusal::TierRoomComing { .. }) => return Ok(()),
                 Err(refusal) => {
                     self.abandon_seat(index, request, refusal, runtime)?;
                 }
             }
         }
+        // Nothing in flight will free a block for them.
+        if !self.seated.iter().any(Seat::holds_blocks) {
+            for request in unfit {
+                self.end_a_swapped(request);
+            }
+        }
         Ok(())
+    }
+
+    /// Where `request` is seated.
+    fn index_of(&self, request: RequestId) -> Option<usize> {
+        self.seated
+            .iter()
+            .position(|seat| seat.flight.request() == request)
+    }
+
+    /// Ends a request that cannot come back from its swap with what it wrote, `length`, the reason named.
+    fn end_a_swapped(&mut self, request: RequestId) {
+        let index = self.index_of(request);
+        if let Some(seat) = index.and_then(|index| self.seated.get_mut(index)) {
+            seat.swapped_at = None;
+            cap_the_seat(
+                seat,
+                crate::ports::CapacityShort {
+                    tokens_left: 0,
+                    wanted_blocks: 0,
+                    room_blocks: 0,
+                    never_fits: false,
+                    within_margin: false,
+                    idle_offered: false,
+                    give_on_its_way: false,
+                },
+            );
+        }
+        eprintln!(
+            "tenta serve request={} resumed=refused reason=capacity",
+            request.get()
+        );
     }
 
     /// **Gathers what each generating seat's next step would ask for, and offers the set.**

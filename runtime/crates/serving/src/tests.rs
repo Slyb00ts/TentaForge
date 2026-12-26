@@ -16091,17 +16091,21 @@ fn sixteen_requests_over_a_small_pool_all_answer_their_solo_runs() {
 /// **The victims are asked youngest first, decoding seats only, and never one admitted before the
 /// seat short of room** (`victim_order`, ADR-0055).
 ///
+/// **One that has just come back goes last**, and goes where nobody else can.
+///
 /// **Mutation.** Start the walk at zero instead of `from`: an older seat is offered and this fails.
 #[test]
 fn the_victims_are_the_younger_decoding_seats_youngest_first() {
     let ready = [true, false, true, true, false, true];
-    assert_eq!(crate::concurrent::victim_order(&ready, 0), vec![5, 3, 2, 0]);
-    assert_eq!(crate::concurrent::victim_order(&ready, 2), vec![5, 3, 2]);
-    assert_eq!(crate::concurrent::victim_order(&ready, 4), vec![5]);
-    assert_eq!(
-        crate::concurrent::victim_order(&ready, 6),
-        Vec::<usize>::new()
-    );
+    let victims = |from| crate::concurrent::victim_order(&ready, &[], from);
+    assert_eq!(victims(0), vec![5, 3, 2, 0]);
+    assert_eq!(victims(2), vec![5, 3, 2]);
+    assert_eq!(victims(4), vec![5]);
+    assert_eq!(victims(6), Vec::<usize>::new());
+    let returned = [false, false, false, false, false, true];
+    let victims = |from| crate::concurrent::victim_order(&ready, &returned, from);
+    assert_eq!(victims(2), vec![3, 2, 5]);
+    assert_eq!(victims(4), vec![5]);
 }
 
 /// **A swapped request comes back on its promise plus headroom, and keeps only its promise**
@@ -16144,13 +16148,12 @@ fn a_swapped_request_comes_back_on_headroom_and_keeps_its_own_promise() {
     );
 }
 
-/// **Swapped requests come back oldest first** (ADR-0055): when two are out at once, the younger
-/// does not come back while the older is still out, so nobody is overtaken.
+/// **The request that went out first comes back first** (ADR-0055, amendment of 2026-12-26): when two are out at once, the
+/// other does not come back before it, whatever it needs and whichever was admitted first.
 ///
-/// **Mutation.** Skip a swapped request that does not fit and try the next (`index += 1` in place
-/// of the `break` in `resume_swapped`): a younger seat comes back before the older and this fails.
+/// **Mutations.** Walk in admission order; or skip a swapped request that does not fit and try the next.
 #[test]
-fn swapped_requests_come_back_oldest_first() {
+fn the_request_that_went_out_first_comes_back_first() {
     // The third request's prompt is long and the fourth's short, so when both are out the older
     // needs more room than the younger: the case in which skipping it would let the younger in.
     let short = first_promise(|steps| steps);
@@ -16182,9 +16185,10 @@ fn swapped_requests_come_back_oldest_first() {
                 together = together.max(out.len());
             }
             "unpark" => {
-                assert!(
-                    out.iter().all(|other| other >= slot),
-                    "seat {slot} came back while the older {out:?} was still out"
+                assert_eq!(
+                    out.first(),
+                    Some(slot),
+                    "came back before the first of {out:?}"
                 );
                 out.retain(|other| other != slot);
             }
@@ -20449,6 +20453,7 @@ mod side_table_waits;
 mod speculation_gate;
 mod speculation_lanes;
 mod speculation_policy;
+mod swapped_answers;
 mod tool_calls;
 mod tool_requests;
 mod tower_windows;

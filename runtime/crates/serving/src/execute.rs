@@ -31204,45 +31204,41 @@ impl ExecutorFlowRuntime {
         Ok(true)
     }
 
-    /// **The refusal a newcomer gets while a request is swapped out** (ADR-0055), or `None`: the
-    /// pool's free blocks, and the blocks the swapped requests and this one wait for, in the
-    /// `429` every request the pool cannot hold now is answered after its wait.
+    /// The promise a swapped request comes back on: its own, and never less than its next write needs.
+    fn promise_of_a_return(&self, record: &SwapRecord) -> usize {
+        let least = record.positions.saturating_add(self.top_up.1);
+        record.growing.0.max(least)
+    }
+
+    /// **What a return leaves free for the `beside` seats that run**: they top up once, so a seat that comes back is not the
+    /// one swapped out again at the next shortfall. Once for all of them, not once a seat (review M2): a headroom that grew
+    /// with every request in flight kept a swapped request out long after the pool had room for it.
+    const fn headroom_of_a_return(&self, beside: usize) -> usize {
+        if beside == 0 {
+            return 0;
+        }
+        self.top_up.0.saturating_mul(SWAP_IN_HEADROOM_QUANTA)
+    }
+
+    /// **The refusal a newcomer gets while a request is swapped out** (ADR-0055), or `None`: the blocks the swapped requests
+    /// ask when they come back and the pool's free ones, in the `429` every request the pool cannot hold now is answered
+    /// after its wait.
     ///
-    /// **A newcomer the pool holds beside every swapped request's promise is admitted** (review
-    /// M2): asked as one promise on its own seat — its opening promise and the swapped requests'
-    /// together — and given back at once, so it takes nothing a swapped request waits for and is
-    /// not refused while the pool has room for both.
-    fn held_for_swapped(&self, plan: &FlowPlan) -> Option<ServingRefusal> {
+    /// **Nobody is seated while an answer is out** (the amendment of 2026-12-26). Every boundary asks its return first, so one
+    /// still out lacks room, and a newcomer seated into what is free beside it takes part of that room: a stream of short
+    /// requests held it out for ever. Where there is room for both, the return lands at the next boundary and wakes the queue.
+    fn held_for_swapped(&self) -> Option<ServingRefusal> {
         let waiting: usize = {
             let records = self.swapped.try_borrow().ok()?;
             records.iter().flatten().next()?;
-            records
+            let promises = records
                 .iter()
                 .flatten()
-                .map(|record| record.growing.0)
-                .sum()
+                .map(|record| self.promise_of_a_return(record));
+            promises
+                .sum::<usize>()
+                .saturating_add(self.headroom_of_a_return(1))
         };
-        {
-            let mut executor = self.executor.try_borrow_mut().ok()?;
-            let padding = opening_padding(&*executor, plan.prefill_chunk_tokens.max(1));
-            let opening = plan
-                .accepted
-                .tokens()
-                .len()
-                .saturating_add(padding)
-                .saturating_add(self.top_up.0);
-            let asked = executor.reserve_seat(plan.slot, opening.saturating_add(waiting));
-            let fits = matches!(asked, Ok(None));
-            let _released = executor.reserve_seat(plan.slot, 0);
-            if fits {
-                return None;
-            }
-            // A lost device is not a full pool: the newcomer is told so, not to come back in a
-            // second (TF-P02-113).
-            if let Err(lost @ ServingRefusal::DeviceLost { .. }) = asked {
-                return Some(lost);
-            }
-        }
         let executor = self.executor.try_borrow().ok();
         let block = executor.as_ref().map_or(POOL_BLOCK_POSITIONS, |executor| {
             block_positions_of(&**executor)
@@ -34168,7 +34164,7 @@ impl FlowRuntime for ExecutorFlowRuntime {
         // (no ring park is spared past the open that restores it, by any exit: an open refused before its restore, or
         // after it, spares nothing more)
         let _spared = SparedPark::new(Rc::clone(&self.spared_park));
-        if let Some(refusal) = self.held_for_swapped(&plan) {
+        if let Some(refusal) = self.held_for_swapped() {
             return Err(refusal);
         }
         self.note_snapshot_store(chunk_tokens);
@@ -35055,19 +35051,11 @@ impl FlowRuntime for ExecutorFlowRuntime {
         let Some(handle) = record.handle else {
             return Ok(crate::ports::SwapIn::Lost);
         };
-        let (promised, ceiling) = record.growing;
-        // **Its promise first, with room for the seats beside it to top up once**, so a seat that
-        // comes back is not the one swapped out again at the next shortfall: asked as one larger
-        // promise, then cut back to its own.
-        let promise = promised.max(record.positions.saturating_add(self.top_up.1));
-        // **Once for the seats beside it, not once a seat** (review M2): a headroom that grew with
-        // every request in flight kept a swapped request out, and every newcomer behind it, long
-        // after the pool had room for it.
-        let headroom = if headroom_seats > 0 {
-            self.top_up.0.saturating_mul(SWAP_IN_HEADROOM_QUANTA)
-        } else {
-            0
-        };
+        let (_, ceiling) = record.growing;
+        // **Its promise first, with room for the seats beside it to top up once**: asked as one larger promise, then cut back
+        // to its own.
+        let promise = self.promise_of_a_return(&record);
+        let headroom = self.headroom_of_a_return(headroom_seats);
         match self.reserve_or_evict(slot, promise.saturating_add(headroom), 1, RoomFor::Request) {
             Ok(()) => {}
             Err(
@@ -35135,6 +35123,8 @@ impl FlowRuntime for ExecutorFlowRuntime {
         self.note_ring_store_freed();
         self.set_swap_record(slot, None);
         self.set_growing(slot, Some((promise, ceiling)));
+        // (a client held back for this return is asked again at once)
+        self.pool_gives.set(self.pool_gives.get() + 1);
         Ok(crate::ports::SwapIn::Restored)
     }
 
