@@ -275,7 +275,7 @@ fn a_fine_tune_and_a_requantization_recognise_identically() {
     let (metadata, tensors) = gemma4();
     let base = recognise(&document(&metadata, &tensors, 0)).expect("base");
     let tuned = document(&metadata, &tensors, 0x5a);
-    assert_ne!(document(&metadata, &tensors, 0).sha256(), tuned.sha256());
+    assert_ne!(document(&metadata, &tensors, 0).digest(), tuned.digest());
     assert_eq!(recognise(&tuned).expect("tuned"), base);
     let requantized: Vec<PlannedTensor> = tensors
         .iter()

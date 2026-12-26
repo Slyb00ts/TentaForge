@@ -15363,7 +15363,7 @@ mod tests {
 
     fn a_hash(value: u8) -> ContentHash {
         ContentHash::new(
-            SchemaId::new("tentaforge-model-source", 1).expect("a schema"),
+            SchemaId::of_source("tentaforge-model-source").expect("a schema"),
             [value; 32],
         )
     }

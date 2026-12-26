@@ -57,7 +57,7 @@ fn refusal(reason: impl Into<String>) -> ServingRefusal {
 
 fn content_hash(domain: &str, digest: [u8; 32]) -> ServingResult<ContentHash> {
     Ok(ContentHash::new(
-        SchemaId::new(domain, 1).map_err(|error| refusal(error.to_string()))?,
+        SchemaId::of_source(domain).map_err(|error| refusal(error.to_string()))?,
         digest,
     ))
 }
@@ -167,7 +167,7 @@ pub fn qwen4exp_block(document: &GgufDocument) -> ServingResult<(ModelShape, Str
     };
     let digest_of = |index: usize| {
         document
-            .tensor_sha256(index)
+            .tensor_digest(index)
             .ok_or_else(|| refusal(format!("the reader has no digest of {STREAM_TABLE_TENSOR}")))
     };
     let (parameter_offsets, digest) = match table.affine {
@@ -234,7 +234,7 @@ pub fn qwen4exp_source_spans(document: &GgufDocument) -> ServingResult<Vec<Strea
             ))
         })?;
         let digest = document
-            .tensor_sha256(index)
+            .tensor_digest(index)
             .ok_or_else(|| refusal(format!("the reader has no digest of {}", tensor.name)))?;
         spans.push(StreamSourceSpan {
             name: tensor.name.clone(),
@@ -302,7 +302,7 @@ pub fn qwen4exp_resident(
     let (shape, block) = qwen4exp_block(document)?;
     let spans = qwen4exp_source_spans(document)?;
     let admitted = AdmittedSourceDescriptor {
-        identity: content_hash("gguf-artifact", document.sha256())?,
+        identity: content_hash("gguf-artifact", document.digest())?,
         length: document.file_len(),
     };
     let snapshot = snapshot_hash(&admitted, profile, &block)?;

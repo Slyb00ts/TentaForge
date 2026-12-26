@@ -42,10 +42,10 @@ fn main() -> io::Result<()> {
     println!("file_len {}", document.file_len());
     println!("data_offset {}", document.data_offset());
     let mut digest = String::new();
-    for byte in document.sha256() {
+    for byte in document.digest() {
         digest.push_str(&format!("{byte:02x}"));
     }
-    println!("sha256 {digest}");
+    println!("digest {digest}");
     println!("metadata_entries {}", document.metadata_entries().len());
     for entry in document.metadata_entries() {
         println!(

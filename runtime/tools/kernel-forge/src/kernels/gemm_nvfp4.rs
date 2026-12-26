@@ -379,7 +379,7 @@ mod tests {
         use tenta_execution_artifact::{ResidentMetadataSource, write_resident_tensor};
         let hash = |value: u8| {
             ContentHash::new(
-                SchemaId::new("tentaforge-model-source", 1).expect("schema"),
+                SchemaId::of_source("tentaforge-model-source").expect("schema"),
                 [value; 32],
             )
         };

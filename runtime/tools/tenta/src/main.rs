@@ -8738,12 +8738,10 @@ fn admit_reference_cell(
 /// layouts never share a label. `EnvironmentLabel` refuses anything outside its charset, which is why the file's own
 /// stem cannot be used, and why a stem is not a name anyway.
 fn measurement_label(model: &tenta_serving::AdmittedModel) -> io::Result<EnvironmentLabel> {
-    let content = model.source_sha256();
-    if let Some(release) = releases::ALL
-        .into_iter()
-        .find(|release| release.sha256() == content)
-    {
-        return release_label(release);
+    for release in releases::ALL {
+        if model.is_release(release).map_err(io::Error::other)? {
+            return release_label(release);
+        }
     }
     let class = model.class();
     let layout: String = class.layout[..4]

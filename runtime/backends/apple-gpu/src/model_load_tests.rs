@@ -1210,7 +1210,7 @@ fn a_dspine_drafter_image_loads_and_seals_to_its_shape() {
         shape: shape.clone(),
         layout,
         bytes,
-        source_sha256: [3; 32],
+        source_digest: [3; 32],
         transformation: tenta_serving::dspine::DSPINE_MXFP4_MLP_TRANSFORMATION,
         largest_reencode_error: 0.0,
     };
@@ -1322,4 +1322,25 @@ fn a_disk_directory_is_set_once_before_the_first_write_where_a_file_can_be_made(
         Err(AppleRefusal::DiskDirectory(why)) if why.contains("before the first write")
     ));
     assert_eq!(written.disk_directory(), None);
+}
+
+/// A write placed on several threads is the same bytes in the same places, at every length around the split.
+#[test]
+fn a_write_placed_on_several_threads_is_the_bytes_it_was_given() {
+    let part = 1 << 20;
+    for length in [
+        0,
+        1,
+        part,
+        part + 1,
+        4 * part - 1,
+        4 * part + 3,
+        9 * part + 7,
+    ] {
+        let from: Vec<u8> = (0..length).map(|at| (at * 31 + at / 251) as u8).collect();
+        let mut to = vec![0xa5; length + 2];
+        model_load::place_bytes(&mut to[1..=length], &from);
+        assert!(to[1..=length] == from[..], "{length} bytes");
+        assert_eq!((to[0], to[length + 1]), (0xa5, 0xa5), "{length} bytes");
+    }
 }

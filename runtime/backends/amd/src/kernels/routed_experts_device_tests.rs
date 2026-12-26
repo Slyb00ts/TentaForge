@@ -750,7 +750,7 @@ impl Layer {
             let block = if q6 { 210 } else { 144 };
             let plane = rows * (columns / 256) * block;
             let hash = tenta_core_types::ContentHash::new(
-                tenta_core_types::SchemaId::new("tentaforge-model-source", 1).expect("a schema"),
+                tenta_core_types::SchemaId::of_source("tentaforge-model-source").expect("a schema"),
                 [7; 32],
             );
             let record = tenta_execution_artifact::ResidentMetadataSource {

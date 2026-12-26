@@ -22,7 +22,7 @@ use tenta_execution_artifact::{
 use tenta_serving::whisper_artifact::{WhisperArtifact, whisper_profile};
 
 fn hash(domain: &str, byte: u8) -> ContentHash {
-    ContentHash::new(SchemaId::new(domain, 1).expect("schema"), [byte; 32])
+    ContentHash::new(SchemaId::of_source(domain).expect("schema"), [byte; 32])
 }
 
 /// The small seeded model as a GGML-like file and its `whisper-encoder-decoder` artifact.
@@ -57,7 +57,7 @@ fn artifact_of(shape: &crate::whisper_engine::WhisperShape) -> (WhisperArtifact,
                 2
             },
             content_hash: ContentHash::new(
-                SchemaId::new("tentaforge-model-source", 1).expect("schema"),
+                SchemaId::of_source("tentaforge-model-source").expect("schema"),
                 sha2::Digest::finalize(sha2::Digest::chain_update(sha2::Sha256::default(), bytes))
                     .into(),
             ),

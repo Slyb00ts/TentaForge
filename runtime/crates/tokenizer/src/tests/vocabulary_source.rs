@@ -486,7 +486,7 @@ fn successful_reader_retry_keeps_tokenizer_source_healthy() {
         panic!("the successful reader retains its whole completed source");
     };
     let healthy = document(&bytes);
-    assert_eq!(source.document().sha256(), healthy.document().sha256());
+    assert_eq!(source.document().digest(), healthy.document().digest());
     let metadata = source.document().metadata_entries().as_ptr();
     let original = crate::tokenizer::TokenizerConstruction::prepare(
         source,

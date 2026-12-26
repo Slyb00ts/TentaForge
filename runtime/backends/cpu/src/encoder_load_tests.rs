@@ -26,7 +26,7 @@ pub(crate) struct CpuResidentFixture {
 }
 
 fn hash(name: &str) -> ContentHash {
-    ContentHash::new(SchemaId::new(name, 1).expect("schema"), [7; 32])
+    ContentHash::new(SchemaId::of_source(name).expect("schema"), [7; 32])
 }
 
 pub(crate) fn fixture(backend: &mut CpuBackend) -> CpuResidentFixture {
@@ -2088,7 +2088,10 @@ fn experiment_sealable_fixture() {
         })
         .expect("kind4");
     let (mut metadata, _weights, _constants) = crate::encoder::tests::literal();
-    let source_hash = ContentHash::new(SchemaId::new("gguf-artifact", 1).expect("schema"), [7; 32]);
+    let source_hash = ContentHash::new(
+        SchemaId::of_source("gguf-artifact").expect("schema"),
+        [7; 32],
+    );
     let snapshot_hash =
         ContentHash::new(SchemaId::new("model-snapshot", 1).expect("schema"), [7; 32]);
     metadata.model_snapshot_hash = snapshot_hash.clone();

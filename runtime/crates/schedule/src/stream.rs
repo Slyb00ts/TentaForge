@@ -1204,7 +1204,7 @@ mod tests {
         ResidentMetadataSource {
             name: name.to_owned(),
             source_artifact_hash: tenta_core_types::ContentHash::new(
-                tenta_core_types::SchemaId::new("tentaforge-model-source", 1).expect("a schema"),
+                tenta_core_types::SchemaId::of_source("tentaforge-model-source").expect("a schema"),
                 [1; 32],
             ),
             source_byte_offset: 0,
@@ -1212,7 +1212,7 @@ mod tests {
             source_dimensions: Vec::new(),
             source_encoding: encoding,
             source_content_hash: tenta_core_types::ContentHash::new(
-                tenta_core_types::SchemaId::new("tentaforge-model-source", 1).expect("a schema"),
+                tenta_core_types::SchemaId::of_source("tentaforge-model-source").expect("a schema"),
                 [2; 32],
             ),
             destination_span: 0,

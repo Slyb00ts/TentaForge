@@ -1070,6 +1070,28 @@ pub(crate) enum DrafterImage {
 }
 
 impl DrafterImage {
+    /// **The image of a pinned download**, by the entry's kind: every file of `directory` is held to its pin in the
+    /// read that feeds the conversion.
+    fn of_download(
+        entry: &'static tenta_serving::dflash::DrafterEntry,
+        directory: &Path,
+    ) -> tenta_serving::ServingResult<Self> {
+        let threads = std::thread::available_parallelism()
+            .map_or(4, NonZeroUsize::get)
+            .min(16);
+        match entry.kind {
+            tenta_serving::dflash::DrafterKind::DFlash => {
+                tenta_serving::dflash::load_pinned(entry, directory, threads).map(Self::DFlash)
+            }
+            tenta_serving::dflash::DrafterKind::DSpine => {
+                tenta_serving::dspine::load_pinned(entry, directory, threads).map(Self::DSpine)
+            }
+            tenta_serving::dflash::DrafterKind::Mtp => {
+                tenta_serving::mtp::NanoMtpImage::load_pinned(entry, directory).map(Self::NanoMtp)
+            }
+        }
+    }
+
     /// The image's bytes.
     fn bytes(&self) -> &[u8] {
         match self {
@@ -1130,13 +1152,13 @@ impl DrafterImage {
             ),
             Self::Mtp(image) => format!(
                 "tenta drafter={} kind=mtp block={} image_bytes={} transformation={} \
-                 source_sha256={}",
+                 source_digest={}",
                 entry.id,
                 image.block,
                 image.bytes.len(),
                 image.transformation,
                 image
-                    .source_sha256
+                    .source_digest
                     .iter()
                     .map(|byte| format!("{byte:02x}"))
                     .collect::<String>(),
@@ -3040,7 +3062,7 @@ fn charge_card_peak(
     0
 }
 
-/// **A pinned DFlash drafter's conversion running on its own thread** while the target is admitted:
+/// **A pinned drafter's conversion running on its own thread** while the target is admitted:
 /// the conversion reads and verifies the drafter's files against their pins in the same read that
 /// feeds it, whatever runs beside it, so only the time moves.
 struct DrafterPrefetch {
@@ -3061,9 +3083,7 @@ impl Drop for DrafterPrefetch {
 
 impl DrafterPrefetch {
     /// The settled conversion's image, for the load that takes it ([`DrafterConversion::into_image`]).
-    fn into_image(
-        mut self,
-    ) -> Option<tenta_serving::ServingResult<tenta_serving::dflash::DFlashImage>> {
+    fn into_image(mut self) -> Option<tenta_serving::ServingResult<DrafterImage>> {
         std::mem::replace(
             &mut self.conversion,
             DrafterConversion::Settled(Box::new(None)),
@@ -3076,10 +3096,8 @@ impl DrafterPrefetch {
 /// ([`drafter_image_in_flight`]) with the thread's answer kept for the load; `None` where the thread
 /// panicked, so the load converts again.
 enum DrafterConversion {
-    Running(
-        std::thread::JoinHandle<tenta_serving::ServingResult<tenta_serving::dflash::DFlashImage>>,
-    ),
-    Settled(Box<Option<tenta_serving::ServingResult<tenta_serving::dflash::DFlashImage>>>),
+    Running(std::thread::JoinHandle<tenta_serving::ServingResult<DrafterImage>>),
+    Settled(Box<Option<tenta_serving::ServingResult<DrafterImage>>>),
 }
 
 impl DrafterConversion {
@@ -3093,9 +3111,7 @@ impl DrafterConversion {
         }
     }
 
-    fn into_image(
-        mut self,
-    ) -> Option<tenta_serving::ServingResult<tenta_serving::dflash::DFlashImage>> {
+    fn into_image(mut self) -> Option<tenta_serving::ServingResult<DrafterImage>> {
         self.settle();
         match self {
             Self::Settled(image) => *image,
@@ -3126,7 +3142,7 @@ pub(crate) fn drafter_image_in_flight() -> u64 {
         if let DrafterConversion::Settled(settled) = &prefetch.conversion
             && let Some(Ok(image)) = settled.as_ref()
         {
-            bytes = bytes.saturating_add(image.bytes.len() as u64);
+            bytes = bytes.saturating_add(image.bytes().len() as u64);
         }
     }
     bytes
@@ -3263,7 +3279,7 @@ impl crate::DrafterAside for PluginHost {
             if let DrafterConversion::Settled(settled) = &prefetch.conversion
                 && let Some(Ok(converted)) = settled.as_ref()
             {
-                image = image.saturating_add(converted.bytes.len() as u64);
+                image = image.saturating_add(converted.bytes().len() as u64);
             }
         }
         Some(SetAsideDrafter::holding(name, plan, named, image))
@@ -3294,7 +3310,7 @@ pub(crate) fn drop_unclaimed_drafter_prefetches() {
     drop(unclaimed);
 }
 
-/// **Starts the pinned DFlash drafter's conversion beside the target's admission** (the whole-file
+/// **Starts the pinned drafter's conversion beside the target's admission** (the whole-file
 /// hash of a 17 GB target is a sequential 5 s the CPU otherwise idles through): the entry the
 /// planner will choose first for `model`, when its directory is already complete in the cache and
 /// `backend` runs it. Nothing is fetched here and nothing is decided: the plan, the placement and
@@ -3313,9 +3329,8 @@ pub(crate) fn prefetch_pinned_drafter(
     else {
         return;
     };
-    if entry.kind != tenta_serving::dflash::DrafterKind::DFlash
-        || !crate::backend::runs_drafter_kind(backend, entry.kind)
-    {
+    // a head cut from the target's own file has no download to convert
+    if entry.files.is_empty() || !crate::backend::runs_drafter_kind(backend, entry.kind) {
         return;
     }
     let Some(directory) = crate::drafter_cache::cached(entry) else {
@@ -3330,12 +3345,8 @@ pub(crate) fn prefetch_pinned_drafter(
     {
         return;
     }
-    let threads = std::thread::available_parallelism()
-        .map_or(4, NonZeroUsize::get)
-        .min(16);
     let source = directory.clone();
-    let handle =
-        std::thread::spawn(move || tenta_serving::dflash::load_pinned(entry, &source, threads));
+    let handle = std::thread::spawn(move || DrafterImage::of_download(entry, &source));
     DRAFTER_PREFETCH
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -7245,26 +7256,10 @@ impl PluginHost {
             ));
         }
         let started = std::time::Instant::now();
-        let threads = std::thread::available_parallelism()
-            .map_or(4, NonZeroUsize::get)
-            .min(16);
         let converted_image = match (entry.kind, plan.directory.as_deref(), target.as_deref()) {
-            (tenta_serving::dflash::DrafterKind::DFlash, Some(directory), _) => {
-                let prefetched = prefetched.and_then(|held| held.into_image());
-                match prefetched {
-                    Some(image) => image.map(DrafterImage::DFlash),
-                    None => tenta_serving::dflash::load_pinned(entry, directory, threads)
-                        .map(DrafterImage::DFlash),
-                }
-            }
-            (tenta_serving::dflash::DrafterKind::DSpine, Some(directory), _) => {
-                tenta_serving::dspine::load_pinned(entry, directory, threads)
-                    .map(DrafterImage::DSpine)
-            }
-            (tenta_serving::dflash::DrafterKind::Mtp, Some(directory), _) => {
-                tenta_serving::mtp::NanoMtpImage::load_pinned(entry, directory)
-                    .map(DrafterImage::NanoMtp)
-            }
+            (_, Some(directory), _) => prefetched
+                .and_then(|held| held.into_image())
+                .unwrap_or_else(|| DrafterImage::of_download(entry, directory)),
             (tenta_serving::dflash::DrafterKind::Mtp, None, Some(model)) => {
                 tenta_serving::mtp::MtpImage::from_admitted(model).map(DrafterImage::Mtp)
             }

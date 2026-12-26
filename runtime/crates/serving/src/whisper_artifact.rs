@@ -45,7 +45,7 @@ fn refusal_of(subject: &'static str, reason: impl Into<String>) -> ServingRefusa
 
 fn content_hash(domain: &str, digest: [u8; 32]) -> ServingResult<ContentHash> {
     Ok(ContentHash::new(
-        SchemaId::new(domain, 1).map_err(|error| refusal(error.to_string()))?,
+        SchemaId::of_source(domain).map_err(|error| refusal(error.to_string()))?,
         digest,
     ))
 }
@@ -130,7 +130,7 @@ pub fn source_spans(source: &WhisperGgmlSource) -> ServingResult<Vec<WhisperSour
                 WhisperStorageType::F32 => 0,
                 WhisperStorageType::F16 => 2,
             },
-            content_hash: model_source(tensor.payload_sha256)?,
+            content_hash: model_source(tensor.payload_digest)?,
         });
     }
     let mel = source
@@ -146,7 +146,7 @@ pub fn source_spans(source: &WhisperGgmlSource) -> ServingResult<Vec<WhisperSour
         length: mel.payload.bytes,
         dimensions: vec![columns, rows],
         encoding: 0,
-        content_hash: model_source(mel.payload_sha256)?,
+        content_hash: model_source(mel.payload_digest)?,
     });
     Ok(spans)
 }
@@ -299,7 +299,8 @@ pub(crate) fn resident_leaves<F: Read + Seek>(
                 Some((scales, biases)) => {
                     let (scale_bytes, bias_bytes) = (read(scales)?, read(biases)?);
                     for (sidecar, bytes) in [(scales, &scale_bytes), (biases, &bias_bytes)] {
-                        if Sha256::digest(bytes).as_slice() != sidecar.source_content_hash.digest()
+                        if crate::producer::source_digest(bytes)?
+                            != *sidecar.source_content_hash.digest()
                         {
                             return Err(refusal_of(
                                 subject,
@@ -335,8 +336,8 @@ pub(crate) fn resident_leaves<F: Read + Seek>(
                             .as_ref()
                             .map(|(scales, s, b)| (*scales, s.as_slice(), b.as_slice()));
                         (
-                            Sha256::digest(payload).as_slice()
-                                == resident.source_content_hash.digest(),
+                            crate::producer::source_digest(payload)
+                                .is_ok_and(|own| own == *resident.source_content_hash.digest()),
                             resident_payload(resident, payload, sidecars)
                                 .ok()
                                 .map(|resident| chunk_leaves(&resident)),

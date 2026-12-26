@@ -292,7 +292,7 @@ fn the_codes_form_writes_the_codes_and_scale_its_halves_form_multiplies_back() {
 
 fn hash(value: u8) -> ContentHash {
     ContentHash::new(
-        SchemaId::new("tentaforge-model-source", 1).expect("schema"),
+        SchemaId::of_source("tentaforge-model-source").expect("schema"),
         [value; 32],
     )
 }

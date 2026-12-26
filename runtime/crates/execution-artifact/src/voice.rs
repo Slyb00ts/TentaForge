@@ -23,7 +23,7 @@ use crate::{
     ExecutionArtifactResult, Reader, ResidentFormatRecipe, Writer, checked_add, refusal,
     try_vec_with_capacity,
 };
-use tenta_core_types::{ContentHash, ModelShape};
+use tenta_core_types::{ContentHash, ModelShape, SchemaId};
 
 /// The domain of metadata version 4, which only this profile carries.
 pub const VOICE_METADATA_DOMAIN: &[u8; 27] = b"tentaforge-model-metadata/4";
@@ -426,7 +426,7 @@ pub(super) fn validate_structure(
         if source.name.is_empty()
             || source.source_artifact_hash != context.admitted_source.identity
             || source.source_content_hash.domain().name() != "tentaforge-model-source"
-            || source.source_content_hash.domain().version() != 1
+            || source.source_content_hash.domain().version() != SchemaId::SOURCE_DIGEST_VERSION
             || is_zero(source.source_content_hash.digest())
             || source.source_encoding != CONSTANT_ENCODING
             || source.destination_encoding != CONSTANT_ENCODING

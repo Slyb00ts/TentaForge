@@ -3002,7 +3002,7 @@ mod tests {
         nano.shape = ModelShapeRepr::nemochonk_nano();
         nano.shape_hash = canonical_hash("model-shape", 2, 4);
         nano.snapshot_hash = canonical_hash("model-snapshot", 2, 8);
-        nano.source_artifact_hash = canonical_hash("gguf-artifact", 1, 3);
+        nano.source_artifact_hash = canonical_hash("gguf-artifact", 2, 3);
         assert!(nano.admit().is_err());
         nano.profile = ProfileRefRepr::new(
             "nemochonk-nano",
@@ -3013,7 +3013,7 @@ mod tests {
         .unwrap();
         nano.admit().unwrap();
         assert!(nano.shape.admit().is_err());
-        nano.source_artifact_hash = canonical_hash("gguf-set", 1, 3);
+        nano.source_artifact_hash = canonical_hash("gguf-set", 2, 3);
         nano.admit().unwrap();
         for field in 0..9 {
             let mut bad = nano;
@@ -3022,7 +3022,7 @@ mod tests {
                 1 => bad.shape = control.shape,
                 2 => bad.shape.gdp[0] ^= 1,
                 3 => bad.source_artifact_hash = control.source_artifact_hash,
-                4 => bad.source_artifact_hash = canonical_hash("gguf-set", 2, 3),
+                4 => bad.source_artifact_hash = canonical_hash("gguf-set", 1, 3),
                 5 => bad.shape_hash = canonical_hash("model-shape", 1, 4),
                 6 => bad.snapshot_hash = canonical_hash("model-snapshot", 1, 8),
                 7 => bad.shape_hash = nano.snapshot_hash,

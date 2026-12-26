@@ -159,7 +159,7 @@ fn main() -> io::Result<()> {
     if let (Some(path), Some(document)) = (&gguf_path, &gguf_document) {
         println!("gguf_path={path}");
         println!("gguf_file_len={}", document.file_len());
-        println!("gguf_sha256={}", hex(document.sha256()));
+        println!("gguf_digest={}", hex(document.digest()));
         println!("gguf_tensors={}", document.tensors().len());
         // Spelled through `Debug` on purpose: the canonical spelling of a quantization belongs to
         // the bundle path in `tenta-model-runtime`, and a second table of names down here is the

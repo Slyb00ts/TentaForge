@@ -134,7 +134,7 @@ enum FrozenRead {
     Pair(Box<crate::gguf::nano_pair::NanoPair>, Box<GgufDocument>),
     Path(Box<crate::gguf::owning::CompletedPathRead>),
     Release {
-        document: GgufDocument,
+        document: Box<GgufDocument>,
         files: crate::ReleaseFiles,
     },
 }
@@ -470,7 +470,10 @@ impl FrozenGgufConstruction {
             ) {
                 (Some(rope), Some(rms), Some(recognised)) => FrozenOutcome::Ready(FrozenGguf {
                     original: FrozenCompleted {
-                        read: FrozenRead::Release { document, files },
+                        read: FrozenRead::Release {
+                            document: Box::new(document),
+                            files,
+                        },
                         rope_frequency_base: rope,
                         rms_norm_epsilon: rms,
                         recognised,
@@ -579,9 +582,9 @@ impl<'owner> FrozenPayloadSource<'owner> {
         self.recognised
     }
 
-    /// The complete hash captured while the retained document was admitted.
-    pub const fn sha256(&self) -> [u8; 32] {
-        self.document.sha256()
+    /// The file's content identity as the retained document was admitted (`gguf-artifact`/2).
+    pub const fn digest(&self) -> [u8; 32] {
+        self.document.digest()
     }
 
     /// The exact length captured while the retained document was admitted.
@@ -771,8 +774,8 @@ impl FrozenGguf {
     pub fn metadata(&self, key: &str) -> Option<&crate::MetadataValue> {
         self.payload_source().document().metadata(key)
     }
-    pub const fn sha256(&self) -> [u8; 32] {
-        self.payload_source().sha256()
+    pub const fn digest(&self) -> [u8; 32] {
+        self.payload_source().digest()
     }
     pub const fn file_len(&self) -> u64 {
         self.payload_source().file_len()
@@ -1029,7 +1032,7 @@ mod tests {
         file.set_len(bytes.len() as u64).expect("size file");
         file.write_all(&bytes).expect("temporary bytes");
         let model = admitted(&file, document.document());
-        assert_eq!(model.sha256(), document.document().sha256());
+        assert_eq!(model.digest(), document.document().digest());
         assert_eq!(model.file_len(), document.document().file_len());
         remove_file(path).expect("remove temporary file");
     }

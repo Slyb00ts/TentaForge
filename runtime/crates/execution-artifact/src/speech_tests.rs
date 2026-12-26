@@ -12,7 +12,7 @@ use crate::{
 use tenta_core_types::SchemaId;
 
 fn hash(name: &str, value: u8) -> ContentHash {
-    ContentHash::new(SchemaId::new(name, 1).expect("schema"), [value; 32])
+    ContentHash::new(SchemaId::of_source(name).expect("schema"), [value; 32])
 }
 
 fn small() -> SpeechMetadata {

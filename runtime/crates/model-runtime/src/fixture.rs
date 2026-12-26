@@ -573,7 +573,7 @@ impl BundleFixture {
     pub fn tokenizer_contract() -> tenta_tokenizer::TokenizerContract {
         tenta_tokenizer::TokenizerContract {
             kind: TokenizerKind::SentencePiece,
-            source_model_sha256: [3_u8; 32],
+            source_model_digest: [3_u8; 32],
             model: String::from("llama"),
             pre_tokenizer: String::from("default"),
             vocabulary_size: 32_000,

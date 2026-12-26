@@ -247,7 +247,7 @@ fn main() -> std::process::ExitCode {
         println!("core_ir_nodes={}", core.graph.nodes().len());
         println!("required_capabilities={:?}", core.required_capabilities);
         println!("data_offset={}", document.data_offset());
-        println!("sha256={}", hex_digest(document.sha256()));
+        println!("digest={}", hex_digest(document.digest()));
         println!("tensor_payload_materialized=false");
         println!("recognition=pass");
         Ok(())

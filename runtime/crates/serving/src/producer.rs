@@ -863,7 +863,10 @@ impl ManifestProducer {
             version: schema.version().get(),
             hash: schema.canonical_hash().clone(),
         };
-        let resident = stream::stream_resident(&document, &converter, &expected)?;
+        let resident = {
+            let pinned = crate::convert::pinned_digest(&frozen)?;
+            stream::stream_resident(&document, &pinned, &converter, &expected)?
+        };
         let block = resident
             .metadata
             .routed_stream
@@ -1413,7 +1416,12 @@ fn leaves_of(
     early: Option<EarlyPass>,
 ) -> ServingResult<Vec<Vec<ChunkDigest>>> {
     match early {
-        Some(early) => early.leaves_for(sources, &|name| model.tensor_source_hash(name)),
+        Some(early) => {
+            early.leaves_for(sources, &|name| model.tensor_source_hash(name), &|source| {
+                AdmittedTensor::of(model.source().payload_source(), &source.name)?
+                    .stored_leaves(source)
+            })
+        }
         None => destination_leaves(model, sources),
     }
 }
@@ -2879,7 +2887,7 @@ fn convert_fp8_channel_resident(
     source: &ResidentMetadataSource,
     scales: &[u8],
     scratch: &mut Scratch,
-    mut source_hasher: Option<&mut Sha256>,
+    mut source_leaves: Option<&mut LeafSink>,
     emit: &mut dyn FnMut(&[u8]) -> ServingResult<()>,
 ) -> ServingResult<u64> {
     let width = |value: u32, what: &str| {
@@ -2915,8 +2923,8 @@ fn convert_fp8_channel_resident(
         if rows > 0 {
             read((group_start * columns) as u64, codes)?;
         }
-        if let Some(hasher) = source_hasher.as_deref_mut() {
-            hasher.update(&*codes);
+        if let Some(leaves) = source_leaves.as_deref_mut() {
+            leaves.push(codes);
         }
         let destination = scratch
             .group
@@ -2963,7 +2971,7 @@ fn convert_fp8_channel_resident(
     Ok(emitted)
 }
 
-/// Collects converted bytes into ADR-0035 leaves, cut from the tensor's first byte.
+/// Collects bytes, converted or a source's own, into ADR-0035 leaves, cut from the tensor's first byte.
 pub(crate) struct LeafSink {
     buffer: Vec<u8>,
     filled: usize,
@@ -3005,6 +3013,12 @@ impl LeafSink {
                 self.filled = 0;
             }
         }
+    }
+
+    /// The digest of the `length` source bytes that were pushed, as admission takes it.
+    pub(crate) fn source_digest(self, length: u64) -> ServingResult<[u8; 32]> {
+        tenta_execution_artifact::source_tree_digest(length, &self.finish())
+            .map_err(|error| refusal(error.to_string()))
     }
 
     pub(crate) fn finish(mut self) -> Vec<ChunkDigest> {
@@ -3050,14 +3064,14 @@ fn sidecars_of<'a>(
 }
 
 /// **One affine codes record into its D3 bytes**, a 32-row group at a time: the group's code
-/// words, scales and biases read once each — fed to `hashers` (codes, scales, biases) when given —
+/// words, scales and biases read once each — cut into `source_leaves` (codes, scales, biases) when given —
 /// and written by the codec's own group writer.
 fn convert_affine(
     read: &dyn Fn(u64, &mut [u8]) -> ServingResult<()>,
     affine: &AffineInputs<'_>,
     source: &ResidentMetadataSource,
     scratch: &mut Scratch,
-    mut hashers: Option<&mut [Sha256; 3]>,
+    mut source_leaves: Option<&mut [LeafSink; 3]>,
     emit: &mut dyn FnMut(&[u8]) -> ServingResult<()>,
 ) -> ServingResult<u64> {
     let columns = u64::from(source.destination_columns);
@@ -3147,10 +3161,10 @@ fn convert_affine(
             read(offset(group_start, row_codes)?, words)?;
             (affine.read_scales)(offset(group_start, row_pairs)?, scales)?;
             (affine.read_biases)(offset(group_start, row_pairs)?, biases)?;
-            if let Some([codes_hasher, scales_hasher, biases_hasher]) = hashers.as_deref_mut() {
-                codes_hasher.update(&*words);
-                scales_hasher.update(&*scales);
-                biases_hasher.update(&*biases);
+            if let Some([own_words, own_scales, own_biases]) = source_leaves.as_deref_mut() {
+                own_words.push(words);
+                own_scales.push(scales);
+                own_biases.push(biases);
             }
             write_affine_resident_group(
                 &AffineSource {
@@ -3175,7 +3189,7 @@ fn convert_affine(
 }
 
 /// Streams one tensor's destination bytes, in order, to `emit`, reading its source once through
-/// `read` (tensor-relative offsets, always the retained descriptor). When `source_hasher` is given,
+/// `read` (tensor-relative offsets, always the retained descriptor). When `source_leaves` is given,
 /// every source byte read is fed to it.
 ///
 /// Returns the number of destination bytes emitted, which the caller compares with the record.
@@ -3184,7 +3198,7 @@ fn convert_tensor(
     source: &ResidentMetadataSource,
     channel: Option<&[u8]>,
     scratch: &mut Scratch,
-    mut source_hasher: Option<&mut Sha256>,
+    mut source_leaves: Option<&mut LeafSink>,
     emit: &mut dyn FnMut(&[u8]) -> ServingResult<()>,
 ) -> ServingResult<u64> {
     // **An FP8 channel record carries its channel scale** (every row's two bytes), and only it does.
@@ -3205,7 +3219,7 @@ fn convert_tensor(
         )));
     }
     if let (true, Some(scales)) = (source.destination_encoding == FP8_CHANNEL_RESIDENT, channel) {
-        return convert_fp8_channel_resident(read, source, scales, scratch, source_hasher, emit);
+        return convert_fp8_channel_resident(read, source, scales, scratch, source_leaves, emit);
     }
     if source.destination_group_shift == 0 {
         if source.destination_length != source.source_byte_length {
@@ -3225,8 +3239,8 @@ fn convert_tensor(
                 .get_mut(..chunk)
                 .ok_or_else(|| refusal("tensor chunk exceeds producer buffer"))?;
             read(offset, target)?;
-            if let Some(hasher) = source_hasher.as_deref_mut() {
-                hasher.update(&*target);
+            if let Some(leaves) = source_leaves.as_deref_mut() {
+                leaves.push(target);
             }
             emit(target)?;
             offset = offset
@@ -3349,8 +3363,8 @@ fn convert_tensor(
         if !source_bytes.is_empty() {
             read(source_offset, source_bytes)?;
         }
-        if let Some(hasher) = source_hasher.as_deref_mut() {
-            hasher.update(&*source_bytes);
+        if let Some(leaves) = source_leaves.as_deref_mut() {
+            leaves.push(source_bytes);
         }
         let destination = scratch
             .group
@@ -3396,11 +3410,18 @@ fn convert_tensor(
     Ok(emitted)
 }
 
-/// An FP8 codes record's channel scale as read: its name, its bytes and their SHA-256.
+/// The digest of a whole source tensor, as admission takes it.
+pub(crate) fn source_digest(bytes: &[u8]) -> ServingResult<[u8; 32]> {
+    let leaves = tenta_execution_artifact::chunk_leaves(bytes);
+    tenta_execution_artifact::source_tree_digest(bytes.len() as u64, &leaves)
+        .map_err(|error| refusal(error.to_string()))
+}
+
+/// An FP8 codes record's channel scale as read: its name, its bytes and their digest.
 type ChannelScale = (String, Vec<u8>, [u8; 32]);
 
 /// **An FP8 codes record's channel scale, read whole** (`rows · 2` bytes) through `read`, with the
-/// SHA-256 of what was read; `None` for any other record.
+/// digest of what was read; `None` for any other record.
 fn channel_scale(
     source: &ResidentMetadataSource,
     read: impl FnOnce(&str, &mut [u8]) -> ServingResult<()>,
@@ -3411,7 +3432,7 @@ fn channel_scale(
     let name = channel_scale_name(&source.name)?;
     let mut bytes = bounded_buffer(channel_scale_bytes(source)?)?;
     read(&name, &mut bytes)?;
-    let digest: [u8; 32] = Sha256::digest(&bytes).into();
+    let digest = source_digest(&bytes)?;
     Ok(Some((name, bytes, digest)))
 }
 
@@ -3444,6 +3465,9 @@ fn tensor_leaves(
     scratch: &mut Scratch,
 ) -> ServingResult<Vec<ChunkDigest>> {
     let tensor = AdmittedTensor::of(original_source, &source.name)?;
+    if stands_as_stored(source) {
+        return tensor.stored_leaves(source);
+    }
     let read = |offset, target: &mut [u8]| tensor.read_into(offset, target);
     let (digests, leaves) = if converts_affine(source) {
         let (scales, biases) = sidecars_of(sources, source)?;
@@ -3497,13 +3521,15 @@ fn convert_affine_to_leaves(
     scratch: &mut Scratch,
 ) -> ServingResult<([[u8; 32]; 3], Vec<ChunkDigest>)> {
     let mut sink = LeafSink::new(source.destination_length)?;
-    let mut hashers = [Sha256::new(), Sha256::new(), Sha256::new()];
+    let lengths = [source, affine.scales, affine.biases].map(|own| own.source_byte_length);
+    let [codes, scales, biases] = lengths.map(LeafSink::new);
+    let mut source_leaves = [codes?, scales?, biases?];
     let emitted = convert_affine(
         read,
         affine,
         source,
         scratch,
-        Some(&mut hashers),
+        Some(&mut source_leaves),
         &mut |bytes| {
             sink.push(bytes);
             Ok(())
@@ -3515,18 +3541,16 @@ fn convert_affine_to_leaves(
             source.name, source.destination_length
         )));
     }
-    let [codes, scales, biases] = hashers;
-    Ok((
-        [
-            codes.finalize().into(),
-            scales.finalize().into(),
-            biases.finalize().into(),
-        ],
-        sink.finish(),
-    ))
+    let [codes, scales, biases] = source_leaves;
+    let digests = [
+        codes.source_digest(lengths[0])?,
+        scales.source_digest(lengths[1])?,
+        biases.source_digest(lengths[2])?,
+    ];
+    Ok((digests, sink.finish()))
 }
 
-/// One tensor converted and cut into leaves; answers the SHA-256 of the source bytes it read.
+/// One tensor converted and cut into leaves; answers the digest of the source bytes it read.
 fn convert_to_leaves(
     read: &dyn Fn(u64, &mut [u8]) -> ServingResult<()>,
     source: &ResidentMetadataSource,
@@ -3534,13 +3558,13 @@ fn convert_to_leaves(
     scratch: &mut Scratch,
 ) -> ServingResult<([u8; 32], Vec<ChunkDigest>)> {
     let mut sink = LeafSink::new(source.destination_length)?;
-    let mut source_hasher = Sha256::new();
+    let mut source_leaves = LeafSink::new(source.source_byte_length)?;
     let emitted = convert_tensor(
         read,
         source,
         channel,
         scratch,
-        Some(&mut source_hasher),
+        Some(&mut source_leaves),
         &mut |bytes| {
             sink.push(bytes);
             Ok(())
@@ -3552,7 +3576,18 @@ fn convert_to_leaves(
             source.name, source.destination_length
         )));
     }
-    Ok((source_hasher.finalize().into(), sink.finish()))
+    let digest = source_leaves.source_digest(source.source_byte_length)?;
+    Ok((digest, sink.finish()))
+}
+
+/// **Whether a record's destination is the file's own bytes**: its leaves are those admission took, so nothing reads it again to
+/// make them. The backend compares each write with them, so bytes that changed since are refused there.
+fn stands_as_stored(source: &ResidentMetadataSource) -> bool {
+    source.destination_group_shift == 0
+        && source.destination_length == source.source_byte_length
+        && source.source_encoding != FP8_CHANNEL_SOURCE
+        && !converts_affine(source)
+        && !is_affine_sidecar(source)
 }
 
 /// Every source's leaves, in `sources` order, computed by a pool of workers.
@@ -3615,15 +3650,16 @@ fn destination_leaves(
         .collect()
 }
 
-/// What the producer's pass computed while admission was still hashing: per tensor name, the
-/// SHA-256 of the source bytes it read and the leaves of the converted bytes.
+/// What the producer's pass computed while admission was still hashing: per name of a tensor it converts, the digest of the source
+/// bytes it read and the leaves of the converted bytes.
 struct EarlyPass {
     tensors: Vec<(String, [u8; 32], Vec<ChunkDigest>)>,
 }
 
 impl EarlyPass {
     /// The leaves of every source, in `sources` order, each only after its source digest is found
-    /// equal to the one admission took of the same tensor.
+    /// equal to the one admission took of the same tensor. A tensor that stands as it is stored was not read by this pass: `stored`
+    /// answers admission's own leaves.
     ///
     /// **An FP8 codes record's channel scale is no source record**, so its digest is checked here
     /// against `admitted`, admission's own digest of that tensor.
@@ -3631,6 +3667,7 @@ impl EarlyPass {
         mut self,
         sources: &[ResidentMetadataSource],
         admitted: &dyn Fn(&str) -> ServingResult<ContentHash>,
+        stored: &dyn Fn(&ResidentMetadataSource) -> ServingResult<Vec<ChunkDigest>>,
     ) -> ServingResult<Vec<Vec<ChunkDigest>>> {
         self.tensors
             .sort_unstable_by(|left, right| left.0.cmp(&right.0));
@@ -3652,6 +3689,9 @@ impl EarlyPass {
         sources
             .iter()
             .map(|source| {
+                if stands_as_stored(source) {
+                    return stored(source);
+                }
                 let at = self
                     .tensors
                     .binary_search_by(|entry| entry.0.as_str().cmp(&source.name))
@@ -3738,12 +3778,10 @@ fn early_pass(
     bridge_sources(&mut sources, kind, bridges)?;
     // File order: the workers take the tensors as the stream reaches them. A sidecar is read by
     // its codes' task, which answers for all three.
+    let converts =
+        |source: &ResidentMetadataSource| !is_affine_sidecar(source) && !stands_as_stored(source);
     let mut order: Vec<usize> = (0..sources.len())
-        .filter(|index| {
-            sources
-                .get(*index)
-                .is_some_and(|source| !is_affine_sidecar(source))
-        })
+        .filter(|index| sources.get(*index).is_some_and(converts))
         .collect();
     order.sort_unstable_by_key(|index| {
         sources
@@ -4455,7 +4493,7 @@ fn hash_bytes(domain: &str, bytes: &[u8]) -> ServingResult<ContentHash> {
 
 fn hash_digest(domain: &str, digest: [u8; 32]) -> ServingResult<ContentHash> {
     Ok(ContentHash::new(
-        SchemaId::new(domain, 1).map_err(|error| refusal(error.to_string()))?,
+        SchemaId::of_source(domain).map_err(|error| refusal(error.to_string()))?,
         digest,
     ))
 }
@@ -4578,7 +4616,7 @@ mod tests {
             original.refusal().map(|cause| cause.to_string())
         );
         let model = original.model().expect("admitted benchmark model");
-        assert_eq!(model.source().sha256(), profile.sha256());
+        assert!(model.is_release(&profile).expect("the file reads"));
         let snapshot = model.snapshot().expect("model snapshot");
         println!(
             "source_sha256={} source_length={}",
@@ -4793,27 +4831,28 @@ mod tests {
     fn early_leaves_require_the_admitted_source_digest() {
         let bytes = [7_u8; 4096];
         let mut source = conversion_source(3, 7, 144, 256, 32, 256);
-        source.source_content_hash =
-            hash_bytes("tentaforge-model-source", &bytes).expect("admitted digest");
+        source.source_content_hash = hash_digest(
+            "tentaforge-model-source",
+            source_digest(&bytes).expect("a digest"),
+        )
+        .expect("admitted digest");
         let leaves = tenta_execution_artifact::chunk_leaves(&bytes);
         let early = |digest: [u8; 32], name: &str| EarlyPass {
             tensors: vec![(name.to_owned(), digest, leaves.clone())],
         };
-        let admitted: [u8; 32] = Sha256::digest(bytes).into();
+        let admitted = source_digest(&bytes).expect("a digest");
+        let scale = |_: &str| Err(refusal("no FP8 channel scale"));
+        let stored = |_: &ResidentMetadataSource| Err(refusal("no tensor stands as stored"));
         assert_eq!(
             early(admitted, &source.name)
-                .leaves_for(std::slice::from_ref(&source), &|_| Err(refusal(
-                    "no FP8 channel scale"
-                )))
+                .leaves_for(std::slice::from_ref(&source), &scale, &stored)
                 .expect("matching digest"),
             vec![leaves.clone()]
         );
         let mut changed = admitted;
         changed[0] ^= 1;
         let error = early(changed, &source.name)
-            .leaves_for(std::slice::from_ref(&source), &|_| {
-                Err(refusal("no FP8 channel scale"))
-            })
+            .leaves_for(std::slice::from_ref(&source), &scale, &stored)
             .expect_err("a changed tensor");
         assert!(
             error
@@ -4821,9 +4860,7 @@ mod tests {
                 .contains("tensor blk.0.attn_q.weight changed after admission")
         );
         let error = early(admitted, "another.weight")
-            .leaves_for(std::slice::from_ref(&source), &|_| {
-                Err(refusal("no FP8 channel scale"))
-            })
+            .leaves_for(std::slice::from_ref(&source), &scale, &stored)
             .expect_err("a tensor never converted");
         assert!(error.to_string().contains("was not converted"));
     }
@@ -4899,9 +4936,10 @@ mod tests {
             original.refusal().map(|cause| cause.to_string())
         );
         let model = original.model().expect("admitted reranker");
-        assert_eq!(
-            model.source().sha256(),
-            releases::QWEN3_RERANKER_4B_BF16.sha256()
+        assert!(
+            model
+                .is_release(&releases::QWEN3_RERANKER_4B_BF16)
+                .expect("the file reads")
         );
         let shape = model.declared_shape().expect("the dense qwen3 shape");
         assert_eq!(shape.layers, 36);
@@ -5143,9 +5181,10 @@ mod tests {
             original.refusal().map(|cause| cause.to_string())
         );
         let model = original.model().expect("admitted reranker");
-        assert_eq!(
-            model.source().sha256(),
-            releases::QWEN3_RERANKER_4B_Q8_0.sha256()
+        assert!(
+            model
+                .is_release(&releases::QWEN3_RERANKER_4B_Q8_0)
+                .expect("the file reads")
         );
         let schema = ManifestProducer::decoder_binding_schema().expect("decode-v1");
         for backend in [
@@ -5193,9 +5232,10 @@ mod tests {
             original.refusal().map(|cause| cause.to_string())
         );
         let model = original.model().expect("admitted reranker");
-        assert_eq!(
-            model.source().sha256(),
-            releases::POLISH_RERANKER_ROBERTA_V3_F32.sha256()
+        assert!(
+            model
+                .is_release(&releases::POLISH_RERANKER_ROBERTA_V3_F32)
+                .expect("the file reads")
         );
         assert!(
             model
@@ -5261,9 +5301,10 @@ mod tests {
             original.refusal().map(|cause| cause.to_string())
         );
         let model = original.model().expect("admitted Gemma 4");
-        assert_eq!(
-            model.source().sha256(),
-            releases::GEMMA4_E2B_QAT_Q4_0.sha256()
+        assert!(
+            model
+                .is_release(&releases::GEMMA4_E2B_QAT_Q4_0)
+                .expect("the file reads")
         );
         assert!(
             model
@@ -5422,9 +5463,10 @@ mod tests {
             original.refusal().map(|cause| cause.to_string())
         );
         let model = original.model().expect("admitted Gemma 4 E4B");
-        assert_eq!(
-            model.source().sha256(),
-            releases::GEMMA4_E4B_QAT_Q4_0.sha256()
+        assert!(
+            model
+                .is_release(&releases::GEMMA4_E4B_QAT_Q4_0)
+                .expect("the file reads")
         );
         let schema = ManifestProducer::decoder_binding_schema().expect("decode-v1");
         let produced = ManifestProducer::produce(model, &schema).expect("produced manifest");
@@ -5792,7 +5834,7 @@ mod tests {
         selected: bool,
     ) -> ServingResult<(ResidentMetadata, ResidentMetadataContext<'static>)> {
         let hash = |domain: &str, byte: u8| {
-            ContentHash::new(SchemaId::new(domain, 1).expect("schema"), [byte; 32])
+            ContentHash::new(SchemaId::of_source(domain).expect("schema"), [byte; 32])
         };
         let data_offset = 4096;
         let mut sources = if selected {
@@ -6677,9 +6719,9 @@ mod tests {
         assert_eq!(
             digests,
             [
-                <[u8; 32]>::from(Sha256::digest(&words)),
-                Sha256::digest(&scales).into(),
-                Sha256::digest(&biases).into(),
+                source_digest(&words).expect("a digest"),
+                source_digest(&scales).expect("a digest"),
+                source_digest(&biases).expect("a digest"),
             ]
         );
         // The converter of every other record refuses an affine one rather than copying it.
@@ -7589,14 +7631,14 @@ mod tests {
             Ok(())
         };
         let mut scratch = Scratch::new().expect("scratch");
-        let mut hasher = Sha256::new();
+        let mut source_leaves = LeafSink::new(codes.len() as u64).expect("a sink");
         let mut destination = Vec::new();
         let emitted = convert_tensor(
             &read,
             &fp8,
             Some(&scales),
             &mut scratch,
-            Some(&mut hasher),
+            Some(&mut source_leaves),
             &mut |bytes| {
                 destination.extend_from_slice(bytes);
                 Ok(())
@@ -7606,8 +7648,8 @@ mod tests {
         assert_eq!(emitted, fp8.destination_length);
         assert!(destination == expected, "the Q8_0 step the file once held");
         assert_eq!(
-            <[u8; 32]>::from(hasher.finalize()),
-            <[u8; 32]>::from(Sha256::digest(&codes))
+            source_leaves.finish(),
+            tenta_execution_artifact::chunk_leaves(&codes)
         );
         let mut sink = |_: &[u8]| Ok(());
         assert!(convert_tensor(&read, &fp8, None, &mut scratch, None, &mut sink).is_err());
@@ -7899,7 +7941,7 @@ mod tests {
             destination_block_bytes: 272,
             destination_alignment: 256,
         };
-        let mut source_hasher = Sha256::new();
+        let mut source_leaves = LeafSink::new(source_bytes.len() as u64).expect("a sink");
         let mut destination = Vec::new();
         let mut scratch = Scratch::new().expect("scratch");
         let emitted = convert_tensor(
@@ -7907,7 +7949,7 @@ mod tests {
             &source,
             None,
             &mut scratch,
-            Some(&mut source_hasher),
+            Some(&mut source_leaves),
             &mut |bytes| {
                 destination.extend_from_slice(bytes);
                 Ok(())
@@ -7915,8 +7957,10 @@ mod tests {
         )
         .expect("Q8 interleaved conversion");
         assert_eq!(emitted, source.destination_length);
-        let source_digest: [u8; 32] = source_hasher.finalize().into();
-        assert_eq!(source_digest, Sha256::digest(&source_bytes)[..]);
+        assert_eq!(
+            source_leaves.finish(),
+            tenta_execution_artifact::chunk_leaves(&source_bytes)
+        );
 
         let mut expected_destination = vec![0x80_u8; 128 * 2 * 272];
         for row in 0..33 {
@@ -7946,7 +7990,7 @@ mod tests {
 
     #[cfg(feature = "fixture")]
     #[test]
-    fn tensor_reread_refuses_a_same_length_mutation() {
+    fn a_tensor_that_stands_as_stored_keeps_admissions_leaves() {
         let (path, model) = crate::model::tests::tiny_model("producer-mutation");
         let descriptor = model
             .tensor_descriptors()
@@ -7961,7 +8005,11 @@ mod tests {
             .expect("the admitted tensor hash");
         assert_eq!(
             source_hash,
-            hash_bytes("tentaforge-model-source", &bytes).expect("independent tensor hash")
+            hash_digest(
+                "tentaforge-model-source",
+                source_digest(&bytes).expect("a digest")
+            )
+            .expect("independent tensor hash")
         );
         let source = ResidentMetadataSource {
             name: descriptor.name.clone(),
@@ -8003,14 +8051,27 @@ mod tests {
         file.seek(SeekFrom::Start(source.source_byte_offset))
             .expect("fixture seek");
         file.write_all(&[0xa5]).expect("fixture mutation");
-        let error = tensor_leaves(
-            model.source().payload_source(),
-            std::slice::from_ref(&source),
-            &source,
-            &|_| Err(refusal("no FP8 channel scale")),
-            &mut scratch,
+        // the tensor stands as stored: its leaves stay admission's, which the changed bytes no longer have
+        let mut read = |source: &ResidentMetadataSource| {
+            tensor_leaves(
+                model.source().payload_source(),
+                std::slice::from_ref(source),
+                source,
+                &|_| Err(refusal("no FP8 channel scale")),
+                &mut scratch,
+            )
+        };
+        assert_eq!(read(&source).expect("admission's leaves"), unchanged);
+        original.read_into(0, &mut bytes).expect("changed bytes");
+        assert_ne!(tenta_execution_artifact::chunk_leaves(&bytes), unchanged);
+        // a record of another reading of the file is refused
+        let mut other = source.clone();
+        other.source_content_hash = hash_digest(
+            "tentaforge-model-source",
+            source_digest(&bytes).expect("a digest"),
         )
-        .expect_err("same-length mutation must be refused");
+        .expect("a hash");
+        let error = read(&other).expect_err("another reading must be refused");
         assert!(
             error
                 .to_string()

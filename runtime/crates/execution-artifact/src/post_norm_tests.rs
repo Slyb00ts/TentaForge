@@ -12,7 +12,7 @@ use crate::{
 use tenta_core_types::SchemaId;
 
 fn hash(name: &str, value: u8) -> ContentHash {
-    ContentHash::new(SchemaId::new(name, 1).expect("schema"), [value; 32])
+    ContentHash::new(SchemaId::of_source(name).expect("schema"), [value; 32])
 }
 
 /// The Polish reranker's block, as `goldens/profile-bodies.json` (`post_norm_v9`) packs it.

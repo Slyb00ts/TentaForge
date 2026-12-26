@@ -12,7 +12,7 @@ use tenta_execution_artifact::{
 };
 
 fn hash(domain: &str) -> ContentHash {
-    ContentHash::new(SchemaId::new(domain, 1).expect("schema"), [4; 32])
+    ContentHash::new(SchemaId::of_source(domain).expect("schema"), [4; 32])
 }
 
 /// **A sealed image of `block` over `file`**: the metadata of the spans `file`'s tensors take (each at its offset),

@@ -1072,10 +1072,10 @@ fn resident_answers(
             .to_hash()
             .expect("actual source identity");
         for (domain, version, mutate_digest, length_delta) in [
-            ("foreign-artifact", 1, false, 0),
-            ("gguf-artifact", 2, false, 0),
-            ("gguf-artifact", 1, true, 0),
-            ("gguf-artifact", 1, false, 1),
+            ("foreign-artifact", 2, false, 0),
+            ("gguf-artifact", 1, false, 0),
+            ("gguf-artifact", 2, true, 0),
+            ("gguf-artifact", 2, false, 1),
         ] {
             let mut foreign_source = snapshot;
             let mut digest = *actual_hash.digest();
@@ -1615,7 +1615,7 @@ fn actual_resident_encoders_answer_identically_in_process_and_worker() {
             production.refusal()
         );
         let model = production.model().expect("original admitted model");
-        assert_eq!(model.source_sha256(), expected.sha256());
+        assert!(model.is_release(&expected).expect("the file reads"));
         let produced = production.produced().expect("actual canonical production");
         let foreign = ManifestProducer::produce(model, &alternate)
             .expect("actual alternate-schema production");
@@ -1692,9 +1692,10 @@ fn actual_gemma_native_seal_refuses_unassociated_snapshot_shapes() {
         &canonical
     ));
     let model = production.model().expect("actual admitted model");
-    assert_eq!(
-        model.source_sha256(),
-        releases::EMBEDDINGGEMMA2_Q8_0.sha256()
+    assert!(
+        model
+            .is_release(&releases::EMBEDDINGGEMMA2_Q8_0)
+            .expect("the file reads")
     );
     let produced = production.produced().expect("actual canonical production");
     let foreign = ManifestProducer::produce(model, &alternate).expect("alternate production");
@@ -1759,7 +1760,9 @@ fn actual_dense_qwen3_consumers_execute_or_refuse_policy_identically_in_both_hos
     );
     let produced = production.produced().expect("actual canonical manifest");
     let foreign = ManifestProducer::produce(model, &alternate).expect("actual alternate manifest");
-    let budget_refusal = model.source_sha256() == releases::QWEN3_RERANKER_4B_Q8_0.sha256();
+    let budget_refusal = model
+        .is_release(&releases::QWEN3_RERANKER_4B_Q8_0)
+        .expect("the file reads");
     host::reset();
     let mut adapter = hosting::in_process_adapter(1).expect("in-process CPU adapter");
     let here = resident_answers(
@@ -1857,7 +1860,7 @@ fn k_quant_answers(
         production.refusal()
     );
     let model = production.model().expect("actual admitted K-quant model");
-    assert_eq!(model.source_sha256(), expected.sha256());
+    assert!(model.is_release(&expected).expect("the file reads"));
     let produced = production.produced().expect("actual canonical manifest");
     let foreign = ManifestProducer::produce(model, &alternate).expect("actual alternate manifest");
     let mut encodings = std::collections::BTreeMap::new();

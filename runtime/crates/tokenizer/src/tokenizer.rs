@@ -1510,7 +1510,7 @@ mod ownership_tests {
         };
         let metadata = source.document().metadata_entries().as_ptr();
         let tensors = source.document().tensors().as_ptr();
-        let digest = source.sha256();
+        let digest = source.digest();
         let file_len = source.file_len();
         let mut original = TokenizerConstruction::prepare(
             source,
@@ -1532,10 +1532,10 @@ mod ownership_tests {
             metadata
         );
         assert_eq!(ready.source().document().tensors().as_ptr(), tensors);
-        assert_eq!(ready.source().sha256(), digest);
+        assert_eq!(ready.source().digest(), digest);
         assert_eq!(ready.source().file_len(), file_len);
         let tokenizer = ready.tokenizer().expect("the actual ready tokenizer");
-        assert_eq!(tokenizer.contract().source_model_sha256, digest);
+        assert_eq!(tokenizer.contract().source_model_digest, digest);
         let text = b"Ala ma kota";
         let tokens = tokenizer
             .encode(text, EncodeOptions::without_framing())
@@ -1627,7 +1627,7 @@ mod ownership_tests {
             panic!("the actual frozen source must be complete");
         };
         let metadata = document.document().metadata_entries().as_ptr();
-        let digest = document.document().sha256();
+        let digest = document.document().digest();
         let mut original =
             TokenizerConstruction::prepare(document, TokenizerConstructionPurpose::ContractOnly);
         assert!(TokenizerContract::from_gguf(&mut original));
@@ -1641,12 +1641,12 @@ mod ownership_tests {
             ready.source().document().metadata_entries().as_ptr(),
             metadata
         );
-        assert_eq!(ready.source().document().sha256(), digest);
+        assert_eq!(ready.source().document().digest(), digest);
         assert_eq!(
             ready
                 .contract()
                 .expect("the actual ready contract")
-                .source_model_sha256,
+                .source_model_digest,
             digest
         );
     }

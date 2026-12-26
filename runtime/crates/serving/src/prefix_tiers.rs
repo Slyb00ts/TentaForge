@@ -1834,6 +1834,15 @@ impl HostTiers {
             }
         }
         restored.dropped = dropped.len() as u64;
+        let others = dropped
+            .iter()
+            .filter(|(_, why)| *why == Dropped::Pins)
+            .count();
+        if others > 0 {
+            eprintln!(
+                "tenta serve: {others} prefixes kept on the disk were made by another build, model file or                  configuration, or before a file's digest was over its leaves; they are deleted and the disk cache fills anew"
+            );
+        }
         manifest.checkpoint();
         let mut medium = medium;
         // **Every file no restored row names goes**: a dropped row's, a write a kill interrupted

@@ -2399,7 +2399,7 @@ fn nano_fixture_rejects_the_wire_snapshot_before_entering_loading() {
     )
     .unwrap();
     snapshot.shape = super::repr::ModelShapeRepr::nemochonk_nano();
-    snapshot.source_artifact_hash = typed("gguf-set", 1);
+    snapshot.source_artifact_hash = typed("gguf-set", 2);
     snapshot.shape_hash = typed("model-shape", 2);
     snapshot.snapshot_hash = typed("model-snapshot", 2);
     snapshot.admit().unwrap();

@@ -272,7 +272,7 @@ impl NanoPair {
         )?;
         let set = self.target()?;
         let (file_len, identity) = set.identity();
-        let sha256 = *identity.digest();
+        let digest = *identity.digest();
         let mut ranges = Vec::with_capacity(tensors.len());
         for entry in set.tensors() {
             let begin = entry.aggregate_offset();
@@ -289,13 +289,9 @@ impl NanoPair {
             byte_order: first.byte_order,
             file_len,
             data_offset: first.data_offset,
-            sha256,
-            tensor_sha256: first
-                .tensor_sha256
-                .iter()
-                .chain(&second.tensor_sha256)
-                .copied()
-                .collect(),
+            digest,
+            tensor_digests: [&first.tensor_digests[..], &second.tensor_digests].concat(),
+            tensor_leaves: [&first.tensor_leaves[..], &second.tensor_leaves].concat(),
             metadata,
             arrays: first.arrays.clone(),
             tensors,

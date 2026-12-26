@@ -151,7 +151,7 @@ pub fn source_spans(document: &GgufDocument) -> ServingResult<Vec<AsrSourceSpan>
             }
         };
         let digest = document
-            .tensor_sha256(index)
+            .tensor_digest(index)
             .ok_or_else(|| refusal(format!("the reader has no digest of {}", tensor.name)))?;
         spans.push(AsrSourceSpan {
             name: tensor.name.clone(),
@@ -222,7 +222,7 @@ pub fn qwen3_asr_artifact<F: Read + Seek>(
     let decoder = recognise_decoder(document)?;
     let profile = qwen3_asr_profile()?;
     let admitted = AdmittedSourceDescriptor {
-        identity: content_hash("gguf-artifact", document.sha256())?,
+        identity: content_hash("gguf-artifact", document.digest())?,
         length: document.file_len(),
     };
     let audio = audio_metadata(document)?;

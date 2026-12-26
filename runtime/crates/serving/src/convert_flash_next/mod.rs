@@ -60,7 +60,7 @@ use tenta_model_formats::{
     WrittenValue, read_hf_json, read_hf_tokenizer, write_gguf,
 };
 
-use crate::convert::{Hashing, hex, refused};
+use crate::convert::{Hashing, hex, pinned_digest, refused};
 use crate::error::ServingResult;
 pub use mxfp4::UnitLayout;
 use q4_0::Q4_0Census;
@@ -1432,7 +1432,7 @@ fn file_json(file: &WrittenFile) -> String {
 }
 
 /// **The manifest**: the lineage, the transformations, the outputs and every tensor of the frozen
-/// file with its SHA-256, as JSON.
+/// file, as JSON; a file's SHA-256 is over its bytes, its tensors' with them.
 fn manifest_json(
     frozen: &WrittenFile,
     document: &GgufDocument,
@@ -1490,17 +1490,15 @@ fn manifest_json(
     let tensors: Vec<String> = document
         .tensors()
         .iter()
-        .enumerate()
-        .map(|(index, tensor)| {
+        .map(|tensor| {
             format!(
                 "    {{\"name\": {}, \"type\": {}, \"dimensions\": {:?}, \"offset\": {}, \"bytes\": \
-                 {}, \"sha256\": \"{}\"}}",
+                 {}}}",
                 json_string(&tensor.name),
                 json_string(tensor.quantization.name()),
                 tensor.dimensions,
                 tensor.relative_offset,
-                tensor.byte_len,
-                document.tensor_sha256(index).map(|sha| hex(&sha)).unwrap_or_default()
+                tensor.byte_len
             )
         })
         .collect();
@@ -1545,7 +1543,7 @@ pub fn convert_quark_flash_next(
     let (table, pass) = write_table(&export, output, threads, &derivation)?;
     stage("table", &mut timings);
     let table_document = read_back(&table.path)?;
-    if table_document.sha256() != table.sha256 {
+    if pinned_digest(&table.path)? != table.sha256 {
         return Err(refused("the table file read back is not the bytes written"));
     }
     let mut records = pass.bf16;
@@ -1587,7 +1585,7 @@ pub fn convert_quark_flash_next(
     };
     stage("frozen file", &mut timings);
     let document = read_back(&frozen.path)?;
-    if document.sha256() != frozen.sha256 {
+    if pinned_digest(&frozen.path)? != frozen.sha256 {
         return Err(refused(
             "the frozen file read back is not the bytes written",
         ));

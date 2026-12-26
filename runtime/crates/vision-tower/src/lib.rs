@@ -237,7 +237,7 @@ impl From<std::io::Error> for VisionError {
 #[derive(Debug)]
 pub struct VisionTower {
     parts: TowerParts,
-    source_sha256: Option<[u8; 32]>,
+    source_digest: Option<[u8; 32]>,
 }
 
 impl VisionTower {
@@ -249,7 +249,7 @@ impl VisionTower {
     pub fn load(path: impl AsRef<Path>) -> Result<Self, VisionError> {
         let (parts, sha256) = weights::load(path.as_ref())?;
         let mut tower = Self::from_parts(parts)?;
-        tower.source_sha256 = Some(sha256);
+        tower.source_digest = Some(sha256);
         Ok(tower)
     }
 
@@ -263,7 +263,7 @@ impl VisionTower {
         parts.check()?;
         Ok(Self {
             parts,
-            source_sha256: None,
+            source_digest: None,
         })
     }
 
@@ -283,8 +283,8 @@ impl VisionTower {
     /// The SHA-256 of the whole file the tower was loaded from (the GGUF reader's admission hash);
     /// `None` for a tower built from parts.
     #[must_use]
-    pub const fn source_sha256(&self) -> Option<[u8; 32]> {
-        self.source_sha256
+    pub const fn source_digest(&self) -> Option<[u8; 32]> {
+        self.source_digest
     }
 
     /// Runs the tower on one image window.

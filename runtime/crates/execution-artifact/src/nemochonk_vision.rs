@@ -23,7 +23,7 @@ use super::{
     WEIGHTS_SPAN_KIND, align_up, is_zero,
 };
 use crate::{ExecutionArtifactResult, NEMOCHONK_VISION_FORMATS, refusal};
-use tenta_core_types::{ContentHash, ModelShape};
+use tenta_core_types::{ContentHash, ModelShape, SchemaId};
 
 /// Metadata version 15, which only this profile carries, and its domain.
 pub const NEMOCHONK_VISION_METADATA_VERSION: u32 = 15;
@@ -300,7 +300,7 @@ pub(super) fn validate(
     for source in &metadata.sources {
         let hash = &source.source_content_hash;
         if hash.domain().name() != "tentaforge-model-source"
-            || hash.domain().version() != 1
+            || hash.domain().version() != SchemaId::SOURCE_DIGEST_VERSION
             || is_zero(hash.digest())
             || source
                 .source_byte_offset

@@ -79,7 +79,7 @@ fn a_qwen4exp_file_produces_kind_fourteen_metadata() {
             read.shape.stream.expect("stream").table_rows as u64
         );
         assert_eq!(table.stride * table.rows, descriptor.byte_len);
-        assert_eq!(Some(table.content_sha256), document.tensor_sha256(at));
+        assert_eq!(Some(table.content_sha256), document.tensor_digest(at));
         assert_eq!(metadata.shape, read.shape);
         for source in &metadata.sources {
             let tensor = document

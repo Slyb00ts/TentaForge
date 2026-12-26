@@ -377,6 +377,25 @@ const CONSTANTS_SPAN: u32 = 1;
 /// The most threads one weights write is hashed on: a 16 MiB write is 16 leaves.
 const LEAF_HASH_THREADS: usize = 16;
 
+/// The threads one weights write is placed on, and the least bytes a thread is started for. The arena's pages are new
+/// at a load, so one thread's copy waits for the system to clear every page behind it.
+const PLACE_THREADS: usize = 4;
+const PLACE_BYTES: usize = 1 << 20;
+
+/// Copies `from` over `to`, of one length, on up to [`PLACE_THREADS`] threads.
+pub(crate) fn place_bytes(to: &mut [u8], from: &[u8]) {
+    let part = from.len().div_ceil(PLACE_THREADS).max(PLACE_BYTES);
+    if from.len() <= part {
+        to.copy_from_slice(from);
+        return;
+    }
+    std::thread::scope(|scope| {
+        for (to, from) in to.chunks_mut(part).zip(from.chunks(part)) {
+            scope.spawn(move || to.copy_from_slice(from));
+        }
+    });
+}
+
 /// Whether a Metal kernel reads `code` as a destination.
 #[must_use]
 pub(crate) fn computes(code: u32) -> bool {
@@ -906,12 +925,13 @@ impl tenta_pool_runtime::weights::ArenaBuffer for crate::platform::PlatformBuffe
     }
 
     fn write(&mut self, at: usize, bytes: &[u8]) -> std::io::Result<()> {
-        at.checked_add(bytes.len())
+        let place = at
+            .checked_add(bytes.len())
             .and_then(|end| self.bytes_mut().get_mut(at..end))
             .ok_or_else(|| {
                 std::io::Error::new(std::io::ErrorKind::InvalidInput, "a write past the buffer")
-            })?
-            .copy_from_slice(bytes);
+            })?;
+        place_bytes(place, bytes);
         Ok(())
     }
 }

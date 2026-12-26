@@ -32,7 +32,7 @@ use crate::{
     AFFINE_STEP_COLUMNS, AffineResident, AffineScaleEncoding, ExecutionArtifactResult, Reader,
     ResidentFormatRecipe, Writer, refusal,
 };
-use tenta_core_types::{ContentHash, ModelShape};
+use tenta_core_types::{ContentHash, ModelShape, SchemaId};
 
 /// The domain of metadata version 12, which only this profile carries: one byte longer than the domains of versions 1
 /// to 9, as version 10's.
@@ -831,7 +831,7 @@ pub(super) fn validate_structure(
             || source.name.len() > 256
             || source.source_artifact_hash != context.admitted_source.identity
             || source.source_content_hash.domain().name() != "tentaforge-model-source"
-            || source.source_content_hash.domain().version() != 1
+            || source.source_content_hash.domain().version() != SchemaId::SOURCE_DIGEST_VERSION
             || is_zero(source.source_content_hash.digest())
         {
             return Err(refusal("source identity or bounds are invalid"));

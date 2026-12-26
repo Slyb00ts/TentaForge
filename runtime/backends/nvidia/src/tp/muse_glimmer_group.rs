@@ -267,7 +267,7 @@ pub(crate) fn metadata_30b() -> ResidentMetadata {
     let block = tenta_execution_artifact::muse_glimmer_30b_block();
     let hash = |name: &str, byte: u8| {
         tenta_core_types::ContentHash::new(
-            tenta_core_types::SchemaId::new(name, 1).expect("a schema"),
+            tenta_core_types::SchemaId::of_source(name).expect("a schema"),
             [byte; 32],
         )
     };

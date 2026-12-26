@@ -36,7 +36,7 @@ impl Bytes {
 }
 
 fn a_hash(schema: &str, value: u8) -> ContentHash {
-    ContentHash::new(SchemaId::new(schema, 1).expect("a schema"), [value; 32])
+    ContentHash::new(SchemaId::of_source(schema).expect("a schema"), [value; 32])
 }
 
 /// ggml MXFP4 blocks for `rows` rows of `columns` elements: varied codes, every scale inside the

@@ -1159,7 +1159,7 @@ impl ModelSnapshotRepr {
         if self.profile.name().map_err(|_| malformed())? == "nemochonk-nano" {
             if self.profile.version != 1
                 || !matches!(source.domain().name(), "gguf-artifact" | "gguf-set")
-                || source.domain().version() != 1
+                || source.domain().version() != tenta_core_types::SchemaId::SOURCE_DIGEST_VERSION
                 || shape.domain().name() != "model-shape"
                 || shape.domain().version() != 2
                 || snapshot.domain().name() != "model-snapshot"

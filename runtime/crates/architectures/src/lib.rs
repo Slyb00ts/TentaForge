@@ -87,7 +87,7 @@ impl NumericalParameters {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct P01Architecture {
     pub family: ModelFamily,
-    pub source_sha256: [u8; 32],
+    pub source_digest: [u8; 32],
     pub context_length: u32,
     pub embedding_length: u32,
     pub feed_forward_length: u32,
@@ -1020,7 +1020,7 @@ fn read_architecture(
 
     Ok(P01Architecture {
         family,
-        source_sha256: document.sha256(),
+        source_digest: document.digest(),
         context_length,
         embedding_length,
         feed_forward_length,
@@ -1443,7 +1443,7 @@ mod tests {
     pub(super) fn synthetic_architecture(mixer: LayerMixer) -> P01Architecture {
         P01Architecture {
             family: ModelFamily::Qwen35Hybrid,
-            source_sha256: [1; 32],
+            source_digest: [1; 32],
             context_length: 16,
             embedding_length: 32,
             feed_forward_length: 64,
@@ -2110,7 +2110,7 @@ mod b1_corpus_tests {
             })
             .collect();
         assert_eq!(schedule, case.schedule);
-        assert_eq!(architecture.source_sha256, case.profile.sha256());
+        assert_eq!(architecture.source_digest, case.profile.sha256());
         // Every lookup name stays owned by the construction.
         assert_eq!(
             original.lookup_names().len() as u64,

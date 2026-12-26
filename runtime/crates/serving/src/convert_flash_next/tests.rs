@@ -444,10 +444,10 @@ fn the_real_export_packs_element_2j_low_and_is_quarks_quantizer() {
     );
 }
 
-/// The artifact's manifest: every tensor of the frozen file by name, with its offset and SHA-256.
+/// The artifact's manifest: every tensor of the frozen file by name, with its type, offset and length.
 struct Manifest {
     data_offset: u64,
-    tensors: HashMap<String, (String, u64, u64, String)>,
+    tensors: HashMap<String, (String, u64, u64)>,
     shards: Vec<ShardRecord>,
 }
 
@@ -475,12 +475,7 @@ fn manifest() -> Manifest {
         };
         tensors.insert(
             text("name"),
-            (
-                text("type"),
-                number("offset"),
-                number("bytes"),
-                text("sha256"),
-            ),
+            (text("type"), number("offset"), number("bytes")),
         );
     }
     let shards = member(&document, "ngram_shards")
@@ -498,7 +493,7 @@ fn manifest() -> Manifest {
 
 impl Manifest {
     fn read(&self, frozen: &File, name: &str) -> Vec<u8> {
-        let (_, offset, length, _) = self
+        let (_, offset, length) = self
             .tensors
             .get(name)
             .unwrap_or_else(|| panic!("the frozen file has no `{name}`"));
@@ -513,7 +508,7 @@ impl Manifest {
 /// **The converted artifact holds the export's bytes** wherever it claims to: every expert unit of
 /// layers 0, 1, 24 and 47 and units 0 and 511 of every layer, and every shared unit, are the
 /// export's codes and scales byte for byte at the layout's offsets with a zero tail; every BF16 and
-/// `I64` tensor's SHA-256 is the export tensor's; the dense matrices of layers 0 and 3 and the MTP
+/// `I64` tensor's bytes are the export tensor's; the dense matrices of layers 0 and 3 and the MTP
 /// layer are Quark's quantizer of their BF16 rows; the MTP units likewise; and the n-gram records
 /// point at the right bytes (the BF16 shards' rows are the export tensors', the `Q4_0` shards are
 /// the quantizer's rows, every region tree recomputes).
@@ -579,9 +574,8 @@ fn the_converted_artifact_holds_the_exports_bytes() {
         let bytes = export
             .bytes(name, tensor.dtype, &tensor.shape)
             .expect("export bytes");
-        assert_eq!(
-            hex(&table::sha256(&bytes)),
-            manifest.tensors[&gguf].3,
+        assert!(
+            manifest.read(&frozen, &gguf) == bytes,
             "`{gguf}` is not the export's bytes"
         );
         copied += 1;

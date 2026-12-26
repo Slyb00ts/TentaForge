@@ -66,7 +66,7 @@ impl NemoChonkMetadata {
             return Err(refusal("duplicate Nano member"));
         }
         let mut digest = Sha256::new();
-        digest.update(b"tentaforge-gguf-set/1");
+        digest.update(b"tentaforge-gguf-set/2");
         digest.update((self.members.len() as u32).to_be_bytes());
         let mut length = 0u64;
         for (ordinal, (len, hash)) in self.members.iter().enumerate() {
@@ -87,7 +87,7 @@ impl NemoChonkMetadata {
         };
         Ok(AdmittedSourceDescriptor {
             identity: ContentHash::new(
-                SchemaId::new(name, 1).map_err(|_| refusal("bad GGUF domain"))?,
+                SchemaId::of_source(name).map_err(|_| refusal("bad GGUF domain"))?,
                 hash,
             ),
             length,
@@ -229,7 +229,7 @@ pub struct NanoSourceSpan {
     pub offset: u64,
     pub length: u64,
     pub ggml_type: u32,
-    pub sha256: [u8; 32],
+    pub digest: [u8; 32],
 }
 
 fn permitted(name: &str, rank: usize, cols: u64, code: u32) -> bool {
@@ -362,7 +362,7 @@ fn build(
         .first()
         .ok_or_else(|| refusal("missing Nano member"))?
         .0;
-    let domain = SchemaId::new("tentaforge-model-source", 1)
+    let domain = SchemaId::of_source("tentaforge-model-source")
         .map_err(|_| refusal("invalid Nano tensor domain"))?;
     let mut ranges = Vec::with_capacity(names.len());
     let mut sources = Vec::with_capacity(names.len());
@@ -374,7 +374,7 @@ fn build(
                 .dimensions
                 .strip_prefix(dims.as_slice())
                 .is_some_and(|tail| tail.iter().all(|&d| d == 1))
-            || span.sha256 == [0; 32]
+            || span.digest == [0; 32]
         {
             return Err(refusal("invalid Nano tensor directory"));
         }
@@ -413,7 +413,7 @@ fn build(
             source_byte_length: span.length,
             source_dimensions: span.dimensions,
             source_encoding: encoding,
-            source_content_hash: ContentHash::new(domain.clone(), span.sha256),
+            source_content_hash: ContentHash::new(domain.clone(), span.digest),
             destination_span: kind,
             destination_offset: offset,
             destination_length: span.length,
@@ -538,7 +538,7 @@ pub(super) fn validate(
                 offset: s.source_byte_offset,
                 length: s.source_byte_length,
                 ggml_type: nano_format(s.source_encoding)?.0,
-                sha256: *s.source_content_hash.digest(),
+                digest: *s.source_content_hash.digest(),
             })
         })
         .collect::<ExecutionArtifactResult<Vec<_>>>()?;
@@ -549,13 +549,15 @@ pub(super) fn validate(
     Ok(layout)
 }
 
+/// Whether these are the leaves the source's digest was made over: a tensor stored as the file has it, so its own.
 fn valid_leaves(
     source: &ResidentMetadataSource,
     leaves: &[crate::ChunkDigest],
 ) -> ExecutionArtifactResult<bool> {
     Ok(
         leaves.len() == crate::chunk_count(source.source_byte_length)?
-            && !matches!(leaves,[only] if only!=source.source_content_hash.digest()),
+            && crate::source_tree_digest(source.source_byte_length, leaves)?
+                == *source.source_content_hash.digest(),
     )
 }
 
@@ -645,7 +647,11 @@ mod tests {
                 offset: cursor,
                 length,
                 ggml_type,
-                sha256: [13; 32],
+                digest: crate::source_tree_digest(
+                    length,
+                    &vec![[13; 32]; crate::chunk_count(length).unwrap()],
+                )
+                .unwrap(),
             });
             cursor += length;
         }
@@ -733,20 +739,28 @@ mod tests {
                 ..ctx
             };
             assert_eq!(ResidentMetadata::decode(&bytes, &full).unwrap(), m);
-            for change in 0..5 {
+            for change in 0..6 {
                 let mut malformed = manifest.clone();
                 match change {
                     0 => malformed.sections.push(malformed.sections[0].clone()),
                     1 => malformed.spans[0].alignment = 8,
                     2 => malformed.spans[1].alignment = 8,
                     3 => malformed.tensors[0].provenance = "other".into(),
-                    _ => {
+                    4 => {
                         malformed
                             .tensors
                             .iter_mut()
                             .find(|t| t.chunks.len() == 1)
                             .unwrap()
                             .chunks[0][0] ^= 1
+                    }
+                    _ => {
+                        malformed
+                            .tensors
+                            .iter_mut()
+                            .find(|t| t.chunks.len() > 1)
+                            .unwrap()
+                            .chunks[1][0] ^= 1
                     }
                 }
                 let context = ResidentMetadataContext {
@@ -797,7 +811,7 @@ mod tests {
                     1 => first.source_dimensions[0] += 1,
                     2 => first.destination_row_padding = 1,
                     3 => first.source_byte_length -= 1,
-                    4 => first.source_content_hash = hash("tentaforge-model-source", 1, [0; 32]),
+                    4 => first.source_content_hash = hash("tentaforge-model-source", 2, [0; 32]),
                     5 => bad.shape.rope_base = -0.0,
                     6 => {
                         bad.shape

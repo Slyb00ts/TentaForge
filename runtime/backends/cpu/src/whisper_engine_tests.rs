@@ -814,7 +814,7 @@ fn a_resident_image_is_the_named_tensors_model() {
                 2
             },
             content_hash: tenta_core_types::ContentHash::new(
-                tenta_core_types::SchemaId::new("tentaforge-model-source", 1).expect("schema"),
+                tenta_core_types::SchemaId::of_source("tentaforge-model-source").expect("schema"),
                 [9; 32],
             ),
         });
@@ -837,7 +837,7 @@ fn a_resident_image_is_the_named_tensors_model() {
     };
     let hash = |domain: &str| {
         tenta_core_types::ContentHash::new(
-            tenta_core_types::SchemaId::new(domain, 1).expect("schema"),
+            tenta_core_types::SchemaId::of_source(domain).expect("schema"),
             [4; 32],
         )
     };

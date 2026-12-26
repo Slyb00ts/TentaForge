@@ -153,7 +153,7 @@ pub struct DFlashImage {
     pub layout: DFlashLayout,
     pub bytes: Vec<u8>,
     /// SHA-256 of the weights file the image was converted from.
-    pub source_sha256: [u8; 32],
+    pub source_digest: [u8; 32],
     /// The conversion that made it: [`DFLASH_TRANSFORMATION`], [`DFLASH2_FP8_TRANSFORMATION`],
     /// [`DFLASH2_BF16_TRANSFORMATION`], [`DFLASH_BF16_TRANSFORMATION`] or [`DFLASH2_GGUF_Q4K_TRANSFORMATION`].
     pub transformation: &'static str,
@@ -376,7 +376,7 @@ impl DFlashImage {
             shape,
             layout,
             bytes,
-            source_sha256: source.sha256(),
+            source_digest: source.sha256(),
             transformation: DFLASH_TRANSFORMATION,
             largest_reencode_error,
         })
@@ -472,7 +472,7 @@ impl DFlashImage {
             shape,
             layout,
             bytes,
-            source_sha256: source.sha256(),
+            source_digest: source.sha256(),
             transformation: DFLASH_BF16_TRANSFORMATION,
             largest_reencode_error,
         })
@@ -626,7 +626,7 @@ impl DFlashImage {
             shape,
             layout,
             bytes,
-            source_sha256: source.sha256(),
+            source_digest: source.sha256(),
             // a plain BF16 export (z-lab's reference, RadixArk's Qwen4 drafter) is re-encoded from its BF16 values
             transformation: if config.block_fp8 {
                 DFLASH2_FP8_TRANSFORMATION
@@ -952,7 +952,7 @@ impl DFlashImage {
                     shape,
                     projections,
                 ),
-                source_sha256: self.source_sha256,
+                source_digest: self.source_digest,
                 transformation: self.transformation,
                 image: &self.bytes,
                 layers: words(shape.layers),
@@ -985,7 +985,7 @@ impl DFlashImage {
 /// the image, and the fields of the snapshot's model shape.
 pub(crate) struct ImageLoadParts<'a> {
     pub shape_bytes: &'a [u8],
-    pub source_sha256: [u8; 32],
+    pub source_digest: [u8; 32],
     pub transformation: &'a str,
     pub image: &'a [u8],
     pub layers: u64,
@@ -1023,7 +1023,7 @@ pub(crate) fn image_load(
     };
     let hash = |schema: &str, bytes: &[u8]| -> ServingResult<ContentHash> {
         Ok(ContentHash::new(
-            SchemaId::new(schema, 1).map_err(|error| refused(format!("{error:?}")))?,
+            SchemaId::of_source(schema).map_err(|error| refused(format!("{error:?}")))?,
             Sha256::digest(bytes).into(),
         ))
     };
@@ -1031,12 +1031,12 @@ pub(crate) fn image_load(
         ContentHashRepr::of(value).map_err(|refusal| refused(refusal.to_string()))
     };
     let source = ContentHash::new(
-        SchemaId::new("tentaforge-model-source", 1)
+        SchemaId::of_source("tentaforge-model-source")
             .map_err(|error| refused(format!("{error:?}")))?,
-        parts.source_sha256,
+        parts.source_digest,
     );
     let mut identity = Vec::new();
-    identity.extend_from_slice(&parts.source_sha256);
+    identity.extend_from_slice(&parts.source_digest);
     identity.extend_from_slice(parts.transformation.as_bytes());
     identity.extend_from_slice(parts.shape_bytes);
     let snapshot_hash = hash("tentaforge-model-snapshot", &identity)?;
@@ -1462,7 +1462,7 @@ mod dflash_conversion_tests {
         }
         let hash = |value: u8| {
             tenta_core_types::ContentHash::new(
-                tenta_core_types::SchemaId::new("tentaforge-model-source", 1).expect("schema"),
+                tenta_core_types::SchemaId::of_source("tentaforge-model-source").expect("schema"),
                 [value; 32],
             )
         };
@@ -1988,7 +1988,7 @@ mod dflash_load_tests {
             shape,
             layout: layout.clone(),
             bytes: vec![0; layout.total_bytes()],
-            source_sha256: [9; 32],
+            source_digest: [9; 32],
             transformation: DFLASH_TRANSFORMATION,
             largest_reencode_error: 0.0,
         };
@@ -2033,7 +2033,7 @@ mod dflash_load_tests {
             shape,
             layout: layout.clone(),
             bytes: vec![0; layout.total_bytes()],
-            source_sha256: [9; 32],
+            source_digest: [9; 32],
             transformation: DFLASH2_FP8_TRANSFORMATION,
             largest_reencode_error: 0.0,
         };

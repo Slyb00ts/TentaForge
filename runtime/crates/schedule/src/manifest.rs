@@ -304,7 +304,7 @@ mod tests {
         sidecar: bool,
     ) -> ResidentMetadataSource {
         let hash = tenta_core_types::ContentHash::new(
-            tenta_core_types::SchemaId::new("tentaforge-model-source", 1).expect("a schema"),
+            tenta_core_types::SchemaId::of_source("tentaforge-model-source").expect("a schema"),
             [1; 32],
         );
         let step = 8 * (128 / group) + 16 * bits;

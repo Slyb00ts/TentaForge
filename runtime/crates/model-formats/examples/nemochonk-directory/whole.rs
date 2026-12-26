@@ -44,7 +44,7 @@ pub(super) fn check(args: &[String]) -> Result<(), String> {
     let documents = owners.iter().map(|o| o.document()).collect::<Vec<_>>();
     let descriptors = documents
         .iter()
-        .map(|d| (d.file_len(), d.sha256()))
+        .map(|d| (d.file_len(), d.digest()))
         .collect::<Vec<_>>();
     let mut set = NanoGgufSet::from_files(role, &mut owners)?;
     set.verify_all(&mut vec![0; 1 << 20])?;
@@ -69,7 +69,7 @@ pub(super) fn check(args: &[String]) -> Result<(), String> {
                 source.local_offset(),
                 t.byte_len,
                 t.quantization.ggml_type(),
-                hex(source.sha256())
+                hex(source.digest())
             ),
         );
     }

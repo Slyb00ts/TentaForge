@@ -168,7 +168,7 @@ pub struct MtpImage {
     /// The whole image, laid out by `tenta_execution_artifact::encode_image`.
     pub bytes: Vec<u8>,
     /// SHA-256 of the whole GGUF the head was cut from, taken by its admission.
-    pub source_sha256: [u8; 32],
+    pub source_digest: [u8; 32],
     /// The conversion that made it: [`MTP_TRANSFORMATION`].
     pub transformation: &'static str,
     /// The block of the file the head is (`block_count - 1`).
@@ -275,7 +275,7 @@ impl MtpImage {
         Ok(Self {
             shape,
             bytes,
-            source_sha256: source.sha256(),
+            source_digest: source.digest(),
             transformation: MTP_TRANSFORMATION,
             block,
             rope_base: source.rope_frequency_base(),
@@ -291,7 +291,7 @@ impl MtpImage {
         crate::dflash::image_load(
             &crate::dflash::ImageLoadParts {
                 shape_bytes: &encode_mtp_shape(shape),
-                source_sha256: self.source_sha256,
+                source_digest: self.source_digest,
                 transformation: self.transformation,
                 image: &self.bytes,
                 layers: 1,
@@ -663,7 +663,7 @@ mod mtp_tests {
         let image = MtpImage {
             shape,
             bytes: image,
-            source_sha256: [9; 32],
+            source_digest: [9; 32],
             transformation: MTP_TRANSFORMATION,
             block,
             rope_base: 1.0e7,

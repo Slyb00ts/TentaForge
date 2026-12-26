@@ -39,7 +39,7 @@ use tenta_core_types::encoding_code::{
     BF16_RESIDENT, MLX_AFFINE_RESIDENT, MLX_AFFINE_SOURCE, MXFP4_RESIDENT, MXFP4_SOURCE,
     NVFP4_RESIDENT, Q4_0_SOURCE,
 };
-use tenta_core_types::{AttentionWidths, ContentHash, KvLayout, ModelShape};
+use tenta_core_types::{AttentionWidths, ContentHash, KvLayout, ModelShape, SchemaId};
 
 /// The domain of metadata version 10, which only this profile carries: one byte longer than the domains of versions 1
 /// to 9.
@@ -1525,7 +1525,7 @@ pub(super) fn validate_structure(
             .ok_or_else(|| refusal("source identity or bounds are invalid"))?;
         if source.source_artifact_hash != context.admitted_source.identity
             || source.source_content_hash.domain().name() != "tentaforge-model-source"
-            || source.source_content_hash.domain().version() != 1
+            || source.source_content_hash.domain().version() != SchemaId::SOURCE_DIGEST_VERSION
             || is_zero(source.source_content_hash.digest())
         {
             return Err(refusal("source identity or bounds are invalid"));

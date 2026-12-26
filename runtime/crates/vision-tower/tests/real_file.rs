@@ -47,7 +47,7 @@ fn real_file_matches_reference_rows() {
     let start = Instant::now();
     let tower = VisionTower::load(&path).expect("load");
     let sha: String = tower
-        .source_sha256()
+        .source_digest()
         .map(|d| d.iter().map(|b| format!("{b:02x}")).collect())
         .unwrap_or_default();
     println!(

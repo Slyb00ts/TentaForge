@@ -67,7 +67,7 @@ fn refusal(reason: impl Into<String>) -> ServingRefusal {
 
 pub(crate) fn content_hash(domain: &str, digest: [u8; 32]) -> ServingResult<ContentHash> {
     Ok(ContentHash::new(
-        SchemaId::new(domain, 1).map_err(|error| refusal(error.to_string()))?,
+        SchemaId::of_source(domain).map_err(|error| refusal(error.to_string()))?,
         digest,
     ))
 }
@@ -300,7 +300,7 @@ pub fn source_spans(document: &GgufDocument) -> ServingResult<Vec<VisionSourceSp
             }
         };
         let digest = document
-            .tensor_sha256(index)
+            .tensor_digest(index)
             .ok_or_else(|| refusal(format!("the reader has no digest of {}", tensor.name)))?;
         spans.push(VisionSourceSpan {
             name: tensor.name.clone(),
@@ -389,7 +389,7 @@ pub fn vision_artifact<F: Read + Seek>(
         )?
     };
     let admitted = AdmittedSourceDescriptor {
-        identity: content_hash("gguf-artifact", document.sha256())?,
+        identity: content_hash("gguf-artifact", document.digest())?,
         length: document.file_len(),
     };
     let vision = vision_metadata(document)?;

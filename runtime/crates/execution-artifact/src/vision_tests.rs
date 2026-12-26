@@ -12,7 +12,7 @@ use crate::{
 use tenta_core_types::SchemaId;
 
 fn hash(name: &str, value: u8) -> ContentHash {
-    ContentHash::new(SchemaId::new(name, 1).expect("schema"), [value; 32])
+    ContentHash::new(SchemaId::of_source(name).expect("schema"), [value; 32])
 }
 
 /// The Qwen 3.8 mmproj's block, as `goldens/profile-bodies.json` (`qwen_vision_v5`) packs it.

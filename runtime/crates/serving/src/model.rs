@@ -433,8 +433,8 @@ impl AdmittedModel {
                 });
                 return false;
             };
-            // the versions pin the admitted bytes: the whole-file digest the reader computed
-            let content = file.sha256();
+            // the versions pin the admitted bytes: the digest the reader took of the file
+            let content = file.digest();
             let file = match body.file_outcome.take() {
                 Some(tenta_model_formats::FrozenOutcome::Ready(file)) => file,
                 reply => {
@@ -700,26 +700,23 @@ impl AdmittedModel {
 
     /// The complete content identity of the admitted GGUF source.
     ///
-    /// This is the retained document's hash under the shared `gguf-artifact`/1 domain. It is a
+    /// This is the retained document's hash under the shared `gguf-artifact`/2 domain. It is a
     /// source identity only; snapshot, binding-schema and publication identities are supplied by
     /// their respective owners in a later integration step.
     pub fn source_artifact_hash(&self) -> ServingResult<ContentHash> {
-        let domain = SchemaId::new(
-            if self.source().is_nano_pair() {
-                "gguf-set"
-            } else {
-                "gguf-artifact"
-            },
-            1,
-        )
+        let domain = SchemaId::of_source(if self.source().is_nano_pair() {
+            "gguf-set"
+        } else {
+            "gguf-artifact"
+        })
         .map_err(|error| ServingRefusal::ModelAdmissionRefused {
             subject: "GGUF artifact identity schema",
             reason: error.to_string(),
         })?;
-        Ok(ContentHash::new(domain, self.source().sha256()))
+        Ok(ContentHash::new(domain, self.source().digest()))
     }
 
-    /// ADR-0035: the `tentaforge-model-source`/1 hash of one tensor's exact source bytes.
+    /// ADR-0035: the `tentaforge-model-source`/2 hash of one tensor's exact source bytes.
     ///
     /// Taken by admission from the same byte stream as [`Self::source_artifact_hash`], so the pair
     /// names one reading of the file; nothing reads the tensor again to answer it.
@@ -729,12 +726,12 @@ impl AdmittedModel {
             .tensors()
             .iter()
             .position(|tensor| tensor.name == name)
-            .and_then(|index| document.tensor_sha256(index))
+            .and_then(|index| document.tensor_digest(index))
             .ok_or_else(|| ServingRefusal::ModelTensorRefused {
                 tensor: name.to_owned(),
                 reason: "has no admitted source hash".to_owned(),
             })?;
-        let domain = SchemaId::new("tentaforge-model-source", 1).map_err(|error| {
+        let domain = SchemaId::of_source("tentaforge-model-source").map_err(|error| {
             ServingRefusal::ModelAdmissionRefused {
                 subject: "tensor source identity schema",
                 reason: error.to_string(),
@@ -743,17 +740,43 @@ impl AdmittedModel {
         Ok(ContentHash::new(domain, digest))
     }
 
-    /// **The whole file's SHA-256 the reader computed while it admitted the bytes** (ADR-0070: the content identity of
-    /// the source, a golden's comparand, never compared with a pin at admission).
+    /// **The digest the reader took of the file while it admitted the bytes** (ADR-0070: the content identity of the source,
+    /// never compared with a pin). It is over the file's leaves: a release's pin is the plain SHA-256.
     #[must_use]
-    pub const fn source_sha256(&self) -> [u8; 32] {
-        self.source().sha256()
+    pub const fn source_digest(&self) -> [u8; 32] {
+        self.source().digest()
     }
 
     /// The exact byte length captured by the admitted GGUF document.
     #[must_use]
     pub const fn source_artifact_length(&self) -> u64 {
         self.source().file_len()
+    }
+
+    /// **Whether the file holds `release`'s bytes**: its length, then the plain SHA-256 the release pins, which reads the
+    /// whole file. An instrument's question: no start asks it.
+    ///
+    /// # Errors
+    ///
+    /// A file that can no longer be read.
+    pub fn is_release(&self, release: &tenta_core_types::ReleasePin) -> ServingResult<bool> {
+        use sha2::{Digest, Sha256};
+        let length = self.source_artifact_length();
+        if length != release.file_len() {
+            return Ok(false);
+        }
+        let mut hasher = Sha256::new();
+        let mut piece = vec![0_u8; 1 << 20];
+        let mut offset = 0_u64;
+        while offset < length {
+            let take = (length - offset).min(1 << 20) as usize;
+            let bytes = piece.get_mut(..take).unwrap_or_default();
+            self.read_into(offset, bytes)?;
+            hasher.update(&*bytes);
+            offset += take as u64;
+        }
+        let pinned: [u8; 32] = hasher.finalize().into();
+        Ok(pinned == release.sha256())
     }
 
     /// Reads a bounded range from the retained admitted source into caller-owned storage.
@@ -976,7 +999,7 @@ impl AdmittedModel {
         Ok(PinnedVersions::pin(
             self.model_version(),
             self.tokenizer_version(),
-            version_of(CONFIGURATION_VERSION_DOMAIN, self.source().sha256())?,
+            version_of(CONFIGURATION_VERSION_DOMAIN, self.source().digest())?,
             context_window_tokens,
         ))
     }
@@ -1946,7 +1969,7 @@ pub fn prepare_nano_target(
                 length: t.byte_len,
                 dimensions: t.dimensions.clone(),
                 ggml_type: t.quantization.ggml_type(),
-                sha256: entry.sha256(),
+                digest: entry.digest(),
             }
         })
         .collect();
@@ -1977,9 +2000,7 @@ pub fn prepare_nano_target(
     let bytes = metadata
         .encode(&ctx)
         .map_err(|e| model_identity_refusal(e.to_string()))?;
-    let leaves = set
-        .verified_leaves(tenta_execution_artifact::leaf_threads())
-        .map_err(model_identity_refusal)?;
+    let leaves = set.tensors().map(|own| own.leaves().to_vec()).collect();
     let manifest = nemochonk_manifest(&metadata, &bytes, &ctx, leaves)
         .map_err(|e| model_identity_refusal(e.to_string()))?;
     let encoded = manifest
@@ -2186,6 +2207,7 @@ impl PromptFraming {
 pub struct AdmittedTensor<'model> {
     name: String,
     payload: TensorPayload<'model>,
+    source: tenta_model_formats::FrozenPayloadSource<'model>,
 }
 
 impl<'model> AdmittedTensor<'model> {
@@ -2202,6 +2224,7 @@ impl<'model> AdmittedTensor<'model> {
         Ok(Self {
             name: name.to_owned(),
             payload,
+            source,
         })
     }
 
@@ -2233,6 +2256,24 @@ impl<'model> AdmittedTensor<'model> {
         usize::try_from(raw).map_err(|_| ServingRefusal::ModelTensorRefused {
             tensor: self.name.clone(),
             reason: format!("declares dimension {index} as {raw}, which a usize cannot name"),
+        })
+    }
+
+    /// The leaves admission took of this tensor, for a record that keeps its bytes as the file has them.
+    pub(crate) fn stored_leaves(
+        &self,
+        source: &tenta_execution_artifact::ResidentMetadataSource,
+    ) -> ServingResult<Vec<[u8; 32]>> {
+        let document = self.source.document();
+        let own = { document.tensors().iter() }.position(|own| own.name == self.name);
+        own.filter(|own| {
+            document.tensor_digest(*own).as_ref() == Some(source.source_content_hash.digest())
+        })
+        .and_then(|own| document.tensor_leaves(own))
+        .map(<[_]>::to_vec)
+        .ok_or_else(|| ServingRefusal::ModelTensorRefused {
+            tensor: self.name.clone(),
+            reason: format!("tensor {} changed after admission", self.name),
         })
     }
 
@@ -2565,7 +2606,7 @@ const CONFIGURATION_VERSION_DOMAIN: &str = PIN_DOMAINS[2];
 /// It returns a result rather than swallowing `SchemaId::new`'s refusal, so a domain name that
 /// stopped being canonical is a refusal at admission and not a version pin nobody looked at.
 fn version_of(domain: &str, content: [u8; 32]) -> ServingResult<ContentHash> {
-    let schema = SchemaId::new(domain, 1).map_err(|error| {
+    let schema = SchemaId::of_source(domain).map_err(|error| {
         ServingRefusal::Authorization(tenta_security::SecurityRefusal::Core(error))
     })?;
     Ok(ContentHash::new(schema, content))
@@ -2813,7 +2854,7 @@ pub(crate) mod tests {
         let tenta_model_formats::GgufReadOutcome::Ready(read) = read.into_ready() else {
             panic!("the fixture retains its whole actual path read");
         };
-        let expected_digest = read.document().sha256();
+        let expected_digest = read.document().digest();
         let tenta_model_formats::FrozenOutcome::Ready(frozen) = test_support::frozen(read, family)
         else {
             panic!("the fieldwise fixture retains its actual completed source");
@@ -2840,7 +2881,7 @@ pub(crate) mod tests {
             model_version: version_of(MODEL_VERSION_DOMAIN, expected_digest)
                 .expect("model version"),
         };
-        assert_eq!(model.source().sha256(), expected_digest);
+        assert_eq!(model.source().digest(), expected_digest);
         assert_eq!(
             model.end_of_sequence(),
             model
@@ -2858,9 +2899,9 @@ pub(crate) mod tests {
             tiny_model_bytes(),
             tenta_core_types::ModelFamily::LlamaDense,
         );
-        let digest = model.source().sha256();
+        let digest = model.source().digest();
         let tokenizer = model.tokenizer().expect("the actual fixture tokenizer");
-        assert_eq!(tokenizer.contract().source_model_sha256, digest);
+        assert_eq!(tokenizer.contract().source_model_digest, digest);
         let tokens = tokenizer.token_count();
         let AdmittedModelSource::FieldwiseFixture(original) = model.tokenized_source else {
             panic!("fieldwise construction cannot be source admitted");
@@ -2868,7 +2909,7 @@ pub(crate) mod tests {
         let TokenizerConstructionOutcome::Interrupted(original) = original.into_ready() else {
             panic!("fieldwise assembly cannot yield either ready branch");
         };
-        assert_eq!(original.source().sha256(), digest);
+        assert_eq!(original.source().digest(), digest);
         assert_eq!(
             original
                 .tokenizer()
@@ -3078,8 +3119,10 @@ pub(crate) mod tests {
         let identity = model
             .source_artifact_hash()
             .expect("source identity projection");
-        assert_eq!(identity.domain().name(), "gguf-artifact");
-        assert_eq!(identity.domain().version(), 1);
+        assert_eq!(
+            identity.domain(),
+            &SchemaId::of_source("gguf-artifact").expect("a source's domain")
+        );
         let bytes = tiny_model_bytes();
         let mut source = tenta_model_formats::GgufReadConstruction::holding(
             tenta_model_formats::GgufReadInput::Reader {
@@ -3092,7 +3135,7 @@ pub(crate) mod tests {
         let tenta_model_formats::GgufReadOutcome::Ready(source) = source.into_ready() else {
             panic!("the tiny source must retain its completed document");
         };
-        let expected = source.document().sha256();
+        let expected = source.document().digest();
         assert_eq!(identity.digest(), &expected);
         assert_eq!(
             model.source_artifact_length(),
@@ -3205,7 +3248,7 @@ pub(crate) mod tests {
 
     #[test]
     fn nano_shape_and_attachment_transcripts_match_independent_v2_goldens() {
-        let pin = |name: &str, n| ContentHash::new(SchemaId::new(name, 1).unwrap(), [n; 32]);
+        let pin = |name: &str, n| ContentHash::new(SchemaId::of_source(name).unwrap(), [n; 32]);
         let shape = tenta_core_types::ModelShape::nemochonk_nano();
         validate_snapshot_shape(&shape).unwrap();
         let profile = resident_profile(ResidentProfileKind::NemoChonkNano).unwrap();
@@ -3242,8 +3285,8 @@ pub(crate) mod tests {
         assert_eq!(
             alone.digest(),
             &[
-                239, 252, 254, 174, 198, 111, 160, 26, 204, 227, 204, 245, 8, 152, 74, 72, 4, 2,
-                82, 236, 218, 240, 176, 85, 140, 128, 241, 128, 42, 180, 219, 43
+                73, 243, 184, 34, 119, 255, 230, 209, 195, 183, 189, 54, 2, 66, 22, 20, 179, 245,
+                59, 140, 212, 52, 25, 42, 145, 30, 44, 97, 53, 201, 216, 224
             ]
         );
         let image = pin("gguf-artifact", 4);
@@ -3258,8 +3301,8 @@ pub(crate) mod tests {
         assert_eq!(
             all.digest(),
             &[
-                16, 116, 117, 191, 137, 162, 222, 36, 201, 193, 106, 18, 142, 248, 149, 138, 86,
-                99, 176, 146, 49, 226, 33, 54, 210, 99, 154, 23, 189, 103, 207, 247
+                22, 164, 116, 103, 198, 248, 202, 237, 26, 140, 100, 114, 151, 239, 86, 220, 160,
+                250, 25, 152, 52, 168, 210, 43, 188, 44, 177, 119, 129, 248, 177, 171
             ]
         );
         for index in 0..3 {
@@ -3317,7 +3360,10 @@ pub(crate) mod tests {
             9,
         );
         let hash = hash_snapshot(
-            &hash_with_byte("gguf-artifact", 1),
+            &ContentHash::new(
+                SchemaId::of_source("gguf-artifact").expect("artifact schema"),
+                [1; 32],
+            ),
             11,
             &profile,
             &shape,
@@ -3329,9 +3375,9 @@ pub(crate) mod tests {
         assert_eq!(
             hash.digest(),
             &[
-                0x2f, 0xae, 0x9a, 0x66, 0x56, 0x92, 0x03, 0xcb, 0x43, 0xfd, 0x0a, 0x21, 0x28, 0x25,
-                0xf3, 0x67, 0xf3, 0xf8, 0xa2, 0x1b, 0xa3, 0x1b, 0x69, 0x50, 0xec, 0xb2, 0x90, 0xd7,
-                0x86, 0x3e, 0xf9, 0x8d,
+                0x76, 0x31, 0x28, 0x70, 0x7e, 0x5b, 0xc2, 0x7e, 0x22, 0x0c, 0x1b, 0xe9, 0x20, 0xe9,
+                0x2a, 0xc7, 0x84, 0x9f, 0xce, 0xc6, 0x1c, 0x68, 0x7a, 0x79, 0xed, 0x3a, 0x69, 0x57,
+                0x90, 0xb8, 0x9a, 0x1f
             ]
         );
     }
@@ -3401,7 +3447,7 @@ pub(crate) mod tests {
         );
         let snapshot_hash = hash_snapshot(
             &ContentHash::new(
-                SchemaId::new("gguf-artifact", 1).expect("artifact schema"),
+                SchemaId::of_source("gguf-artifact").expect("artifact schema"),
                 [1; 32],
             ),
             11,
@@ -3414,9 +3460,9 @@ pub(crate) mod tests {
         assert_eq!(
             snapshot_hash.digest(),
             &[
-                0x3f, 0x82, 0x91, 0x44, 0xa0, 0x4b, 0xcf, 0xc9, 0xd1, 0x16, 0x8c, 0xf5, 0x48, 0x57,
-                0x9f, 0x2e, 0xe0, 0xbc, 0x60, 0x0a, 0xb0, 0x4d, 0xbd, 0x47, 0xbe, 0x15, 0xee, 0x01,
-                0xd2, 0x23, 0x13, 0xb4,
+                0x96, 0x9f, 0x40, 0x1d, 0xe3, 0xd5, 0x9b, 0xe1, 0x2c, 0xd1, 0xe0, 0x27, 0x69, 0x25,
+                0x24, 0xcb, 0x72, 0xcb, 0xc5, 0xbe, 0x00, 0x76, 0x3b, 0xcd, 0x28, 0x36, 0x34, 0xba,
+                0x01, 0x1e, 0x1e, 0x31
             ]
         );
 
@@ -4509,11 +4555,11 @@ fn nano_ordered_pair() {
     assert_eq!(model.source_artifact_length(), 53_382_844_864);
     assert_eq!(
         model
-            .source_sha256()
+            .source_digest()
             .iter()
             .map(|v| format!("{v:02x}"))
             .collect::<String>(),
-        "54bc670c58dea442eea85030574e2ce4ab0992c50a6503eb7a1de0ca20945962"
+        "0218f5766d215c3a662cad57e5215a8d8d497ac131cddc29c349b0599abfd7e5"
     );
     crate::template::ModelDeclaredTemplate::of(model).unwrap();
     let set = model.source().nano_target().unwrap();

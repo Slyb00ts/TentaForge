@@ -38,7 +38,7 @@ fn refusal(reason: impl Into<String>) -> ServingRefusal {
 
 fn content_hash(domain: &str, digest: [u8; 32]) -> ServingResult<ContentHash> {
     Ok(ContentHash::new(
-        SchemaId::new(domain, 1).map_err(|error| refusal(error.to_string()))?,
+        SchemaId::of_source(domain).map_err(|error| refusal(error.to_string()))?,
         digest,
     ))
 }
@@ -192,7 +192,7 @@ pub fn muse_glimmer_source_spans(
             ))
         })?;
         let digest = document
-            .tensor_sha256(index)
+            .tensor_digest(index)
             .ok_or_else(|| refusal(format!("the reader has no digest of {}", tensor.name)))?;
         spans.push(MuseGlimmerSourceSpan {
             name: tensor.name.clone(),
@@ -255,7 +255,7 @@ pub fn muse_glimmer_resident(
     let block = muse_glimmer_block(document)?;
     let spans = muse_glimmer_source_spans(document)?;
     let admitted = AdmittedSourceDescriptor {
-        identity: content_hash("gguf-artifact", document.sha256())?,
+        identity: content_hash("gguf-artifact", document.digest())?,
         length: document.file_len(),
     };
     let snapshot = snapshot_hash(&admitted, profile, &block)?;

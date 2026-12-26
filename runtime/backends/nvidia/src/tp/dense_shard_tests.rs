@@ -63,7 +63,7 @@ impl Noise {
 }
 
 fn a_hash(schema: &str) -> ContentHash {
-    ContentHash::new(SchemaId::new(schema, 1).expect("a schema"), [7; 32])
+    ContentHash::new(SchemaId::of_source(schema).expect("a schema"), [7; 32])
 }
 
 /// A record of `length` bytes at `offset` of `span`: a K-quant matrix of `n` rows of `k` as ggml's rows, counting its

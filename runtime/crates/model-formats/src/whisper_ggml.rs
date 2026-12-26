@@ -34,6 +34,7 @@ use std::fs::{File, Metadata};
 use std::io::{self, Read};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
+use tenta_execution_artifact::LeafStream;
 
 /// The little-endian magic of the original container.
 pub const WHISPER_GGML_MAGIC: u32 = 0x6767_6d6c;
@@ -239,7 +240,8 @@ pub struct WhisperMel {
     pub columns: i32,
     /// The coefficients' span in the source.
     pub payload: WhisperSpan,
-    pub payload_sha256: [u8; 32],
+    /// Its digest as a source tensor's (`tentaforge-model-source`/2).
+    pub payload_digest: [u8; 32],
     /// The original `f32` little-endian bytes, unmodified.
     pub coefficients: Vec<u8>,
 }
@@ -293,7 +295,8 @@ pub struct WhisperTensor {
     pub storage: WhisperStorageType,
     pub frame_offset: u64,
     pub payload: WhisperSpan,
-    pub payload_sha256: [u8; 32],
+    /// Its digest as a source tensor's (`tentaforge-model-source`/2).
+    pub payload_digest: [u8; 32],
 }
 
 impl WhisperTensor {
@@ -422,6 +425,8 @@ pub struct WhisperGgmlConstruction<R: Read> {
     buffer: Vec<u8>,
     whole: Sha256,
     tap: Option<Sha256>,
+    /// The leaves of the payload being read.
+    payload: Option<LeafStream>,
     source: WhisperGgmlSource,
 }
 
@@ -476,6 +481,7 @@ impl<R: Read> WhisperGgmlConstruction<R> {
             buffer: Vec::new(),
             whole: Sha256::new(),
             tap: None,
+            payload: None,
             source: WhisperGgmlSource::default(),
         }
     }
@@ -739,24 +745,34 @@ impl<R: Read> WhisperGgmlConstruction<R> {
             )));
         }
         let bytes = &self.buffer[..got];
-        match self.tap.as_mut() {
+        if let Some(tap) = self.tap.as_mut() {
+            tap.update(bytes);
+        }
+        match self.payload.as_mut() {
             // A payload is hashed twice, into the whole digest and its own: the two digests are
             // independent, so a large chunk feeds them on two threads.
-            Some(tap) if got >= 256 * 1024 => {
+            Some(payload) if got >= 256 * 1024 => {
                 let whole = &mut self.whole;
                 std::thread::scope(|scope| {
-                    scope.spawn(|| tap.update(bytes));
+                    scope.spawn(|| payload.update(bytes));
                     whole.update(bytes);
                 });
             }
-            Some(tap) => {
+            Some(payload) => {
                 self.whole.update(bytes);
-                tap.update(bytes);
+                payload.update(bytes);
             }
             None => self.whole.update(bytes),
         }
         self.source.consumed += got as u64;
         Ok(got)
+    }
+
+    /// The digest of the payload of `bytes` bytes that was just read.
+    fn payload_digest(&mut self, bytes: u64) -> Step<[u8; 32]> {
+        let leaves = self.payload.take().unwrap_or_default().finish();
+        tenta_execution_artifact::source_tree_digest(bytes, &leaves)
+            .map_err(|_| WhisperGgmlError::Overflow("payload digest").into())
     }
 
     fn remaining(&self, admitted: u64) -> u64 {
@@ -939,15 +955,16 @@ impl<R: Read> WhisperGgmlConstruction<R> {
         self.require(admitted, "mel coefficients", bytes)?;
         let mut coefficients = self.reserve_bytes(bytes)?;
         let offset = self.source.consumed;
-        self.tap = Some(Sha256::new());
+        self.payload = Some(LeafStream::default());
         let result = self.append(admitted, "mel coefficients", &mut coefficients, bytes);
-        let digest = self.tap.take().map(|tap| tap.finalize());
+        let digest = self.payload_digest(bytes);
         result?;
+        let digest = digest?;
         self.source.mel = Some(WhisperMel {
             rows,
             columns,
             payload: WhisperSpan { offset, bytes },
-            payload_sha256: digest.map(Into::into).unwrap_or_default(),
+            payload_digest: digest,
             coefficients,
         });
         Ok(())
@@ -1165,10 +1182,11 @@ impl<R: Read> WhisperGgmlConstruction<R> {
             });
         }
         self.grow_tensors()?;
-        self.tap = Some(Sha256::new());
+        self.payload = Some(LeafStream::default());
         let streamed = self.stream(admitted, "tensor payload", payload_bytes);
-        let digest = self.tap.take().map(|tap| tap.finalize());
+        let digest = self.payload_digest(payload_bytes);
         streamed?;
+        let digest = digest?;
         let tensor = WhisperTensor {
             name,
             rank,
@@ -1179,7 +1197,7 @@ impl<R: Read> WhisperGgmlConstruction<R> {
                 offset: payload_offset,
                 bytes: payload_bytes,
             },
-            payload_sha256: digest.map(Into::into).unwrap_or_default(),
+            payload_digest: digest,
         };
         self.source.tensors.push(tensor);
         self.source
@@ -1329,6 +1347,12 @@ mod tests {
         Sha256::digest(bytes).into()
     }
 
+    /// A payload's digest, its bytes taken in one piece.
+    fn source_digest(bytes: &[u8]) -> [u8; 32] {
+        let leaves = tenta_execution_artifact::chunk_leaves(bytes);
+        tenta_execution_artifact::source_tree_digest(bytes.len() as u64, &leaves).expect("a digest")
+    }
+
     #[test]
     fn a_whole_file_is_read_and_every_declaration_is_retained() {
         let bytes = good();
@@ -1350,7 +1374,7 @@ mod tests {
             }
         );
         assert_eq!(mel.coefficients, bytes[56..80]);
-        assert_eq!(mel.payload_sha256, sha(&bytes[56..80]));
+        assert_eq!(mel.payload_digest, source_digest(&bytes[56..80]));
         let vocabulary = source.vocabulary().expect("vocabulary");
         assert_eq!(vocabulary.count, 4);
         assert_eq!(vocabulary.entries[1], b"");
@@ -1375,8 +1399,8 @@ mod tests {
         let end = tensors[2].payload.offset + tensors[2].payload.bytes;
         assert_eq!(end, bytes.len() as u64);
         assert_eq!(
-            tensors[1].payload_sha256,
-            sha(&bytes[tensors[1].payload.offset as usize..][..6])
+            tensors[1].payload_digest,
+            source_digest(&bytes[tensors[1].payload.offset as usize..][..6])
         );
         assert_eq!(source.consumed(), bytes.len() as u64);
         assert_eq!(source.whole_sha256(), Some(sha(&bytes)));
@@ -2131,7 +2155,7 @@ mod tests {
         ];
         writeln!(dump, "{{\"kind\":\"header\",\"hyperparameters\":{words:?},\"source_bytes\":{admitted},\"source_sha256\":\"{}\"}}", hex(&source.whole_sha256().expect("digest"))).expect("dump");
         let mel = source.mel().expect("mel");
-        writeln!(dump, "{{\"kind\":\"mel\",\"shape\":[{},{}],\"payload_offset\":{},\"payload_bytes\":{},\"payload_sha256\":\"{}\"}}", mel.rows, mel.columns, mel.payload.offset, mel.payload.bytes, hex(&mel.payload_sha256)).expect("dump");
+        writeln!(dump, "{{\"kind\":\"mel\",\"shape\":[{},{}],\"payload_offset\":{},\"payload_bytes\":{},\"payload_sha256\":\"{}\"}}", mel.rows, mel.columns, mel.payload.offset, mel.payload.bytes, hex(&mel.payload_digest)).expect("dump");
         let vocabulary = source.vocabulary().expect("vocabulary");
         let empty: Vec<usize> = vocabulary
             .entries
@@ -2148,7 +2172,7 @@ mod tests {
         let longest = vocabulary.entries.iter().map(Vec::len).max().unwrap_or(0);
         writeln!(dump, "{{\"kind\":\"vocabulary\",\"framing_offset\":{},\"framing_bytes\":{},\"framing_sha256\":\"{}\",\"count\":{},\"token_bytes\":{},\"max_token_bytes\":{longest},\"empty\":{empty:?},\"invalid_utf8\":{invalid}}}", vocabulary.framing.offset, vocabulary.framing.bytes, hex(&vocabulary.framing_sha256.expect("framing digest")), vocabulary.count, vocabulary.token_bytes).expect("dump");
         for tensor in source.tensors() {
-            writeln!(dump, "{{\"kind\":\"tensor\",\"name\":{:?},\"rank\":{},\"dimensions\":{:?},\"type\":{},\"frame_offset\":{},\"payload_offset\":{},\"payload_bytes\":{},\"payload_sha256\":\"{}\"}}", tensor.name, tensor.rank, tensor.dimensions(), tensor.storage.code(), tensor.frame_offset, tensor.payload.offset, tensor.payload.bytes, hex(&tensor.payload_sha256)).expect("dump");
+            writeln!(dump, "{{\"kind\":\"tensor\",\"name\":{:?},\"rank\":{},\"dimensions\":{:?},\"type\":{},\"frame_offset\":{},\"payload_offset\":{},\"payload_bytes\":{},\"payload_digest\":\"{}\"}}", tensor.name, tensor.rank, tensor.dimensions(), tensor.storage.code(), tensor.frame_offset, tensor.payload.offset, tensor.payload.bytes, hex(&tensor.payload_digest)).expect("dump");
         }
         writeln!(
             dump,

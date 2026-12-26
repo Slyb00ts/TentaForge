@@ -138,7 +138,7 @@ pub fn vox_artifact<F: Read + Seek>(
     let block = shape.metadata_block().map_err(|error| refusal(error.0))?;
     let profile = vox_profile()?;
     let admitted = AdmittedSourceDescriptor {
-        identity: content_hash("gguf-artifact", document.sha256())?,
+        identity: content_hash("gguf-artifact", document.digest())?,
         length: document.file_len(),
     };
     let snapshot = snapshot_hash(&admitted, profile, &block)?;
@@ -147,7 +147,7 @@ pub fn vox_artifact<F: Read + Seek>(
         document.data_offset(),
         &admitted.identity,
         |index| {
-            let digest = document.tensor_sha256(index).ok_or_else(|| {
+            let digest = document.tensor_digest(index).ok_or_else(|| {
                 tenta_tts::TtsRefusal(format!("the reader has no digest of tensor {index}"))
             })?;
             content_hash("tentaforge-model-source", digest)

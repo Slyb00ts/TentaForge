@@ -11,6 +11,9 @@ use std::fs::Metadata;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::string::FromUtf8Error;
+use tenta_execution_artifact::{
+    ChunkDigest, LeafStream, SourceExtent, TREE_CHUNK_BYTES, file_tree_digest, source_tree_digest,
+};
 
 pub enum GgufReadInput<R: Read> {
     Reader { reader: R, file_len: u64 },
@@ -645,7 +648,6 @@ struct ReadState {
     parser_entered: bool,
     /// Stop once the directory is read and its ranges checked: [`GgufHeader::read`] reads no payload.
     header_only: bool,
-    hasher: Sha256,
     position: u64,
     prefix_position: u64,
     version: u32,
@@ -678,7 +680,9 @@ struct ReadState {
     ranges: Vec<(u64, u64)>,
     validation_ranges: Vec<(u64, u64, usize)>,
     watermark: Option<StreamWatermark>,
-    pipeline: HashPipeline,
+    /// The tensors in the order of their bytes.
+    order: Vec<usize>,
+    pipeline: LeafPipeline,
 }
 
 impl ReadState {
@@ -686,7 +690,6 @@ impl ReadState {
         Self {
             parser_entered: false,
             header_only: false,
-            hasher: Sha256::new(),
             position: 0,
             prefix_position: 0,
             version: 0,
@@ -733,7 +736,8 @@ impl ReadState {
             ranges: Vec::new(),
             validation_ranges: Vec::new(),
             watermark: None,
-            pipeline: HashPipeline::new(),
+            order: Vec::new(),
+            pipeline: LeafPipeline::new(),
         }
     }
 
@@ -882,7 +886,7 @@ impl<R: Read> CountingReader<'_, R> {
                     } else {
                         &self.state.pending_bytes[start..end]
                     };
-                    self.state.hasher.update(bytes);
+                    self.state.pipeline.beside.update(bytes);
                     self.state.prefix_position = self
                         .state
                         .prefix_position
@@ -1677,15 +1681,15 @@ fn parse<R: Read>(
         }
         .into());
     }
-    let sha256 = std::mem::take(&mut reader.state.hasher).finalize().into();
-    let tensor_sha256 = std::mem::take(&mut reader.state.pipeline.tensor.digests);
+    let digests = reader.digests()?;
     original.document = Some(GgufDocument {
         version,
         byte_order,
         file_len,
         data_offset,
-        sha256,
-        tensor_sha256,
+        digest: digests.file,
+        tensor_digests: digests.tensors,
+        tensor_leaves: digests.leaves,
         metadata: std::mem::take(&mut reader.state.metadata),
         arrays: std::mem::take(&mut reader.state.arrays),
         tensors: std::mem::take(&mut reader.state.tensors),
@@ -1843,30 +1847,19 @@ impl<R: Read> CountingReader<'_, R> {
     }
 }
 
+/// A stretch of the payload that ends where a leaf does, and the leaves in it: the place of each among all of the tensors', in
+/// file order, and its bytes here.
 struct Filled {
     bytes: Vec<u8>,
     length: usize,
     offset: u64,
+    leaves: Vec<(usize, std::ops::Range<usize>)>,
 }
 
-struct WholeHashWorker {
-    hasher: Sha256,
-    receiver: Option<mpsc::Receiver<Arc<Filled>>>,
-    release: Option<mpsc::Sender<()>>,
-    current: Option<Arc<Filled>>,
-    panic: Option<Box<dyn Any + Send>>,
-    join_panic: Option<Box<dyn Any + Send>>,
-    entered: bool,
-    returned: bool,
-}
-
-struct TensorHashWorker {
-    hashers: Vec<Sha256>,
-    digests: Vec<[u8; 32]>,
-    receiver: Option<mpsc::Receiver<Arc<Filled>>>,
-    release: Option<mpsc::Sender<()>>,
-    current: Option<Arc<Filled>>,
-    next: usize,
+/// One of the threads that hash the tensors' leaves.
+struct LeafWorker {
+    digests: Vec<(usize, ChunkDigest)>,
+    current: Option<Filled>,
     panic: Option<Box<dyn Any + Send>>,
     join_panic: Option<Box<dyn Any + Send>>,
     entered: bool,
@@ -1875,339 +1868,407 @@ struct TensorHashWorker {
     panic_after_receive: bool,
 }
 
-struct HashPipeline {
-    ring: Vec<Arc<Filled>>,
-    order: Vec<usize>,
-    whole: WholeHashWorker,
-    tensor: TensorHashWorker,
-    whole_tx: Option<mpsc::SyncSender<Arc<Filled>>>,
-    tensor_tx: Option<mpsc::SyncSender<Arc<Filled>>>,
-    released: Option<mpsc::Receiver<()>>,
+impl LeafWorker {
+    const fn new() -> Self {
+        Self {
+            digests: Vec::new(),
+            current: None,
+            panic: None,
+            join_panic: None,
+            entered: false,
+            returned: false,
+            #[cfg(test)]
+            panic_after_receive: false,
+        }
+    }
+
+    fn run(
+        &mut self,
+        filled: &std::sync::Mutex<mpsc::Receiver<Filled>>,
+        release: &mpsc::Sender<Filled>,
+        stopped: &std::sync::atomic::AtomicBool,
+    ) {
+        self.entered = true;
+        let reply = catch_unwind(AssertUnwindSafe(|| {
+            loop {
+                // a worker that panicked holds no lock: it hashes outside of it
+                let next = filled.lock().map(|own| own.recv());
+                let Ok(Ok(own)) = next else {
+                    return;
+                };
+                let own = self.current.insert(own);
+                #[cfg(test)]
+                if self.panic_after_receive {
+                    std::panic::panic_any(29_u64);
+                }
+                for (at, range) in &own.leaves {
+                    let digest = Sha256::digest(&own.bytes[range.clone()]).into();
+                    self.digests.push((*at, digest));
+                }
+                if let Some(own) = self.current.take() {
+                    let _ = release.send(own);
+                }
+            }
+        }));
+        match reply {
+            Ok(()) => self.returned = true,
+            Err(payload) => {
+                self.panic = Some(payload);
+                stopped.store(true, AtomicOrdering::Release);
+            }
+        }
+    }
+}
+
+/// **The payload's one pass**: the reading thread fills stretches that end where a leaf does, any free worker hashes the leaves of
+/// one, and what no tensor holds is hashed where it is read. So neither the number of workers nor how the file answers a
+/// read is seen in a digest.
+struct LeafPipeline {
+    workers: Vec<LeafWorker>,
+    /// The leaves of the runs of bytes no tensor holds, hashed as they are read.
+    beside: LeafStream,
+    /// The stretch being read, there after a refusal too.
+    filling: Option<Filled>,
     last_read: Option<Result<usize, io::Error>>,
     transient: Option<io::Error>,
     panic: Option<Box<dyn Any + Send>>,
     stopped: std::sync::atomic::AtomicBool,
+    /// Tests: how many workers hash, in place of the host's figure.
+    #[cfg(test)]
+    threads: Option<usize>,
     #[cfg(test)]
     fail_second_spawn: bool,
 }
 
-impl HashPipeline {
+impl LeafPipeline {
     fn new() -> Self {
         Self {
-            ring: Vec::new(),
-            order: Vec::new(),
-            whole: WholeHashWorker {
-                hasher: Sha256::new(),
-                receiver: None,
-                release: None,
-                current: None,
-                panic: None,
-                join_panic: None,
-                entered: false,
-                returned: false,
-            },
-            tensor: TensorHashWorker {
-                hashers: Vec::new(),
-                digests: Vec::new(),
-                receiver: None,
-                release: None,
-                current: None,
-                next: 0,
-                panic: None,
-                join_panic: None,
-                entered: false,
-                returned: false,
-                #[cfg(test)]
-                panic_after_receive: false,
-            },
-            whole_tx: None,
-            tensor_tx: None,
-            released: None,
+            workers: Vec::new(),
+            beside: LeafStream::default(),
+            filling: None,
             last_read: None,
             transient: None,
             panic: None,
             stopped: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            threads: None,
             #[cfg(test)]
             fail_second_spawn: false,
         }
     }
 
     fn first_panic(&self) -> Option<GgufRefusalView<'_>> {
+        let workers = self.workers.iter();
         self.panic
             .as_deref()
-            .or(self.whole.panic.as_deref())
-            .or(self.whole.join_panic.as_deref())
-            .or(self.tensor.panic.as_deref())
-            .or(self.tensor.join_panic.as_deref())
+            .or_else(|| {
+                { workers }.find_map(|own| own.panic.as_deref().or(own.join_panic.as_deref()))
+            })
             .map(|payload| GgufRefusalView::Panic(RetainedPanicView::new(payload)))
     }
-}
 
-impl WholeHashWorker {
-    fn run(&mut self, stopped: &std::sync::atomic::AtomicBool) {
-        self.entered = true;
-        let reply = catch_unwind(AssertUnwindSafe(|| {
-            let Some(receiver) = self.receiver.as_ref() else {
-                return;
-            };
-            while let Ok(filled) = receiver.recv() {
-                self.current = Some(filled);
-                if let Some(filled) = self.current.as_ref() {
-                    self.hasher.update(&filled.bytes[..filled.length]);
-                }
-                self.current = None;
-                if let Some(release) = self.release.as_ref() {
-                    let _ = release.send(());
-                }
-            }
-        }));
-        match reply {
-            Ok(()) => self.returned = true,
-            Err(payload) => {
-                self.panic = Some(payload);
-                stopped.store(true, AtomicOrdering::Release);
-                if let Some(release) = self.release.as_ref() {
-                    let _ = release.send(());
-                }
-            }
+    fn threads(&self) -> usize {
+        #[cfg(test)]
+        if let Some(own) = self.threads {
+            return own;
         }
+        tenta_execution_artifact::leaf_threads()
+    }
+
+    /// Tests: whether threads hashed here, and every one of them ended on its own.
+    #[cfg(test)]
+    fn hashed(&self) -> bool {
+        !self.workers.is_empty() && self.workers.iter().all(|own| own.entered && own.returned)
     }
 }
 
-impl TensorHashWorker {
-    fn run(
-        &mut self,
-        ranges: &[(u64, u64)],
-        order: &[usize],
-        stopped: &std::sync::atomic::AtomicBool,
-    ) {
-        self.entered = true;
-        let reply = catch_unwind(AssertUnwindSafe(|| {
-            let Some(receiver) = self.receiver.as_ref() else {
-                return;
-            };
-            while let Ok(filled) = receiver.recv() {
-                self.current = Some(filled);
-                #[cfg(test)]
-                if self.panic_after_receive {
-                    std::panic::panic_any(29_u64);
-                }
-                let Some(filled) = self.current.as_ref() else {
-                    return;
-                };
-                let end = filled.offset + filled.length as u64;
-                let mut cursor = self.next;
-                while let Some(&index) = order.get(cursor) {
-                    let Some(&(start, stop)) = ranges.get(index) else {
-                        break;
-                    };
-                    if start >= end {
-                        break;
-                    }
-                    let from = start.max(filled.offset);
-                    let to = stop.min(end);
-                    if from < to {
-                        let local = (from - filled.offset) as usize..(to - filled.offset) as usize;
-                        if let (Some(hasher), Some(bytes)) =
-                            (self.hashers.get_mut(index), filled.bytes.get(local))
-                        {
-                            hasher.update(bytes);
-                        }
-                    }
-                    if stop <= end {
-                        cursor += 1;
-                        self.next = cursor;
-                    } else {
-                        break;
-                    }
-                }
-                self.current = None;
-                if let Some(release) = self.release.as_ref() {
-                    let _ = release.send(());
-                }
+/// What the next bytes of the payload are.
+enum Piece {
+    Leaf { at: usize, length: usize },
+    Beside { length: usize, ends: bool },
+}
+
+/// The leaves of the tensors in file order and what lies between them, from the payload's first byte.
+struct Pieces<'a> {
+    ranges: &'a [(u64, u64)],
+    order: &'a [usize],
+    file_len: u64,
+    position: u64,
+    leaf: usize,
+}
+
+impl Pieces<'_> {
+    /// Whether a tensor, an empty one too, begins at the next byte.
+    fn at_a_tensor(&self) -> bool {
+        let next = { self.order.first() }.and_then(|own| self.ranges.get(*own));
+        next.is_some_and(|own| own.0 <= self.position)
+    }
+
+    /// The next piece of at most `room` bytes, or none where the file ends or a leaf has no room.
+    fn next(&mut self, room: usize) -> Option<Piece> {
+        while let Some(&(_, end)) = { self.order.first() }.and_then(|own| self.ranges.get(*own))
+            && end <= self.position
+        {
+            self.order = &self.order[1..];
+        }
+        let next = { self.order.first() }.and_then(|own| self.ranges.get(*own));
+        let (start, end) = next.copied().unwrap_or((self.file_len, self.file_len));
+        let piece = if self.position < start {
+            let left = usize::try_from(start - self.position).unwrap_or(usize::MAX);
+            Piece::Beside {
+                length: left.min(room),
+                ends: left <= room,
             }
-            for hasher in &mut self.hashers {
-                self.digests.push(std::mem::take(hasher).finalize().into());
+        } else {
+            let past = (self.position - start) % TREE_CHUNK_BYTES;
+            let length =
+                usize::try_from((end - self.position).min(TREE_CHUNK_BYTES - past)).ok()?;
+            if length > room {
+                return None;
             }
-        }));
-        match reply {
-            Ok(()) => self.returned = true,
-            Err(payload) => {
-                self.panic = Some(payload);
-                stopped.store(true, AtomicOrdering::Release);
-                if let Some(release) = self.release.as_ref() {
-                    let _ = release.send(());
-                }
+            let at = self.leaf;
+            Piece::Leaf { at, length }
+        };
+        match piece {
+            Piece::Beside { length: 0, .. } | Piece::Leaf { length: 0, .. } => return None,
+            Piece::Beside { length, .. } => self.position += length as u64,
+            Piece::Leaf { length, .. } => {
+                self.position += length as u64;
+                self.leaf += 1;
             }
         }
+        Some(piece)
     }
 }
 
 impl<R: Read> CountingReader<'_, R> {
-    fn consume_to_end(&mut self) -> Result<(), ReadFailure> {
-        const BUFFER_BYTES: usize = 4 * 1024 * 1024;
-        const RING: usize = 8;
-        let pipeline = &mut self.state.pipeline;
-        pipeline.order.extend(0..self.state.ranges.len());
-        pipeline
-            .order
-            .sort_unstable_by_key(|index| self.state.ranges.get(*index).map_or(0, |range| range.0));
-        pipeline.whole.hasher = std::mem::take(&mut self.state.hasher);
-        let (release, released) = mpsc::channel();
-        pipeline.released = Some(released);
-        pipeline.whole.release = Some(release.clone());
-        pipeline.tensor.release = Some(release);
-        let (whole_tx, whole_rx) = mpsc::sync_channel(RING);
-        pipeline.whole_tx = Some(whole_tx);
-        pipeline.whole.receiver = Some(whole_rx);
-        let (tensor_tx, tensor_rx) = mpsc::sync_channel(RING);
-        pipeline.tensor_tx = Some(tensor_tx);
-        pipeline.tensor.receiver = Some(tensor_rx);
-        for _ in &self.state.ranges {
-            pipeline.tensor.hashers.push(Sha256::new());
-        }
-        pipeline.ring.reserve_exact(RING);
-        let mut read_error = None;
-        let (whole_reply, tensor_reply) = std::thread::scope(|scope| {
-            let whole_body = &mut pipeline.whole;
-            let tensor_body = &mut pipeline.tensor;
-            let stopped = &pipeline.stopped;
-            let order = &pipeline.order;
-            let ranges = &self.state.ranges;
-            let mut whole_worker = None;
-            let mut tensor_worker = None;
-            let reply = catch_unwind(AssertUnwindSafe(|| {
-                whole_worker = Some(scope.spawn(move || whole_body.run(stopped)));
-                #[cfg(test)]
-                if pipeline.fail_second_spawn {
-                    std::panic::panic_any("second worker spawn frontier");
+    /// Fills `filled` up to `wanted` bytes, or to the source's end. A refusal leaves what was read there.
+    fn fill(
+        input: &mut OriginalInput<R>,
+        (last_read, transient): (
+            &mut Option<Result<usize, io::Error>>,
+            &mut Option<io::Error>,
+        ),
+        filled: &mut Filled,
+        wanted: usize,
+    ) -> Result<(), GgufError> {
+        while filled.length < wanted {
+            let reply = last_read.insert(input.read(&mut filled.bytes[filled.length..wanted]));
+            match reply {
+                Ok(0) => break,
+                Ok(count) if *count <= wanted - filled.length => filled.length += *count,
+                Ok(_) => {
+                    return Err(GgufError::InvalidMetadata(
+                        "reader returned an invalid count",
+                    ));
                 }
-                tensor_worker = Some(scope.spawn(move || tensor_body.run(ranges, order, stopped)));
-                'read: loop {
-                    if stopped.load(AtomicOrdering::Acquire) {
-                        break;
+                Err(cause) => {
+                    let again = cause.kind() == io::ErrorKind::Interrupted;
+                    let Some(Err(cause)) = last_read.take() else {
+                        return Err(GgufError::InvalidMetadata("missing payload read reply"));
+                    };
+                    if !again {
+                        return Err(GgufError::Io(cause));
                     }
-                    let slot = loop {
-                        if stopped.load(AtomicOrdering::Acquire) {
-                            break 'read;
-                        }
-                        if let Some(slot) = pipeline
-                            .ring
-                            .iter()
-                            .position(|filled| Arc::strong_count(filled) == 1)
-                        {
-                            break slot;
-                        }
-                        if pipeline.ring.len() < RING {
-                            pipeline.ring.push(Arc::new(Filled {
+                    transient.get_or_insert(cause);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn consume_to_end(&mut self) -> Result<(), ReadFailure> {
+        const BUFFER_BYTES: usize = 4 * TREE_CHUNK_BYTES as usize;
+        let state = &mut *self.state;
+        state.order.extend(0..state.ranges.len());
+        let ranges = &state.ranges;
+        state
+            .order
+            .sort_unstable_by_key(|index| ranges.get(*index).copied());
+        let lengths = state.ranges.iter().map(|(start, end)| end - start);
+        let count = to_usize(lengths.map(|own| own.div_ceil(TREE_CHUNK_BYTES)).sum())?;
+        let threads = state.pipeline.threads().clamp(1, count.max(1));
+        let LeafPipeline {
+            workers,
+            beside,
+            filling,
+            last_read,
+            transient,
+            panic,
+            stopped,
+            #[cfg(test)]
+            fail_second_spawn,
+            ..
+        } = &mut state.pipeline;
+        #[cfg(test)]
+        let fail_second_spawn = *fail_second_spawn;
+        workers.extend((0..threads).map(|_| LeafWorker::new()));
+        let mut pieces = Pieces {
+            ranges: &state.ranges,
+            order: &state.order,
+            file_len: self.file_len,
+            position: state.position,
+            leaf: 0,
+        };
+        if pieces.at_a_tensor() {
+            beside.cut();
+        }
+        // every stretch there is has room in the channel, so the reading thread never waits to hand one over
+        let buffers = threads + 2;
+        let (send, receive) = mpsc::sync_channel::<Filled>(buffers);
+        let receive = std::sync::Mutex::new(receive);
+        let (release, released) = mpsc::channel::<Filled>();
+        let stopped = &*stopped;
+        let mut read_error = None;
+        let joined = std::thread::scope(|scope| {
+            let mut spawned = Vec::with_capacity(threads);
+            let reply = catch_unwind(AssertUnwindSafe(|| {
+                for (at, own) in workers.iter_mut().enumerate() {
+                    #[cfg(test)]
+                    if at == 1 && fail_second_spawn {
+                        std::panic::panic_any("second worker spawn frontier");
+                    }
+                    let _ = at;
+                    let (receive, release) = (&receive, release.clone());
+                    spawned.push(scope.spawn(move || own.run(receive, &release, stopped)));
+                }
+                // with every worker gone nobody gives a stretch back, and the wait for one ends
+                drop(release);
+                let (mut made, mut spare) = (0, None::<Filled>);
+                while !stopped.load(AtomicOrdering::Acquire) {
+                    let own = match spare.take().map_or_else(|| released.try_recv(), Ok) {
+                        Ok(own) => own,
+                        Err(_) if made < buffers => {
+                            made += 1;
+                            Filled {
                                 bytes: vec![0; BUFFER_BYTES],
                                 length: 0,
                                 offset: 0,
-                            }));
-                            break pipeline.ring.len() - 1;
+                                leaves: Vec::new(),
+                            }
                         }
-                        if pipeline
-                            .released
-                            .as_ref()
-                            .is_none_or(|released| released.recv().is_err())
-                        {
-                            break 'read;
-                        }
+                        Err(_) => match released.recv() {
+                            Ok(own) => own,
+                            Err(_) => break,
+                        },
                     };
-                    let Some(filled) = pipeline.ring.get_mut(slot).and_then(Arc::get_mut) else {
-                        break;
-                    };
-                    filled.offset = self.state.position;
-                    filled.length = 0;
-                    while filled.length < BUFFER_BYTES {
-                        pipeline.last_read =
-                            Some(self.input.read(&mut filled.bytes[filled.length..]));
-                        match pipeline.last_read.as_ref() {
-                            Some(Ok(0)) => break,
-                            Some(Ok(count)) if *count <= BUFFER_BYTES - filled.length => {
-                                filled.length += *count
+                    let own = filling.insert(own);
+                    (own.offset, own.length) = (state.position, 0);
+                    own.leaves.clear();
+                    let (mut wanted, mut runs) = (0, Vec::new());
+                    while let Some(piece) = pieces.next(BUFFER_BYTES - wanted) {
+                        wanted += match piece {
+                            Piece::Leaf { at, length } => {
+                                own.leaves.push((at, wanted..wanted + length));
+                                length
                             }
-                            Some(Ok(_)) => {
-                                read_error = Some(GgufError::InvalidMetadata(
-                                    "reader returned an invalid count",
-                                ));
-                                break 'read;
+                            Piece::Beside { length, ends } => {
+                                runs.push((wanted..wanted + length, ends));
+                                length
                             }
-                            Some(Err(cause)) if cause.kind() == io::ErrorKind::Interrupted => {
-                                if pipeline.transient.is_none()
-                                    && let Some(Err(cause)) = pipeline.last_read.take()
-                                {
-                                    pipeline.transient = Some(cause);
-                                }
-                            }
-                            Some(Err(_)) => {
-                                if let Some(Err(cause)) = pipeline.last_read.take() {
-                                    read_error = Some(GgufError::Io(cause));
-                                }
-                                break 'read;
-                            }
-                            None => {
-                                read_error =
-                                    Some(GgufError::InvalidMetadata("missing payload read reply"));
-                                break 'read;
-                            }
-                        }
+                        };
                     }
-                    if filled.length == 0 {
+                    // behind the last piece a source may still answer bytes, which its length does not know
+                    let whole = wanted > 0;
+                    let asked = if whole { wanted } else { BUFFER_BYTES };
+                    if let Err(cause) = Self::fill(self.input, (last_read, transient), own, asked) {
+                        read_error = Some(cause);
                         break;
                     }
-                    match self.state.position.checked_add(filled.length as u64) {
-                        Some(position) => {
-                            self.state.position = position;
-                            if let Some(watermark) = self.state.watermark.as_ref() {
-                                watermark.store(position, AtomicOrdering::Release);
-                            }
+                    let Some(position) = state.position.checked_add(own.length as u64) else {
+                        read_error = Some(GgufError::ArithmeticOverflow);
+                        break;
+                    };
+                    state.position = position;
+                    if let Some(watermark) = state.watermark.as_ref() {
+                        watermark.store(position, AtomicOrdering::Release);
+                    }
+                    if own.length < asked {
+                        break;
+                    }
+                    for (run, ends) in runs {
+                        beside.update(&own.bytes[run]);
+                        if ends {
+                            beside.cut();
                         }
-                        None => {
-                            read_error = Some(GgufError::ArithmeticOverflow);
+                    }
+                    let own = filling.take();
+                    if let Some(own) = own {
+                        if own.leaves.is_empty() {
+                            spare = Some(own);
+                        } else if send.send(own).is_err() {
                             break;
                         }
-                    }
-                    let shared = pipeline.ring.get(slot).map(Arc::clone);
-                    if let Some(shared) = shared
-                        && (pipeline
-                            .whole_tx
-                            .as_ref()
-                            .is_none_or(|tx| tx.send(Arc::clone(&shared)).is_err())
-                            || pipeline
-                                .tensor_tx
-                                .as_ref()
-                                .is_none_or(|tx| tx.send(shared).is_err()))
-                    {
-                        break;
                     }
                 }
             }));
             if let Err(payload) = reply {
-                pipeline.panic = Some(payload);
+                *panic = Some(payload);
             }
-            pipeline.whole_tx = None;
-            pipeline.tensor_tx = None;
-            (
-                whole_worker.map(|worker| worker.join()),
-                tensor_worker.map(|worker| worker.join()),
-            )
+            // the workers end behind the last stretch
+            drop(send);
+            { spawned.into_iter() }
+                .map(|own| own.join())
+                .collect::<Vec<_>>()
         });
-        if let Some(Err(payload)) = whole_reply {
-            pipeline.whole.join_panic = Some(payload);
+        for (own, reply) in workers.iter_mut().zip(joined) {
+            own.join_panic = reply.err();
         }
-        if let Some(Err(payload)) = tensor_reply {
-            pipeline.tensor.join_panic = Some(payload);
-        }
+        beside.cut();
         if let Some(error) = read_error {
             return Err(ReadFailure::Format(error));
         }
-        if pipeline.first_panic().is_some() {
+        if state.pipeline.first_panic().is_some() {
             return Err(ReadFailure::WorkerPanic);
         }
-        self.state.hasher = std::mem::take(&mut pipeline.whole.hasher);
         Ok(())
     }
+
+    /// The digests over the leaves the pass left: each tensor's leaves and digest, in the directory's order, and the file's.
+    fn digests(&mut self) -> Result<Digests, GgufError> {
+        const BROKEN: GgufError =
+            GgufError::InvalidMetadata("the leaves of the payload do not match it");
+        let state = &mut *self.state;
+        let mut all = { state.pipeline.workers.iter_mut() }
+            .flat_map(|own| std::mem::take(&mut own.digests))
+            .collect::<Vec<_>>();
+        all.sort_unstable_by_key(|own| own.0);
+        if all.iter().enumerate().any(|(at, own)| at != own.0) {
+            return Err(BROKEN);
+        }
+        let mut rest = all.into_iter().map(|own| own.1);
+        let mut tensors = vec![(Vec::new(), [0; 32]); state.ranges.len()];
+        let mut extents = Vec::with_capacity(state.ranges.len());
+        for index in &state.order {
+            let (offset, end) = *state.ranges.get(*index).ok_or(BROKEN)?;
+            let length = end - offset;
+            let own = { rest.by_ref() }
+                .take(to_usize(length.div_ceil(TREE_CHUNK_BYTES))?)
+                .collect::<Vec<_>>();
+            let digest = source_tree_digest(length, &own).map_err(|_| BROKEN)?;
+            extents.push(SourceExtent {
+                offset,
+                length,
+                digest,
+            });
+            *tensors.get_mut(*index).ok_or(BROKEN)? = (own, digest);
+        }
+        let beside = std::mem::take(&mut state.pipeline.beside).finish();
+        let file = file_tree_digest(self.file_len, &beside, &extents).map_err(|_| BROKEN)?;
+        let (leaves, digests) = tensors.into_iter().unzip();
+        Ok(Digests {
+            file,
+            tensors: digests,
+            leaves,
+        })
+    }
+}
+
+/// What a file is admitted with.
+struct Digests {
+    file: [u8; 32],
+    tensors: Vec<[u8; 32]>,
+    leaves: Vec<Vec<ChunkDigest>>,
 }
 
 enum DirectoryLoan<'call, 'target> {
@@ -2818,12 +2879,10 @@ mod ownership_tests {
                 32
             );
             let pipeline = &original.state.pipeline;
-            assert_eq!(pipeline.ring[0].length, 3);
-            assert_eq!(&pipeline.ring[0].bytes[..3], b"abc");
-            assert!(pipeline.whole.current.is_none());
-            assert!(pipeline.tensor.current.is_none());
-            assert!(pipeline.whole.returned && pipeline.tensor.returned);
-            assert!(pipeline.whole_tx.is_none() && pipeline.tensor_tx.is_none());
+            let filling = pipeline.filling.as_ref().expect("the stretch being read");
+            assert_eq!(filling.length, 3);
+            assert_eq!(&filling.bytes[..3], b"abc");
+            assert!(pipeline.hashed());
             if panic {
                 let Some(GgufRefusalView::Panic(cause)) = original.refusal() else {
                     panic!("raw payload panic");
@@ -2835,78 +2894,54 @@ mod ownership_tests {
                 };
                 assert_eq!(cause.to_string(), "payload cause");
             }
-            let backing = pipeline.ring[0].bytes.as_ptr();
+            let backing = |original: &GgufReadConstruction<PayloadFailure>| {
+                let filling = original.state.pipeline.filling.as_ref();
+                filling.expect("the stretch being read").bytes.as_ptr()
+            };
+            let before = backing(&original);
             assert_eq!(GgufDocument::read(&mut original, None), Err(expected));
-            assert_eq!(backing, original.state.pipeline.ring[0].bytes.as_ptr());
+            assert_eq!(before, backing(&original));
         }
     }
 
+    /// A worker keeps the stretch it was hashing and its panic, ends the pass, and gives back what others wait for.
     #[test]
-    fn second_spawn_panic_closes_channels_and_joins_the_entered_worker() {
-        let bytes = metadata_file(&[]);
-        let mut original = GgufReadConstruction::holding(
-            GgufReadInput::Reader {
-                file_len: bytes.len() as u64,
-                reader: Cursor::new(bytes),
-            },
-            GgufLimits::default(),
-        );
-        original.state.pipeline.fail_second_spawn = true;
-        assert_eq!(
-            GgufDocument::read(&mut original, None),
-            Err(GgufReadInterrupted::Panic)
-        );
-        let pipeline = &original.state.pipeline;
-        assert!(pipeline.whole.entered && pipeline.whole.returned);
-        assert!(!pipeline.tensor.entered);
-        assert!(pipeline.whole_tx.is_none() && pipeline.tensor_tx.is_none());
-        assert!(pipeline.ring.is_empty());
-        let Some(GgufRefusalView::Panic(cause)) = original.refusal() else {
-            panic!("raw spawn-frontier cause");
-        };
-        assert_eq!(
-            cause.downcast_ref::<&str>(),
-            Some(&"second worker spawn frontier")
-        );
-        assert!(matches!(
-            original.into_ready(),
-            GgufReadOutcome::Interrupted(_)
-        ));
-    }
-
-    #[test]
-    fn worker_received_body_and_raw_panic_survive_the_original_worker_catch() {
-        let mut pipeline = HashPipeline::new();
-        let (sender, receiver) = mpsc::channel();
-        pipeline.whole.receiver = Some(receiver);
-        let chunk = Arc::new(Filled {
-            bytes: vec![7],
-            length: 2,
-            offset: 0,
-        });
-        let pointer = Arc::as_ptr(&chunk);
-        sender.send(chunk).expect("actual worker message");
-        drop(sender);
-        std::thread::scope(|scope| {
-            let worker = scope.spawn(|| pipeline.whole.run(&pipeline.stopped));
-            worker.join().expect("worker retains its own panic");
-        });
-        assert!(pipeline.whole.entered && !pipeline.whole.returned);
-        assert_eq!(
-            Arc::as_ptr(pipeline.whole.current.as_ref().expect("received body")),
-            pointer
-        );
-        assert_eq!(
-            pipeline
-                .whole
-                .current
-                .as_ref()
-                .expect("retained bytes")
-                .bytes,
-            [7]
-        );
-        assert!(pipeline.whole.panic.is_some());
-        assert!(pipeline.stopped.load(AtomicOrdering::Acquire));
+    fn a_worker_keeps_the_stretch_and_the_panic_of_its_entered_operation() {
+        // a leaf that is not in the stretch is a panic of the hashing itself, the other one of the test's
+        for (leaf, injected) in [(0..2, false), (0..1, true)] {
+            let mut pipeline = LeafPipeline::new();
+            let mut worker = LeafWorker::new();
+            worker.panic_after_receive = injected;
+            let (send, receive) = mpsc::sync_channel(1);
+            let (release, released) = mpsc::channel();
+            let bytes = vec![7];
+            let pointer = bytes.as_ptr();
+            let filled = Filled {
+                bytes,
+                length: 1,
+                offset: 0,
+                leaves: vec![(0, leaf)],
+            };
+            send.send(filled).expect("the worker's message");
+            drop(send);
+            let receive = std::sync::Mutex::new(receive);
+            std::thread::scope(|scope| {
+                let own = scope.spawn(|| worker.run(&receive, &release, &pipeline.stopped));
+                own.join().expect("the worker keeps its own panic");
+            });
+            assert!(worker.entered && !worker.returned && worker.digests.is_empty());
+            let current = worker.current.as_ref().expect("the stretch it received");
+            assert_eq!(
+                (current.bytes.as_ptr(), &current.bytes[..]),
+                (pointer, &[7][..])
+            );
+            let cause = worker.panic.as_deref().expect("its panic");
+            assert_eq!(cause.downcast_ref::<u64>(), injected.then_some(&29));
+            assert!(pipeline.stopped.load(AtomicOrdering::Acquire));
+            assert!(released.try_recv().is_err());
+            pipeline.workers.push(worker);
+            assert!(pipeline.first_panic().is_some() && !pipeline.hashed());
+        }
     }
 
     #[test]
@@ -3066,49 +3101,6 @@ mod ownership_tests {
             Err(GgufReadInterrupted::Source)
         );
         assert_eq!(backing, original.state.tensors.as_ptr());
-    }
-
-    #[test]
-    fn tensor_worker_keeps_received_chunk_when_its_entered_operation_panics() {
-        let mut pipeline = HashPipeline::new();
-        let (sender, receiver) = mpsc::channel();
-        pipeline.tensor.receiver = Some(receiver);
-        pipeline.tensor.panic_after_receive = true;
-        let chunk = Arc::new(Filled {
-            bytes: vec![9],
-            length: 1,
-            offset: 0,
-        });
-        let pointer = Arc::as_ptr(&chunk);
-        sender.send(chunk).expect("original tensor-worker message");
-        drop(sender);
-        std::thread::scope(|scope| {
-            let worker = scope.spawn(|| pipeline.tensor.run(&[], &[], &pipeline.stopped));
-            worker.join().expect("tensor worker retains its panic");
-        });
-        assert!(pipeline.tensor.entered && !pipeline.tensor.returned);
-        assert_eq!(
-            Arc::as_ptr(pipeline.tensor.current.as_ref().expect("received chunk")),
-            pointer
-        );
-        assert_eq!(
-            pipeline
-                .tensor
-                .current
-                .as_ref()
-                .expect("retained bytes")
-                .bytes,
-            [9]
-        );
-        assert_eq!(
-            pipeline
-                .tensor
-                .panic
-                .as_deref()
-                .and_then(|cause| cause.downcast_ref::<u64>()),
-            Some(&29)
-        );
-        assert!(pipeline.stopped.load(AtomicOrdering::Acquire));
     }
 
     #[test]
@@ -3302,7 +3294,6 @@ mod ownership_tests {
         assert!(result.is_ok(), "{:?}", original.refusal());
         let document = original.document().expect("whole document");
         let profile = crate::releases::BIELIK_11B_Q4_K_M;
-        assert_eq!(document.sha256(), profile.sha256());
         assert_eq!(document.file_len(), profile.file_len());
         assert_eq!(document.tensors().len(), profile.tensor_count());
         assert!(
@@ -3468,6 +3459,83 @@ mod complete_empty_tests {
         bytes.resize(bytes.len().div_ceil(32) * 32, 0);
         bytes
     }
+    /// The plain digest of a tensor of one leaf, or that of nothing, which has none.
+    fn leaf_or_nothing(document: &GgufDocument, index: usize) -> String {
+        let leaves = document.tensor_leaves(index).expect("the tensor's slot");
+        assert!(leaves.len() < 2);
+        hex(leaves
+            .first()
+            .copied()
+            .unwrap_or_else(|| Sha256::digest([]).into()))
+    }
+    fn admitted_as_read_again(document: &GgufDocument, bytes: &[u8]) {
+        let (file, tensors) = super::super::digests_of(document, bytes);
+        assert_eq!(document.digest(), file);
+        for (index, (own, leaves)) in tensors.into_iter().enumerate() {
+            assert_eq!(document.tensor_digest(index), Some(own), "{index}");
+            assert_eq!(document.tensor_leaves(index), Some(&leaves[..]), "{index}");
+        }
+    }
+    /// Tensors of several leaves and of part of one, listed out of file order: one, three and every thread of the host give the
+    /// digests of the file read in one piece, whether a read answers 777 bytes, a leaf and some or all that is asked for.
+    #[test]
+    fn neither_the_workers_nor_the_reads_are_seen_in_a_digest() {
+        struct Short(Cursor<Vec<u8>>, usize);
+        impl Read for Short {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                let most = buffer.len().min(self.1);
+                self.0.read(&mut buffer[..most])
+            }
+        }
+        let (bytes, ..) = super::super::tests::three_tensor_file();
+        for threads in [Some(1), Some(3), None] {
+            for most in [777, (1 << 20) + 5, usize::MAX] {
+                let input = GgufReadInput::Reader {
+                    file_len: bytes.len() as u64,
+                    reader: Short(Cursor::new(bytes.clone()), most),
+                };
+                let mut original = GgufReadConstruction::holding(input, GgufLimits::default());
+                original.state.pipeline.threads = threads;
+                assert_eq!(GgufDocument::read(&mut original, None), Ok(()));
+                assert!(original.state.pipeline.hashed());
+                admitted_as_read_again(original.document().expect("the file"), &bytes);
+            }
+        }
+    }
+    /// The second of the threads cannot be started: the first ends, and the panic is the refusal's.
+    #[test]
+    fn a_failed_start_of_a_worker_ends_the_one_that_runs() {
+        // two leaves, for no more threads start than there are
+        let mut bytes = literal(&[1 << 19], 0, 0);
+        bytes.resize(bytes.len() + (2 << 20), 0);
+        let input = GgufReadInput::Reader {
+            file_len: bytes.len() as u64,
+            reader: Cursor::new(bytes),
+        };
+        let mut original = GgufReadConstruction::holding(input, GgufLimits::default());
+        original.state.pipeline.threads = Some(2);
+        original.state.pipeline.fail_second_spawn = true;
+        assert_eq!(
+            GgufDocument::read(&mut original, None),
+            Err(GgufReadInterrupted::Panic)
+        );
+        let [first, second] = &original.state.pipeline.workers[..] else {
+            panic!("two workers");
+        };
+        assert!(first.entered && first.returned && !second.entered);
+        assert!(original.state.pipeline.filling.is_none());
+        let Some(GgufRefusalView::Panic(cause)) = original.refusal() else {
+            panic!("the panic of the start");
+        };
+        assert_eq!(
+            cause.downcast_ref::<&str>(),
+            Some(&"second worker spawn frontier")
+        );
+        assert!(matches!(
+            original.into_ready(),
+            GgufReadOutcome::Interrupted(_)
+        ));
+    }
     #[test]
     fn independently_frozen_scalar_and_empty_literal_matrix() {
         let table = include_str!("../../tests/fixtures/gguf-complete-empty/expectations.tsv");
@@ -3477,7 +3545,7 @@ mod complete_empty_tests {
                 .join("tests/fixtures/gguf-complete-empty")
                 .join(fields[0]);
             let bytes = std::fs::read(path).expect("frozen literal");
-            let owner = read(bytes, GgufLimits::default());
+            let owner = read(bytes.clone(), GgufLimits::default());
             let document = owner
                 .document()
                 .unwrap_or_else(|| panic!("{}: {:?}", fields[0], owner.refusal()));
@@ -3494,13 +3562,11 @@ mod complete_empty_tests {
             );
             assert_eq!(document.data_offset(), fields[3].parse::<u64>().unwrap());
             assert_eq!(descriptor.byte_len, fields[4].parse::<u64>().unwrap());
-            assert!(owner.state.pipeline.whole.entered && owner.state.pipeline.whole.returned);
-            assert!(owner.state.pipeline.tensor.entered && owner.state.pipeline.tensor.returned);
-            assert_eq!(hex(document.sha256()), fields[5]);
-            assert_eq!(
-                hex(document.tensor_sha256(0).expect("original slot")),
-                fields[6]
-            );
+            assert!(owner.state.pipeline.hashed());
+            // the table's digests are the plain ones: the file's, and the tensor's, which is its one leaf where it has bytes
+            assert_eq!(hex(Sha256::digest(&bytes).into()), fields[5]);
+            assert_eq!(leaf_or_nothing(document, 0), fields[6]);
+            admitted_as_read_again(document, &bytes);
             assert_eq!(
                 descriptor.quantization.is_intermediate(),
                 matches!(descriptor.quantization.ggml_type(), 9 | 15)
@@ -3572,7 +3638,7 @@ mod complete_empty_tests {
             let owner = read(bytes[..end].to_vec(), GgufLimits::default());
             assert!(owner.document().is_none(), "{end}");
             assert!(owner.state.watermark.is_none(), "{end}");
-            assert!(!owner.state.pipeline.whole.entered, "{end}");
+            assert!(owner.state.pipeline.workers.is_empty(), "{end}");
         }
     }
     #[test]
@@ -3702,7 +3768,7 @@ mod complete_empty_tests {
                     .join(f[0]),
             )
             .expect("range literal");
-            let owner = read(bytes, GgufLimits::default());
+            let owner = read(bytes.clone(), GgufLimits::default());
             if f[1] == "overlap" {
                 assert!(
                     matches!(owner.refusal(),Some(GgufRefusalView::Format(GgufError::OverlappingTensors {first,second})) if first=="a" && second=="c")
@@ -3712,15 +3778,16 @@ mod complete_empty_tests {
             let doc = owner
                 .document()
                 .unwrap_or_else(|| panic!("{}: {:?}", f[0], owner.refusal()));
-            assert_eq!(hex(doc.sha256()), f[2]);
+            assert_eq!(hex(Sha256::digest(&bytes).into()), f[2]);
             for (index, expected) in f[3].split(',').enumerate() {
                 assert_eq!(
-                    hex(doc.tensor_sha256(index).expect("original slot")),
+                    leaf_or_nothing(doc, index),
                     expected,
                     "{} slot{index}",
                     f[0]
                 );
             }
+            admitted_as_read_again(doc, &bytes);
         }
     }
     struct FrontierReader {
@@ -3790,16 +3857,8 @@ mod complete_empty_tests {
                             .to_string(),
                         "original transient"
                     );
-                    assert!(
-                        owner.state.pipeline.whole.entered && owner.state.pipeline.whole.returned
-                    );
-                    assert!(
-                        owner.state.pipeline.tensor.entered && owner.state.pipeline.tensor.returned
-                    );
-                    assert_eq!(
-                        owner.document().expect("original document").sha256(),
-                        <[u8; 32]>::from(Sha256::digest(&bytes))
-                    );
+                    assert!(owner.state.pipeline.hashed());
+                    admitted_as_read_again(owner.document().expect("original document"), &bytes);
                     continue;
                 }
                 assert!(owner.document().is_none());
@@ -4116,24 +4175,14 @@ mod complete_empty_tests {
                             .to_string(),
                         "original transient"
                     );
-                    assert_eq!(
-                        owner.document().expect("same document").sha256(),
-                        <[u8; 32]>::from(Sha256::digest(&bytes))
-                    );
-                    assert!(
-                        owner.state.pipeline.whole.entered && owner.state.pipeline.whole.returned
-                    );
-                    assert!(
-                        owner.state.pipeline.tensor.entered && owner.state.pipeline.tensor.returned
-                    );
+                    admitted_as_read_again(owner.document().expect("same document"), &bytes);
+                    assert!(owner.state.pipeline.hashed());
                     continue;
                 }
                 assert!(result.is_err());
                 assert!(owner.document().is_none());
                 assert!(owner.state.watermark.is_none());
-                assert!(
-                    !owner.state.pipeline.whole.entered && !owner.state.pipeline.tensor.entered
-                );
+                assert!(owner.state.pipeline.workers.is_empty());
                 assert_eq!(owner.state.pending_tensor.rank, None);
                 assert_eq!(owner.state.pending_tensor.raw_type, None);
                 assert_eq!(owner.state.pending_tensor.relative_offset, None);
@@ -4245,14 +4294,9 @@ mod complete_empty_tests {
                     let doc = owner.document().expect("same completed pair");
                     assert_eq!(doc.tensors().len(), 2);
                     assert_eq!(doc.tensors()[1].dimensions, [u64::MAX, 2, 0]);
-                    assert_eq!(doc.tensor_sha256(0), Some(Sha256::digest([]).into()));
-                    assert_eq!(doc.tensor_sha256(1), Some(Sha256::digest([]).into()));
-                    assert!(
-                        owner.state.pipeline.whole.entered
-                            && owner.state.pipeline.whole.returned
-                            && owner.state.pipeline.tensor.entered
-                            && owner.state.pipeline.tensor.returned
-                    );
+                    assert_eq!(doc.tensor_leaves(0), Some(&[][..]));
+                    admitted_as_read_again(doc, &bytes);
+                    assert!(owner.state.pipeline.hashed());
                     continue;
                 }
                 assert!(result.is_err());
@@ -4282,9 +4326,7 @@ mod complete_empty_tests {
                 assert_eq!(owner.state.pending_tensor.relative_offset, None);
                 assert_eq!(owner.state.pending_tensor.elements, 1);
                 assert!(owner.state.watermark.is_none());
-                assert!(
-                    !owner.state.pipeline.whole.entered && !owner.state.pipeline.tensor.entered
-                );
+                assert!(owner.state.pipeline.workers.is_empty());
                 match owner.refusal() {
                     Some(GgufRefusalView::Format(GgufError::Truncated)) => assert_eq!(mode, 0),
                     Some(GgufRefusalView::Io(error)) => {

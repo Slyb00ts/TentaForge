@@ -92,7 +92,7 @@ fn refusal(reason: impl Into<String>) -> ServingRefusal {
 
 fn content_hash(domain: &str, digest: [u8; 32]) -> ServingResult<ContentHash> {
     Ok(ContentHash::new(
-        SchemaId::new(domain, 1).map_err(|error| refusal(error.to_string()))?,
+        SchemaId::of_source(domain).map_err(|error| refusal(error.to_string()))?,
         digest,
     ))
 }
@@ -130,7 +130,6 @@ pub(crate) struct FrozenTensorEntry {
     /// The tensor's first byte relative to the data section.
     pub offset: u64,
     pub bytes: u64,
-    pub sha256: [u8; 32],
 }
 
 /// **The converter's manifest** (`qwen38-flash-next.manifest.json`, schema
@@ -228,7 +227,6 @@ impl ConverterManifest {
                 dimensions,
                 offset: number(member(entry, "offset")?, "offset")?,
                 bytes: number(member(entry, "bytes")?, "bytes")?,
-                sha256: digest_of(text(entry, "sha256")?)?,
             });
         }
         Ok(Self {
@@ -242,15 +240,14 @@ impl ConverterManifest {
         })
     }
 
-    /// **Holds the read frozen file to this manifest**: the file's length and SHA-256 (the reader
-    /// hashed the whole file), its data section, and every tensor in order by name, storage,
-    /// dimensions, place and SHA-256 (the reader hashed each from the same stream).
+    /// **Holds the read frozen file to this manifest**: the file's length and `pinned`, the plain SHA-256 of
+    /// its bytes, its data section, and every tensor in order by name, storage, dimensions and place.
     ///
     /// # Errors
     ///
     /// The first disagreement, named.
-    pub(crate) fn hold(&self, document: &GgufDocument) -> ServingResult<()> {
-        if document.file_len() != self.frozen.bytes || document.sha256() != self.frozen.sha256 {
+    pub(crate) fn hold(&self, document: &GgufDocument, pinned: &[u8; 32]) -> ServingResult<()> {
+        if document.file_len() != self.frozen.bytes || *pinned != self.frozen.sha256 {
             return Err(refusal(
                 "the frozen file is not the one the converter's manifest names",
             ));
@@ -262,7 +259,7 @@ impl ConverterManifest {
                 "the frozen file's tensors are not the converter's manifest's",
             ));
         }
-        for (index, (tensor, listed)) in document.tensors().iter().zip(&self.tensors).enumerate() {
+        for (tensor, listed) in document.tensors().iter().zip(&self.tensors) {
             let storage = match tensor.quantization {
                 QuantizationType::Bf16 => "bf16",
                 QuantizationType::Mxfp4 => "mxfp4",
@@ -275,7 +272,6 @@ impl ConverterManifest {
                 || tensor.dimensions != listed.dimensions
                 || tensor.relative_offset != listed.offset
                 || tensor.byte_len != listed.bytes
-                || document.tensor_sha256(index) != Some(listed.sha256)
             {
                 return Err(refusal(format!(
                     "{} is not the tensor the converter's manifest lists",
@@ -507,7 +503,7 @@ pub fn stream_source_spans(document: &GgufDocument) -> ServingResult<Vec<StreamS
             ))
         })?;
         let digest = document
-            .tensor_sha256(index)
+            .tensor_digest(index)
             .ok_or_else(|| refusal(format!("the reader has no digest of {}", tensor.name)))?;
         spans.push(StreamSourceSpan {
             name: tensor.name.clone(),
@@ -603,20 +599,21 @@ pub(crate) struct StreamResident {
 }
 
 /// **The resident metadata of the read frozen file** under `binding` (the `decode-routed-stream`
-/// schema), held to the converter's manifest.
+/// schema), held to the converter's manifest; `pinned` is the plain SHA-256 of the file's bytes.
 ///
 /// # Errors
 ///
 /// A document that is not the converted file the manifest names, or not a model the profile admits.
 pub(crate) fn stream_resident(
     document: &GgufDocument,
+    pinned: &[u8; 32],
     converter: &ConverterManifest,
     binding: &BindingSchemaExpectation,
 ) -> ServingResult<StreamResident> {
     if document.byte_order() != GgufByteOrder::Little {
         return Err(refusal("the file is not little-endian"));
     }
-    converter.hold(document)?;
+    converter.hold(document, pinned)?;
     let profile = stream_profile()?;
     let shape = stream_shape(document)?;
     // the converted file is the Flash-Next converter's encoding of the family, whose table it derives from its
@@ -632,7 +629,7 @@ pub(crate) fn stream_resident(
         .map_err(|error| refusal(error.to_string()))?;
     let spans = stream_source_spans(document)?;
     let admitted = AdmittedSourceDescriptor {
-        identity: content_hash("gguf-artifact", document.sha256())?,
+        identity: content_hash("gguf-artifact", document.digest())?,
         length: document.file_len(),
     };
     let snapshot = snapshot_hash(&admitted, profile, &block)?;
@@ -1055,7 +1052,7 @@ fn source_pass(
     source: &ResidentMetadataSource,
     expert: ExpertShape,
 ) -> ServingResult<SourcePass> {
-    let mut hasher = Sha256::new();
+    let mut stored = crate::producer::LeafSink::new(source.source_byte_length)?;
     let mut sink = crate::producer::LeafSink::new(source.destination_length)?;
     let mut units = None;
     match source.source_encoding {
@@ -1072,7 +1069,7 @@ fn source_pass(
                     &mut read,
                     source.source_byte_offset + (unit * unit_bytes) as u64,
                 )?;
-                hasher.update(&read);
+                stored.push(&read);
                 relay
                     .relay(&read, &mut resident)
                     .map_err(|error| refusal(format!("{} unit {unit}: {error}", source.name)))?;
@@ -1095,7 +1092,7 @@ fn source_pass(
                 .map_err(|_| refusal("a matrix larger than the target"))?;
             let mut read = vec![0_u8; length];
             read_at(file, &mut read, source.source_byte_offset)?;
-            hasher.update(&read);
+            stored.push(&read);
             let mut resident = vec![
                 0_u8;
                 usize::try_from(source.destination_length)
@@ -1117,14 +1114,13 @@ fn source_pass(
                 let take = (source.source_byte_length - done).min(READ_BYTES as u64) as usize;
                 let piece = read.get_mut(..take).unwrap_or_default();
                 read_at(file, piece, source.source_byte_offset + done)?;
-                hasher.update(&*piece);
+                stored.push(piece);
                 sink.push(piece);
                 done += take as u64;
             }
         }
     }
-    let digest: [u8; 32] = hasher.finalize().into();
-    if digest != *source.source_content_hash.digest() {
+    if stored.source_digest(source.source_byte_length)? != *source.source_content_hash.digest() {
         return Err(refusal(format!(
             "{}'s bytes are not the ones the reader hashed",
             source.name

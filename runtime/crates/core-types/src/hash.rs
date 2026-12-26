@@ -35,6 +35,29 @@ impl SchemaId {
         }
     }
 
+    /// The version of the digests a model file is admitted with, all over the same leaves (ADR-0035 amendment of 2026-12-25).
+    pub const SOURCE_DIGEST_VERSION: u32 = 2;
+
+    /// The schema `name` of what a source is admitted with: a GGUF file's, a pair's and a source tensor's digest in their one
+    /// version, any other in its first.
+    ///
+    /// # Errors
+    /// As [`Self::new`].
+    pub fn of_source(name: &str) -> CoreResult<Self> {
+        let over_leaves = matches!(
+            name,
+            "gguf-artifact" | "gguf-set" | "tentaforge-model-source"
+        );
+        Self::new(
+            name,
+            if over_leaves {
+                Self::SOURCE_DIGEST_VERSION
+            } else {
+                1
+            },
+        )
+    }
+
     #[must_use]
     pub fn name(&self) -> &str {
         &self.name

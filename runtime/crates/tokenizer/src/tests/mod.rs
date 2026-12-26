@@ -189,7 +189,7 @@ impl Builder {
     pub(crate) fn build(self) -> TokenizerConstruction<()> {
         let contract = TokenizerContract {
             kind: self.kind,
-            source_model_sha256: [0; 32],
+            source_model_digest: [0; 32],
             model: self.model,
             pre_tokenizer: self.pre_tokenizer,
             vocabulary_size: self.tokens.len() as u64,

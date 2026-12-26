@@ -576,5 +576,5 @@ pub(crate) fn load(path: &Path) -> Result<(TowerParts, [u8; 32]), VisionError> {
         merger_down_bias: source.values("mm.2.bias", &[shape.output_width as u64])?,
         shape,
     };
-    Ok((parts, document.sha256()))
+    Ok((parts, document.digest()))
 }

@@ -2777,9 +2777,9 @@ impl GgufWeightSource {
     /// wrap — the document stores them relative and the registry checks them against the file
     /// length, so the two have to be in the same coordinates.
     pub fn of(document: &GgufDocument) -> ModelRuntimeResult<Self> {
-        let domain = tenta_core_types::SchemaId::new("gguf-artifact", 1)
+        let domain = tenta_core_types::SchemaId::of_source("gguf-artifact")
             .map_err(ModelRuntimeRefusal::Core)?;
-        let artifact_hash = ContentHash::new(domain, document.sha256());
+        let artifact_hash = ContentHash::new(domain, document.digest());
         let mut metadata = ArtifactMetadata::new();
         let mut usage = GgufMetadataUsage::new();
         for entry in document.metadata_entries() {
@@ -4834,7 +4834,7 @@ mod gguf_metadata_transcript_tests {
             let registry = TensorRegistry {
                 format: WeightArtifactFormat::Gguf,
                 artifact_hash: ContentHash::new(
-                    tenta_core_types::SchemaId::new("gguf-artifact", 1).expect("domain"),
+                    tenta_core_types::SchemaId::of_source("gguf-artifact").expect("domain"),
                     [0; 32],
                 ),
                 artifact_len: 0,
@@ -4892,7 +4892,7 @@ mod gguf_shared_source_tests {
             let document_read = read(bytes);
             let document = document_read.document();
             let source = GgufWeightSource::of(document).expect("common source path");
-            assert_eq!(source.artifact_hash().digest(), &document.sha256());
+            assert_eq!(source.artifact_hash().digest(), &document.digest());
             assert_eq!(
                 source.metadata().get("value.f32"),
                 Some(&MetadataScalar::Float32Bits(0x7f80_0001))
@@ -7439,7 +7439,10 @@ mod registered_scalar_source_tests {
                 other => panic!("whole source refused: {:?}", other.refusal()),
             };
             let document = ready.document();
-            assert_eq!(document.sha256(), sha);
+            assert_eq!(
+                <[u8; 32]>::from(<sha2::Sha256 as sha2::Digest>::digest(&bytes[..])),
+                sha
+            );
             assert_eq!(document.version(), 2);
             assert_eq!(
                 document.byte_order(),
@@ -7821,7 +7824,7 @@ mod registered_block_source_tests {
             let document = document_read.document();
             assert_eq!(document.data_offset(), 64);
             let source = GgufWeightSource::of(document).expect("actual source");
-            assert_eq!(source.artifact_hash().digest(), &document.sha256());
+            assert_eq!(source.artifact_hash().digest(), &document.digest());
             let tensor = source.tensors().first().expect("one actual tensor");
             assert_eq!(tensor.name(), "w");
             assert_eq!(tensor.dimensions(), &[32]);
@@ -8162,7 +8165,7 @@ mod registered_block_source_tests {
             };
             let document = document_read.document();
             let source = GgufWeightSource::of(document).expect("actual affine source");
-            assert_eq!(source.artifact_hash().digest(), &document.sha256());
+            assert_eq!(source.artifact_hash().digest(), &document.digest());
             let mut encoding = source
                 .tensors()
                 .first()
@@ -8384,7 +8387,7 @@ mod registered_block_source_tests {
             };
             let document = document_read.document();
             let source = GgufWeightSource::of(document).expect("source");
-            assert_eq!(source.artifact_hash().digest(), &document.sha256());
+            assert_eq!(source.artifact_hash().digest(), &document.digest());
             let mut encoding = source
                 .tensors()
                 .first()
@@ -8643,7 +8646,7 @@ mod registered_block_source_tests {
             };
             let document = document_read.document();
             let source = GgufWeightSource::of(document).expect("source");
-            assert_eq!(source.artifact_hash().digest(), &document.sha256());
+            assert_eq!(source.artifact_hash().digest(), &document.digest());
             let original = source
                 .tensors()
                 .first()
@@ -9211,7 +9214,10 @@ mod indexed_grid_source_tests {
                 }
             };
             let document = read.document();
-            assert_eq!(document.sha256(), expected_sha256);
+            assert_eq!(
+                <[u8; 32]>::from(<sha2::Sha256 as sha2::Digest>::digest(bytes)),
+                expected_sha256
+            );
             assert_eq!(document.version(), version);
             assert_eq!(
                 document.byte_order(),
@@ -9520,7 +9526,10 @@ mod q1_q2_tq2_source_tests {
                 }
             };
             let document = read.document();
-            assert_eq!(document.sha256(), expected_hash);
+            assert_eq!(
+                <[u8; 32]>::from(<sha2::Sha256 as sha2::Digest>::digest(bytes)),
+                expected_hash
+            );
             assert_eq!(document.version(), version);
             assert_eq!(
                 document.byte_order(),
@@ -9541,7 +9550,7 @@ mod q1_q2_tq2_source_tests {
             assert_eq!(declared.relative_offset, 0);
             assert_eq!(declared.byte_len, block_bytes as u64);
             let source = GgufWeightSource::of(document).expect("source facts");
-            assert_eq!(source.artifact_hash().digest(), &expected_hash);
+            assert_eq!(source.artifact_hash().digest(), &document.digest());
             let tensor = source.tensors().first().expect("actual source tensor");
             assert_eq!(tensor.dimensions(), &[elements as u64]);
             assert_eq!(
@@ -9707,7 +9716,10 @@ mod constant_tq1_source_tests {
                 other => panic!("original outcome refusal: {:?}", other.refusal()),
             };
             let document = read.document();
-            assert_eq!(document.sha256(), *sha);
+            assert_eq!(
+                <[u8; 32]>::from(<sha2::Sha256 as sha2::Digest>::digest(&bytes[..])),
+                *sha
+            );
             assert_eq!(document.version(), *version);
             assert_eq!(document.file_len(), bytes.len() as u64);
             assert_eq!(document.data_offset(), 64);
@@ -10028,7 +10040,10 @@ mod f32_lookup_source_tests {
             };
             let document = ready.document();
             assert_eq!(&bytes[..4], b"GGUF");
-            assert_eq!(document.sha256(), *sha);
+            assert_eq!(
+                <[u8; 32]>::from(<sha2::Sha256 as sha2::Digest>::digest(&bytes[..])),
+                *sha
+            );
             assert_eq!(document.version(), *version);
             assert_eq!(document.data_offset(), 64);
             assert_eq!(document.file_len(), bytes.len() as u64);

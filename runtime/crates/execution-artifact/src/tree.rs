@@ -22,7 +22,16 @@
 //! chunk/2 digest   = SHA-256("tentaforge-model-chunk/2\0"  || len:u64 || L:u64 || n:u64 || leaf*)
 //! span/2 digest    = SHA-256("tentaforge-model-span/2\0" || ordinal:u32 || length:u64 || n:u64 ||
 //!                            (offset:u64 || length:u64 || HashRepr)* in offset order)
+//! source/2 digest  = SHA-256("tentaforge-model-source/2\0" || len:u64 || L:u64 || n:u64 || leaf*)
+//! file/2 digest    = SHA-256("gguf-artifact/2\0" || file:u64 || L:u64 || m:u64 || beside* || t:u64 ||
+//!                            (offset:u64 || length:u64 || source/2 digest)* in offset order)
 //! ```
+//!
+//! **A model file's own digests are over the same leaves** (ADR-0035 amendment of 2026-12-25). A source tensor's is the
+//! node over the leaves of its bytes in the file; the file's is over those of its tensors and `beside`, the leaves of every
+//! run of bytes no tensor holds, each run cut from its own first byte, in file order. So admission hashes a byte once, on
+//! every worker, and a tensor stored as the file has it takes its manifest leaves from there. A leaf and the two nodes have
+//! three transcripts, and none is read as another: a leaf's carries no domain, and is never compared with a node.
 //!
 //! `n` is always `ceil(len / L)`. A span's extents are its tensors and its sections; bytes of the
 //! span that no extent covers are zero by ADR-0012's gap rule, so the span node binds them without a
@@ -44,6 +53,8 @@ pub type ChunkDigest = [u8; 32];
 pub(crate) const TENSOR_TREE_DOMAIN: &[u8] = b"tentaforge-model-tensor/2\0";
 pub(crate) const SPAN_TREE_DOMAIN: &[u8] = b"tentaforge-model-span/2\0";
 const WRITE_TREE_DOMAIN: &[u8] = b"tentaforge-model-chunk/2\0";
+const SOURCE_TREE_DOMAIN: &[u8] = b"tentaforge-model-source/2\0";
+const FILE_TREE_DOMAIN: &[u8] = b"gguf-artifact/2\0";
 
 /// How many leaves `length` bytes are cut into.
 ///
@@ -61,6 +72,45 @@ pub fn chunk_leaves(bytes: &[u8]) -> Vec<ChunkDigest> {
         .chunks(TREE_CHUNK_BYTES as usize)
         .map(|leaf| Sha256::digest(leaf).into())
         .collect()
+}
+
+/// The leaves of bytes that arrive in pieces, hashed as they do and never kept.
+#[derive(Clone, Debug, Default)]
+pub struct LeafStream {
+    hasher: Sha256,
+    length: u64,
+    leaves: Vec<ChunkDigest>,
+}
+
+impl LeafStream {
+    pub fn update(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            let room = usize::try_from(TREE_CHUNK_BYTES - self.length).unwrap_or(usize::MAX);
+            let (own, behind) = bytes.split_at(room.min(bytes.len()));
+            self.hasher.update(own);
+            self.length += own.len() as u64;
+            if self.length == TREE_CHUNK_BYTES {
+                self.cut();
+            }
+            bytes = behind;
+        }
+    }
+
+    /// Ends the run: the next byte begins a leaf of its own.
+    pub fn cut(&mut self) {
+        if self.length > 0 {
+            self.leaves
+                .push(std::mem::take(&mut self.hasher).finalize().into());
+            self.length = 0;
+        }
+    }
+
+    /// Every leaf, the last run's end among them.
+    #[must_use]
+    pub fn finish(mut self) -> Vec<ChunkDigest> {
+        self.cut();
+        self.leaves
+    }
 }
 
 /// The most threads that hash leaves at once: a 16 MiB write is 16 leaves.
@@ -143,6 +193,69 @@ pub fn write_tree_hash(
         SchemaId::new("tentaforge-model-chunk", 2).map_err(|_| refusal("chunk schema"))?,
         node(WRITE_TREE_DOMAIN, length, leaves)?,
     ))
+}
+
+/// The digest of a source tensor of `length` bytes with these leaves, its `tentaforge-model-source`/2 hash.
+///
+/// # Errors
+/// Refuses a leaf list whose count is not `ceil(length / TREE_CHUNK_BYTES)`.
+pub fn source_tree_digest(
+    length: u64,
+    leaves: &[ChunkDigest],
+) -> ExecutionArtifactResult<[u8; 32]> {
+    node(SOURCE_TREE_DOMAIN, length, leaves)
+}
+
+/// A tensor of a model file: its first byte there, its length and its [`source_tree_digest`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SourceExtent {
+    pub offset: u64,
+    pub length: u64,
+    pub digest: [u8; 32],
+}
+
+/// The digest of a model file of `length` bytes, its `gguf-artifact`/2 hash: over `beside`, the leaves of every run of bytes no
+/// tensor holds, in file order, and over its `tensors` in the order of their offsets.
+///
+/// # Errors
+/// Refuses tensors that share a byte, are out of order or run past the file's end, and a count of leaves that is not the runs'. An
+/// empty tensor may name a place inside another.
+pub fn file_tree_digest(
+    length: u64,
+    beside: &[ChunkDigest],
+    tensors: &[SourceExtent],
+) -> ExecutionArtifactResult<[u8; 32]> {
+    let (mut end, mut runs) = (0_u64, 0_usize);
+    for tensor in tensors {
+        if tensor.length > 0 || tensor.offset > end {
+            let run = tensor.offset.checked_sub(end);
+            let run =
+                run.ok_or_else(|| refusal("a source tensor overlaps another or is out of order"))?;
+            runs += chunk_count(run)?;
+        }
+        end = { tensor.offset.checked_add(tensor.length) }
+            .filter(|end| *end <= length)
+            .ok_or_else(|| refusal("a source tensor runs past its file"))?
+            .max(end);
+    }
+    if runs + chunk_count(length - end)? != beside.len() {
+        return Err(refusal(
+            "the leaves beside the tensors do not match the file",
+        ));
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(FILE_TREE_DOMAIN);
+    hasher.update(length.to_le_bytes());
+    hasher.update(TREE_CHUNK_BYTES.to_le_bytes());
+    hasher.update((beside.len() as u64).to_le_bytes());
+    beside.iter().for_each(|leaf| hasher.update(leaf));
+    hasher.update((tensors.len() as u64).to_le_bytes());
+    for tensor in tensors {
+        hasher.update(tensor.offset.to_le_bytes());
+        hasher.update(tensor.length.to_le_bytes());
+        hasher.update(tensor.digest);
+    }
+    Ok(hasher.finalize().into())
 }
 
 /// Why a weights write was refused by a [`LeafLedger`] (TF-P02-080 S3 contract 6.3). A refused
@@ -434,6 +547,100 @@ mod tests {
         )
         .expect("ledger");
         (ledger, a, b)
+    }
+
+    /// The digests a model file is admitted with, against figures taken from the transcripts above by another program: a tensor of
+    /// nothing, of part of a leaf, of one and of a byte more; a file of no tensor, of one at its start, of one with an empty and a
+    /// short one behind it, of one with an empty one inside, and of one that ends where the file does not.
+    #[test]
+    fn a_model_files_digests_are_those_of_their_transcripts() {
+        const LEAF: u64 = TREE_CHUNK_BYTES;
+        let bytes = (0..3 * LEAF + 100).map(|at| (at * 7 + at / 251) as u8);
+        let bytes = bytes.collect::<Vec<_>>();
+        let hex = |own: [u8; 32]| own.map(|byte| format!("{byte:02x}")).concat();
+        let source = |own: &[u8]| source_tree_digest(own.len() as u64, &chunk_leaves(own));
+        for (length, wanted) in [
+            (
+                0,
+                "66e6791b2c8f876eebe25e6cf722d13895435188a0815f924df81f2574866c2e",
+            ),
+            (
+                3,
+                "7576cfcd8e24c8e580142c12a49c55165e20739d7fd90037ef19d82f34ae58dd",
+            ),
+            (
+                LEAF,
+                "6dd6702ac4bd4421a9bb6584ef7c35a2f5a93907703b2cf51667bbedd1f1b3cd",
+            ),
+            (
+                LEAF + 1,
+                "8114c0a83c78cc3b5a7798b219a2f229d30abb98a8e29c112fbd8031d9fb0bda",
+            ),
+        ] {
+            assert_eq!(
+                hex(source(&bytes[..length as usize]).unwrap()),
+                wanted,
+                "{length}"
+            );
+        }
+        let file = |tensors: &[(u64, u64)]| {
+            let (mut end, mut beside) = (0, Vec::new());
+            let mut extents = Vec::new();
+            for &(offset, length) in tensors {
+                let (first, last) = (offset as usize, (offset + length) as usize);
+                beside.extend(chunk_leaves(&bytes[end.min(first)..first]));
+                let digest = source(&bytes[first..last]).unwrap();
+                extents.push(SourceExtent {
+                    offset,
+                    length,
+                    digest,
+                });
+                end = last.max(end);
+            }
+            beside.extend(chunk_leaves(&bytes[end..]));
+            (beside, extents)
+        };
+        let whole = bytes.len() as u64;
+        for (tensors, wanted) in [
+            (
+                &[][..],
+                "e662ef5615e77de288d53569c113ebbf16cc4c4a6e3cd5dd3293f4869499ebc1",
+            ),
+            (
+                &[(0, 5)],
+                "ad09f3cb496a9b1a6f088d3217c10168ab2acac8d04fed3e0f0a4deedbf574f3",
+            ),
+            (
+                &[(64, LEAF + 1), (LEAF + 96, 0), (LEAF + 96, 7)],
+                "3c0cab65c99dab34fd3483973ba676a98e2b8e2f3fa4e611efcbf0911e022a5b",
+            ),
+            (
+                &[(0, 8), (4, 0)],
+                "c2b556ba87f2ffc30455ebd2ea9747bbd6e551a8c7acffd745c68eee4e15926c",
+            ),
+            (
+                &[(LEAF + 10, 2 * LEAF)],
+                "f3ea7fd6808566a06b7c04bc6f6c4aa42b0ca1cb9c5094c17eff24b2ba36f85c",
+            ),
+        ] {
+            let (beside, extents) = file(tensors);
+            let own = file_tree_digest(whole, &beside, &extents).unwrap();
+            assert_eq!(hex(own), wanted, "{tensors:?}");
+            assert!(file_tree_digest(whole, &beside[1..], &extents).is_err());
+        }
+        // one that overlaps another, one out of order and one past the file's end
+        for tensors in [[(0, 8), (4, 8)], [(8, 4), (0, 4)], [(0, 4), (whole, 1)]] {
+            let extents = tensors.map(|(offset, length)| SourceExtent {
+                offset,
+                length,
+                digest: [0; 32],
+            });
+            assert!(
+                file_tree_digest(whole, &[], &extents).is_err(),
+                "{tensors:?}"
+            );
+        }
+        assert!(source_tree_digest(LEAF + 1, &[[0; 32]]).is_err());
     }
 
     #[test]

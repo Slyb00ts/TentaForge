@@ -932,7 +932,7 @@ impl DenseFile {
     fn of(file: &GgufFile, shape: &DenseShape) -> R<Self> {
         let hash = |schema: &str| -> R<ContentHash> {
             Ok(ContentHash::new(
-                SchemaId::new(schema, 1).map_err(fail)?,
+                SchemaId::of_source(schema).map_err(fail)?,
                 [0; 32],
             ))
         };

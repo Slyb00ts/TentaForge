@@ -437,7 +437,7 @@ mod geometry_tests {
 
     fn hash(byte: u8) -> tenta_core_types::ContentHash {
         tenta_core_types::ContentHash::new(
-            tenta_core_types::SchemaId::new("tentaforge-model-source", 1).expect("a schema"),
+            tenta_core_types::SchemaId::of_source("tentaforge-model-source").expect("a schema"),
             [byte; 32],
         )
     }

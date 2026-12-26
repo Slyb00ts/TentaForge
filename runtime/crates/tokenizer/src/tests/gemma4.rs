@@ -416,14 +416,14 @@ fn embeddinggemma2() -> Option<Tokenizer> {
         panic!("the EmbeddingGemma 2 document must be complete");
     };
     let document = document.document();
-    assert_eq!(hex(&document.sha256()), GGUF_SHA256, "the pinned SHA-256");
+    assert_eq!(hex(&document.digest()), GGUF_SHA256, "the pinned SHA-256");
 
     let mut contract = ContractConstruction::prepare();
     assert!(
         TokenizerContract::from_declared(
             &mut contract,
             document.metadata_entries(),
-            document.sha256(),
+            document.digest(),
             Some(ContractRule::Gemma4),
             false,
         ),
@@ -646,6 +646,20 @@ fn gemma4_e2b() -> Option<Tokenizer> {
     gemma4_tokenizer(profile, path)
 }
 
+/// The plain SHA-256 of a whole file: what a release's pin names, and nothing admission computes.
+fn plain_sha256(path: &str) -> [u8; 32] {
+    let mut whole = Sha256::new();
+    let mut file = std::fs::File::open(path).expect("the file opens");
+    let mut piece = vec![0; 1 << 20];
+    loop {
+        let read = std::io::Read::read(&mut file, &mut piece).expect("the file reads");
+        if read == 0 {
+            return whole.finalize().into();
+        }
+        whole.update(&piece[..read]);
+    }
+}
+
 /// The tokenizer a Gemma 4 text file declares, read through its frozen profile as serving admits it.
 fn gemma4_tokenizer(profile: ReleasePin, path: &str) -> Option<Tokenizer> {
     use crate::tokenizer::{TokenizerConstructionOutcome, TokenizerOpenInput};
@@ -675,7 +689,7 @@ fn gemma4_tokenizer(profile: ReleasePin, path: &str) -> Option<Tokenizer> {
     let tokenizer = ready.tokenizer().expect("the ready tokenizer").clone();
     let contract = tokenizer.contract();
     assert_eq!(tokenizer.algorithm(), TokenizerAlgorithm::Gemma4);
-    assert_eq!(contract.source_model_sha256, profile.sha256());
+    assert_eq!(plain_sha256(path), profile.sha256());
     assert_eq!(
         (contract.model.as_str(), contract.pre_tokenizer.as_str()),
         ("gemma4", "")
@@ -1143,7 +1157,7 @@ fn gemma4_e2b_merge_rules() -> Option<Vec<Box<[u8]>>> {
         panic!("the Gemma 4 E2B document must be complete");
     };
     let document = document.document();
-    assert_eq!(document.sha256(), profile.sha256(), "the pinned SHA-256");
+    assert_eq!(plain_sha256(path), profile.sha256(), "the pinned SHA-256");
     let mut raw = RawVocabularyConstruction::prepare();
     assert!(
         read_vocabulary(&mut raw, document, VocabularyLimits::default()),

@@ -16,7 +16,7 @@ const PROFILE_GOLDEN: &[u8] = include_bytes!("../goldens/qwen4-exp-v1.bin");
 const BLOCK_GOLDEN: &[u8] = include_bytes!("../goldens/qwen4-exp-stream-v8.bin");
 
 fn hash(name: &str, value: u8) -> ContentHash {
-    ContentHash::new(SchemaId::new(name, 1).expect("schema"), [value; 32])
+    ContentHash::new(SchemaId::of_source(name).expect("schema"), [value; 32])
 }
 
 fn profile() -> &'static ResidentProfile {

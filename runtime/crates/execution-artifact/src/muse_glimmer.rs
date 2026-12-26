@@ -25,7 +25,7 @@ use super::{
     ResidentMetadataSource, ResidentRegionMetadata, WEIGHTS_SPAN_KIND, align_up, is_zero,
 };
 use crate::{ExecutionArtifactResult, Reader, ResidentFormatRecipe, Writer, refusal};
-use tenta_core_types::{AttentionWidths, ContentHash, KvLayout, ModelShape};
+use tenta_core_types::{AttentionWidths, ContentHash, KvLayout, ModelShape, SchemaId};
 
 /// The domain of metadata version 13, which only this profile carries: one byte longer than the domains of versions 1
 /// to 9, as versions 10 and 12 are.
@@ -704,7 +704,7 @@ pub(super) fn validate_structure(
             .ok_or_else(|| refusal("source identity or bounds are invalid"))?;
         if source.source_artifact_hash != context.admitted_source.identity
             || source.source_content_hash.domain().name() != "tentaforge-model-source"
-            || source.source_content_hash.domain().version() != 1
+            || source.source_content_hash.domain().version() != SchemaId::SOURCE_DIGEST_VERSION
             || is_zero(source.source_content_hash.digest())
         {
             return Err(refusal("source identity or bounds are invalid"));

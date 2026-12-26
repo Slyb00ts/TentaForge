@@ -670,7 +670,7 @@ fn a_gguf_written_in_bf16_f16_and_q8_0_loads_to_the_same_tower() {
     let _ = std::fs::remove_file(&path);
     let loaded = loaded.expect("load");
     assert_eq!(*loaded.shape(), shape);
-    assert!(loaded.source_sha256().is_some());
+    assert!(loaded.source_digest().is_some());
     let reference = VisionTower::from_parts(parts).expect("tower");
     let values = shape.patch_values();
     let patches: Vec<f32> = (0..4 * 2 * values).map(wiggle).collect();

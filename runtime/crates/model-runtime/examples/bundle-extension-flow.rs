@@ -635,7 +635,7 @@ fn main() -> std::process::ExitCode {
         // ---- the format swap -------------------------------------------------------------------------
         let mut swapped = manifest.clone();
         let reexported =
-            fixture_hash("safetensors-artifact", &document.sha256()).map_err(io::Error::other)?;
+            fixture_hash("safetensors-artifact", &document.digest()).map_err(io::Error::other)?;
         swapped.target =
             swapped
                 .target

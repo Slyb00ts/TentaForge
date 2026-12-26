@@ -56,7 +56,7 @@ pub struct DSpineImage {
     pub layout: DSpineLayout,
     pub bytes: Vec<u8>,
     /// SHA-256 of the weights file the image was converted from.
-    pub source_sha256: [u8; 32],
+    pub source_digest: [u8; 32],
     /// [`DSPINE_Q8_0_TRANSFORMATION`] or [`DSPINE_MXFP4_MLP_TRANSFORMATION`].
     pub transformation: &'static str,
     /// The largest distance any `Q8_0` weight moved (the MXFP4 planes' error is their format's).
@@ -105,7 +105,7 @@ impl DSpineImage {
         crate::dflash::image_load(
             &crate::dflash::ImageLoadParts {
                 shape_bytes: &tenta_execution_artifact::encode_dspine_shape(shape),
-                source_sha256: self.source_sha256,
+                source_digest: self.source_digest,
                 transformation: self.transformation,
                 image: &self.bytes,
                 layers: words(shape.layers),
@@ -282,7 +282,7 @@ impl DSpineImage {
             shape,
             layout,
             bytes,
-            source_sha256: source.sha256(),
+            source_digest: source.sha256(),
             transformation: match mlp {
                 DSpineEncoding::Q8_0 => DSPINE_Q8_0_TRANSFORMATION,
                 DSpineEncoding::Mxfp4 => DSPINE_MXFP4_MLP_TRANSFORMATION,

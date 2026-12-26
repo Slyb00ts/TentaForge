@@ -50,8 +50,10 @@
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use sha2::{Digest, Sha256};
+use tenta_execution_artifact::{ChunkDigest, chunk_leaves, leaf_threads, source_tree_digest};
 
 use crate::gguf::{
     GgufDocument, GgufHeader, MetadataArray, MetadataEntry, MetadataValue, QuantizationType,
@@ -1356,7 +1358,7 @@ pub fn read_rank_merged_tokenizer(
     Ok(GgufDocument::of_release(
         0,
         content.finalize().into(),
-        Vec::new(),
+        (Vec::new(), Vec::new()),
         metadata.entries,
         metadata.arrays,
         Vec::new(),
@@ -1487,7 +1489,7 @@ pub fn read_release(directory: &Path) -> Result<(GgufDocument, ReleaseFiles), Re
         tensors,
         files,
     } = parts;
-    let tensor_sha256 = hash_tensors(&files, &tensors)?;
+    let hashed = hash_tensors(&files, &tensors)?;
     let mut content = Sha256::new();
     content.update(b"tentaforge safetensors release\0");
     for (name, bytes) in &sources {
@@ -1495,7 +1497,7 @@ pub fn read_release(directory: &Path) -> Result<(GgufDocument, ReleaseFiles), Re
         content.update((bytes.len() as u64).to_le_bytes());
         content.update(Sha256::digest(bytes));
     }
-    for (tensor, digest) in tensors.iter().zip(&tensor_sha256) {
+    for (tensor, digest) in tensors.iter().zip(&hashed.0) {
         content.update(tensor.name.as_bytes());
         content.update((tensor.quantization as u32).to_le_bytes());
         for dimension in &tensor.dimensions {
@@ -1507,7 +1509,7 @@ pub fn read_release(directory: &Path) -> Result<(GgufDocument, ReleaseFiles), Re
     let document = GgufDocument::of_release(
         files.total,
         content.finalize().into(),
-        tensor_sha256,
+        hashed,
         metadata.entries,
         metadata.arrays,
         tensors,
@@ -1551,7 +1553,7 @@ pub fn read_release_tokenizer(directory: &Path) -> Result<GgufDocument, ReleaseE
     Ok(GgufDocument::of_release(
         0,
         content.finalize().into(),
-        Vec::new(),
+        (Vec::new(), Vec::new()),
         metadata.entries,
         metadata.arrays,
         Vec::new(),
@@ -2207,64 +2209,69 @@ fn order_key(name: &str) -> (usize, String) {
         .unwrap_or_else(|| (0, name.to_owned()))
 }
 
-/// **Each tensor's SHA-256 over its bytes in the stream**, the tensors shared out over the host's cores.
+/// A digest a tensor, and the leaves each is over.
+type HashedTensors = (Vec<[u8; 32]>, Vec<Vec<ChunkDigest>>);
+
+/// **Each tensor's leaves and its digest over them** (`tentaforge-model-source`/2), the leaves shared out over the host's cores.
 fn hash_tensors(
     files: &ReleaseFiles,
     tensors: &[TensorDescriptor],
-) -> Result<Vec<[u8; 32]>, ReleaseError> {
-    let workers = std::thread::available_parallelism()
-        .map_or(4, std::num::NonZeroUsize::get)
-        .clamp(1, 8);
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let results: Vec<std::sync::Mutex<Option<io::Result<[u8; 32]>>>> = tensors
-        .iter()
-        .map(|_| std::sync::Mutex::new(None))
-        .collect();
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            scope.spawn(|| {
-                let mut buffer = vec![0_u8; HASH_CHUNK];
-                loop {
-                    let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some(tensor) = tensors.get(index) else {
-                        return;
-                    };
-                    let digest = (|| {
-                        let mut hasher = Sha256::new();
-                        let mut done = 0_u64;
-                        while done < tensor.byte_len {
-                            let count =
-                                usize::try_from((tensor.byte_len - done).min(HASH_CHUNK as u64))
-                                    .map_err(|_| {
-                                        io::Error::other("a chunk past the address space")
-                                    })?;
-                            let chunk = buffer
-                                .get_mut(..count)
-                                .ok_or_else(|| io::Error::other("a chunk past its buffer"))?;
-                            files.read_exact_at(chunk, tensor.relative_offset + done)?;
-                            hasher.update(&*chunk);
-                            done += count as u64;
-                        }
-                        Ok(hasher.finalize().into())
-                    })();
-                    if let Some(slot) = results.get(index)
-                        && let Ok(mut slot) = slot.lock()
-                    {
-                        *slot = Some(digest);
-                    }
-                }
-            });
-        }
+) -> Result<HashedTensors, ReleaseError> {
+    type Piece = (usize, Vec<ChunkDigest>);
+    // a tensor's bytes in pieces of whole leaves, so that a large one keeps every worker busy
+    let pieces = tensors.iter().enumerate().flat_map(|(at, tensor)| {
+        let starts = (0..tensor.byte_len).step_by(HASH_CHUNK);
+        starts.map(move |from| (at, from))
     });
-    results
-        .into_iter()
-        .zip(tensors)
-        .map(|(slot, tensor)| match slot.into_inner().ok().flatten() {
-            Some(Ok(digest)) => Ok(digest),
-            Some(Err(error)) => Err(ReleaseError::Io(PathBuf::from(&tensor.name), error)),
-            None => Err(refused(format!("{} was not hashed", tensor.name))),
-        })
-        .collect()
+    let pieces = pieces.collect::<Vec<_>>();
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut buffer = vec![0_u8; HASH_CHUNK];
+        let mut done: Vec<Piece> = Vec::new();
+        loop {
+            let own = next.fetch_add(1, Ordering::Relaxed);
+            let Some(&(at, from)) = pieces.get(own) else {
+                return Ok(done);
+            };
+            let tensor = &tensors[at];
+            let count = (tensor.byte_len - from).min(HASH_CHUNK as u64) as usize;
+            let bytes = &mut buffer[..count];
+            if let Err(error) = files.read_exact_at(bytes, tensor.relative_offset + from) {
+                // the other workers take no further piece
+                next.store(pieces.len(), Ordering::Relaxed);
+                return Err(ReleaseError::Io(PathBuf::from(&tensor.name), error));
+            }
+            done.push((own, chunk_leaves(bytes)));
+        }
+    };
+    let workers = leaf_threads().min(pieces.len().max(1));
+    let replies = std::thread::scope(|scope| {
+        let workers = (0..workers).map(|_| scope.spawn(work)).collect::<Vec<_>>();
+        let ended =
+            |worker: std::thread::ScopedJoinHandle<'_, Result<Vec<Piece>, ReleaseError>>| {
+                let lost = |_| Err(refused("a worker that hashes tensors panicked".to_owned()));
+                worker.join().unwrap_or_else(lost)
+            };
+        workers
+            .into_iter()
+            .map(ended)
+            .collect::<Result<Vec<_>, _>>()
+    })?;
+    let mut done = replies.into_iter().flatten().collect::<Vec<_>>();
+    done.sort_unstable_by_key(|own| own.0);
+    let mut leaves = vec![Vec::new(); tensors.len()];
+    for (own, hashed) in done {
+        leaves[pieces[own].0].extend(hashed);
+    }
+    let digest = |(tensor, leaves): (&TensorDescriptor, &Vec<ChunkDigest>)| {
+        source_tree_digest(tensor.byte_len, leaves).map_err(|why| refused(why.to_string()))
+    };
+    let digests = tensors
+        .iter()
+        .zip(&leaves)
+        .map(digest)
+        .collect::<Result<_, _>>()?;
+    Ok((digests, leaves))
 }
 
 #[path = "release_qwen4.rs"]

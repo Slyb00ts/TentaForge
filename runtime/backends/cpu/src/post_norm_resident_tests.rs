@@ -165,7 +165,7 @@ fn the_workspace_is_one_encodes_working_rows() {
 }
 
 fn hash(domain: &str, fill: u8) -> ContentHash {
-    ContentHash::new(SchemaId::new(domain, 1).expect("schema"), [fill; 32])
+    ContentHash::new(SchemaId::of_source(domain).expect("schema"), [fill; 32])
 }
 
 /// **A seeded small encoder as the producer lays it out**: its admitted "file", the metadata and its bytes under the

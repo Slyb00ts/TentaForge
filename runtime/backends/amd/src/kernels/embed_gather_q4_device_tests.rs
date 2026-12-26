@@ -67,7 +67,7 @@ fn record(rows: usize, columns: usize) -> ResidentMetadataSource {
     let padded = rows.div_ceil(ROW_PADDING_MULTIPLE) * ROW_PADDING_MULTIPLE;
     let steps = columns / BLOCK_ELEMENTS;
     let hash = ContentHash::new(
-        SchemaId::new("tentaforge-model-source", 1).expect("schema"),
+        SchemaId::of_source("tentaforge-model-source").expect("schema"),
         [7; 32],
     );
     ResidentMetadataSource {

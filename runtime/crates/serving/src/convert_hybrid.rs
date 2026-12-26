@@ -944,7 +944,9 @@ fn convert(
         return Err(refused("the pinned metadata GGUF has no completed read"));
     };
     let document = ready.document();
-    if document.file_len() != donor.bytes || document.sha256() != donor.sha256 {
+    if document.file_len() != donor.bytes
+        || crate::convert::pinned_digest(&source.join(donor.path))? != donor.sha256
+    {
         return Err(refused("the metadata GGUF is not the pinned file"));
     }
     let template = std::fs::read(source.join("chat_template.jinja"))
@@ -1212,8 +1214,8 @@ fn rebuild_from_document(
             .seek(SeekFrom::Start(offset))
             .and_then(|_| input.read_exact(buffer))
             .map_err(|error| format!("{}: {error}", tensor.name))?;
-        let digest: [u8; 32] = Sha256::digest(&*buffer).into();
-        if document.tensor_sha256(source) != Some(digest) {
+        let digest = crate::producer::source_digest(buffer).map_err(|error| error.to_string())?;
+        if document.tensor_digest(source) != Some(digest) {
             return Err(format!("{} changed after it was first read", tensor.name));
         }
         if tensor.name.ends_with(".ssm_a") {
@@ -1271,12 +1273,13 @@ pub fn rebuild_quark_mxfp4(
         return Err(refused(format!("{} has no completed read", path.display())));
     };
     let document = ready.document();
-    if document.file_len() != pinned.bytes || document.sha256() != pinned.sha256 {
+    let held = crate::convert::pinned_digest(&path)?;
+    if document.file_len() != pinned.bytes || held != pinned.sha256 {
         return Err(refused(format!(
             "{} is {} bytes with SHA-256 {}; {} at {} pins {} bytes with SHA-256 {}",
             path.display(),
             document.file_len(),
-            hex(&document.sha256()),
+            hex(&held),
             published.repository,
             published.revision,
             pinned.bytes,
@@ -1478,7 +1481,13 @@ mod tests {
             panic!("the rebuilt file was not read");
         };
         let served = served.document();
-        assert_eq!((served.file_len(), served.sha256()), (bytes, sha256));
+        assert_eq!(
+            (
+                served.file_len(),
+                crate::convert::pinned_digest(&output).expect("the file")
+            ),
+            (bytes, sha256)
+        );
         assert_eq!(tensors, 6);
         let names: Vec<&str> = served
             .tensors()

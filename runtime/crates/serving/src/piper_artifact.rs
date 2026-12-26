@@ -35,7 +35,7 @@ fn refusal(reason: impl Into<String>) -> ServingRefusal {
 
 fn content_hash(domain: &str, digest: [u8; 32]) -> ServingResult<ContentHash> {
     Ok(ContentHash::new(
-        SchemaId::new(domain, 1).map_err(|error| refusal(error.to_string()))?,
+        SchemaId::of_source(domain).map_err(|error| refusal(error.to_string()))?,
         digest,
     ))
 }
@@ -251,7 +251,10 @@ pub fn voice_artifact(
             } else {
                 dims.iter().map(|dim| *dim as u64).collect()
             },
-            content_hash: content_hash("tentaforge-model-source", Sha256::digest(payload).into())?,
+            content_hash: content_hash(
+                "tentaforge-model-source",
+                crate::producer::source_digest(payload)?,
+            )?,
         });
     }
     let length = voice_stream_length(&spans).map_err(|error| refusal(error.to_string()))?;

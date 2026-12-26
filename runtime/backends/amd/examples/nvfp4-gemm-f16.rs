@@ -101,7 +101,7 @@ fn source_element(row: &[u8], column: usize) -> (u8, u8) {
 
 fn hash(value: u8) -> ContentHash {
     ContentHash::new(
-        SchemaId::new("tentaforge-model-source", 1).expect("schema"),
+        SchemaId::of_source("tentaforge-model-source").expect("schema"),
         [value; 32],
     )
 }

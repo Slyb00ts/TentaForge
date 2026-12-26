@@ -18,7 +18,7 @@ use tenta_execution_artifact::{
 
 fn hash(byte: u8) -> ContentHash {
     ContentHash::new(
-        SchemaId::new("tentaforge-model-source", 1).expect("a schema"),
+        SchemaId::of_source("tentaforge-model-source").expect("a schema"),
         [byte; 32],
     )
 }
@@ -534,7 +534,7 @@ struct Image {
 }
 
 fn content(schema: &str, byte: u8) -> ContentHash {
-    ContentHash::new(SchemaId::new(schema, 1).expect("a schema"), [byte; 32])
+    ContentHash::new(SchemaId::of_source(schema).expect("a schema"), [byte; 32])
 }
 
 /// **A small image of `form`** over [`landing_shape`]: the shared tensor list in the form's pairs (llama.cpp's merged

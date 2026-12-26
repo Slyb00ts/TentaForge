@@ -64,7 +64,7 @@ use crate::{
     refusal, try_vec_with_capacity,
 };
 use tenta_core_types::encoding_code::{MXFP4_RESIDENT, MXFP4_SOURCE};
-use tenta_core_types::{ContentHash, ModelShape, MoeShape, RecurrenceShape, StreamShape};
+use tenta_core_types::{ContentHash, ModelShape, MoeShape, RecurrenceShape, SchemaId, StreamShape};
 
 use super::MoeMetadata;
 
@@ -1896,7 +1896,7 @@ pub(super) fn validate_structure(
             .ok_or_else(|| refusal("source identity or bounds are invalid"))?;
         if source.source_artifact_hash != context.admitted_source.identity
             || source.source_content_hash.domain().name() != "tentaforge-model-source"
-            || source.source_content_hash.domain().version() != 1
+            || source.source_content_hash.domain().version() != SchemaId::SOURCE_DIGEST_VERSION
             || is_zero(source.source_content_hash.digest())
         {
             return Err(refusal("source identity or bounds are invalid"));
@@ -2216,7 +2216,7 @@ fn validate_stored_sources(
             .ok_or_else(|| refusal("source identity or bounds are invalid"))?;
         if source.source_artifact_hash != context.admitted_source.identity
             || source.source_content_hash.domain().name() != "tentaforge-model-source"
-            || source.source_content_hash.domain().version() != 1
+            || source.source_content_hash.domain().version() != SchemaId::SOURCE_DIGEST_VERSION
             || is_zero(source.source_content_hash.digest())
         {
             return Err(refusal("source identity or bounds are invalid"));

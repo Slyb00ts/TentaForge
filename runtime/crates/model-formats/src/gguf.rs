@@ -422,10 +422,12 @@ pub struct GgufDocument {
     byte_order: GgufByteOrder,
     file_len: u64,
     data_offset: u64,
-    sha256: [u8; 32],
-    /// ADR-0035: the SHA-256 of each tensor's exact source bytes, in [`Self::tensors`] order, taken
-    /// from the same byte stream as [`Self::sha256`] so the two cannot describe different bytes.
-    tensor_sha256: Vec<[u8; 32]>,
+    digest: [u8; 32],
+    /// The digest of each tensor's exact source bytes, in [`Self::tensors`] order, over the leaves [`Self::digest`] is over
+    /// too, so the two cannot describe different bytes.
+    tensor_digests: Vec<[u8; 32]>,
+    /// Those leaves, a list a tensor; none for a document that was put together of other ones.
+    tensor_leaves: Vec<Vec<[u8; 32]>>,
     metadata: Vec<MetadataEntry>,
     /// The elements of every array in `metadata`, in the same order, keyed by the same key.
     ///
@@ -442,8 +444,8 @@ impl GgufDocument {
     /// zero), the content digest and each tensor's digest the release reader took of the release's bytes.
     pub(crate) fn of_release(
         file_len: u64,
-        sha256: [u8; 32],
-        tensor_sha256: Vec<[u8; 32]>,
+        digest: [u8; 32],
+        (tensor_digests, tensor_leaves): (Vec<[u8; 32]>, Vec<Vec<[u8; 32]>>),
         metadata: Vec<MetadataEntry>,
         arrays: Vec<(String, MetadataArray)>,
         tensors: Vec<TensorDescriptor>,
@@ -453,8 +455,9 @@ impl GgufDocument {
             byte_order: GgufByteOrder::Little,
             file_len,
             data_offset: 0,
-            sha256,
-            tensor_sha256,
+            digest,
+            tensor_digests,
+            tensor_leaves,
             metadata,
             arrays,
             tensors,
@@ -503,14 +506,22 @@ impl GgufDocument {
         self.data_offset == 0
     }
 
-    pub const fn sha256(&self) -> [u8; 32] {
-        self.sha256
+    /// The file's content identity (`gguf-artifact`/2, [`tenta_execution_artifact::file_tree_digest`]), which is not the plain
+    /// SHA-256 a catalogue pins.
+    pub const fn digest(&self) -> [u8; 32] {
+        self.digest
     }
 
-    /// The SHA-256 of tensor `index`'s exact source bytes, taken in the admission stream.
+    /// The digest of tensor `index`'s exact source bytes (`tentaforge-model-source`/2), taken in the admission stream.
     #[must_use]
-    pub fn tensor_sha256(&self, index: usize) -> Option<[u8; 32]> {
-        self.tensor_sha256.get(index).copied()
+    pub fn tensor_digest(&self, index: usize) -> Option<[u8; 32]> {
+        self.tensor_digests.get(index).copied()
+    }
+
+    /// The leaves it is over, which a manifest carries for a tensor stored as the file has it.
+    #[must_use]
+    pub fn tensor_leaves(&self, index: usize) -> Option<&[[u8; 32]]> {
+        self.tensor_leaves.get(index).map(Vec::as_slice)
     }
 
     pub fn metadata_entries(&self) -> &[MetadataEntry] {
@@ -721,6 +732,44 @@ impl fmt::Display for GgufError {
 
 impl std::error::Error for GgufError {}
 
+/// Tests: the digests of the whole file `bytes` that `document` names the tensors of, taken in one piece: the file's, and each
+/// tensor's with its leaves, in the directory's order.
+#[cfg(test)]
+type TensorDigests = Vec<([u8; 32], Vec<[u8; 32]>)>;
+
+#[cfg(test)]
+fn digests_of(document: &GgufDocument, bytes: &[u8]) -> ([u8; 32], TensorDigests) {
+    use tenta_execution_artifact::{
+        SourceExtent, chunk_leaves, file_tree_digest, source_tree_digest,
+    };
+    let own = document.tensors().iter().map(|own| {
+        let offset = document.data_offset() + own.relative_offset;
+        let leaves = chunk_leaves(&bytes[offset as usize..][..own.byte_len as usize]);
+        let digest = source_tree_digest(own.byte_len, &leaves).expect("a tensor's digest");
+        let extent = SourceExtent {
+            offset,
+            length: own.byte_len,
+            digest,
+        };
+        (extent, leaves)
+    });
+    let own = own.collect::<Vec<_>>();
+    let mut extents = own.iter().map(|own| own.0).collect::<Vec<_>>();
+    extents.sort_by_key(|own| (own.offset, own.length));
+    let (mut end, mut beside) = (0, Vec::new());
+    for extent in &extents {
+        let first = extent.offset as usize;
+        beside.extend(chunk_leaves(&bytes[end.min(first)..first]));
+        end = end.max(first + extent.length as usize);
+    }
+    beside.extend(chunk_leaves(&bytes[end..]));
+    let file = file_tree_digest(bytes.len() as u64, &beside, &extents).expect("the file's digest");
+    let tensors = own
+        .into_iter()
+        .map(|(extent, leaves)| (extent.digest, leaves));
+    (file, tensors.collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -806,16 +855,21 @@ mod tests {
             GgufLimits::default(),
         );
         let document = original.document().expect("the fixture is admitted");
-        let whole: [u8; 32] = Sha256::digest(&bytes).into();
-        assert_eq!(document.sha256(), whole);
+        let (file, tensors) = digests_of(document, &bytes);
+        assert_eq!(document.digest(), file);
         for (index, (name, offset, elements)) in sizes.iter().enumerate() {
             assert_eq!(document.tensors()[index].name, *name);
             let start = data + *offset as usize;
-            let expected: [u8; 32] =
-                Sha256::digest(&bytes[start..start + *elements as usize * 4]).into();
-            assert_eq!(document.tensor_sha256(index), Some(expected), "{name}");
+            let own = &bytes[start..start + *elements as usize * 4];
+            let leaves = tenta_execution_artifact::chunk_leaves(own);
+            assert_eq!(document.tensor_leaves(index), Some(&leaves[..]), "{name}");
+            assert_eq!(
+                document.tensor_digest(index),
+                Some(tensors[index].0),
+                "{name}"
+            );
         }
-        assert_eq!(document.tensor_sha256(sizes.len()), None);
+        assert_eq!(document.tensor_digest(sizes.len()), None);
     }
 
     /// A reader that checks, at every call, that the watermark it was handed is not ahead of the
@@ -912,7 +966,7 @@ mod tests {
 
     /// Three F32 tensors, two of them larger than the admission buffer and one straddling a buffer
     /// boundary, listed out of file order; answers the file, the tensors and the data offset.
-    fn three_tensor_file() -> (Vec<u8>, [FixtureTensor; 3], usize) {
+    pub(super) fn three_tensor_file() -> (Vec<u8>, [FixtureTensor; 3], usize) {
         let sizes: [(&str, u64, u64); 3] = [
             ("c.weight", 8 * 1024 * 1024 + 256, 2 * 1024 * 1024),
             ("a.weight", 0, 768 * 1024),
@@ -1373,7 +1427,7 @@ mod tests {
         // ADR-0070: any length and any digest reach the file's own recognition, which a fixture of no model refuses
         for (file_len, first_byte) in [(1, 0), (u64::MAX, 0xa5)] {
             document.file_len = file_len;
-            document.sha256[0] = first_byte;
+            document.digest[0] = first_byte;
             assert!(matches!(
                 crate::validate_frozen(document),
                 Err(crate::ProfileError::Recognition(_))
@@ -1543,11 +1597,9 @@ mod universal_source_tests {
                 assert_eq!(tensor.quantization.ggml_type(), code);
                 assert_eq!(tensor.quantization.storage(), (elements, stored));
                 assert_eq!(tensor.byte_len, stored * 2);
-                let whole: [u8; 32] = Sha256::digest(&bytes).into();
-                let payload: [u8; 32] =
-                    Sha256::digest(&bytes[document.data_offset() as usize..]).into();
-                assert_eq!(document.sha256(), whole);
-                assert_eq!(document.tensor_sha256(0), Some(payload));
+                let (whole, payload) = digests_of(document, &bytes);
+                assert_eq!(document.digest(), whole);
+                assert_eq!(document.tensor_digest(0), Some(payload[0].0));
                 if code == 9 || code == 15 {
                     assert!(
                         matches!(document.validate_weight_use(), Err(GgufError::IntermediateTensorType(value)) if value == code)

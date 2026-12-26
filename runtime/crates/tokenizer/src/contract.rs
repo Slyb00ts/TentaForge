@@ -105,7 +105,7 @@ pub struct SpecialTokenIds {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TokenizerContract {
     pub kind: TokenizerKind,
-    pub source_model_sha256: [u8; 32],
+    pub source_model_digest: [u8; 32],
     pub model: String,
     /// `tokenizer.ggml.pre` as the file spells it.
     ///
@@ -180,7 +180,7 @@ impl TokenizerContract {
             Self::from_metadata(
                 &mut original.contract,
                 &declared_by(document),
-                document.sha256(),
+                document.digest(),
             )
         }));
         match reply {
@@ -203,14 +203,14 @@ impl TokenizerContract {
     pub(crate) fn from_metadata(
         original: &mut ContractConstruction,
         metadata: &[MetadataEntry],
-        source_model_sha256: [u8; 32],
+        source_model_digest: [u8; 32],
     ) -> bool {
         // **An encoder may declare no template** (jina's MLX embedding repository declares none; TF-P02-079 slice 4): an
         // encoder never frames a conversation, so for a family served as one an absent template is an empty one. Every
         // generator still has to declare one, and a declared one must not be empty.
         let encoder = tenta_model_formats::family_of_metadata(metadata)
             .is_some_and(tenta_core_types::ModelFamily::is_encoder);
-        Self::from_declared(original, metadata, source_model_sha256, None, encoder)
+        Self::from_declared(original, metadata, source_model_digest, None, encoder)
     }
 
     /// The contract a file declares under a rule: the one its `tokenizer.ggml.model` names when `rule` is `None`.
@@ -220,7 +220,7 @@ impl TokenizerContract {
     pub(crate) fn from_declared(
         original: &mut ContractConstruction,
         metadata: &[MetadataEntry],
-        source_model_sha256: [u8; 32],
+        source_model_digest: [u8; 32],
         rule: Option<ContractRule>,
         template_may_be_absent: bool,
     ) -> bool {
@@ -393,7 +393,7 @@ impl TokenizerContract {
             };
             Ok(Self {
                 kind,
-                source_model_sha256,
+                source_model_digest,
                 model,
                 pre_tokenizer,
                 vocabulary_size: tokens,

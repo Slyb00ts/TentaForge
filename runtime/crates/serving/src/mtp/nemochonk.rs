@@ -161,7 +161,7 @@ pub struct NanoMtpImage {
     /// The whole image, every tensor where [`NanoMtpHead::tensors`] places it.
     pub bytes: Vec<u8>,
     /// SHA-256 of the whole sidecar the head was cut from.
-    pub source_sha256: [u8; 32],
+    pub source_digest: [u8; 32],
 }
 
 impl NanoMtpImage {
@@ -200,8 +200,8 @@ impl NanoMtpImage {
                 .ok_or_else(|| refused("a tensor of the head ends past its image"))?;
             at += read as u64;
         }
-        let source_sha256: [u8; 32] = digest.finalize().into();
-        let hex: String = source_sha256.iter().map(|b| format!("{b:02x}")).collect();
+        let source_digest: [u8; 32] = digest.finalize().into();
+        let hex: String = source_digest.iter().map(|b| format!("{b:02x}")).collect();
         if at != file.bytes || hex != file.sha256 {
             return Err(refused(format!(
                 "{} is {at} bytes with SHA-256 {hex}; the catalogue pins {} bytes with SHA-256 {}",
@@ -213,7 +213,7 @@ impl NanoMtpImage {
         Ok(Self {
             head,
             bytes,
-            source_sha256,
+            source_digest,
         })
     }
 
@@ -234,7 +234,7 @@ impl NanoMtpImage {
         crate::dflash::image_load(
             &crate::dflash::ImageLoadParts {
                 shape_bytes: &self.head.encode(),
-                source_sha256: self.source_sha256,
+                source_digest: self.source_digest,
                 transformation: NANO_MTP_TRANSFORMATION,
                 image: &self.bytes,
                 layers: 1,
@@ -518,7 +518,7 @@ mod tests {
         let image = NanoMtpImage {
             bytes: vec![0; head.image_bytes() as usize],
             head,
-            source_sha256: [9; 32],
+            source_digest: [9; 32],
         };
         let load = image.load(2048).expect("a load");
         load.snapshot.admit().expect("a snapshot the ABI admits");

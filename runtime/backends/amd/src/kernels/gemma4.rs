@@ -8395,7 +8395,7 @@ pub(crate) mod rank_tests {
     }
 
     fn hash(name: &str, value: u8) -> ContentHash {
-        ContentHash::new(SchemaId::new(name, 1).expect("schema"), [value; 32])
+        ContentHash::new(SchemaId::of_source(name).expect("schema"), [value; 32])
     }
 
     /// The image metadata of `block`, its sources one after another in name order (no weight bytes).

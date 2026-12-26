@@ -3852,7 +3852,7 @@ fn a_model_load_for_another_card_allocates_nothing_on_the_card() {
     };
     let hash = |value: u8| {
         ContentHashRepr::of(&tenta_core_types::ContentHash::new(
-            tenta_core_types::SchemaId::new("tentaforge-model-source", 1).expect("schema"),
+            tenta_core_types::SchemaId::of_source("tentaforge-model-source").expect("schema"),
             [value; 32],
         ))
         .expect("a wire hash")
@@ -5484,7 +5484,7 @@ fn both_load_paths_refuse_a_longer_prompt_pass() {
     };
     let hash = |value: u8| {
         ContentHashRepr::of(&tenta_core_types::ContentHash::new(
-            tenta_core_types::SchemaId::new("tentaforge-model-source", 1).expect("schema"),
+            tenta_core_types::SchemaId::of_source("tentaforge-model-source").expect("schema"),
             [value; 32],
         ))
         .expect("a wire hash")
@@ -6753,7 +6753,7 @@ fn the_refusal_reason_names_the_last_refused_load_of_the_device() {
 
     let hash = |value: u8| {
         ContentHashRepr::of(&tenta_core_types::ContentHash::new(
-            tenta_core_types::SchemaId::new("tentaforge-model-source", 1).expect("schema"),
+            tenta_core_types::SchemaId::of_source("tentaforge-model-source").expect("schema"),
             [value; 32],
         ))
         .expect("a wire hash")

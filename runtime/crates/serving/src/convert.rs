@@ -69,12 +69,19 @@ pub(crate) fn refused(reason: impl Into<String>) -> ServingRefusal {
     }
 }
 
+/// The plain SHA-256 of the file at `path`, what a release pins: a digest a model is admitted with is over leaves instead.
+pub(crate) fn pinned_digest(path: &Path) -> ServingResult<[u8; 32]> {
+    { digest_file(path) }
+        .map(|own| own.1)
+        .map_err(|error| refused(format!("{}: {error}", path.display())))
+}
+
 pub(crate) fn hex(digest: &[u8; 32]) -> String {
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// The SHA-256 and length of a whole file, read in bounded chunks.
-fn digest_file(path: &Path) -> io::Result<(u64, [u8; 32])> {
+pub(crate) fn digest_file(path: &Path) -> io::Result<(u64, [u8; 32])> {
     let mut file = File::open(path)?;
     let mut hasher = Sha256::new();
     let mut chunk = vec![0_u8; 1 << 20];
@@ -767,7 +774,7 @@ fn convert_gemma_safetensors(
     };
     let document = ready.document();
     if document.file_len() != donor.bytes
-        || document.sha256() != donor.sha256
+        || pinned_digest(&source.join(donor.path))? != donor.sha256
         || document.tensors().len() != 413
     {
         return Err(refused(
@@ -897,7 +904,7 @@ fn convert_gemma_mlx(
     };
     let document = ready.document();
     if document.file_len() != donor.bytes
-        || document.sha256() != donor.sha256
+        || pinned_digest(&source.join(donor.path))? != donor.sha256
         || document.tensors().len() != 413
     {
         return Err(refused(
@@ -1056,7 +1063,7 @@ fn canonicalize_gemma_gguf(
     };
     let document = ready.document();
     if document.file_len() != pinned.bytes
-        || document.sha256() != pinned.sha256
+        || pinned_digest(&path)? != pinned.sha256
         || document.tensors().len() != 413
         || !matches!(document.metadata("general.architecture"), Some(tenta_model_formats::MetadataValue::String(name)) if name == "gemma-embedding2")
     {
@@ -1155,8 +1162,8 @@ fn canonicalize_gemma_gguf(
             .seek(SeekFrom::Start(offset))
             .and_then(|_| input.read_exact(buffer))
             .map_err(|error| error.to_string())?;
-        let digest: [u8; 32] = Sha256::digest(&*buffer).into();
-        if document.tensor_sha256(index) != Some(digest) {
+        let digest = crate::producer::source_digest(buffer).map_err(|error| error.to_string())?;
+        if document.tensor_digest(index) != Some(digest) {
             return Err(format!(
                 "Gemma source tensor {} changed after its original read",
                 tensor.name
@@ -2160,7 +2167,6 @@ mod tests {
     #[test]
     #[ignore = "reads the converted 8 GB Qwen3-Reranker 4B BF16 file and its release"]
     fn a_bf16_release_keeps_every_matrix_byte_for_byte() {
-        use sha2::{Digest, Sha256};
         let release = tenta_core_types::releases::QWEN3_RERANKER_4B_BF16;
         let lineage = release.lineage().expect("a converted release");
         let converted = std::path::Path::new(tenta_test_models::path(
@@ -2194,7 +2200,10 @@ mod tests {
         };
         let document = ready.document();
         assert_eq!(document.file_len(), release.file_len());
-        assert_eq!(document.sha256(), release.sha256());
+        assert_eq!(
+            super::pinned_digest(converted).expect("the file"),
+            release.sha256()
+        );
         let sources = super::source_tensors(lineage, &source).expect("the pinned release");
         let digest_of = |gguf: &str| {
             let index = document
@@ -2204,7 +2213,7 @@ mod tests {
                 .expect(gguf);
             (
                 document.tensors()[index].quantization,
-                document.tensor_sha256(index).expect("a tensor digest"),
+                document.tensor_digest(index).expect("a tensor digest"),
             )
         };
         let source_of = |published: &str| {
@@ -2231,8 +2240,9 @@ mod tests {
         ] {
             let tensor = source_of(published);
             assert_eq!(tensor.dtype, SafetensorsDtype::Bf16, "{published}");
-            let expected: [u8; 32] =
-                Sha256::digest(super::stored_bytes(tensor).expect("stored")).into();
+            let expected =
+                crate::producer::source_digest(&super::stored_bytes(tensor).expect("stored"))
+                    .expect("a digest");
             assert_eq!(
                 digest_of(gguf),
                 (QuantizationType::Bf16, expected),
@@ -2251,7 +2261,7 @@ mod tests {
                 .iter()
                 .flat_map(|value| value.to_le_bytes())
                 .collect();
-            let expected: [u8; 32] = Sha256::digest(widened).into();
+            let expected = crate::producer::source_digest(&widened).expect("a digest");
             assert_eq!(digest_of(gguf), (QuantizationType::F32, expected), "{gguf}");
         }
     }

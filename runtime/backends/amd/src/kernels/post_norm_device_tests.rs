@@ -124,7 +124,7 @@ fn load(context: &NativeContext, window: u64) -> Reranker {
     let (block, spans, file) = converted();
     let hash = |domain: &str| {
         tenta_core_types::ContentHash::new(
-            tenta_core_types::SchemaId::new(domain, 1).expect("schema"),
+            tenta_core_types::SchemaId::of_source(domain).expect("schema"),
             [4; 32],
         )
     };

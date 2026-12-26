@@ -120,7 +120,7 @@ fn main() -> io::Result<()> {
         ));
     }
     println!("family={:?}", model.payload_source().recognised().family);
-    println!("file_sha256={}", hex_digest(model.sha256()));
+    println!("file_digest={}", hex_digest(model.digest()));
     print_range("q4_k", &q4_values);
     print_range("q6_k", &q6_values);
     println!("payload_read=bounded_same_descriptor");

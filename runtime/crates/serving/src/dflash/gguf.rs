@@ -524,7 +524,7 @@ impl DFlashImage {
             shape,
             layout,
             bytes: image,
-            source_sha256: document.sha256(),
+            source_digest: document.digest(),
             transformation: DFLASH2_GGUF_Q4K_TRANSFORMATION,
             largest_reencode_error,
         })
@@ -708,7 +708,7 @@ mod tests {
         );
         GgufDocument::read(&mut read, None).expect("read");
         let document = read.document().expect("a document");
-        assert_eq!(image.source_sha256, document.sha256());
+        assert_eq!(image.source_digest, document.digest());
         let of = |name: &str| {
             let tensor = document
                 .tensors()

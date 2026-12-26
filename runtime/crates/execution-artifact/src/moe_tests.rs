@@ -15,7 +15,7 @@ const PROFILE_GOLDEN: &[u8] = include_bytes!("../goldens/routed-experts-v1.bin")
 const BLOCK_GOLDEN: &[u8] = include_bytes!("../goldens/olmoe-routed-v6.bin");
 
 fn hash(name: &str, value: u8) -> ContentHash {
-    ContentHash::new(SchemaId::new(name, 1).expect("schema"), [value; 32])
+    ContentHash::new(SchemaId::of_source(name).expect("schema"), [value; 32])
 }
 
 fn profile() -> &'static ResidentProfile {

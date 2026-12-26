@@ -17,7 +17,7 @@ use tenta_core_types::encoding_code::{
     BF16_RESIDENT, FP8_CHANNEL_RESIDENT, FP8_CHANNEL_SOURCE, MLX_AFFINE_RESIDENT,
     MLX_AFFINE_SOURCE, MXFP4_RESIDENT, MXFP4_SOURCE, Q5_K_RESIDENT, Q5_K_SOURCE,
 };
-use tenta_core_types::{ModelShape, RecurrenceShape};
+use tenta_core_types::{ModelShape, RecurrenceShape, SchemaId};
 
 pub const RESIDENT_METADATA_DOMAIN: &[u8; 27] = b"tentaforge-model-metadata/1";
 pub const RESIDENT_METADATA_SCHEMA: &str = "tentaforge-model-metadata";
@@ -1048,7 +1048,8 @@ fn validate_external_context(
     };
     if context.admitted_source.length == 0
         || context.admitted_source.identity.domain().name() != source_domain
-        || context.admitted_source.identity.domain().version() != 1
+        || SchemaId::of_source(source_domain).ok().as_ref()
+            != Some(context.admitted_source.identity.domain())
         || is_zero(context.admitted_source.identity.digest())
         || context.expected_model_snapshot.domain().name() != "model-snapshot"
         || context.expected_model_snapshot.domain().version() != (if nano { 2 } else { 1 })
@@ -1515,7 +1516,7 @@ fn validate_sources(
             || source.source_dimensions.len() > 8
             || source.source_artifact_hash != context.admitted_source.identity
             || source.source_content_hash.domain().name() != "tentaforge-model-source"
-            || source.source_content_hash.domain().version() != 1
+            || source.source_content_hash.domain().version() != SchemaId::SOURCE_DIGEST_VERSION
             || is_zero(source.source_content_hash.digest())
         {
             return Err(refusal("source identity or bounds are invalid"));
@@ -3808,7 +3809,7 @@ mod tests {
     const MIXED: &[u8] = include_bytes!("../goldens/mixed-qwen38.bin");
 
     fn hash(name: &str, value: u8) -> ContentHash {
-        ContentHash::new(SchemaId::new(name, 1).expect("schema"), [value; 32])
+        ContentHash::new(SchemaId::of_source(name).expect("schema"), [value; 32])
     }
 
     pub(super) fn profile(name: &str) -> &'static ResidentProfile {
@@ -4770,6 +4771,33 @@ mod tests {
         check_golden(DENSE_7B, "amd-dense-native");
         check_golden(DENSE_11B, "amd-dense-native");
         check_golden(MIXED, "amd-qwen38-mixed");
+    }
+
+    /// A source's digest is read in the one version this build computes: a plugin given the digest of a build before or after
+    /// it refuses the load by name, and that build's plugin refuses this one's.
+    #[test]
+    fn a_sources_digest_of_another_version_is_refused_by_name() {
+        let wire = ResidentMetadata::decode_wire(DENSE_7B).expect("wire golden");
+        let profile = profile("amd-dense-native");
+        let own = SchemaId::SOURCE_DIGEST_VERSION;
+        for version in [own - 1, own + 1] {
+            let mut context = context(&wire, DENSE_7B, profile);
+            let mut source = context.admitted_source.clone();
+            source.identity = ContentHash::new(
+                SchemaId::new("gguf-artifact", version).expect("a schema"),
+                *source.identity.digest(),
+            );
+            context.admitted_source = &source;
+            let Err(refused) = ResidentMetadata::decode(DENSE_7B, &context) else {
+                panic!("version {version} was admitted");
+            };
+            assert!(
+                refused
+                    .to_string()
+                    .contains("external identity input is not authenticated"),
+                "{refused}"
+            );
+        }
     }
 
     #[test]
