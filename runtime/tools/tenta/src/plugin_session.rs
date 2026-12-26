@@ -4082,8 +4082,9 @@ pub(crate) fn speech_verdict(
 /// **What one logical block of a model's pool costs over everything that holds it**, the figure its executor turns a
 /// shortfall in bytes into blocks by (`AdapterModelStepExecutor::with_kv_block_bytes`); `None` where it is not known.
 ///
-/// - **A tensor group** (`ranks`, group 25's `cache_bytes_per_block` a rank): the sum over the ranks, since every rank
-///   holds its key heads' share of every block.
+/// - **A tensor group** (`ranks`, group 25's `cache_bytes_per_block` a rank, what the block costs it in one cached
+///   layer): the sum over the ranks, since every rank holds its key heads' share of every block, times the cached
+///   layers the answer is priced over (`one_layer.1`).
 /// - **A span by layers** (`stages`, each stage's cached layers): one layer's key and value bytes a block
 ///   (`one_layer.0`) times the cached layers of every stage, since each stage holds its own layers' part of the block.
 /// - **One card**: one layer's bytes times the shape's cached layers (`one_layer.1`).
@@ -4098,7 +4099,7 @@ pub(crate) fn pool_block_bytes(
             .fold(0_u64, |sum, part| sum.saturating_add(*part))
     };
     let bytes = match (ranks, stages) {
-        (Some(ranks), _) => sum(ranks),
+        (Some(ranks), _) => sum(ranks).saturating_mul(one_layer?.1),
         (None, Some(stages)) => one_layer?.0.saturating_mul(sum(stages)),
         (None, None) => {
             let (layer, layers) = one_layer?;
@@ -4109,15 +4110,18 @@ pub(crate) fn pool_block_bytes(
 }
 
 /// **[`pool_block_bytes`] card by card**, in the order the model's cards hold it: a tensor group's ranks each their
-/// own figure, a span's stages each one layer's bytes times their cached layers, one card the whole block. Empty
-/// where the figure is not known, so nothing is counted by it.
+/// own figure times the cached layers, a span's stages each one layer's bytes times their cached layers, one card the
+/// whole block. Empty where the figure is not known, so nothing is counted by it.
 pub(crate) fn pool_block_bytes_by_card(
     ranks: Option<&[u64]>,
     stages: Option<&[u64]>,
     one_layer: Option<(u64, u64)>,
 ) -> Vec<u64> {
     match (ranks, stages, one_layer) {
-        (Some(ranks), _, _) => ranks.to_vec(),
+        (Some(ranks), _, Some((_, layers))) => ranks
+            .iter()
+            .map(|rank| rank.saturating_mul(layers))
+            .collect(),
         (None, Some(stages), Some((layer, _))) => stages
             .iter()
             .map(|cached| layer.saturating_mul(*cached))
@@ -11042,21 +11046,27 @@ mod tests {
 
     /// **A model's pool block costs the sum over everything that holds it** (the review of 846331075: a span and a
     /// tensor group were told no figure, so the pair lost the own-cache give and its byte-denominated wants): a group
-    /// of two ranks is the two ranks' block costs summed, a span of stages one layer's bytes over every stage's cached
-    /// layers, one card one layer's bytes over the shape's cached layers; a word that did not answer is unknown.
+    /// of two ranks is the two ranks' block costs summed over the cached layers, a span of stages one layer's bytes over
+    /// every stage's cached layers, one card one layer's bytes over the shape's cached layers; a word that did not answer is unknown.
     ///
-    /// **Mutation.** Tell a group one rank's cost, or a span the loading stage's layers alone: an assertion fails.
+    /// **A rank's figure is one cached layer's** (group 25's contract): summed without the layers, NemoChonk Nano's pair
+    /// was told 10,240 bytes for a block of 81,920, so a verify short of room asked its cache for eight times the
+    /// blocks it lacked and was given none (2026-12-26).
+    ///
+    /// **Mutation.** Tell a group one rank's cost or one layer's, or a span the loading stage's layers alone: an
+    /// assertion fails.
     #[test]
     fn a_pool_block_costs_the_sum_over_what_holds_it() {
         use super::pool_block_bytes;
-        // the AMD pair: each rank holds its key heads' share
+        // the AMD pair: each rank holds its key heads' share, together one card's block
         assert_eq!(
-            pool_block_bytes(Some(&[786_432, 786_432]), None, Some((65_536, 16))),
-            Some(1_572_864)
+            pool_block_bytes(Some(&[32_768, 32_768]), None, Some((65_536, 16))),
+            pool_block_bytes(None, None, Some((65_536, 16)))
         );
+        // NemoChonk Nano's pair: the second card holds the index too
         assert_eq!(
-            pool_block_bytes(Some(&[786_432, 393_216]), None, None),
-            Some(1_179_648)
+            pool_block_bytes(Some(&[4_096, 6_144]), None, Some((10_240, 8))),
+            Some(81_920)
         );
         // a span by layers: 10 cached layers on the first card, 6 on the second
         assert_eq!(
@@ -11071,12 +11081,22 @@ mod tests {
         // unknown: no answer, or nothing cached
         assert_eq!(pool_block_bytes(None, None, None), None);
         assert_eq!(pool_block_bytes(None, Some(&[10, 6]), None), None);
-        assert_eq!(pool_block_bytes(Some(&[0, 0]), None, None), None);
+        assert_eq!(pool_block_bytes(Some(&[4_096, 6_144]), None, None), None);
+        assert_eq!(pool_block_bytes(Some(&[0, 0]), None, Some((0, 8))), None);
         // and card by card, in the order the cards hold it; the parts sum to the whole
         use super::pool_block_bytes_by_card as by_card;
         assert_eq!(
-            by_card(Some(&[786_432, 393_216]), None, None),
-            vec![786_432, 393_216]
+            by_card(Some(&[4_096, 6_144]), None, Some((10_240, 8))),
+            vec![32_768, 49_152]
+        );
+        assert!(by_card(Some(&[4_096, 6_144]), None, None).is_empty());
+        // a drafter ring's ask is counted by the same block: a card's 2 MiB over 32 cached layers takes a ring of 92 MiB in
+        // 46 blocks, not 32 times as many
+        let pair = by_card(Some(&[65_536, 65_536]), None, Some((131_072, 32)));
+        assert_eq!(pair, vec![2 << 20, 2 << 20]);
+        assert_eq!(
+            crate::backend::ring_blocks_by_card(&[92 << 20, 92 << 20], &pair),
+            Some(46)
         );
         assert_eq!(
             by_card(None, Some(&[10, 6]), Some((65_536, 16))),
