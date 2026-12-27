@@ -17,9 +17,9 @@ use crate::device::{
 };
 use crate::error::MetalError;
 use crate::nano_price::{
-    CHANNELS, EXPERTS, EXTENT_BYTES, INDEX, INDEX_PLANE_BYTES, INDEX_SIDES, LATENT_CHANNELS, LIMIT,
-    LISTED, MODEL_WIDTH, RING_BYTES, ROUTE_PICKS, SHARED_JOBS, SIDE_WIDTH, SIDES, SPARSE_BLOCKS,
-    STEP_ROWS, STREAMS, TILE_JOBS, TILE_WORDS, WAVE, index_at, plane_at, wide, wide_bytes,
+    CHANNELS, EXPERTS, HEAD_BLOCK, INDEX, INDEX_PLANE_BYTES, INDEX_SIDES, LATENT_CHANNELS, LIMIT,
+    LISTED, MODEL_WIDTH, ROUTE_PICKS, SHARED_JOBS, SIDE_WIDTH, SIDES, STEP_ROWS, STREAMS,
+    TILE_JOBS, TILE_WORDS, WAVE, index_at, plane_at, wide, wide_bytes,
 };
 
 use super::coded::{CodedForm, CodedRows, NanoCoded};
@@ -55,7 +55,7 @@ pub(super) const TURNED: usize = LIMIT / TURN_THREADS * GATHERED_TURN;
 /// **The room of a wave of a decode row**: its [`SCORED_ROW`], then the places of its best; the waves a row has room for
 /// beside one another, and all their bytes, where the scores of its positions lie afterwards.
 const WAVE_ROOM: usize = SCORED_ROW + LIMIT * 4;
-const WAVES: usize = 64;
+pub(super) const WAVES: usize = 64;
 pub(super) const DECODE_ROOM: usize = WAVES * WAVE_ROOM;
 /// The lists of best positions one step merges into one.
 const MERGED_LISTS: usize = 5;
@@ -153,8 +153,7 @@ pub(super) struct NanoTurns {
     /// Laid in channel order, and as MXFP4 codes lie.
     lay: [MetalPipeline; 2],
     merge: [MetalPipeline; 2],
-    /// Rows with an index, and without one.
-    cache: [MetalPipeline; 2],
+    cache: MetalPipeline,
     norm: [MetalPipeline; 2],
     score: [MetalPipeline; 2],
     /// By [`PickStep`].
@@ -245,10 +244,26 @@ impl PassSpan {
         words(own.into_iter().chain([site]))
     }
 
-    /// The words of rows that join a ring with no index: a norm nobody reads, then the first one's place.
-    pub(super) fn ring_words(self, site: u32) -> Vec<u8> {
-        let place = [self.base as u32, 0, 0, site];
-        words([0; 2 * INDEX].into_iter().chain(place))
+    /// The words of rows that join their extent as block `block`'s: the first one's place there, and where the block's planes lie.
+    pub(super) fn places(self, block: usize, site: u32) -> Vec<u8> {
+        let own = [self.base % LIMIT, plane_at(block), index_at(block)].map(|word| word as u32);
+        words(own.into_iter().chain([site]))
+    }
+
+    /// The words of one of the steps that pick, how many positions its rows see before their own first.
+    pub(super) fn pick_words(self, picks: &PickStep, site: u32) -> Vec<u8> {
+        let (wave, apart, whole) = picks.lists();
+        let start = wave.start * LIMIT;
+        let own = [self.base, start, wave.len() * LIMIT, usize::from(start > 0)];
+        let rest = [self.kind.scored(), whole * WAVE_ROOM].map(|bytes| bytes / 4);
+        let own = own.map(|word| word as u32).into_iter().chain([site]);
+        words(
+            own.chain(
+                rest.into_iter()
+                    .chain([apart, whole])
+                    .map(|word| word as u32),
+            ),
+        )
     }
 
     pub(super) const fn end(self) -> usize {
@@ -309,6 +324,18 @@ pub(super) enum PickStep {
     Last { wave: Range<usize>, apart: usize },
 }
 
+impl PickStep {
+    /// The extents of the wave it picks from, how far the lists it merges stand apart, and the whole waves.
+    fn lists(&self) -> (Range<usize>, usize, usize) {
+        match self {
+            Self::Wave(wave) => (wave.clone(), 1, 1),
+            &Self::Each { whole } => (0..WAVE, 1, whole),
+            &Self::Lists { apart, whole } => (0..WAVE, apart, whole),
+            Self::Last { wave, apart } => (wave.clone(), *apart, wave.start / WAVE),
+        }
+    }
+}
+
 impl NanoTurns {
     /// # Errors
     ///
@@ -365,10 +392,7 @@ impl NanoTurns {
                 kernel("nano_lay_jobs", 32, &[0, 0, 0, 0, 1])?,
             ],
             merge: both("nano_merge_rows", MERGED)?,
-            cache: [
-                kernel("nano_cache_rows", 32, &[0])?,
-                kernel("nano_cache_rows", 32, &[1])?,
-            ],
+            cache: kernel("nano_cache_rows", 32, &[])?,
             norm: both("nano_norm_rows", 32)?,
             score: [
                 kernel("nano_score_tiles", TURN_THREADS, &[])?,
@@ -727,7 +751,7 @@ impl NanoTurns {
     }
 
     /// **Stores the codes of the rows of `span`** in `extent`, which holds all of them, as sparse block `block`'s. `norm`
-    /// is its index's gain, then its bias.
+    /// is its index's gain, then its bias. Where the words are laid a row whose place is past the extent joins none.
     pub(super) fn cache<'a>(
         &'a self,
         span: PassSpan,
@@ -735,69 +759,37 @@ impl NanoTurns {
         (extent, block): (&'a mut MetalBuffer, usize),
         norm: &[Vec<f64>; 2],
         status: &'a mut MetalBuffer,
-        site: u32,
+        (stated, site): (Stated<'a>, u32),
     ) -> Result<MetalDispatch<'a>, MetalError> {
         const NAME: &str = "nano_cache_rows";
         let rows = span.rows;
         admit_rows(NAME, rows)?;
-        let position = span.base % LIMIT;
         hold(
             NAME,
             &[
-                ("extent", extent.byte_len(), EXTENT_BYTES),
-                ("positions", LIMIT, position + rows),
-                ("blocks", SPARSE_BLOCKS, block + 1),
+                (
+                    "extent",
+                    extent.byte_len(),
+                    index_at(block) + INDEX_PLANE_BYTES,
+                ),
+                ("positions", LIMIT, span.base % LIMIT + rows),
                 ("gain", norm[0].len(), INDEX),
                 ("bias", norm[1].len(), INDEX),
             ],
         )?;
         let norm = norm.iter().flatten().map(|&value| (value as f32).to_bits());
-        let places = [position, plane_at(block), index_at(block)].map(|word| word as u32);
         Ok(MetalDispatch::checked(
-            &self.cache[0],
+            &self.cache,
             vec![
                 span.of(keys, SIDE_WIDTH * 4)?,
                 span.of(values, SIDE_WIDTH * 4)?,
                 span.of(index, INDEX * 4)?,
                 MetalBinding::Write(extent),
                 span.reports(status)?,
-                MetalBinding::Inline(words(norm.chain(places).chain([site]))),
+                MetalBinding::Inline(words(norm)),
+                stated.bind(span.places(block, site))?,
             ],
             [rows, 1, 1],
-            [32, 1, 1],
-        ))
-    }
-
-    /// **Stores the codes of the rows of `span`** in `ring`, rows of [`LIMIT`] with no index, `span.base` the first one's.
-    pub(super) fn cache_unlisted<'a>(
-        &'a self,
-        span: PassSpan,
-        [keys, values]: [&'a MetalBuffer; 2],
-        ring: &'a mut MetalBuffer,
-        status: &'a mut MetalBuffer,
-        (stated, site): (Stated<'a>, u32),
-    ) -> Result<MetalDispatch<'a>, MetalError> {
-        const NAME: &str = "nano_cache_rows";
-        admit_rows(NAME, span.rows)?;
-        hold(
-            NAME,
-            &[
-                ("ring", ring.byte_len(), RING_BYTES),
-                ("rows", LIMIT, span.end()),
-            ],
-        )?;
-        Ok(MetalDispatch::checked(
-            &self.cache[1],
-            vec![
-                span.of(keys, SIDE_WIDTH * 4)?,
-                span.of(values, SIDE_WIDTH * 4)?,
-                // the index's, which this form does not read
-                span.of(values, INDEX * 4)?,
-                MetalBinding::Write(ring),
-                span.reports(status)?,
-                stated.bind(span.ring_words(site))?,
-            ],
-            [span.rows, 1, 1],
             [32, 1, 1],
         ))
     }
@@ -858,7 +850,7 @@ impl NanoTurns {
             &[
                 ("columns", room, column + LIMIT),
                 ("positions", count, 1),
-                ("blocks", SPARSE_BLOCKS, block + 1),
+                ("blocks", HEAD_BLOCK, block),
             ],
         )?;
         let args = [span.base, span.rows, start, count, column, room].map(|word| word as u32);
@@ -888,22 +880,17 @@ impl NanoTurns {
         span: PassSpan,
         picks: &PickStep,
         [scores, picked, status]: [&'a mut MetalBuffer; 3],
-        site: u32,
+        (stated, site): (Stated<'a>, u32),
     ) -> Result<MetalDispatch<'a>, MetalError> {
         const NAME: &str = "nano_pick_rows";
         admit_rows(NAME, span.rows)?;
         let full = WAVE * LIMIT;
-        let (form, across, wave, apart, whole) = match picks {
-            PickStep::Wave(wave) => (0, 1, wave.clone(), 1, 1),
-            &PickStep::Each { whole } => (1, whole, 0..WAVE, 1, whole),
-            &PickStep::Lists { apart, whole } => (
-                2,
-                whole.div_ceil(MERGED_LISTS * apart),
-                0..WAVE,
-                apart,
-                whole,
-            ),
-            PickStep::Last { wave, apart } => (3, 1, wave.clone(), *apart, wave.start / WAVE),
+        let (wave, _, whole) = picks.lists();
+        let (form, across) = match picks {
+            PickStep::Wave(_) => (0, 1),
+            PickStep::Each { .. } => (1, whole),
+            PickStep::Lists { apart, .. } => (2, whole.div_ceil(MERGED_LISTS * apart)),
+            PickStep::Last { .. } => (3, 1),
         };
         let start = wave.start * LIMIT;
         // the first wave alone gives every row its positions, and a whole one all of its own to pick from
@@ -925,17 +912,13 @@ impl NanoTurns {
                 ("waves", rooms, whole + usize::from(form != 0)),
             ],
         )?;
-        let args = [span.base, start, wave.len() * LIMIT, usize::from(start > 0)];
-        let args = args.map(|word| word as u32);
-        let rest = [span.kind.scored(), whole * WAVE_ROOM].map(|bytes| (bytes / 4) as u32);
-        let rest = rest.into_iter().chain([apart as u32, whole as u32]);
         Ok(MetalDispatch::checked(
             &self.pick[form],
             vec![
                 span.scored(scores)?,
                 span.of_mut(picked, LIMIT * 4)?,
                 span.reports(status)?,
-                MetalBinding::Inline(words(args.into_iter().chain([site]).chain(rest))),
+                stated.bind(span.pick_words(picks, site))?,
             ],
             [across, span.rows, 1],
             [256, 1, 1],
@@ -976,7 +959,7 @@ impl NanoTurns {
     ) -> Result<MetalDispatch<'a>, MetalError> {
         const NAME: &str = "nano_attend_rows";
         admit_rows(NAME, span.rows)?;
-        hold(NAME, &[("blocks", SPARSE_BLOCKS, block + 1)])?;
+        hold(NAME, &[("blocks", HEAD_BLOCK, block)])?;
         Ok(MetalDispatch::checked(
             &self.attend[usize::from(listed)],
             vec![
@@ -1004,7 +987,7 @@ impl NanoTurns {
     ) -> Result<MetalDispatch<'a>, MetalError> {
         const NAME: &str = "nano_weigh_turns";
         admit_rows(NAME, span.rows)?;
-        hold(NAME, &[("blocks", SPARSE_BLOCKS, block + 1)])?;
+        hold(NAME, &[("blocks", HEAD_BLOCK, block)])?;
         let (at, bytes) = span.weighed();
         Ok(MetalDispatch::checked(
             &self.weigh[usize::from(listed)],
@@ -1032,7 +1015,7 @@ impl NanoTurns {
     ) -> Result<MetalDispatch<'a>, MetalError> {
         const NAME: &str = "nano_gather_turns";
         admit_rows(NAME, span.rows)?;
-        hold(NAME, &[("blocks", SPARSE_BLOCKS, block + 1)])?;
+        hold(NAME, &[("blocks", HEAD_BLOCK, block)])?;
         let (at, bytes) = span.weighed();
         let scores = MetalView::new(scores, at, bytes)?;
         let (at, bytes) = span.gathered();

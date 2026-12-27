@@ -672,13 +672,25 @@ pub const NANO_CUT_CHUNKS: usize = crate::nano_price::CUT_SEATS;
 pub const NANO_VERIFY_ROWS: usize = crate::nano_price::WAITING_ROWS;
 
 /// **What a drafting seat of NemoChonk Nano takes of the one budget** beside its state and its extents: the room the rows of a
-/// verify wait in and the prediction head's own cache, in whole pages of an Apple GPU.
+/// verify wait in, in whole pages of an Apple GPU. What the prediction head keeps lies in the extents.
 #[cfg(all(
     feature = "apple-gpu",
     any(target_os = "macos", target_os = "ios"),
     target_arch = "aarch64"
 ))]
 pub const NANO_DRAFTING_BYTES: u64 = crate::nano_price::drafting_record_bytes(16_384);
+
+/// **The least of the one budget a lone request of `positions` positions drafts in** on NemoChonk Nano, in whole pages of an Apple GPU:
+/// a pool that holds less serves it only without the prediction head, whose rows lie in the same extents.
+#[cfg(all(
+    feature = "apple-gpu",
+    any(target_os = "macos", target_os = "ios"),
+    target_arch = "aarch64"
+))]
+#[must_use]
+pub const fn nano_drafting_budget(positions: usize) -> u64 {
+    crate::nano_price::drafting_budget(positions, 16_384)
+}
 
 /// **What NemoChonk Nano's prediction head takes once beside its image**: the coarse copy of the output matrix its tokens are
 /// chosen by, and the buffers of a draft, in whole pages of an Apple GPU.

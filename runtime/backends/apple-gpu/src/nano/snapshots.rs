@@ -13,15 +13,14 @@
 //! that the shared [`kept_snapshot`] names. The pass that reads over that position runs the recurrence of the seat's rows in
 //! two parts there and copies the state between them ([`Kept`]); its products take all the rows at once, as ever. A seat that
 //! attached a handle goes on from its end. The page such a pass writes is one set aside at the seat's promise, where the host can
-//! still give an idle prefix back for it: inside a pass a full pool has none to give. Every bit is a cold seat's, for a row's bits do not say where a prompt was cut. What
-//! the prediction head has read is no part of a handle: behind one it reads on from the seat's own rows.
+//! still give an idle prefix back for it: inside a pass a full pool has none to give. Every bit is a cold seat's, for a row's bits do not say where a prompt was cut. The
+//! extents hold the prediction head's rows too, so behind a handle it goes on from them; the first row there
+//! is read beside zeros, for a handle keeps no readout of the one before it.
 
 use tenta_schedule::nemochonk::kept_snapshot;
 
 use crate::device::{MetalBuffer, MetalDevice};
-use crate::nano_price::{
-    CUT_SEATS, HISTORY_BYTES, MATRIX_BYTES, RECURRENT_BLOCKS, extent_record_bytes, extents,
-};
+use crate::nano_price::{CUT_SEATS, HISTORY_BYTES, MATRIX_BYTES, RECURRENT_BLOCKS, extents};
 use crate::refusal::{AppleRefusal, AppleResult};
 
 use super::{Call, EXTENT_BLOCKS, NanoEngine, Standing, is_short, take_record};
@@ -120,7 +119,7 @@ impl NanoEngine {
     /// The extents a page's room is, or none without a budget.
     pub(super) fn page_extents(&self) -> usize {
         let page = self.snapshot_record_bytes().unwrap_or(0);
-        usize::try_from(page.div_ceil(extent_record_bytes(self.page))).unwrap_or(0)
+        usize::try_from(page.div_ceil(self.extents.charged())).unwrap_or(0)
     }
 
     /// What the pages count as free room: nothing while the host has an idle prefix to give first.
@@ -266,6 +265,7 @@ impl NanoEngine {
                 "a handle of more positions than its NemoChonk Nano seat holds".to_owned(),
             ));
         }
+        self.show(seat, positions);
         self.extents.share(seat, positions)
     }
 
@@ -296,6 +296,7 @@ impl NanoEngine {
         self.extents.adopt(seat, positions, shared)?;
         let own = &mut self.seats[seat];
         own.forget();
+        own.drafting.viewed = positions;
         own.written = true;
         let mut rest = page;
         for buffer in own.state.as_flattened_mut() {
@@ -310,6 +311,7 @@ impl NanoEngine {
     /// Gives a handle's extents back, and answers how many blocks of sixteen positions nobody holds any more.
     pub(crate) fn unshare(&mut self, shared: &[u32]) -> AppleResult<usize> {
         let given = self.extents.unshare(&mut self.pool, shared)?;
+        self.settle_extents();
         Ok(given * EXTENT_BLOCKS)
     }
 
@@ -322,7 +324,7 @@ impl NanoEngine {
         seat: usize,
     ) -> (usize, usize) {
         let [handle, seat] = self.extents.held_alone(shared, seat);
-        let page = usize::try_from(charged / extent_record_bytes(self.page)).unwrap_or(0);
+        let page = usize::try_from(charged / self.extents.charged()).unwrap_or(0);
         ((handle + page) * EXTENT_BLOCKS, seat * EXTENT_BLOCKS)
     }
 

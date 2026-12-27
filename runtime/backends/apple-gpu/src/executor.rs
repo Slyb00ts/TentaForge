@@ -1127,7 +1127,7 @@ impl AppleBackend {
                 Ok(precision) => precision,
                 Err(why) => return Ok(Err(why)),
             };
-        if precision.prompt_fp16
+        if precision.prompt_units
             && let Some((manifest, _)) = model
             && let Ok(manifest) = tenta_execution_artifact::ExecutionManifest::decode(manifest)
             && let Err(why) = precision.decide_nano(&manifest)
@@ -1187,7 +1187,7 @@ impl AppleBackend {
             chunk,
         )?;
         // **NemoChonk Nano's prompt on the matrix units** holds a wide pass's rows beside its decode rows'
-        if precision.prompt_fp16 {
+        if precision.prompt_units {
             let page = self
                 .figures(self.record(device)?)
                 .page

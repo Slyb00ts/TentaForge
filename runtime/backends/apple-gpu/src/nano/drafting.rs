@@ -15,42 +15,40 @@
 //! first. When the seat asks, that draft answers, if it is the one asked for; otherwise one runs. A seat with such a draft asks for
 //! nobody beside it: a request that ended leaves its seat warm, record and all, and a pass for that one would be a call of its own.
 //!
-//! What a seat keeps on the device is one record of the pool's: the head's rows ([`RING_BYTES`]) and the room a verify's rows
-//! wait in. It is taken with the promise a request begins with, or with its first draft where no seat had drafted before, and goes
-//! back with the request, or when the host's gate lets the seat go. **A pool short of it serves the seat without drafts.**
+//! **The head's rows lie in the seat's own extents**, one for every position (`ADR-0016-amendment-2026-12-27`): a prompt's join them in
+//! the pass that runs the prompt, a text's with the next draft. Whoever goes on behind a prefix handle has the head's rows of it too.
+//! Positions the head reads nothing of say nothing to it ([`NanoEngine::show`]): a picture's, and those told while the head was not
+//! read on.
+//!
+//! What a drafting seat keeps beside them is one record of the pool's, the room a verify's rows wait in. It is taken with the promise
+//! a request begins with, or with its first draft where no seat had drafted before, and goes back with the request, or when the host's
+//! gate lets the seat go. **A pool short of it serves the seat without drafts.**
 
 use tenta_execution_artifact::NanoMtpHead;
 use tenta_pool_runtime::head_drafts::{
-    CatchingUp, DraftsWithHead, HeadAsk, HeadDraft, HeadPart, HeadSeat, HeadTokens, READ_ROWS,
-    RideBehind, drafted_beside, rides_behind,
+    CatchingUp, DraftsWithHead, HeadAsk, HeadDraft, HeadPart, HeadSeat, HeadTokens, RideBehind,
+    drafted_beside, rides_behind,
 };
 
 use crate::device::{MetalBuffer, MetalDevice};
 use crate::nano_price::{
-    DRAFT_PASSES, MODEL_WIDTH, RING_BYTES, STEP_ROWS, VOCABULARY, WAITING_BYTES, WAITING_ROWS,
-    drafting_record_bytes, extent_record_bytes,
+    DRAFT_PASSES, MODEL_WIDTH, STEP_ROWS, VOCABULARY, WAITING_BYTES, WAITING_ROWS,
+    drafting_record_bytes,
 };
 use crate::refusal::{AppleRefusal, AppleResult};
 
-use super::on_device::{AheadDraft, HeadRows, HeadTarget, KEPT_ROWS, NanoHead, in_rows, placed};
-use super::ring::Covered;
+use super::extents::LentExtents;
+use super::on_device::{AheadDraft, HeadRows, HeadTarget, NanoHead, in_rows, placed};
 use super::{
-    Answers, Call, Laid, NanoEngine, Part, Passes, Seat, Standing, floats, is_short, take_record,
+    Answers, Call, EXTENT_BLOCKS, Laid, NanoEngine, Part, Passes, Seat, Standing, floats, is_short,
+    take_record,
 };
-
-/// The rows whose readouts each of `seats` seats may leave in one pass, beside those whose logits are asked for.
-pub(super) const fn share(seats: usize) -> usize {
-    let own = (KEPT_ROWS - STEP_ROWS) / if seats == 0 { 1 } else { seats };
-    if own < READ_ROWS { own } else { READ_ROWS }
-}
 
 /// **What a seat keeps for the prediction head.**
 #[derive(Default)]
 pub(super) struct Drafting {
-    /// One buffer of [`RING_BYTES`], a part of the seat's drafting record, or none.
-    ring: Vec<MetalBuffer>,
-    /// What the rows of its last pass lie over there, until the seat keeps them.
-    covered: Covered,
+    /// The first position behind all that the head has read, or that says nothing to it.
+    pub(super) viewed: usize,
     pub(super) head: HeadSeat<Vec<f32>>,
     /// Tests: how often a draft made behind the seat's verify answered.
     #[cfg(test)]
@@ -59,25 +57,26 @@ pub(super) struct Drafting {
 
 impl Drafting {
     /// **The draft to make behind `call`, the whole verify of its seat or its one row**, where the seat asks for drafts and the head
-    /// has read all before it.
+    /// has read all before it. Its extents hold the positions under `reach`.
     pub(super) fn ahead<'a>(
-        &'a mut self,
+        &mut self,
         head: &'a mut NanoHead,
         call: &Call<'a>,
+        reach: usize,
     ) -> Option<AheadDraft<'a>> {
         let tokens = call.starts.tokens;
         let picked = call.picks.len() == tokens.len() && in_rows(call.picks);
-        if !picked || !(1..=WAITING_ROWS).contains(&tokens.len()) || self.ring.len() != 1 {
+        if !picked || !(1..=WAITING_ROWS).contains(&tokens.len()) {
             return None;
         }
         let head_seats = std::slice::from_mut(&mut self.head);
         let runs = [(0, call.first, tokens)];
         let rides = rides_behind(head_seats, &runs, WAITING_ROWS, DRAFT_PASSES);
         let &RideBehind { taken, wants, .. } = rides.first()?;
-        self.goes_on(taken, tokens.len(), wants);
-        Some(AheadDraft {
+        let first = call.first + 1;
+        AheadDraft::fits(first, tokens.len(), wants, reach).then_some(AheadDraft {
             head,
-            ring: &mut self.ring,
+            first,
             taken,
             tokens,
             wants,
@@ -87,15 +86,7 @@ impl Drafting {
     /// A request begins: the head has read nothing of it, and gives nothing of the last one back.
     pub(super) fn begin(&mut self) {
         self.head.begin();
-        self.covered = Covered::default();
-    }
-
-    /// The head goes on behind `taken` rows of the seat with `rows` more, and with `wants` tokens behind those.
-    fn goes_on(&mut self, taken: usize, rows: usize, wants: usize) {
-        if let [ring] = &mut self.ring[..] {
-            let rows = rows + wants.saturating_sub(1);
-            self.covered.goes_on(ring.as_bytes_mut(), taken, rows);
-        }
+        self.viewed = 0;
     }
 }
 
@@ -125,7 +116,8 @@ impl NanoEngine {
     ///
     /// # Errors
     ///
-    /// The exact plan, whose recurrence takes no row back; a head that is attached; or a tensor of the image, by name.
+    /// The exact plan, whose recurrence takes no row back; a head that is attached; seats or prefix handles that hold positions,
+    /// whose extents have no room for its rows or another head's rows in it; or a tensor of the image, by name.
     pub(crate) fn attach_head(
         &mut self,
         (device, arena): (&MetalDevice, &MetalBuffer),
@@ -147,7 +139,7 @@ impl NanoEngine {
                 "a second prediction head on one model".to_owned(),
             ));
         }
-        self.head = Some(NanoHead::compile(
+        let compiled = NanoHead::compile(
             device,
             head,
             image,
@@ -158,17 +150,57 @@ impl NanoEngine {
                 suppressed: &self.suppressed,
             },
             self.decodes_over_codes(),
-        )?);
+        )?;
+        if !self.extents.hold_the_head(true, self.page) {
+            return Err(AppleRefusal::NotComputed(
+                "a prediction head beside seats or prefixes that hold positions it has not read"
+                    .to_owned(),
+            ));
+        }
+        self.head = Some(compiled);
+        self.fit_pool();
         Ok(())
     }
 
-    /// Takes the head away, and what the seats kept for it.
+    /// Takes the head away, and what the seats kept for it. Extents that are held keep their room for its rows, and so do all others
+    /// until none is.
     pub(crate) fn detach_head(&mut self) -> AppleResult<()> {
         self.head = None;
+        self.settle_extents();
         (0..self.seats.len()).try_for_each(|seat| {
             self.seats[seat].drafting.head.clear();
             self.drop_drafting(seat)
         })
+    }
+
+    /// Extents keep the room for the rows of a head that is gone until nobody holds one; the pool is then as many as fit without it.
+    pub(super) fn settle_extents(&mut self) {
+        let owed = self.head.is_none() && self.extents.holds_the_head();
+        if owed && self.extents.hold_the_head(false, self.page) {
+            self.fit_pool();
+        }
+    }
+
+    /// **The pool is as many blocks as one request can have**: what the plan cut, and beside extents with rows of the head no more than
+    /// the budget maps of them behind the seat's state. The host tells a longer request so, and has none wait for what never comes.
+    fn fit_pool(&mut self) {
+        let charged = self.extents.charged();
+        let budget = self.pool.account().map(|own| own.reach());
+        let mapped = budget.map(|bytes| bytes.saturating_sub(self.state_bytes()) / charged);
+        let most =
+            mapped.and_then(|extents| usize::try_from(extents).ok()?.checked_mul(EXTENT_BLOCKS));
+        self.pool_blocks = match most {
+            Some(most) if self.extents.holds_the_head() => self.cut_blocks.min(most),
+            _ => self.cut_blocks,
+        };
+    }
+
+    /// Tests: the pool of a plan that cut twice as many blocks as the budget maps of the extents as they are.
+    #[cfg(test)]
+    pub(crate) fn cut_past_the_budget(&mut self) {
+        let budget = self.pool.account().map_or(0, |own| own.reach());
+        self.cut_blocks = 2 * EXTENT_BLOCKS * (budget / self.extents.charged()) as usize;
+        self.fit_pool();
     }
 
     pub(crate) const fn has_head(&self) -> bool {
@@ -211,17 +243,14 @@ impl NanoEngine {
         Ok(())
     }
 
-    /// Gives `seat` its drafting record, where it holds none: the room its unsure rows wait in, and the head's rows.
+    /// Gives `seat` its drafting record, where it holds none: the room its unsure rows wait in.
     pub(super) fn own_drafting(&mut self, device: &MetalDevice, seat: usize) -> AppleResult<()> {
         if !self.seats[seat].waiting.room.is_empty() {
             return Ok(());
         }
         let bytes = drafting_record_bytes(self.page);
-        let sizes = [WAITING_BYTES, RING_BYTES];
-        let mut made = take_record(&mut self.pool, device, bytes, &sizes)?;
-        let own = &mut self.seats[seat];
-        own.drafting.ring = made.split_off(1);
-        own.waiting.room = made;
+        self.seats[seat].waiting.room =
+            take_record(&mut self.pool, device, bytes, &[WAITING_BYTES])?;
         Ok(())
     }
 
@@ -252,7 +281,7 @@ impl NanoEngine {
 
     /// The extents its room is.
     pub(super) const fn drafting_extents(&self) -> usize {
-        drafting_record_bytes(self.page).div_ceil(extent_record_bytes(self.page)) as usize
+        drafting_record_bytes(self.page).div_ceil(self.extents.charged()) as usize
     }
 
     /// Gives back the record of a seat whose rows it holds none of and whose head has read nothing, and answers whether there was one:
@@ -276,14 +305,26 @@ impl NanoEngine {
             return Ok(());
         }
         own.waiting.room.clear();
-        own.drafting.ring.clear();
-        own.drafting.covered = Covered::default();
-        own.drafting.head.clear();
         self.pool.release_record(drafting_record_bytes(self.page))
     }
 
+    /// **The head's rows of `seat` up to `positions` are ones it has read, or say nothing.**
+    pub(super) fn show(&mut self, seat: usize, positions: usize) {
+        let viewed = &mut self.seats[seat].drafting.viewed;
+        if *viewed < positions {
+            self.extents.blank(seat, *viewed..positions);
+            *viewed = positions;
+        }
+    }
+
+    /// Whether the head stores the rows of `call`, one of a prompt pass.
+    pub(super) fn stores(&self, call: &Call<'_>) -> bool {
+        let let_go = || self.seats[call.seat].drafting.head.is_let_go();
+        self.head.is_some() && call.prompt && !let_go()
+    }
+
     /// **Keeps what a pass that ended left of its drafting seats' rows**: a verify's until its commit, any other's as the
-    /// seat's own.
+    /// seat's own. The head has read a prompt's in the same pass.
     pub(super) fn note_readouts(
         &mut self,
         calls: &[Call<'_>],
@@ -299,6 +340,21 @@ impl NanoEngine {
         let readouts = passes.readouts();
         for (part, own) in parts.iter().zip(laid) {
             let call = &calls[part.call];
+            if self.stores(call) && own.span.is_some() && own.lost.is_none() {
+                let last = own.readouts.clone().into_iter().flatten().last();
+                let last = last.map(|at| floats(&readouts[at * ROW..][..ROW]));
+                let end = part.positions.end;
+                let drafting = &mut self.seats[call.seat].drafting;
+                drafting.head.stored(end, last);
+                drafting.viewed = end;
+                // it reads tokens alone
+                for position in part.positions.clone() {
+                    if call.starts.is_image(position - call.first) {
+                        self.extents.blank(call.seat, position..position + 1);
+                    }
+                }
+                continue;
+            }
             let seat = &mut self.seats[call.seat];
             let verified = seat.waiting.pending.is_some();
             let head = &mut seat.drafting.head;
@@ -361,9 +417,14 @@ impl NanoEngine {
             return Ok(Vec::new());
         }
         let position = self.pool.held(seat);
+        let room = |own: &Self, seat: usize, held: usize| own.extents.reach(seat, held) - held;
         let head = &mut self.seats[seat].drafting.head;
         if let Some(kept) = head.asks(position, token, depth) {
             return Ok(kept);
+        }
+        let depth = depth.min(room(self, seat, position));
+        if depth == 0 {
+            return Ok(Vec::new());
         }
         match self.own_drafting(device, seat) {
             Err(refusal) if is_short(&refusal) => return Ok(Vec::new()),
@@ -397,13 +458,24 @@ impl NanoEngine {
         }];
         let able = self.seats.iter().enumerate().map(|(seat, own)| {
             let held = self.pool.held(seat);
-            (!own.waiting.room.is_empty() && own.can_draft(held)).then_some(held)
+            let able = !own.waiting.room.is_empty() && own.can_draft(held);
+            (able && room(self, seat, held) > 0).then_some(held)
         });
         let able = able.collect::<Vec<_>>();
         asks.extend(drafted_beside(&mut self.seats, seat, &able, STEP_ROWS));
+        for own in &mut asks {
+            own.depth = own.depth.min(room(self, own.seat, own.position));
+        }
+        let stand = asks.iter().map(|own| (own.seat, own.position));
+        let stand = stand.collect::<Vec<_>>();
         let begun = HeadDraft::begin(&mut self.seats, asks);
         let (mut draft, parts) = begun.ok_or(AppleRefusal::OutOfRange)?;
         let parts = draft.answered_behind(&mut self.seats, parts);
+        for &(seat, position) in &stand {
+            if parts.iter().all(|own| own.seat != seat) {
+                self.seats[seat].drafting.viewed = position + 1;
+            }
+        }
         if parts.is_empty() {
             #[cfg(test)]
             {
@@ -434,21 +506,6 @@ impl NanoEngine {
         own.answered_behind
     }
 
-    /// Tests: the head has read `rows` rows of nothing before those it owes `seat`, so its ring is full that much sooner.
-    #[cfg(test)]
-    pub(crate) fn read_nothing(
-        &mut self,
-        device: &MetalDevice,
-        seat: usize,
-        rows: usize,
-    ) -> AppleResult<()> {
-        self.own_drafting(device, seat)?;
-        let own = &mut self.seats[seat].drafting;
-        own.ring[0].as_bytes_mut().fill(0);
-        own.head.has_read(rows);
-        Ok(())
-    }
-
     /// Tests: whether `seat` holds a drafting record.
     #[cfg(test)]
     pub(crate) fn holds_drafting(&self, seat: usize) -> bool {
@@ -468,15 +525,19 @@ impl NanoEngine {
     ) -> AppleResult<Vec<(Vec<u32>, Vec<f32>)>> {
         for seat in 0..seats {
             self.own_drafting(device, seat)?;
-            self.seats[seat].drafting.head.clear();
+            self.seats[seat].drafting.begin();
+            self.grow(device, seat, rows.len() + most)?;
         }
         let parts = (0..seats).map(|seat| {
-            let rows = rows.iter().cloned();
-            let rows = rows.map(|(token, before)| tenta_pool_runtime::head_drafts::HeadRow {
-                position: 0,
-                token,
-                before: Some(before),
-            });
+            let rows = rows.iter().cloned().enumerate();
+            let rows =
+                rows.map(
+                    |(position, (token, before))| tenta_pool_runtime::head_drafts::HeadRow {
+                        position,
+                        token,
+                        before: Some(before),
+                    },
+                );
             HeadPart {
                 seat,
                 rows: rows.collect(),
@@ -499,20 +560,31 @@ impl NanoEngine {
         });
         let answers = answers.collect();
         for seat in 0..seats {
-            self.seats[seat].drafting.head.clear();
+            self.seats[seat].drafting.begin();
+            self.keep(seat, 0)?;
             self.drop_drafting(seat)?;
         }
         Ok(answers)
     }
 
-    /// **The head over some rows of each seat**, which join its ring behind what it has read, and over the tokens it proposes
-    /// behind them. Answers for each seat the tokens it wants, fewer where the head was unsure or one of its rows has no number.
+    /// **The head over some rows of each seat**, one behind another, which join its extents at their positions, and over the tokens it
+    /// proposes behind them. Answers for each seat the tokens it wants, fewer where the head was unsure or one of its rows has no number.
     fn pass(
         &mut self,
         device: &MetalDevice,
         arena: &MetalBuffer,
         parts: &[HeadPart<Vec<f32>>],
     ) -> AppleResult<Vec<HeadTokens>> {
+        let mut spans = Vec::with_capacity(parts.len());
+        for part in parts {
+            let first = part.rows.first().ok_or(AppleRefusal::OutOfRange)?.position;
+            let mut rows = part.rows.iter().zip(first..);
+            if !rows.all(|(row, position)| row.position == position) {
+                return Err(AppleRefusal::OutOfRange);
+            }
+            self.show(part.seat, first);
+            spans.push((part.seat, first..first + part.rows.len()));
+        }
         let (Some(head), Passes::OnDevice(passes)) = (&mut self.head, &mut self.passes) else {
             return Err(AppleRefusal::OutOfRange);
         };
@@ -522,29 +594,33 @@ impl NanoEngine {
         let rows = rows.zip(places.iter().flatten());
         let rows = rows.map(|(row, &at)| (at, row.token, row.before.as_deref()));
         passes.tell(head, rows)?;
-        let mut seats = self.seats.iter_mut().map(Some).collect::<Vec<_>>();
-        let mut held = Vec::with_capacity(parts.len());
-        for part in parts {
-            let own = seats.get_mut(part.seat).and_then(Option::take);
-            let own = &mut own.ok_or(AppleRefusal::OutOfRange)?.drafting;
-            let taken = own.head.written();
-            own.goes_on(taken, part.rows.len(), part.wants);
-            held.push(HeadRows {
-                taken,
-                ring: &mut own.ring,
-                rows: part.rows.len(),
+        let mut lent = LentExtents::default();
+        let held = parts
+            .iter()
+            .zip(&spans)
+            .map(|(part, (seat, own))| HeadRows {
+                first: own.start,
+                rows: own.len(),
                 wants: part.wants,
+                extents: self.extents.lend(*seat, &mut lent),
             });
-        }
-        let ran = passes.run_head(device, (&self.parts, arena), head, &mut held);
-        match ran {
-            Ok((_, answers)) => Ok(answers),
-            Err(refusal) => {
-                for part in parts {
-                    self.seats[part.seat].drafting.head.clear();
-                }
-                Err(refusal)
+        let held = held.collect::<Vec<_>>();
+        let ran = passes.run_head(
+            device,
+            (&self.parts, arena),
+            head,
+            (&held, &mut lent.buffers),
+        );
+        self.extents.take_back(lent);
+        for (seat, own) in spans {
+            let drafting = &mut self.seats[seat].drafting;
+            if ran.is_ok() {
+                drafting.viewed = own.end;
+            } else {
+                drafting.viewed = drafting.viewed.min(own.start);
+                drafting.head.clear();
             }
         }
+        ran.map(|own| own.1)
     }
 }

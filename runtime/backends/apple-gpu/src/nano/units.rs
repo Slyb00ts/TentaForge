@@ -17,7 +17,8 @@ use crate::device::{
 };
 use crate::error::MetalError;
 use crate::nano_price::{
-    BANDED, COLUMNS, EXPERTS, LATENT_CHANNELS, LISTED, TILE_JOBS, WIDE, unit_types,
+    BANDED, BYTE_ROWS, COLUMNS, EXPERTS, LATENT_CHANNELS, LISTED, TILE_JOBS, WIDE, byte_sizes,
+    unit_types,
 };
 
 use super::plan::NanoPlace;
@@ -39,7 +40,12 @@ pub(super) struct UnitForm {
     code: u32,
     tall: usize,
     listed: bool,
+    /// Whether the inputs are the rows' INT8 codes.
+    bytes: bool,
 }
+
+/// Where the INT8 codes of a slot's rows begin, and their scales: bytes behind the rows' FP16 values.
+pub(super) type BytesAt = [usize; 2];
 
 /// The matrix rows a threadgroup may have, the most first. The listed jobs of a type a tile decodes take 32: few of them
 /// share a decode, and with 64 sixteen jobs took 1.4 times as long.
@@ -57,12 +63,22 @@ impl UnitForm {
             code: part.code,
             tall,
             listed,
+            bytes: false,
         };
         HEIGHTS
             .into_iter()
             .map(form)
             .filter(|form| form.kernel().is_some())
             .find(|form| rows.is_multiple_of(form.tall) || (form.tall == 8 && rows < 8))
+    }
+
+    /// The form that answers `part` over the INT8 codes of its rows, where there is one: a `Q8_0` matrix of whole threadgroups.
+    fn over_bytes(part: NanoPlace) -> Option<Self> {
+        let form = Self {
+            bytes: true,
+            ..Self::of(part, false)?
+        };
+        (form.code == 8 && form.tall == 64 && part.width.is_multiple_of(128)).then_some(form)
     }
 
     /// The kernels' name for how the form's weights are read, or none where there is no such form.
@@ -101,6 +117,9 @@ impl UnitForm {
 
     /// The function that answers tiles of `inputs` rows.
     fn function(self, inputs: usize) -> String {
+        if self.bytes {
+            return format!("nano_unit_bytes_{inputs}_{}", self.tall);
+        }
         let kind = if self.listed { "jobs" } else { "rows" };
         format!("nano_unit_{kind}_{}_{inputs}_{}", self.code, self.tall)
     }
@@ -111,6 +130,9 @@ impl UnitForm {
         let name = self.kernel().unwrap_or_default();
         self.tiles().iter().map(move |&(inputs, threads)| {
             let (code, tall, groups) = (self.code, self.tall, threads / 32);
+            if self.bytes {
+                return format!("NANO_BYTES({inputs}, {tall}, {groups})\n");
+            }
             format!("NANO_{kind}({name}, {code}, {inputs}, {tall}, {groups})\n")
         })
     }
@@ -218,6 +240,8 @@ struct Unit {
 /// The compiled products of one load.
 pub(super) struct NanoUnits {
     units: Vec<Unit>,
+    /// What codes a slot's rows, where a product reads the codes.
+    coder: Option<MetalPipeline>,
 }
 
 fn refused(reason: String) -> MetalError {
@@ -253,6 +277,7 @@ impl NanoUnits {
         parts: impl IntoIterator<Item = (NanoPlace, bool)>,
         answers: &[UnitAnswer],
         books: &NanoTiles,
+        bytes: &[NanoPlace],
     ) -> Result<Self, MetalError> {
         let mut forms = Vec::new();
         for (part, listed) in parts {
@@ -260,6 +285,9 @@ impl NanoUnits {
             if !forms.contains(&form) {
                 forms.push(form);
             }
+        }
+        if let Some(form) = bytes.iter().copied().find_map(UnitForm::over_bytes) {
+            forms.push(form);
         }
         let mut source = concat!(
             include_str!("../nano_math.metal"),
@@ -290,8 +318,11 @@ impl NanoUnits {
             let tiles = form.tiles().iter().map(kernel).collect::<Result<_, _>>()?;
             Ok::<_, MetalError>(Unit { form, tiles })
         };
+        let coder = forms.iter().any(|form| form.bytes);
+        let coder = coder.then(|| device.pipeline_with(&library, "nano_byte_codes", &[0, 0]));
         let own = Self {
             units: forms.into_iter().map(unit).collect::<Result<_, _>>()?,
+            coder: coder.transpose()?,
         };
         own.answers_the_definition(device, books)?;
         Ok(own)
@@ -319,7 +350,15 @@ impl NanoUnits {
         at: usize,
         answer: UnitAnswer,
     ) -> Result<(&MetalPipeline, UnitForm, (usize, usize)), MetalError> {
-        let form = Self::admit(part, listed)?;
+        self.unit_of(Self::admit(part, listed)?, at, answer)
+    }
+
+    fn unit_of(
+        &self,
+        form: UnitForm,
+        at: usize,
+        answer: UnitAnswer,
+    ) -> Result<(&MetalPipeline, UnitForm, (usize, usize)), MetalError> {
         let own = self.units.iter().find(|unit| unit.form == form);
         let own = own.and_then(|unit| unit.tiles.get(at).zip(form.tiles().get(at)));
         own.and_then(|(kernels, &tile)| {
@@ -349,6 +388,107 @@ impl NanoUnits {
         let whole = y.byte_len();
         let sides = (x, MetalViewMut::new(y, 0, whole)?);
         self.pictured(stored, sides, run, answer, Beside::Nothing)
+    }
+
+    /// Whether a prompt row takes `part` over its INT8 codes.
+    pub(super) fn over_bytes(&self, part: NanoPlace) -> bool {
+        self.coder.is_some() && UnitForm::over_bytes(part).is_some()
+    }
+
+    /// **The INT8 codes of `count` FP16 rows of `width` channels** from `first` on, laid with their scales at `lie` in the slot
+    /// that holds them.
+    ///
+    /// # Errors
+    ///
+    /// A load that compiled no product over them, a width of no whole blocks, or a slot without the room.
+    pub(super) fn codes<'a>(
+        &'a self,
+        room: &'a mut MetalBuffer,
+        width: usize,
+        (first, count): (usize, usize),
+        lie: BytesAt,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        const THREADS: usize = 256;
+        let kernel = self
+            .coder
+            .as_ref()
+            .ok_or_else(|| refused("no product reads INT8 rows".to_owned()))?;
+        let ([codes, sizes], rows) = (lie, first + count);
+        if count == 0
+            || !width.is_multiple_of(128)
+            || rows > BYTE_ROWS
+            || rows * width * 2 > codes
+            || codes + rows * width > sizes
+            || !sizes.is_multiple_of(4)
+            || room.byte_len() < sizes + byte_sizes(width)
+            || kernel.max_threads_per_threadgroup() < THREADS
+        {
+            return Err(refused(format!(
+                "the codes of {rows} rows of {width} at {lie:?} of {} bytes",
+                room.byte_len()
+            )));
+        }
+        let whole = room.byte_len();
+        let words = [width, first, codes, sizes].map(|word| word as u32);
+        Ok(MetalDispatch::checked(
+            kernel,
+            vec![
+                MetalBinding::WriteAt(MetalViewMut::new(room, 0, whole)?),
+                MetalBinding::Inline(super::words(words)),
+            ],
+            [count, 1, 1],
+            [THREADS, 1, 1],
+        ))
+    }
+
+    /// **`part` times rows whose INT8 codes lie at `lie` of `x`**, as [`Self::rows`] answers FP16 ones.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::rows`], or an answer in another order than the rows'.
+    pub(super) fn over<'a>(
+        &'a self,
+        stored: UnitMatrix<'a>,
+        (x, y): (&'a MetalBuffer, &'a mut MetalBuffer),
+        lie: BytesAt,
+        (first, count, wide): (usize, usize, bool),
+        answer: UnitAnswer,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let part = stored.part;
+        super::products::admit(part).map_err(refused)?;
+        let form = UnitForm::over_bytes(part)
+            .filter(|_| answer != UnitAnswer::Crossed && answer.parts() == 1)
+            .ok_or_else(|| refused(format!("{answer:?} of {part:?} over INT8 rows")))?;
+        let (kernel, _, (tall, threads)) = self.unit_of(form, usize::from(!wide), answer)?;
+        let ([codes, sizes], tiles) = (lie, count.div_ceil(tall));
+        // a tile reads its whole height
+        let read = first + tiles * tall;
+        if count == 0
+            || read > BYTE_ROWS
+            || codes + read * part.width > sizes
+            || x.byte_len() < sizes + byte_sizes(part.width)
+            || y.byte_len() < (first + count) * part.rows * answer.bytes()
+        {
+            return Err(refused(format!(
+                "{count} INT8 rows from {first} on of {} into {} bytes",
+                part.width,
+                y.byte_len()
+            )));
+        }
+        let whole = y.byte_len();
+        let words = [part.width, part.rows, first, count].map(|word| word as u32);
+        Ok(MetalDispatch::checked(
+            kernel,
+            vec![
+                MetalBinding::ReadAt(part.view(stored.arena)?),
+                MetalBinding::ReadAt(MetalView::new(x, codes, sizes - codes)?),
+                MetalBinding::WriteAt(MetalViewMut::new(y, 0, whole)?),
+                MetalBinding::Inline(super::words(words)),
+                MetalBinding::ReadAt(MetalView::new(x, sizes, byte_sizes(part.width))?),
+            ],
+            [part.rows / form.tall, tiles, 1],
+            [threads, 1, 1],
+        ))
     }
 
     /// **The same into a part of a buffer**, an answer that reads something `beside` its matrix and its rows among them.
@@ -515,6 +655,10 @@ impl NanoUnits {
             };
             let weights = UnitWeights::of(form.code)?;
             let stored = draw.weights(part);
+            if form.bytes {
+                self.answers_over_bytes(device, (part, &stored), &rows, INPUTS)?;
+                continue;
+            }
             let matrix = held(device, &stored)?;
             let own = UnitMatrix {
                 part,
@@ -562,6 +706,38 @@ impl NanoUnits {
                 )?])?;
                 Self::compare(device, &y, &wanted, (form, height))?;
             }
+        }
+        Ok(())
+    }
+
+    /// **The known question over INT8 rows**: the codes of the first `inputs` rows and the answers over them, in tiles of
+    /// either height.
+    fn answers_over_bytes(
+        &self,
+        device: &MetalDevice,
+        (part, stored): (NanoPlace, &[u8]),
+        rows: &[f32],
+        inputs: usize,
+    ) -> Result<(), MetalError> {
+        let lie = [rows.len() * 2, rows.len() * 3];
+        let mut room = device.allocate(lie[1] + byte_sizes(part.width))?;
+        let halves = half_bytes(rows);
+        room.as_bytes_mut()[..halves.len()].copy_from_slice(&halves);
+        device.run(&[self.codes(&mut room, part.width, (0, inputs), lie)?])?;
+        let matrix = held(device, stored)?;
+        let own = UnitMatrix {
+            part,
+            arena: &matrix,
+            book: None,
+        };
+        let wanted = byte_answers(stored, &rows[..inputs * part.width], part.width);
+        for wide in [true, false] {
+            let mut y = device.allocate(inputs * part.rows * 4)?;
+            let run = (0, inputs, wide);
+            device.run(&[self.over(own, (&room, &mut y), lie, run, UnitAnswer::Sums)?])?;
+            let form = UnitForm::over_bytes(part)
+                .ok_or_else(|| refused(format!("{part:?} over INT8 rows")))?;
+            Self::compare(device, &y, &wanted, (form, usize::from(!wide)))?;
         }
         Ok(())
     }
@@ -751,6 +927,51 @@ pub(super) fn run_sum(products: &[f32]) -> f32 {
     groups.fold(0., |sum, (step, at)| {
         sum + ((step[at] + step[at + 1]) + (step[at + 8] + step[at + 9]))
     })
+}
+
+/// **Every row of `width` channels times every `Q8_0` row of `stored`, over INT8 codes**: of a block of 32 columns the greatest
+/// magnitude is 127, a code is the nearest, ties to even, and the block's whole sum joins the answer in one fused step with the
+/// matrix block's scale times the row's, blocks ascending. A block that holds no number has a scale that is none.
+pub(super) fn byte_answers(stored: &[u8], rows: &[f32], width: usize) -> Vec<f32> {
+    let coded = |row: &[f32]| {
+        let own = row.chunks(32).map(|own| {
+            let most = own
+                .iter()
+                .fold(0, |most, x| most.max(x.to_bits() & 0x7fff_ffff));
+            let most = f32::from_bits(most);
+            let (scale, back) = if !most.is_finite() {
+                (f32::NAN, 0.)
+            } else if most < f32::from_bits(0x0d80_0000) {
+                (0., 0.)
+            } else {
+                (most / 127., 127. / most)
+            };
+            let code = |x: &f32| {
+                if back == 0. {
+                    0
+                } else {
+                    (x * back).round_ties_even() as i32
+                }
+            };
+            (scale, own.iter().map(code).collect::<Vec<_>>())
+        });
+        let (scales, codes): (Vec<_>, Vec<_>) = own.unzip();
+        (scales, codes.concat())
+    };
+    let answer = |(scales, codes): &(Vec<f32>, Vec<i32>), own: &[u8]| {
+        let blocks = own.chunks(34).zip(codes.chunks(32)).enumerate();
+        blocks.fold(0f32, |sum, (at, (block, codes))| {
+            let scale = tenta_quant::fp16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+            let whole = block[2..].iter().zip(codes);
+            let whole: i32 = whole.map(|(&w, code)| i32::from(w as i8) * code).sum();
+            (whole as f32).mul_add(scale * scales[at], sum)
+        })
+    };
+    let rows = rows.chunks(width).map(coded).collect::<Vec<_>>();
+    let stored = stored.chunks(width / 32 * 34);
+    rows.iter()
+        .flat_map(|row| stored.clone().map(move |own| answer(row, own)))
+        .collect()
 }
 
 /// The bytes of `width` columns of a type.

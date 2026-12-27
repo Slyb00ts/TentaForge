@@ -557,6 +557,111 @@ kernel void nano_unit_jobs(device const uchar *matrices [[buffer(0)]],
     }
 }
 
+// ---- Q8_0 matrices over INT8 rows -------------------------------------------------
+
+// Rows a slot has scales for: a block's lie side by side, a row's NANO_LAID apart.
+constant constexpr uint NANO_LAID = 2112;
+
+// Field for field the words of the quantizer.
+struct NanoByteCoder {
+    uint width;
+    uint first;  // the first row it codes
+    uint codes;  // the byte of the slot where the codes of its first row lie
+    uint sizes;  // and the scales
+};
+
+// A row's INT8 codes behind the FP16 rows of its slot: the greatest magnitude of a block of 32 columns is 127, the nearest
+// code, ties to even. A threadgroup a row; a thread takes four columns, then those THREADS places on.
+kernel void nano_byte_codes(device uchar *room [[buffer(0)]],
+                            constant NanoByteCoder &args [[buffer(1)]],
+                            uint group [[threadgroup_position_in_grid]],
+                            uint tid [[thread_index_in_threadgroup]]) {
+    constexpr uint THREADS = 256;
+    const uint row = args.first + group;
+    device const half4 *x = (device const half4 *)((device const half *)room + row * args.width);
+    device char4 *codes = (device char4 *)(room + args.codes + row * args.width);
+    device float *sizes = (device float *)(room + args.sizes);
+    for (uint i = tid; i < args.width / 4; i += THREADS) {
+        const float4 v = float4(x[i]);
+        uint near = quad_max(nano_greatest(nano_magnitudes(v)));
+        near = max(near, simd_shuffle_xor(near, 4));
+        const NanoCodedBlock coded = nano_coded_block(near, 127.0f);
+        if (i % 8 == 0) sizes[i / 8 * NANO_LAID + row] = coded.scale;
+        codes[i] = char4(int4(nano_coded_four(v, coded.back)));
+    }
+}
+
+// The same rows' answers: a block's products are whole numbers and so is their sum, which joins the answer in one fma with
+// the matrix block's scale times the row's, blocks ascending.
+template <uint BM, uint BN, uint G>
+kernel void nano_unit_bytes(device const uchar *matrix [[buffer(0)]],
+                            device const char *x [[buffer(1)]],
+                            device uchar *y [[buffer(2)]],
+                            constant NanoUnit &args [[buffer(3)]],
+                            device const float *sizes [[buffer(4)]],
+                            uint2 group [[threadgroup_position_in_grid]]) {
+    constexpr uint OWN = nano_own<BM, BN, G>;
+    const uint t0 = args.first + group.y * BM;
+    const uint r0 = group.x * BN;
+    const uint stride = args.width / 32 * 34;
+    device const uchar *base = matrix + r0 * stride;
+    constexpr auto shape = matmul2d_descriptor(BM, BN, 32, false, true, false, matmul2d_descriptor::mode::multiply);
+    matmul2d<shape, execution_simdgroups<G>> unit;
+    using Codes = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>;
+    Codes inputs((device int8_t *)x + t0 * args.width, dextents<int32_t, 2>(int(args.width), int(BM)),
+                 array<int32_t, 2>{1, int(args.width)});
+    const auto extent = dextents<int32_t, 2>(32, int(BN));
+    const auto steps = array<int32_t, 2>{1, int(stride)};
+    Codes first((device int8_t *)(base + 2), extent, steps);
+    auto head = inputs.slice(0, 0);
+    auto sums = unit.template get_destination_cooperative_tensor<decltype(head), decltype(first), int32_t>();
+    float4 acc[OWN / 4];
+    ushort token[OWN], row[OWN];
+    NANO_EVERY for (uint e = 0; e < OWN; ++e) {
+        const auto at = sums.get_multidimensional_index(e);
+        acc[e / 4] = 0.0f;
+        row[e] = ushort(at[0]);
+        token[e] = ushort(at[1]);
+    }
+    // Of sixteen answers a thread holds eight matrix rows, two runs of four, of two tokens: a run of the one, the same of the
+    // other, then the second run of both. The load's known question asks that of the device.
+    for (uint b = 0; b < args.width / 32; ++b) {
+        device const uchar *run = base + b * 34;
+        Codes codes((device int8_t *)(run + 2), extent, steps);
+        auto block = inputs.slice(int(32 * b), 0);
+        unit.run(block, codes, sums);
+        float4 scale[2];
+        NANO_EVERY for (uint l = 0; l < 8; ++l) {
+            scale[l / 4][l % 4] = float(*(device const half *)(run + row[(l & 3) + 8 * (l / 4)] * stride));
+        }
+        float mine[OWN / 8];
+        NANO_EVERY for (uint l = 0; l < OWN / 8; ++l) {
+            mine[l] = sizes[b * NANO_LAID + t0 + token[16 * (l / 2) + 4 * (l & 1)]];
+        }
+        NANO_EVERY for (uint i = 0; i < OWN / 4; ++i) {
+            const uint e = 4 * i;
+            const float4 whole = float4(int4(sums[e], sums[e + 1], sums[e + 2], sums[e + 3]));
+            acc[i] = fma(whole, scale[i / 2 % 2] * mine[i / 4 * 2 + i % 2], acc[i]);
+        }
+    }
+    NANO_EVERY for (uint e = 0; e < OWN; ++e) {
+        const uint t = t0 + token[e];
+        if (t >= args.first + args.count) continue;
+        const float sum = acc[e / 4][e % 4];
+        const uint at = t * args.rows + r0 + row[e];
+        if (nano_square) {
+            ((device half *)y)[at] = half(nano_clip(sum));
+        } else if (nano_halved) {
+            ((device half *)y)[at] = half(sum);
+        } else {
+            ((device float *)y)[at] = sum;
+        }
+    }
+}
+
+#define NANO_BYTES(bm, bn, g)                                                                                       \
+    template [[host_name("nano_unit_bytes_" #bm "_" #bn)]] kernel void nano_unit_bytes<bm, bn, g>(                  \
+        device const uchar *, device const char *, device uchar *, constant NanoUnit &, device const float *, uint2);
 #define NANO_ROWS(W, code, bm, bn, g)                                                                               \
     template [[host_name("nano_unit_rows_" #code "_" #bm "_" #bn)]] kernel void nano_unit_rows<W, bm, bn, g>(       \
         device const uchar *, device const half *, device uchar *, constant NanoUnit &, device const uchar *,        \

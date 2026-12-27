@@ -347,8 +347,42 @@ pub(crate) const SHARED_JOBS: [usize; 4] = [1, 2, 3, 8];
 /// The most tiles of a height a pass lists: every expert may end in one that is not full.
 pub(crate) const LISTED: usize = EXPERTS + PROMPT_ROWS * ROUTE_PICKS / TILE_JOBS[1];
 
+/// **The rows a slot has INT8 codes and scales for**: a tile reads its whole height, past the last row of a pass.
+pub(crate) const BYTE_ROWS: usize = PROMPT_ROWS + 64;
+
+/// The bytes of those rows' scales, one for 32 columns.
+pub(crate) const fn byte_sizes(width: usize) -> usize {
+    BYTE_ROWS * width / 32 * 4
+}
+
+/// **Where the INT8 codes of a slot's FP16 rows begin and their scales**, behind the rows, and the end of both: none for a slot
+/// no product reads so.
+pub(crate) const fn bytes_at(slot: usize) -> Option<([usize; 2], usize)> {
+    let width = match slot {
+        wide::INPUT_HALF | wide::SHORTCUT_HALF | wide::FEED_HALF => MODEL_WIDTH,
+        wide::ATTENDED_HALF => SIDES * SIDE_WIDTH,
+        wide::SHARED_UP_HALF => WIDE,
+        // a dense branch's, in the slot it borrows
+        wide::EXPERT_UP_HALF => DENSE_WIDE,
+        wide::MERGED_HALF => LATENT_CHANNELS,
+        _ => return None,
+    };
+    let codes = BYTE_ROWS * width * 2;
+    let sizes = codes + BYTE_ROWS * width;
+    Some(([codes, sizes], sizes + byte_sizes(width)))
+}
+
 /// The bytes of a prompt pass's `slot`.
 pub(crate) const fn wide_bytes(slot: usize) -> usize {
+    let own = row_bytes(slot);
+    match bytes_at(slot) {
+        Some((_, end)) if end > own => end,
+        _ => own,
+    }
+}
+
+/// The bytes of the rows a prompt pass keeps in `slot`, without the codes behind them.
+const fn row_bytes(slot: usize) -> usize {
     let row = match slot {
         wide::LOGITS => return STEP_ROWS * VOCABULARY * 4,
         wide::STATUS => return PROMPT_ROWS * 4,
@@ -467,11 +501,6 @@ pub(crate) const WAITING_BLOCK_BYTES: usize =
     WAITING_RATES_AT + 2 * WAITING_ROWS * 4 * RECURRENT_HEADS * 4;
 pub(crate) const WAITING_BYTES: usize = RECURRENT_BLOCKS * WAITING_BLOCK_BYTES;
 
-/// **The rows a drafting seat holds for the model's prediction head**: its last [`LIMIT`] of them, a key and a value each, one
-/// behind another and then from the start again. The head's attention knows no positions, so a row needs none, and a seat's
-/// proposals are asked of its last rows, never of a whole window.
-pub(crate) const RING_BYTES: usize = LIMIT * RECORD;
-
 /// The passes of one draft: with the row a round begins with its tokens fill the room of a verify.
 pub(crate) const DRAFT_PASSES: usize = WAITING_ROWS - 1;
 /// The words of a readout's codes on the device: eight planes of its columns' bits, and the codes' sum.
@@ -479,8 +508,9 @@ pub(crate) const PLANE_WORDS: usize = MODEL_WIDTH / 4 + 1;
 /// **What the prediction head keeps on the device beside its image**, a buffer each: the coarse copy of the target's output
 /// matrix, the gains of its two input norms, and of a draft that runs its readouts' planes, their candidates, the tokens
 /// chosen, the words of a draft behind a verify that has not ended, that verify's readouts, the candidates' products, how sure
-/// the head was of each token, and the grids of the passes behind the first.
-pub(crate) const HEAD_BESIDE: [usize; 10] = [
+/// the head was of each token, the grids of the passes behind the first, what the host tells of a prompt whose rows the head stores,
+/// and the gain and the bias of its index's query norm.
+pub(crate) const HEAD_BESIDE: [usize; 12] = [
     coarse_rows::bytes(VOCABULARY, MODEL_WIDTH),
     2 * MODEL_WIDTH * 4,
     STEP_ROWS * PLANE_WORDS * 4,
@@ -491,19 +521,30 @@ pub(crate) const HEAD_BESIDE: [usize; 10] = [
     STEP_ROWS * coarse_rows::count(VOCABULARY) * 4,
     (DRAFT_PASSES * STEP_ROWS + STEP_ROWS + DRAFT_PASSES + 1) * 4,
     DRAFT_PASSES * DRAFT_LAUNCHES * 12,
+    PROMPT_TOLD_AT + PROMPT_ROWS * 8,
+    2 * MODEL_WIDTH * 4,
 ];
-/// The most launches of one pass of a draft: four of every seat and those of the head's block.
-pub(crate) const DRAFT_LAUNCHES: usize = 192;
+/// Where the words of a prompt's rows begin in that buffer, behind a readout the host kept for each seat.
+pub(crate) const PROMPT_TOLD_AT: usize = STEP_ROWS * MODEL_WIDTH * 4;
+/// The most extents of the seats of one draft, and the most launches of one of its passes: an index score an extent, eight others of
+/// every seat, and those of the head's block.
+pub(crate) const DRAFT_EXTENTS: usize = 1024;
+pub(crate) const DRAFT_LAUNCHES: usize = DRAFT_EXTENTS + 8 * STEP_ROWS + 64;
 /// The words a draft behind a verify is laid by (`nano/on_device/ahead.rs`).
 pub(crate) const AHEAD_BYTES: usize = 8192;
 
 /// Bytes of a stored position in one sparse block: 256 key codes, then 256 value codes. The index's 128 lie apart.
 pub(crate) const RECORD: usize = 2 * SIDE_WIDTH;
 /// **An extent of a seat's keys, values and index**: [`LIMIT`] positions of every sparse block, block after block, the
-/// key and value plane of a block and then its index plane.
+/// key and value plane of a block and then its index plane. **Where the model's prediction head is attached its layer is one
+/// more such block** ([`HEAD_BLOCK`]), a row for every position of the seat.
 pub(crate) const PLANE_BYTES: usize = LIMIT * RECORD;
 pub(crate) const INDEX_PLANE_BYTES: usize = LIMIT * INDEX;
-pub(crate) const EXTENT_BYTES: usize = SPARSE_BLOCKS * (PLANE_BYTES + INDEX_PLANE_BYTES);
+pub(crate) const HEAD_BLOCK: usize = SPARSE_BLOCKS;
+pub(crate) const fn extent_bytes(head: bool) -> usize {
+    plane_at(SPARSE_BLOCKS + head as usize)
+}
+pub(crate) const EXTENT_BYTES: usize = extent_bytes(false);
 
 /// Where `block`'s keys and values, or its index rows, begin in an extent.
 pub(crate) const fn plane_at(block: usize) -> usize {
@@ -523,14 +564,14 @@ pub(crate) const fn state_record_bytes(page: u64) -> u64 {
     RECURRENT_BLOCKS as u64 * (paged(MATRIX_BYTES as u64, page) + paged(HISTORY_BYTES as u64, page))
 }
 
-/// **What an extent is charged.**
-pub(crate) const fn extent_record_bytes(page: u64) -> u64 {
-    paged(EXTENT_BYTES as u64, page)
+/// **What an extent is charged**, `head` where a prediction head is attached.
+pub(crate) const fn extent_record_bytes(page: u64, head: bool) -> u64 {
+    paged(extent_bytes(head) as u64, page)
 }
 
-/// **What a drafting seat is charged** beside its state and extents, while it drafts: the rows it keeps apart and the head's.
+/// **What a drafting seat is charged** beside its state and extents, while it drafts: the rows it keeps apart.
 pub(crate) const fn drafting_record_bytes(page: u64) -> u64 {
-    paged(WAITING_BYTES as u64, page) + paged(RING_BYTES as u64, page)
+    paged(WAITING_BYTES as u64, page)
 }
 
 /// **What a model that drafts is charged once**, beside the image of its prediction head.
@@ -665,6 +706,14 @@ pub(crate) fn units_extra(page: u64, units: PromptUnits) -> AppleResult<u64> {
     Ok(own.budgeted.saturating_sub(exact.budgeted))
 }
 
+/// **The least of the one budget a request of `positions` positions drafts in**: its state, its extents with the head's rows, and the
+/// room a verify's rows wait in.
+pub(crate) const fn drafting_budget(positions: usize, page: u64) -> u64 {
+    state_record_bytes(page)
+        + extents(positions) as u64 * extent_record_bytes(page, true)
+        + drafting_record_bytes(page)
+}
+
 /// **The blocks of a pool of seats that `room` bytes hold** beside the working set, in whole extents.
 ///
 /// # Errors
@@ -677,7 +726,7 @@ pub(crate) fn fitted_blocks(
     window_blocks: u64,
 ) -> AppleResult<u64> {
     let (held, _) = working_set(PoolMode::Seats, seats, page, PromptUnits::Exact)?;
-    let available = room.saturating_sub(held.budgeted) / extent_record_bytes(page);
+    let available = room.saturating_sub(held.budgeted) / extent_record_bytes(page, false);
     let per_extent = LIMIT as u64 / METAL_BLOCK_POSITIONS;
     // A short final extent cannot back the start of another seat. Pack
     // complete windows first and count only full extents in the remainder.
@@ -704,18 +753,23 @@ mod tests {
         assert_eq!((MATRIX_BYTES, HISTORY_BYTES), (786_432, 202_752));
         assert_eq!(state_record_bytes(16_384), 32 * (786_432 + 212_992));
         // 640 bytes a position and sparse block
-        assert_eq!(EXTENT_BYTES, 8 * 2048 * 640);
-        assert_eq!(extent_record_bytes(16_384), EXTENT_BYTES as u64);
-        assert_eq!([0, 1, 2048, 2049].map(extents), [0, 1, 1, 2]);
         assert_eq!(
-            index_at(SPARSE_BLOCKS - 1) + INDEX_PLANE_BYTES,
-            EXTENT_BYTES
+            [false, true].map(extent_bytes),
+            [8, 9].map(|own| own * 2048 * 640)
         );
+        let charged = [false, true].map(|head| extent_record_bytes(16_384, head));
+        assert_eq!(charged, [8, 9].map(|own| own * 1_310_720));
+        assert_eq!([0, 1, 2048, 2049].map(extents), [0, 1, 1, 2]);
+        assert_eq!(index_at(HEAD_BLOCK) + INDEX_PLANE_BYTES, extent_bytes(true));
         let scratch = |prompt| pass_buffers(prompt).into_iter().sum::<usize>();
         let exact = scratch(PromptUnits::Exact);
         assert!(exact < 136 << 20, "{exact}");
         let half = scratch(PromptUnits::Half);
-        assert!((900 << 20..960 << 20).contains(&half), "{half}");
+        // the INT8 codes of the rows the trunk's products read and a scale for 32 of them, behind the rows
+        let codes = (0..wide::COUNT).map(|slot| wide_bytes(slot) - row_bytes(slot));
+        let codes = codes.sum::<usize>();
+        assert_eq!(codes, 45_381_632);
+        assert!((900 << 20..960 << 20).contains(&(half - codes)), "{half}");
         // 22 bytes for every 34 of the output matrix, a bound a row, and a room under 10 MB
         let short = scratch(PromptUnits::HalfAndShort) - half;
         let copy = VOCABULARY * (MODEL_WIDTH / 32 * 22 + 4);
@@ -776,7 +830,7 @@ mod tests {
         }
         let (held, _) =
             working_set(PoolMode::Seats, 2, 16_384, PromptUnits::Exact).expect("a price");
-        let extent = extent_record_bytes(16_384);
+        let extent = extent_record_bytes(16_384, false);
         for (windows, count, expected) in [
             (64, 1, 64),
             (64, 2, 128),

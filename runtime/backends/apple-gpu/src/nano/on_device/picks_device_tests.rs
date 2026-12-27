@@ -9,13 +9,15 @@ use tenta_quant::coarse_rows;
 
 use crate::device::{MetalBuffer, MetalDevice};
 use crate::device_tests::open;
-use crate::nano_price::{DRAFT_LAUNCHES, DRAFT_PASSES, MODEL_WIDTH, STEP_ROWS, wide};
+use crate::nano_price::{
+    DRAFT_LAUNCHES, DRAFT_PASSES, MODEL_WIDTH, PROMPT_TOLD_AT, STEP_ROWS, wide,
+};
 
 use super::super::super::embed::Embedding;
 use super::super::super::floats;
 use super::super::super::plan::NanoPlace;
 use super::super::super::products::NanoTiles;
-use super::super::super::units::{Draw, held, stride};
+use super::super::super::units::{Draw, half_bytes, held, stride};
 use super::super::{ahead, encode};
 use super::{HeadTarget, NanoPicks, PickSlots, Proposed, drafted, token};
 
@@ -188,12 +190,81 @@ fn a_drafts_token_is_the_best_of_the_candidates() {
     }
 }
 
-/// **The rows behind a verify are laid as its commit would lay them**, however many the target keeps, a full ring's too: the
+/// **A prompt's rows are joined as a draft's are**, to FP16: each token beside the readout of the row before it, the one the host kept,
+/// or none.
+///
+/// **Mutation:** read the row's own readout, or the gain of the other side.
+#[test]
+#[ignore = "opens the Apple GPU"]
+fn a_prompts_rows_are_joined_as_a_drafts() {
+    let Some(opened) = open() else { return };
+    let device = &opened.device;
+    let mut draw = Draw::new();
+    let (output, embedding) = (place(8, 0), place(8, place(8, 0).bytes()));
+    let tiles = NanoTiles::compile(device, &[(output, false), (embedding, false)]);
+    let tiles = tiles.expect("the books");
+    let mut stored = draw.weights(output);
+    stored.extend(draw.weights(embedding));
+    let arena = held(device, &stored).expect("the matrices");
+    let gains = [0, 1].map(|_| draw.halves(MODEL_WIDTH));
+    let target = HeadTarget {
+        arena: &arena,
+        output,
+        embedding,
+        suppressed: &[],
+    };
+    let own = NanoPicks::compile(device, &target, &gains).expect("the steps");
+    let (readouts, before) = (draw.halves(4 * MODEL_WIDTH), draw.halves(2 * MODEL_WIDTH));
+    let row = |values: &[f32], at: usize| values[at * MODEL_WIDTH..][..MODEL_WIDTH].to_vec();
+    let rows = [
+        (7_u32, u32::MAX, vec![0.; MODEL_WIDTH]),
+        (31, 0, row(&readouts, 0)),
+        (900, 1 << 31 | 1, row(&before, 1)),
+        (2, 2, row(&readouts, 2)),
+    ];
+    let wanted = rows.iter().map(|(token, _, readout)| {
+        let mut room = room_of(device, readout);
+        let slots = PickSlots::behind(room.len() - 9);
+        let words = u64::from(!token).to_le_bytes();
+        room[slots.ahead].as_bytes_mut()[ahead::TOLD..][..8].copy_from_slice(&words);
+        let mut batch = device.batch_with(&mut room, true).expect("a batch");
+        let from = (Proposed::Told, 1);
+        encode(
+            &mut batch,
+            own.next((&tiles, &arena), slots, from, wide::JOBS_HALF),
+        )
+        .expect("a step");
+        batch.finish_spans().expect("it runs");
+        half_bytes(&floats(
+            &room[wide::JOBS_HALF].as_bytes()[..2 * MODEL_WIDTH * 4],
+        ))
+    });
+    let wanted = wanted.collect::<Vec<_>>().concat();
+    let mut told = vec![0; crate::nano_price::HEAD_BESIDE[10]];
+    let kept = float_bytes(&before);
+    told[..kept.len()].copy_from_slice(&kept);
+    for (at, (token, from, _)) in rows.iter().enumerate() {
+        let word = u64::from(*from) << 32 | u64::from(*token);
+        told[PROMPT_TOLD_AT + at * 8..][..8].copy_from_slice(&word.to_le_bytes());
+    }
+    let mut room = room_of(device, &readouts);
+    room[wide::INPUT_HALF] = held(device, &half_bytes(&readouts)).expect("the readouts");
+    room.push(held(device, &told).expect("what the host tells"));
+    let slots = [room.len() - 1, wide::INPUT_HALF, wide::JOBS_HALF];
+    let mut batch = device.batch_with(&mut room, true).expect("a batch");
+    encode(&mut batch, own.stores((&tiles, &arena), slots, rows.len())).expect("a step");
+    batch.finish_spans().expect("it runs");
+    let laid = &room[wide::JOBS_HALF].as_bytes()[..wanted.len()];
+    let other = laid.iter().zip(&wanted).position(|(a, b)| a != b);
+    assert_eq!(other, None, "the first byte that differs");
+}
+
+/// **The rows behind a verify are laid as its commit would lay them**, however many the target keeps: the
 /// row that asks first, each row's token and readout, their places, none for a row it does not keep, how far each pass sees, and
 /// the verify's own reports aside.
 /// The next rows are those of the tokens and readouts named.
 ///
-/// **Mutation:** keep a row whose token the target did not pick, lay the asking row last, or lay a refused row in the ring.
+/// **Mutation:** keep a row whose token the target did not pick, lay the asking row last, or lay a refused row in the extent.
 #[test]
 #[ignore = "opens the Apple GPU"]
 fn a_draft_behind_a_verify_reads_the_rows_it_keeps() {
@@ -233,18 +304,18 @@ fn a_draft_behind_a_verify_reads_the_rows_it_keeps() {
         room[wide::JOBS_HALF].as_bytes()[..2 * MODEL_WIDTH * 4].to_vec()
     };
     let picks = [31_u32, 7, 4095, 900, 2, 1777];
-    for (rows, kept, taken, wants) in [
+    for (rows, kept, behind, wants) in [
         (2, 1, 5, 1),
         (2, 2, 5, 3),
-        (3, 2, LIMIT - 1, 2),
-        (4, 1, LIMIT - 2, 3),
-        (4, 3, 3 * LIMIT - 2, 3),
+        (3, 2, LIMIT, 2),
+        (4, 1, LIMIT - 8, 3),
+        (4, 3, 3 * LIMIT - 9, 3),
         (4, 4, 40, 3),
         (1, 1, 9, DRAFT_PASSES),
-        (WAITING_ROWS, 2, LIMIT - 1, 1),
-        (WAITING_ROWS, WAITING_ROWS, LIMIT - 3, DRAFT_PASSES),
+        (WAITING_ROWS, 2, 5 * LIMIT + 7, 1),
+        (WAITING_ROWS, WAITING_ROWS, LIMIT - 12, DRAFT_PASSES),
     ] {
-        let named = format!("{kept} of {rows} rows behind {taken}");
+        let named = format!("{kept} of {rows} rows behind {behind}");
         // the verify's own tokens: what the target picked before each, as far as it keeps them
         let mut tokens = vec![11];
         tokens.extend((1..rows).map(|row| picks[row - 1] + u32::from(row >= kept)));
@@ -257,7 +328,7 @@ fn a_draft_behind_a_verify_reads_the_rows_it_keeps() {
         let reported = [9_u32, u32::MAX, 3, u32::MAX, 8, u32::MAX];
         let words = |own: &[u32]| super::super::super::words(own.iter().copied());
         room[wide::STATUS].as_bytes_mut()[..24].copy_from_slice(&words(&reported));
-        let mut run = vec![rows as u32, wants as u32, taken as u32];
+        let mut run = vec![rows as u32, wants as u32, behind as u32];
         run.extend(&tokens);
         run.resize(11, 0);
         let mut batch = device.batch_with(&mut room, true).expect("a batch");
@@ -280,12 +351,12 @@ fn a_draft_behind_a_verify_reads_the_rows_it_keeps() {
         let own_order = &laid[ahead::ORDER..][..rows * 4];
         let wanted = order.iter().map(|&row| row as u32).collect::<Vec<_>>();
         assert_eq!(own_order, words(&wanted), "{named}");
-        let [places, sees] = ahead::laid_places(laid, rows, wants);
-        let asking = taken + kept - 1;
+        let [places, sees, picked] = ahead::laid_places(laid, rows, wants);
+        let asking = behind + kept - 1;
         let place = |at: usize| (at % LIMIT) as u32;
         let first = order.iter().map(|&row| {
             if row < kept {
-                place(taken + row)
+                place(behind + row)
             } else {
                 u32::MAX
             }
@@ -293,8 +364,9 @@ fn a_draft_behind_a_verify_reads_the_rows_it_keeps() {
         let wanted = first.chain((1..wants).map(|step| place(asking + step)));
         let wanted = wanted.collect::<Vec<_>>();
         assert_eq!(places, wanted, "{named}: the places");
-        let wanted = (0..wants).map(|step| (asking + step).min(LIMIT - 1) as u32);
-        assert_eq!(sees, wanted.collect::<Vec<_>>(), "{named}");
+        let wanted = (0..wants).map(|step| (asking + step) as u32);
+        let wanted = wanted.collect::<Vec<_>>();
+        assert_eq!([sees, picked], [&wanted[..]; 2], "{named}");
         assert_eq!(
             &laid[224..][..rows * 4],
             words(&reported[..rows]),

@@ -31,7 +31,6 @@ mod on_device;
 mod pass;
 mod plan;
 mod products;
-mod ring;
 mod rows;
 mod snapshots;
 mod sparse;
@@ -61,7 +60,7 @@ use crate::kernels::NanoDelta;
 use crate::nano_price::{
     BLOCKS, CUT_SEATS, HISTORY_BYTES, LIMIT, MATRIX_BYTES, MODEL_WIDTH, NanoAsked, PROMPT_ROWS,
     RECURRENT_BLOCKS, ROWS, STEP_ROWS, STREAMS, VOCABULARY, WAITING_ROWS, drafting_record_bytes,
-    extent_record_bytes, extents, slot, slot_words, state_record_bytes,
+    extents, slot, slot_words, state_record_bytes,
 };
 use crate::placement::{BatchRoom, CacheKind, METAL_BLOCK_POSITIONS, SeatFigures, SeatPlan};
 use crate::platform::{PackedPrompt, PassAnswers, Pick};
@@ -73,7 +72,9 @@ use drafting::Drafting;
 use embed::Embedding;
 pub(crate) use embed::Starts;
 use extents::{LentExtents, SeatExtents};
-use on_device::{Behind, NanoHead, NanoOnDevice, SeatPass, Stretch};
+use on_device::{
+    Behind, HeadFollows, HeadStores, NanoHead, NanoOnDevice, SeatPass, StoredRows, Stretch,
+};
 use pass::{Asked, NanoHeld, Parts, Stop, named};
 use plan::NanoPlan;
 use products::NanoTiles;
@@ -215,6 +216,8 @@ struct Call<'a> {
     first: usize,
     starts: Starts<'a>,
     picks: &'a [Pick],
+    /// Whether its rows are a prompt's: a decode row may run beside them.
+    prompt: bool,
     /// Where the prompt its rows are part of ends, or none for rows that are no prompt's.
     prompt_end: Option<usize>,
 }
@@ -498,6 +501,8 @@ pub(crate) struct NanoEngine {
     /// The seats' ids, held positions and step times, and the budget their records are charged to.
     pool: SeatPool,
     window: usize,
+    /// The blocks the plan cut, and those one request can have.
+    cut_blocks: usize,
     pool_blocks: usize,
     /// The extents of every seat and handle, at most as many as the pool's positions make.
     extents: SeatExtents,
@@ -627,13 +632,9 @@ impl NanoEngine {
             seats: (0..seats.seats).map(|_| Seat::default()).collect(),
             pool,
             window: seats.window,
+            cut_blocks: seats.pool_blocks,
             pool_blocks: seats.pool_blocks,
-            extents: SeatExtents::new(
-                seats.seats,
-                seats.window,
-                most_extents(&seats),
-                extent_record_bytes(page),
-            )?,
+            extents: SeatExtents::new(seats.seats, seats.window, most_extents(&seats), page)?,
             page,
             suppressed: Vec::new(),
             head: None,
@@ -721,7 +722,7 @@ impl NanoEngine {
             let drafting = self.seats.iter().filter(|own| !own.waiting.room.is_empty());
             states.count() as u64 * self.state_bytes()
                 + self.page_bytes_held()
-                + self.extents.in_use() as u64 * extent_record_bytes(self.page)
+                + self.extents.in_use() as u64 * self.extents.charged()
                 + drafting.count() as u64 * drafting_record_bytes(self.page)
         })
     }
@@ -734,7 +735,7 @@ impl NanoEngine {
         };
         let own = account.reach().saturating_sub(account.own_mapped());
         let free = account.free().min(own) + self.pages_to_give();
-        let free = free / extent_record_bytes(self.page);
+        let free = free / self.extents.charged();
         usize::try_from(free).map_or(left, |free| free.min(left))
     }
 
@@ -831,7 +832,11 @@ impl NanoEngine {
 
     /// Gives back the extents of `seat` behind its first `kept`, and answers how many nobody holds any more.
     fn keep(&mut self, seat: usize, kept: usize) -> AppleResult<usize> {
-        self.extents.keep(&mut self.pool, seat, kept)
+        let viewed = &mut self.seats[seat].drafting.viewed;
+        *viewed = kept.saturating_mul(LIMIT).min(*viewed);
+        let given = self.extents.keep(&mut self.pool, seat, kept)?;
+        self.settle_extents();
+        Ok(given)
     }
 
     /// **Starts `seat` again**: it holds no position, and its state is zero. No pass is running, for each ends inside its
@@ -915,7 +920,7 @@ impl NanoEngine {
         let room = self.free_blocks().min(wanted - 1);
         // a shortage of the device's room and not of the budget's own arithmetic is one the host waits for
         if let Some(account) = self.pool.account() {
-            let extent = extent_record_bytes(self.page);
+            let extent = self.extents.charged();
             let short = (missing as u64 * extent).saturating_sub(account.free());
             if short > 0 && short <= account.pool_shrunk() {
                 crate::reason::note(
@@ -1086,6 +1091,7 @@ impl NanoEngine {
             first,
             starts,
             picks: &[pick],
+            prompt: self.prompt_rows,
             prompt_end: self.noted_end(seat, self.prompt_rows),
         };
         self.step(device, arena, &[call])
@@ -1112,6 +1118,7 @@ impl NanoEngine {
                 images: run.images,
             },
             picks: std::slice::from_ref(&run.pick),
+            prompt: run.kind == tenta_pool_runtime::RunKind::Prompt,
             prompt_end: self.noted_end(run.seat, run.kind == tenta_pool_runtime::RunKind::Prompt),
         });
         self.step(device, arena, &runs.collect::<Vec<_>>())
@@ -1138,6 +1145,7 @@ impl NanoEngine {
                     images: None,
                 },
                 picks,
+                prompt: false,
                 prompt_end: None,
             });
         self.step(device, arena, &calls.collect::<Vec<_>>())
@@ -1307,6 +1315,7 @@ impl NanoEngine {
                     images: None,
                 },
                 picks: own,
+                prompt: false,
                 prompt_end: None,
             });
         }
@@ -1464,16 +1473,22 @@ impl NanoEngine {
         };
         let kind = self.kind();
         let drafts = self.head.is_some();
+        // the head reads a prompt's rows behind the last block, and what it has not read before them says nothing
+        let stores = parts.iter().map(|part| self.stores(&calls[part.call]));
+        let stores = stores.collect::<Vec<_>>();
+        for (part, _) in parts.iter().zip(&stores).filter(|own| *own.1) {
+            self.show(calls[part.call].seat, part.positions.start);
+        }
         // a seat alone in its pass has its next draft in the call of its verify, whatever records idle seats hold; several share
         // the passes of one
         let mut head = self.head.as_mut();
         let mut ahead = None;
         let mut seats = self.seats.iter_mut().map(Some).collect::<Vec<_>>();
         let mut walked = self.walked.iter_mut();
-        let share = drafting::share(parts.len());
+        let mut stored = Vec::new();
         let mut running = Vec::with_capacity(parts.len());
         let mut picks = Vec::new();
-        for (part, laid) in parts.iter().zip(laid) {
+        for ((part, laid), stores) in parts.iter().zip(laid).zip(stores) {
             let call = &calls[part.call];
             let own = seats.get_mut(call.seat).and_then(Option::take);
             let own = own.ok_or(AppleRefusal::OutOfRange)?;
@@ -1484,18 +1499,30 @@ impl NanoEngine {
             let own_picks = heads.clone().map(|at| call.picks[at - call.heads().start]);
             picks.extend(own_picks);
             let heads = heads.len();
-            let read = drafts.then(|| {
-                let positions = &part.positions;
-                own.drafting
-                    .head
-                    .reads(kind != RowKind::Decode, positions, share)
-            });
+            // the host keeps the readout before a prompt's next row, and every one of a text's
+            let read = match () {
+                () if stores => 1,
+                () if drafts => own.drafting.head.reads(false, &part.positions, span.rows),
+                () => 0,
+            };
             own.drafting.head.forget_behind();
             let verify = own.waiting.pending.is_some_and(|own| own.ran == 0);
             let plain = own.waiting.pending.is_none() && kind == RowKind::Decode;
             let whole = (verify || plain && call.starts.tokens.len() == 1) && !copied;
             if whole && parts.len() == 1 && part.positions == (call.first..call.end()) {
-                ahead = head.take().and_then(|head| own.drafting.ahead(head, call));
+                let reach = self.extents.reach(call.seat, call.first);
+                ahead = head
+                    .take()
+                    .and_then(|head| own.drafting.ahead(head, call, reach));
+            }
+            if stores {
+                let first = part.positions.start;
+                let before = own.drafting.head.readout_before(first);
+                stored.push(StoredRows {
+                    at: running.len(),
+                    tokens: &call.starts.tokens[first - call.first..][..span.rows],
+                    before: before.map(Vec::as_slice),
+                });
             }
             let positions = &part.positions;
             let inside = |own: &&mut Kept| positions.start < own.at && own.at <= positions.end;
@@ -1505,7 +1532,7 @@ impl NanoEngine {
                 span,
                 keeps: kept.map(|own| (own.at - positions.start, &mut own.page)),
                 heads,
-                readouts: read.unwrap_or(0).max(heads),
+                readouts: read.max(heads),
                 state: copy.unwrap_or(&mut own.state),
                 extents: Vec::new(),
                 waits: waits.map(|waits| (waits, &mut own.waiting.room)),
@@ -1515,6 +1542,14 @@ impl NanoEngine {
         if running.is_empty() {
             return Ok((0., BLOCKS));
         }
+        let behind = match (ahead, head.filter(|_| !stored.is_empty())) {
+            (Some(own), _) => HeadFollows::Drafts(own),
+            (None, Some(head)) => HeadFollows::Stores(HeadStores {
+                head,
+                seats: stored,
+            }),
+            (None, None) => HeadFollows::Rests,
+        };
         let (mut held, notes): (Vec<_>, Vec<_>) = running.into_iter().unzip();
         let mut lent = LentExtents::default();
         for (own, (seat, ..)) in held.iter_mut().zip(&notes) {
@@ -1552,7 +1587,10 @@ impl NanoEngine {
             },
             Passes::OnDevice(passes) => {
                 let (target, picks) = ((&self.parts, arena), &picks[..]);
-                let behind = Behind { picks, ahead };
+                let behind = Behind {
+                    picks,
+                    head: behind,
+                };
                 let held = (&mut held[..], &mut lent.buffers);
                 let ran = passes.run(device, target, held, behind, kind, stretch);
                 ran.map(|ran| {
@@ -1757,6 +1795,20 @@ impl NanoEngine {
             }
         }
         bytes
+    }
+
+    /// Tests: what the prediction head holds of each position of `seat`.
+    #[cfg(test)]
+    pub(crate) fn head_rows(&self, seat: usize) -> Vec<Vec<u8>> {
+        use crate::nano_price::{HEAD_BLOCK, INDEX, RECORD, index_at, plane_at};
+        let extents = self.extents.of_seat(seat).collect::<Vec<_>>();
+        let row = |position: usize| {
+            let (own, at) = (extents[position / LIMIT].as_bytes(), position % LIMIT);
+            let mut row = own[plane_at(HEAD_BLOCK) + at * RECORD..][..RECORD].to_vec();
+            row.extend(&own[index_at(HEAD_BLOCK) + at * INDEX..][..INDEX]);
+            row
+        };
+        (0..self.pool.held(seat)).map(row).collect()
     }
 
     /// Makes the first matrix of `seat` one with no number.

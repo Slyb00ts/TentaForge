@@ -4377,7 +4377,7 @@ pub(crate) fn nano_cut(
             word: None,
         },
         #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
-        Backend::AppleGpu if prompt == crate::precision::Prompt::Fp16 => NanoCut {
+        Backend::AppleGpu if prompt == crate::precision::Prompt::Q8 => NanoCut {
             chunk: None,
             word: Some(tenta_backend_apple_gpu::capability::NANO_PROMPT_ROWS),
         },
@@ -4532,11 +4532,11 @@ pub(crate) fn int8_activation_listed(classes: &[tenta_serving::ModelClass]) -> b
 /// |---|---|
 /// | NVIDIA | `q8`, INT8 codes with a scale a block of 32 |
 /// | AMD | `q8`, INT8 codes with a scale a block of 32 |
-/// | Apple GPU | `fp16`, one term an operand |
+/// | Apple GPU | `q8`, INT8 codes with a scale a block of 32 for the `Q8_0` trunk, FP16 rows for the experts and the router |
 pub(crate) const NANO_PROMPT_ROWS: &[(&str, crate::precision::Prompt)] = &[
     ("nvidia", crate::precision::Prompt::Q8),
     ("amd", crate::precision::Prompt::Q8),
-    ("apple-gpu", crate::precision::Prompt::Fp16),
+    ("apple-gpu", crate::precision::Prompt::Q8),
 ];
 
 /// The row of [`NANO_PROMPT_ROWS`] a load of NemoChonk Nano alone takes on `backend`, named by its CLI name.
@@ -5990,6 +5990,11 @@ pub(crate) fn pool_a_drafter_drafts_in(
         (Backend::Amd, DrafterSizing::NanoMtp { .. }) => {
             tenta_backend_amd::plugin::capability::nano_drafting_budget(positions)
         }
+        // the pool is cut before the head's rows are in its extents
+        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+        (Backend::AppleGpu, DrafterSizing::NanoMtp { .. }) => Ok(
+            tenta_backend_apple_gpu::capability::nano_drafting_budget(positions),
+        ),
         _ => Ok(0),
     }
 }
@@ -7566,8 +7571,8 @@ mod tests {
             let apple = bare.matches("tenta_backend_apple_gpu").count();
             if name == "backend.rs" {
                 assert_eq!(
-                    apple, 20,
-                    "the adapter names `tenta_backend_apple_gpu` {apple} time(s); twenty is its                      one import of the hybrid engine's seat records and its pricing (the floor of one budget, 2026-11-21), its \
+                    apple, 21,
+                    "the adapter names `tenta_backend_apple_gpu` {apple} time(s); twenty-one is its                      one import of the hybrid engine's seat records and its pricing (the floor of one budget, 2026-11-21), its \
                      registration, its device, its attestation, its kernel release, the graph \
                      group it declares (TF-P02-080 S6-A), the host memory a graph account \
                      reads where there is no `/proc/meminfo`, the instruments \
@@ -7578,7 +7583,7 @@ mod tests {
                      line's remainder), the runs its Stream program's cut of a packed prompt call walks \
                      (ABI 82), the chunks of NemoChonk Nano's cut pass and the rows of its longest \
                      one, the rows of its verify, the bytes of a seat its head drafts for and those its \
-                     head keeps beside its file, and the read rates it states for the device it opened (the \
+                     head keeps beside its file, the budget of its head's rows, and the read rates it states for the device it opened (the \
                      plan's estimate of a streamed order); a voice \
                      is a model, not a name"
                 );
@@ -8291,7 +8296,7 @@ pub(crate) mod drafter_sizing_tests {
                     chunk: None,
                     word: Some(2_048),
                 };
-                assert_eq!(cut(Backend::AppleGpu, Prompt::Fp16, &[nano]), word);
+                assert_eq!(cut(Backend::AppleGpu, Prompt::Q8, &[nano]), word);
                 assert_eq!(cut(Backend::AppleGpu, Prompt::Exact, &[nano]), none);
             }
         }
@@ -10003,6 +10008,12 @@ pub(crate) mod drafter_sizing_tests {
         assert!((400_000_000..550_000_000).contains(&lone), "{lone}");
         assert!(pool(Backend::Amd, 1) < lone && pool(Backend::Amd, 1) > 270_722_662);
         assert_eq!(pool(Backend::Cpu, 33_024), 0);
+        // a state, seventeen extents of nine blocks and the room of a verify's rows
+        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+        {
+            let lone = pool(Backend::AppleGpu, 33_024);
+            assert!((236_000_000..246_000_000).contains(&lone), "{lone}");
+        }
         for backend in [
             Backend::Amd,
             Backend::Cpu,

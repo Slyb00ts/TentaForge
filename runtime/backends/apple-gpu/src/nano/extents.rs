@@ -13,13 +13,15 @@
 //! has one writer, and no row is written twice.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 
 use tenta_cache::CapacityRefusal;
 use tenta_cache::capacity::{BlockTable, CacheGeometry};
 
 use crate::device::{MetalBuffer, MetalDevice};
 use crate::nano_price::{
-    EXTENT_BYTES, INDEX, LIMIT, RECORD, SPARSE_BLOCKS, extents, index_at, plane_at,
+    HEAD_BLOCK, INDEX, LIMIT, RECORD, extent_bytes, extent_record_bytes, extents, index_at,
+    plane_at,
 };
 use crate::refusal::{AppleRefusal, AppleResult};
 use crate::seats::SeatPool;
@@ -32,6 +34,8 @@ pub(super) struct SeatExtents {
     made: Vec<Option<MetalBuffer>>,
     /// Whether the last extent of a seat is one that another seat writes.
     attached: Vec<bool>,
+    /// Whether each holds rows of the prediction head beside the target's.
+    head: bool,
     /// What one is charged.
     bytes: u64,
 }
@@ -47,20 +51,24 @@ fn refused(error: CapacityRefusal) -> AppleRefusal {
     AppleRefusal::NotComputed(format!("NemoChonk Nano's extents: {error}"))
 }
 
+/// The bytes of some rows of one block of an extent: its keys and values, and its index.
+fn rows_of(block: usize, rows: &Range<usize>) -> [Range<usize>; 2] {
+    [(plane_at(block), RECORD), (index_at(block), INDEX)]
+        .map(|(at, width)| at + rows.start * width..at + rows.end * width)
+}
+
 /// The first `rows` positions of an extent, from one into another.
 fn copy_rows(from: &MetalBuffer, to: &mut MetalBuffer, rows: usize) {
     let (from, to) = (from.as_bytes(), to.as_bytes_mut());
-    for block in 0..SPARSE_BLOCKS {
-        for (at, width) in [(plane_at(block), RECORD), (index_at(block), INDEX)] {
-            let own = at..at + rows * width;
-            to[own.clone()].copy_from_slice(&from[own]);
-        }
+    let blocks = from.len() / plane_at(1);
+    for own in (0..blocks).flat_map(|block| rows_of(block, &(0..rows))) {
+        to[own.clone()].copy_from_slice(&from[own]);
     }
 }
 
 impl SeatExtents {
-    /// At most `most` extents of `bytes` charged bytes each, for `seats` seats of `window` positions and their handles.
-    pub(super) fn new(seats: usize, window: usize, most: usize, bytes: u64) -> AppleResult<Self> {
+    /// At most `most` extents in pages of `page` bytes, for `seats` seats of `window` positions and their handles.
+    pub(super) fn new(seats: usize, window: usize, most: usize, page: u64) -> AppleResult<Self> {
         let positions = window.next_multiple_of(LIMIT);
         let geometry = CacheGeometry::new(positions, seats, 1, LIMIT).map_err(refused)?;
         let most = most.clamp(1, seats * extents(window));
@@ -70,8 +78,53 @@ impl SeatExtents {
             table,
             made,
             attached: vec![false; seats],
-            bytes,
+            head: false,
+            bytes: extent_record_bytes(page, false),
         })
+    }
+
+    /// **From here on every extent has rows of the prediction head**, or none has. Refused, with `false`, while a seat or a handle
+    /// holds one: those stay what they are, and rows of a head in them are the rows of the head that wrote them.
+    pub(super) fn hold_the_head(&mut self, head: bool, page: u64) -> bool {
+        let empty = self.in_use() == 0;
+        if empty {
+            (self.head, self.bytes) = (head, extent_record_bytes(page, head));
+        }
+        empty
+    }
+
+    /// Whether every extent has rows of a prediction head, attached or not.
+    pub(super) const fn holds_the_head(&self) -> bool {
+        self.head
+    }
+
+    /// What one is charged.
+    pub(super) const fn charged(&self) -> u64 {
+        self.bytes
+    }
+
+    /// The positions `seat`, which holds `held`, may write without another extent.
+    pub(super) fn reach(&self, seat: usize, held: usize) -> usize {
+        if self.lacking(seat, held, held + 1) > 0 {
+            return held;
+        }
+        self.held(seat) * LIMIT
+    }
+
+    /// Makes the head's rows of some `positions` of `seat` ones that say nothing.
+    pub(super) fn blank(&mut self, seat: usize, positions: Range<usize>) {
+        if !self.head {
+            return;
+        }
+        for (at, own) in self.row(seat).into_iter().enumerate() {
+            let first = positions.start.max(at * LIMIT);
+            let end = positions.end.min((at + 1) * LIMIT);
+            if let (true, Some(extent)) = (first < end, &mut self.made[own as usize]) {
+                for bytes in rows_of(HEAD_BLOCK, &(first - at * LIMIT..end - at * LIMIT)) {
+                    extent.as_bytes_mut()[bytes].fill(0);
+                }
+            }
+        }
     }
 
     /// The extents seats and handles hold.
@@ -134,7 +187,7 @@ impl SeatExtents {
         }
         let mut made = Vec::with_capacity(lacking);
         while made.len() < lacking {
-            match take_record(pool, device, self.bytes, &[EXTENT_BYTES]) {
+            match take_record(pool, device, self.bytes, &[extent_bytes(self.head)]) {
                 Ok(own) => made.extend(own),
                 Err(refusal) => {
                     while made.pop().is_some() {
@@ -273,5 +326,37 @@ impl SeatExtents {
     pub(super) fn of_seat(&self, seat: usize) -> impl Iterator<Item = &MetalBuffer> {
         let row = self.row(seat).into_iter();
         row.filter_map(|own| self.made[own as usize].as_ref())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PAGE: u64 = 16_384;
+
+    /// **Mutation:** answer whether the extents have such rows already: a second head reads those the first one wrote.
+    #[test]
+    fn extents_that_are_held_take_no_other_head() {
+        let mut extents = SeatExtents::new(2, 4 * LIMIT, 8, PAGE).expect("a pool");
+        let [plain, headed] = [false, true].map(|head| extent_record_bytes(PAGE, head));
+        assert!(plain < headed);
+        assert!(extents.hold_the_head(true, PAGE));
+        assert_eq!(extents.charged(), headed);
+        extents.table.map_through(0, LIMIT).expect("an extent");
+        let shared = extents.share(0, LIMIT).expect("a handle");
+        extents.table.truncate(0, 0).expect("a seat that ends");
+        assert_eq!(extents.in_use(), 1);
+        // the head goes and another comes while the handle stands
+        for head in [false, true] {
+            assert!(!extents.hold_the_head(head, PAGE), "head={head}");
+            assert!(extents.holds_the_head());
+            assert_eq!(extents.charged(), headed);
+        }
+        extents.table.unshare(&shared).expect("the handle goes");
+        assert!(extents.hold_the_head(false, PAGE));
+        assert!(!extents.holds_the_head());
+        assert_eq!(extents.charged(), plain);
+        assert!(extents.hold_the_head(true, PAGE));
     }
 }

@@ -204,6 +204,21 @@ kernel void nano_pick_ends(device const float *scores [[buffer(0)]],
     for (uint at = lane; at < run.listed; at += 32) listed[at] = 0;
 }
 
+// What each side of a head's row is scaled by under its norm, 384 channels a SIMD group; a side with no number has none. The
+// sums of the groups go through `parts`.
+inline float2 nano_join_scale(thread const float4 (&values)[2][6], threadgroup float2 *parts, uint lane, uint part, uint channels) {
+    float2 energy = float2(0.0f);
+    #pragma unroll
+    for (uint i = 0; i < 6; ++i) {
+        energy += float2(dot(values[0][i], values[0][i]), dot(values[1][i], values[1][i]));
+    }
+    energy = simd_sum(energy);
+    if (lane == 0) parts[part] = energy;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    energy = (parts[0] + parts[1]) + (parts[2] + parts[3]);
+    return select(1.0f / sqrt(energy / float(channels) + 1e-5f), float2(NAN), !isfinite(energy));
+}
+
 // The head's next row of every seat: the embedding of the token its last pass proposed beside the readout that proposed it,
 // which lies in the row its order names, each under its norm. A pass with no number proposed nothing, and its next row holds none. 128 threads a row.
 kernel void nano_pick_rows(device const uchar *embedding [[buffer(0)]],
@@ -224,26 +239,60 @@ kernel void nano_pick_rows(device const uchar *embedding [[buffer(0)]],
     const uint token = chosen == 0 ? 0 : ~uint(chosen);
     device const uchar *stored = embedding + ulong(token) * (shape.units * shape.stride);
     float4 values[2][6];
-    float2 energy = float2(0.0f);
     #pragma unroll
     for (uint i = 0; i < 6; ++i) {
         const uint at = tid + 128 * i;
         values[0][i] = nano_stored_four(stored, at, shape, nano_booked ? book : embedding);
         values[1][i] = float4(readouts[order[row] * fours + at]);
-        energy += float2(dot(values[0][i], values[0][i]), dot(values[1][i], values[1][i]));
     }
-    energy = simd_sum(energy);
-    if (lane == 0) parts[part] = energy;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    energy = (parts[0] + parts[1]) + (parts[2] + parts[3]);
-    const float2 scale = 1.0f / sqrt(energy / float(4 * fours) + 1e-5f);
+    const float2 scale = nano_join_scale(values, parts, lane, part, 4 * fours);
     #pragma unroll
     for (uint side = 0; side < 2; ++side) {
-        const float by = chosen == 0 || !isfinite(energy[side]) ? NAN : scale[side];
+        const float by = chosen == 0 ? NAN : scale[side];
         #pragma unroll
         for (uint i = 0; i < 6; ++i) {
             const uint at = tid + 128 * i;
             out[(2 * row + side) * fours + at] = packed_float4(values[side][i] * by * float4(gains[side * fours + at]));
+        }
+    }
+}
+
+// The rows of a prompt that the head stores as the target runs it, in FP16 for the matrix units: each one's token, and where the
+// readout of the position before it lies: a row of the pass, or from 0x80000000 on one the host kept, or all ones for none, whose
+// readout is zeros. A kept one is rounded as the pass's own are, so a row's bits do not say where the prompt was cut. 128 threads a row.
+kernel void nano_join_prompt(device const uchar *embedding [[buffer(0)]],
+                             device const packed_half4 *readouts [[buffer(1)]],
+                             device const packed_float4 *before [[buffer(2)]],
+                             device const packed_float4 *gains [[buffer(3)]],
+                             device packed_half4 *out [[buffer(4)]],
+                             device const uint2 *told [[buffer(5)]],
+                             constant NanoPick &shape [[buffer(6)]],
+                             device const uchar *book [[buffer(7), function_constant(nano_booked)]],
+                             uint row [[threadgroup_position_in_grid]],
+                             uint tid [[thread_index_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]],
+                             uint part [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float2 parts[4];
+    const uint fours = 8 * shape.words;
+    const uint2 own = told[row];
+    device const uchar *stored = embedding + ulong(own.x) * (shape.units * shape.stride);
+    const bool none = own.y == 0xffffffffu;
+    const bool kept = own.y >= 0x80000000u;
+    const uint from = none ? 0 : (own.y & 0x7fffffffu) * fours;
+    float4 values[2][6];
+    #pragma unroll
+    for (uint i = 0; i < 6; ++i) {
+        const uint at = tid + 128 * i;
+        values[0][i] = nano_stored_four(stored, at, shape, nano_booked ? book : embedding);
+        values[1][i] = none ? float4(0.0f) : kept ? float4(half4(float4(before[from + at]))) : float4(readouts[from + at]);
+    }
+    const float2 scale = nano_join_scale(values, parts, lane, part, 4 * fours);
+    #pragma unroll
+    for (uint side = 0; side < 2; ++side) {
+        #pragma unroll
+        for (uint i = 0; i < 6; ++i) {
+            const uint at = tid + 128 * i;
+            out[(2 * row + side) * fours + at] = packed_half4(half4(values[side][i] * scale[side] * float4(gains[side * fours + at])));
         }
     }
 }
@@ -254,14 +303,15 @@ kernel void nano_pick_rows(device const uchar *embedding [[buffer(0)]],
 struct NanoAhead {
     uint rows;       // of the verify: the seat's last token and the drafts behind it
     uint wants;      // tokens the seat asks for next
-    uint taken;      // rows the head has read, the one of the verify's first row among them
+    uint first;      // the seat's position behind that of the verify's first row, where the head goes on
     uint tokens[8];  // the verify's
 };
 
 // What the head reads behind a verify, from the target's picks behind its rows. The target keeps the rows whose tokens it
 // picked itself. The last of them asks and comes first, and the others lie behind it in their order: each row's token as a
-// pick of the head answers one, the row whose readout it has, and its place in the ring, which is none for a row not kept: in a
-// full ring that place is a row the asking one sees. And for every pass how far its asking row sees. What the verify reported moves aside, for the head's rows report in the same words. One thread.
+// pick of the head answers one, the row whose readout it has, and its place in the extent they all lie in, which is none for a row
+// not kept. And for every pass the position of its asking row, for its attention and for its index. What the verify reported moves
+// aside, for the head's rows report in the same words. One thread.
 kernel void nano_lay_ahead(device const uint4 *picks [[buffer(0)]],
                            device uint *status [[buffer(1)]],
                            device uchar *ahead [[buffer(2)]],
@@ -276,14 +326,15 @@ kernel void nano_lay_ahead(device const uint4 *picks [[buffer(0)]],
         order[row] = from;
         // a pick of no token is all ones, and proposes nothing
         chosen[row] = ulong(~picks[from].x);
-        *(device uint *)(ahead + 1280 + 256 * row) = from < kept ? (run.taken + from) % 2048 : 0xffffffffu;
+        *(device uint *)(ahead + 256 + 256 * row) = from < kept ? (run.first + from) % 2048 : 0xffffffffu;
         reported[row] = status[row];
         status[row] = 0xffffffffu;
     }
     for (uint pass = 0; pass < run.wants; ++pass) {
-        const uint behind = run.taken + kept - 1 + pass;
-        if (pass > 0) *(device uint *)(ahead + 1280 + 256 * (8 + pass)) = behind % 2048;
-        *(device uint *)(ahead + 5376 + 256 * pass) = min(behind, 2047u);
+        const uint behind = run.first + kept - 1 + pass;
+        if (pass > 0) *(device uint *)(ahead + 256 + 256 * (8 + pass)) = behind % 2048;
+        *(device uint *)(ahead + 3840 + 256 * pass) = behind;
+        *(device uint *)(ahead + 5376 + 256 * pass) = behind;
     }
 }
 

@@ -92,12 +92,12 @@ inline uint4 nano_magnitudes(float4 v) { return as_type<uint4>(v) & 0x7fffffffu;
 
 inline uint nano_greatest(uint4 v) { return max(max(v.x, v.y), max(v.z, v.w)); }
 
-// `bits` are the greatest magnitude's.
-inline NanoCodedBlock nano_coded_block(uint bits) {
+// `bits` are the greatest magnitude's, `top` the code it takes.
+inline NanoCodedBlock nano_coded_block(uint bits, float top = 32639.0f) {
     const float most = as_type<float>(bits);
     const bool number = bits < 0x7f800000u;
     const bool some = number && bits >= 0x0d800000u;
-    return {some ? most / 32639.0f : number ? 0.0f : as_type<float>(0x7fc00000u), some ? 32639.0f / most : 0.0f};
+    return {some ? most / top : number ? 0.0f : as_type<float>(0x7fc00000u), some ? top / most : 0.0f};
 }
 
 // A zero factor leaves codes of zero, also of a column that holds no number.

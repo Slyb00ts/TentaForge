@@ -1277,7 +1277,7 @@ mod imp {
                         _ => crate::precision::PromptProduct::Native,
                     },
                     Self::Nano(engine) if engine.prompts_on_units() => {
-                        crate::precision::PromptProduct::Fp16 {
+                        crate::precision::PromptProduct::Q8 {
                             codes: engine.decodes_over_codes(),
                         }
                     }

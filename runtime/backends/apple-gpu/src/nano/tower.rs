@@ -881,7 +881,7 @@ impl NanoTower {
             )
         } else {
             let tiles = NanoTiles::compile(device, &[])?;
-            let units = NanoUnits::compile(device, parts, &UnitAnswer::PICTURE, &tiles)?;
+            let units = NanoUnits::compile(device, parts, &UnitAnswer::PICTURE, &tiles, &[])?;
             (tiles, Products::Units(units))
         };
         Ok(Self {

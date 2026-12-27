@@ -491,11 +491,14 @@ fn an_activation_is_the_definitions_in_every_tile_and_beside_any_rows() {
                 .chain([BANDED, COLUMNS])
                 .map(|code| (matrix_of(code, EXPERTS * tall), true)),
         );
-    let units = NanoUnits::compile(device, forms, &UnitAnswer::TEXT, &books).expect("the units");
+    let bytes = [matrix_of(8, tall)];
+    let units =
+        NanoUnits::compile(device, forms, &UnitAnswer::TEXT, &books, &bytes).expect("the units");
     // a picture's answers of every type a vision tower may store: its rows in two parts, a pair on one thread
     let pictured = packed.into_iter().chain([0, 1, 30]);
     let pictured = pictured.map(|code| (matrix_of(code, tall), false));
-    NanoUnits::compile(device, pictured, &UnitAnswer::PICTURE, &books).expect("a picture's units");
+    NanoUnits::compile(device, pictured, &UnitAnswer::PICTURE, &books, &[])
+        .expect("a picture's units");
     // too few rows for a tile that decodes, and a type no unit reads where it is asked
     for part in [
         (matrix_of(14, 24), false),
@@ -503,7 +506,7 @@ fn an_activation_is_the_definitions_in_every_tile_and_beside_any_rows() {
         (matrix_of(BANDED, tall), false),
         (matrix_of(30, EXPERTS * tall), true),
     ] {
-        assert!(NanoUnits::compile(device, [part], &UnitAnswer::TEXT, &books).is_err());
+        assert!(NanoUnits::compile(device, [part], &UnitAnswer::TEXT, &books, &[]).is_err());
     }
     let activation = |sum: &f32| tenta_quant::f32_to_fp16(clipped(*sum));
     for code in [8, 14] {
@@ -953,7 +956,7 @@ fn a_sparse_row_stores_picks_and_attends_as_defined() {
                 (&mut extents[home], BLOCK),
                 &wide,
                 &mut status,
-                9,
+                (Stated::Host, 9),
             ),
         );
         clean(&status);
@@ -1063,7 +1066,12 @@ fn a_sparse_row_stores_picks_and_attends_as_defined() {
                     }
                     run(
                         device,
-                        turns.pick(own, &picks, [&mut scores, picked, &mut status], 9),
+                        turns.pick(
+                            own,
+                            &picks,
+                            [&mut scores, picked, &mut status],
+                            (Stated::Host, 9),
+                        ),
                     );
                 }
                 clean(&status);
@@ -1157,7 +1165,10 @@ fn the_earlier_of_equal_scores_is_picked() {
         }
         scores.write(&float_bytes(&room)).expect("the scores");
         let out = [&mut scores, &mut picked, &mut status];
-        run(device, turns.pick(span, &PickStep::Wave(wave), out, 9));
+        run(
+            device,
+            turns.pick(span, &PickStep::Wave(wave), out, (Stated::Host, 9)),
+        );
     }
     clean(&status);
     for (row, all) in all.iter().enumerate() {
@@ -1298,7 +1309,7 @@ fn waves_beside_one_another_pick_as_one_behind_the_other() {
         steps.push(picking.len());
         for (_, picks) in &picking {
             let out = [&mut scores, &mut picked, &mut status];
-            run(device, turns.pick(span, picks, out, 9));
+            run(device, turns.pick(span, picks, out, (Stated::Host, 9)));
         }
         clean(&status);
         for (row, all) in all.iter().enumerate() {

@@ -333,16 +333,16 @@ pub(super) enum DecodeRows {
     Codes,
 }
 
-/// The same with its prompts on the matrix units in FP16.
+/// The same with its prompts on the matrix units, the trunk over INT8 blocks.
 pub(super) fn open_on_units(path: &Path, decode: DecodeRows, window: u64) -> Stepping {
-    use tenta_core_types::encoding_code::{PLAN_FP16, PLAN_INT16};
+    use tenta_core_types::encoding_code::{PLAN_INT16, PLAN_Q8_BLOCKS};
     let required = |role, encoding, parameters| {
         PrecisionRoleRepr::request(role, PrecisionRoleRepr::REQUIRED, encoding, parameters)
     };
     let mut asked = vec![required(
         precision_role::PROMPT_ACTIVATION,
-        PLAN_FP16,
-        [1, 0, 0, 0],
+        PLAN_Q8_BLOCKS,
+        [0; 4],
     )];
     if decode == DecodeRows::Codes {
         asked.push(required(

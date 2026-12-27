@@ -12,14 +12,14 @@
 //! Every rate printed here is this harness's, a diagnostic, taken without rest (`sustained`).
 
 use super::nemochonk_group31::{
-    CHUNK, DecodeRows, GREETING, HIDDEN, MXFP4, PROMPT, Report, VOCABULARY, WINDOW, extended,
-    model, open_on_units, pick, prompt, ran, tell, with_nano,
+    CHUNK, DecodeRows, GREETING, HIDDEN, MXFP4, PROMPT, Report, SEATS, VOCABULARY, WINDOW,
+    extended, model, open_on_units, pick, prompt, ran, tell, with_nano,
 };
-use super::nemochonk_snapshots::{attach as attach_prefix, kept, part, publish, store};
+use super::nemochonk_snapshots::{attach as attach_prefix, forget, kept, part, publish, store};
 use super::*;
 use crate::model_load::{DrafterShape, Sealed};
-use crate::nano_price::LIMIT;
-use crate::platform::{HeldAs, PlatformEngine};
+use crate::nano_price::{LIMIT, WAITING_ROWS};
+use crate::platform::HeldAs;
 use sha2::{Digest, Sha256};
 use std::time::Instant;
 use tenta_device::plugin::repr::{GreedyPickRepr, SampledPickRepr, SamplingParamsRepr};
@@ -38,18 +38,18 @@ const NEAR: f64 = 0.999;
 const ANSWERS: usize = 160;
 const DEPTH: usize = 5;
 
-/// The target with the head of its sidecar attached.
-fn opened() -> Stepping {
+/// The target with the head of its sidecar attached, and that head.
+fn opened() -> (Stepping, NanoMtpImage) {
     let mut stepping = open_on_units(&model(&MXFP4), DecodeRows::Codes, WINDOW);
     let entry = drafter_by_id(CATALOGUE, SERVING_NEMOCHONK_MTP).expect("the catalogue's head");
     let directory = PathBuf::from(tenta_test_models::path("whole"));
     let image = NanoMtpImage::load_pinned(entry, &directory).expect("the pinned sidecar");
-    attach(&mut stepping, &image);
-    stepping
+    attach(&mut stepping, &image).expect("the head attaches to an engine whose seats hold nothing");
+    (stepping, image)
 }
 
 /// Loads `image` as the host does, admitted, written and sealed, and attaches what the seal answers.
-fn attach(stepping: &mut Stepping, image: &NanoMtpImage) {
+fn attach(stepping: &mut Stepping, image: &NanoMtpImage) -> crate::refusal::AppleResult<()> {
     let load = image.load(WINDOW).expect("the head's load");
     let admitted =
         crate::model_load::admit_drafter_manifest(&load.manifest, load.hash, &load.snapshot);
@@ -87,19 +87,7 @@ fn attach(stepping: &mut Stepping, image: &NanoMtpImage) {
         let at = (at.0 as usize, at.1 as usize);
         engine.attach_drafter_shared(device, target, &sealed.arena, at, &sealed.shape)
     });
-    attached
-        .expect("an engine")
-        .expect("the head attaches to an engine whose seats hold nothing");
-}
-
-/// The head has read `rows` rows of nothing before those of `slot`.
-fn read_nothing(stepping: &mut Stepping, slot: u32, rows: usize) {
-    let bound = stepping.seat(0).model.0.raw;
-    let read = executor::backend().with_engine(bound, |engine, device, _| match engine {
-        PlatformEngine::Nano(engine) => engine.read_nothing(device.metal(), slot as usize, rows),
-        _ => panic!("another engine serves the file"),
-    });
-    read.expect("an engine").expect("a drafting record");
+    attached.expect("an engine")
 }
 
 /// Up to `depth` drafts for `slot` behind `token`.
@@ -291,6 +279,99 @@ fn against_its_control(stepping: &mut Stepping, report: &mut Report) {
     }
 }
 
+/// **What the head holds of a prompt's rows is the same wherever the prompt was cut and behind a prefix that another seat read**, and
+/// the rows of a seat let go on its way say nothing to whoever goes on behind them. A handle keeps no readout, so the head reads the
+/// first row behind a prefix beside zeros.
+///
+/// **Mutation:** tell a chunk's first row no readout, copy no row of the head as a reader grows past the prefix, or leave the rows it
+/// did not read as they were.
+fn of_a_prompt(stepping: &mut Stepping, report: &mut Report) {
+    const CUT: usize = 1_000;
+    let tokens = extended(LIMIT + 260);
+    let end = tokens.len();
+    for slot in 0..4 {
+        let seat = stepping.seat(slot);
+        ran("a cut to nothing", stepping.adapter.truncate_seat(&seat, 0));
+    }
+    let rows =
+        |stepping: &mut Stepping, slot: usize| with_nano(stepping, |engine| engine.head_rows(slot));
+    prompt(stepping, 0, &tokens, CHUNK);
+    let whole = rows(stepping, 0);
+    let written = whole.iter().filter(|own| own.iter().any(|&byte| byte != 0));
+    let written = written.count();
+    report.holds(written == end, || {
+        format!("the head holds {written} rows of a prompt of {end}")
+    });
+    let mut same = |own: &[Vec<u8>], beside_zeros: Option<usize>, what: &str| {
+        let differ = |&at: &usize| Some(at) != beside_zeros && own.get(at) != whole.get(at);
+        let at = (0..end).find(differ);
+        report.holds(at.is_none() && own.len() == end, || {
+            format!("{what}: the head's rows differ from position {at:?} on")
+        });
+    };
+    prompt(stepping, 1, &tokens, 96);
+    same(&rows(stepping, 1), None, "a prompt in chunks of 96");
+    part(stepping, 2, &tokens, 0..CUT);
+    part(stepping, 2, &tokens, CUT..end);
+    same(&rows(stepping, 2), None, "a prompt cut at 1000");
+    assert_eq!(publish(stepping, 0, 7, kept(end)), 1);
+    attach_prefix(stepping, 3, 7, kept(end));
+    part(stepping, 3, &tokens, kept(end)..end);
+    same(
+        &rows(stepping, 3),
+        Some(kept(end)),
+        "a prompt behind a prefix",
+    );
+    let seat = stepping.seat(1);
+    ran("a cut to nothing", stepping.adapter.truncate_seat(&seat, 0));
+    part(stepping, 1, &tokens, 0..CUT);
+    with_nano(stepping, |engine| engine.let_go_drafting(1)).expect("let go");
+    part(stepping, 1, &tokens, CUT..end);
+    assert_eq!(publish(stepping, 1, 8, kept(end)), 1);
+    let own = rows(stepping, 1);
+    let silent = own[CUT..kept(end)].iter().flatten().all(|&byte| byte == 0);
+    report.holds(own[..CUT] == whole[..CUT] && silent, || {
+        "a seat let go: its prefix has rows that nobody read".to_owned()
+    });
+}
+
+/// **A head that goes leaves its rows in the prefixes that stand**: their extents stay as large, so the pool stays as small, and no
+/// other head comes until the last of them is gone. Then the pool is as large as one without a head.
+///
+/// **Mutation:** ask in `fit_pool` whether a head is attached; settle nothing as a handle goes; or let a head attach where the extents
+/// have such rows already.
+fn beside_a_prefix_of_another(stepping: &mut Stepping, image: &NanoMtpImage, report: &mut Report) {
+    let pool = |stepping: &mut Stepping| {
+        with_nano(stepping, |engine| engine.seat_figures(0))
+            .expect("figures")
+            .pool_blocks
+    };
+    for slot in 0..SEATS {
+        let seat = stepping.seat(slot);
+        ran("a cut to nothing", stepping.adapter.truncate_seat(&seat, 0));
+    }
+    with_nano(stepping, |engine| engine.cut_past_the_budget());
+    let headed = pool(stepping);
+    with_nano(stepping, |engine| engine.detach_head()).expect("the head goes");
+    let beside = pool(stepping);
+    let refused = attach(stepping, image).is_err();
+    for handle in [1, 7, 8] {
+        forget(stepping, handle);
+    }
+    let plain = pool(stepping);
+    let attached = attach(stepping, image);
+    let again = pool(stepping);
+    eprintln!(
+        "nano pool blocks: head={headed} gone beside prefixes={beside} plain={plain} again={again}"
+    );
+    report.holds(beside == headed && plain > headed && again == headed, || {
+        format!("the pool's blocks: {headed}, {beside} beside prefixes, {plain} without, {again} again")
+    });
+    report.holds(refused && attached.is_ok(), || {
+        format!("a head beside another's rows: refused={refused}, then {attached:?}")
+    });
+}
+
 pub(super) fn with_its_own_head() {
     const SEATED: usize = 8;
     let _plugin = executor::plugin_lock();
@@ -298,15 +379,17 @@ pub(super) fn with_its_own_head() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     executor::reset();
-    let mut stepping = opened();
+    let (mut stepping, image) = opened();
     let mut report = Report::default();
     against_its_control(&mut stepping, &mut report);
 
+    // the last text passes from its first extent into the second, and from every position it sees to those its index picks
     let prompts = [
         GREETING.to_vec(),
         PROMPT.to_vec(),
         extended(700),
         extended(2_100),
+        extended(LIMIT - ANSWERS / 2),
     ];
     let plain = prompts
         .each_ref()
@@ -349,22 +432,16 @@ pub(super) fn with_its_own_head() {
 
     // alone a seat's drafts are made behind its verifies; with those dropped each runs when it is asked for, behind the commit of
     // the rows the target took and no other. Both are the same drafts: one made behind a verify reads no row it refused, and
-    // where the rows are drawn it knows the draws the target kept and none to come. The last text's ring is full on its way
+    // where the rows are drawn it knows the draws the target kept and none to come. One that may pass into the next extent runs when it
+    // is asked for
     //
-    // **Mutation:** let the last row of a verify ask, taken or not, or lay a refused row in the full ring: the drafts differ
+    // **Mutation:** let the last row of a verify ask, taken or not: the drafts differ
     let mut behind_commits = Vec::new();
-    let greedy = prompts.iter().zip(&plain).map(|own| (own, None, 0));
-    let texts = greedy.chain(prompts.iter().zip(&drawn).map(|own| (own, Some(warm), 0)));
-    let full = ((&prompts[1], &plain[1]), None, LIMIT - 100);
-    let texts = texts.chain([full]);
-    for (((tokens, wanted), warm, read), behind) in
-        texts.flat_map(|own| [(own, false), (own, true)])
-    {
+    let greedy = prompts.iter().zip(&plain).map(|own| (own, None));
+    let texts = greedy.chain(prompts.iter().zip(&drawn).map(|own| (own, Some(warm))));
+    for (((tokens, wanted), warm), behind) in texts.flat_map(|own| [(own, false), (own, true)]) {
         let mut own = [Telling::begin(&mut stepping, 1, tokens)];
         own[0].drawn = warm;
-        if read > 0 {
-            read_nothing(&mut stepping, 1, read);
-        }
         let before = with_nano(&mut stepping, |engine| engine.drafts_behind(1, behind));
         let (started, mut drafts) = (Instant::now(), 0.);
         let mut waited = Vec::new();
@@ -375,21 +452,25 @@ pub(super) fn with_its_own_head() {
             with_nano(&mut stepping, |engine| engine.drafts_behind(1, behind));
         }
         // the first round's draft has no verify before it; in every other round the host stands still for the device once
-        report.holds(!behind || waited[1..].iter().all(|own| own.1 == 1), || {
+        let passes = tokens.len() < LIMIT && tokens.len() + own[0].ids.len() > LIMIT;
+        let apart = if passes { WAITING_ROWS + DEPTH } else { 0 };
+        let more = waited[1..].iter().filter(|own| own.1 != 1).count();
+        report.holds(!behind || more <= apart, || {
             format!("rounds of more than one wait, (command buffers, waits) each: {waited:?}")
         });
         let took = started.elapsed().as_secs_f64() * 1e3;
         let [own] = own;
         let asked = own.proposed.iter().map(Vec::len).sum::<usize>() as f64 / own.rounds as f64;
         let made = with_nano(&mut stepping, |engine| engine.drafts_behind(1, behind)) - before;
-        report.holds(made == if behind { own.rounds - 1 } else { 0 }, || {
+        let most = if behind { own.rounds - 1 } else { 0 };
+        report.holds((most.saturating_sub(apart)..=most).contains(&made), || {
             format!(
                 "{made} drafts of {} rounds were made behind a verify",
                 own.rounds
             )
         });
         eprintln!(
-            "nano drafted prompt={} drawn={} read={read} behind={behind} tokens={} rounds={} drafts_a_round={asked:.2} tokens_a_round={:.2} ms_a_round={:.2} drafts_ms={:.2} \
+            "nano drafted prompt={} drawn={} behind={behind} tokens={} rounds={} drafts_a_round={asked:.2} tokens_a_round={:.2} ms_a_round={:.2} drafts_ms={:.2} \
              ms_a_token={:.2} (harness diagnostic, sustained)",
             tokens.len(),
             warm.is_some(),
@@ -493,6 +574,8 @@ pub(super) fn with_its_own_head() {
     report.holds(readers.iter().all(|own| own == &readers[0]), || {
         "a reader's drafts follow what its seat told before".to_owned()
     });
+    of_a_prompt(&mut stepping, &mut report);
+    beside_a_prefix_of_another(&mut stepping, &image, &mut report);
     drop(stepping);
     executor::reset();
     report.end("drafts with its own head");

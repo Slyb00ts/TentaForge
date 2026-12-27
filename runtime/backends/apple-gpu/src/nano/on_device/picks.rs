@@ -22,7 +22,8 @@ use crate::device::{
 };
 use crate::error::MetalError;
 use crate::nano_price::{
-    DRAFT_LAUNCHES, DRAFT_PASSES, HEAD_BESIDE, MODEL_WIDTH, STEP_ROWS, VOCABULARY, wide, wide_bytes,
+    DRAFT_LAUNCHES, DRAFT_PASSES, HEAD_BESIDE, MODEL_WIDTH, PROMPT_TOLD_AT, STEP_ROWS, VOCABULARY,
+    wide, wide_bytes,
 };
 use crate::refusal::AppleResult;
 
@@ -152,6 +153,7 @@ pub(super) struct NanoPicks {
     coarse: MetalPipeline,
     fine: MetalPipeline,
     rows: MetalPipeline,
+    prompt: MetalPipeline,
     ends: MetalPipeline,
     lay: MetalPipeline,
     aside: MetalPipeline,
@@ -227,6 +229,7 @@ impl NanoPicks {
             coarse: made("nano_pick_coarse", 0, 32)?,
             fine: made("nano_pick_fine", output.code, 32)?,
             rows: made("nano_pick_rows", embedding.code, 128)?,
+            prompt: made("nano_join_prompt", embedding.code, 128)?,
             ends: made("nano_pick_ends", 0, 32)?,
             lay: made("nano_lay_ahead", 0, 1)?,
             aside: made("nano_lay_aside", 0, 128)?,
@@ -245,7 +248,7 @@ impl NanoPicks {
     ///
     /// A device without the room.
     pub(super) fn room(device: &MetalDevice) -> Result<Vec<MetalBuffer>, MetalError> {
-        let sizes = HEAD_BESIDE[2..].iter();
+        let sizes = HEAD_BESIDE[2..10].iter();
         let room = sizes.map(|&own| device.allocate(own));
         let mut room = room.collect::<Result<Vec<_>, _>>()?;
         // behind a pass of the head every row has its own readout
@@ -418,6 +421,35 @@ impl NanoPicks {
             bindings.extend(tiles.book(self.embedding.code).map(MetalBinding::Read));
             Ok(MetalDispatch::checked(
                 &self.rows,
+                bindings,
+                [rows, 1, 1],
+                [128, 1, 1],
+            ))
+        })]
+    }
+
+    /// **The `rows` rows of the prompts that the head stores**, from what the host tells of them and the pass's readouts into the slot
+    /// `joined`, in FP16.
+    pub(super) fn stores<'s>(
+        &'s self,
+        (tiles, arena): (&'s NanoTiles, &'s MetalBuffer),
+        [told, readouts, joined]: [usize; 3],
+        rows: usize,
+    ) -> Vec<Build<'s>> {
+        vec![build(move |set| {
+            let ([told, readouts], [joined]) = set.slots([told, readouts], [joined])?;
+            let mut bindings = vec![
+                MetalBinding::ReadAt(self.embedding.view(arena)?),
+                MetalBinding::Read(readouts),
+                MetalBinding::ReadAt(MetalView::new(told, 0, PROMPT_TOLD_AT)?),
+                MetalBinding::Read(&self.gains),
+                MetalBinding::Write(joined),
+                MetalBinding::ReadAt(MetalView::new(told, PROMPT_TOLD_AT, rows * 8)?),
+                self.words(self.embedding),
+            ];
+            bindings.extend(tiles.book(self.embedding.code).map(MetalBinding::Read));
+            Ok(MetalDispatch::checked(
+                &self.prompt,
                 bindings,
                 [rows, 1, 1],
                 [128, 1, 1],

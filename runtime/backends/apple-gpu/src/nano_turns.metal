@@ -466,12 +466,13 @@ kernel void nano_merge_rows(device const float *reduced [[buffer(0)]],
 
 // ---- the sparse blocks --------------------------------------------------------------------
 
-// Whether a stored row has an index: the prediction head attends to all it holds, and its rows have none.
-constant bool nano_indexed = nano_choice == 0;
-
-struct NanoCache {
+// The gain and the bias of the norm in front of a row's index codes.
+struct NanoIndexNorm {
     float gain[128];
     float bias[128];
+};
+
+struct NanoCache {
     // the first row's position in its extent, and where the block's planes begin there
     uint position;
     uint plane;
@@ -480,16 +481,17 @@ struct NanoCache {
 };
 
 // Each row's key, value and normalized index codes, behind the positions its extent holds. A row of the prediction head whose
-// place is past its ring joins none. One SIMD group a row.
+// place is past the extent joins none. One SIMD group a row.
 kernel void nano_cache_rows(device const float *keys [[buffer(0)]],
                             device const float *values [[buffer(1)]],
-                            device const float *raw [[buffer(2), function_constant(nano_indexed)]],
+                            device const float *raw [[buffer(2)]],
                             device uchar *extent [[buffer(3)]],
                             device atomic_uint *status [[buffer(4)]],
-                            constant NanoCache &args [[buffer(5)]],
+                            constant NanoIndexNorm &norm [[buffer(5)]],
+                            constant NanoCache &args [[buffer(6)]],
                             uint row [[threadgroup_position_in_grid]],
                             uint lane [[thread_index_in_simdgroup]]) {
-    if (!nano_indexed && args.position >= NANO_LIMIT) return;
+    if (args.position >= NANO_LIMIT) return;
     bool finite = true;
     device uchar *record = extent + args.plane + (args.position + row) * NANO_RECORD;
     for (uint i = lane; i < 256; i += 32) {
@@ -498,10 +500,6 @@ kernel void nano_cache_rows(device const float *keys [[buffer(0)]],
         record[i] = nano_code(key);
         record[256 + i] = nano_code(value);
         finite = finite && isfinite(key) && isfinite(value);
-    }
-    if (!nano_indexed) {
-        if (!finite) nano_report(status + row, args.site);
-        return;
     }
     float own[4];
     float sum = 0.0f;
@@ -519,7 +517,7 @@ kernel void nano_cache_rows(device const float *keys [[buffer(0)]],
     device uchar *index = extent + args.index + (args.position + row) * 128;
     for (uint i = 0; i < 4; ++i) {
         const uint at = 32 * i + lane;
-        const float value = own[i] / root * args.gain[at] + args.bias[at];
+        const float value = own[i] / root * norm.gain[at] + norm.bias[at];
         index[at] = nano_code(value);
         finite = finite && isfinite(value);
     }

@@ -154,7 +154,7 @@ pub(super) fn attach(stepping: &mut Stepping, slot: u32, handle: u64, positions:
     assert_eq!(attached, positions as u64, "handle {handle} on seat {slot}");
 }
 
-fn forget(stepping: &mut Stepping, handle: u64) {
+pub(super) fn forget(stepping: &mut Stepping, handle: u64) {
     let share = stepping.share(0, handle, 0, SCOPE, OWNER);
     assert_eq!(ran("a drop", stepping.adapter.drop_prefix(&share)), 1);
 }

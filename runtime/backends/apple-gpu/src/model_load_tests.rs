@@ -535,8 +535,8 @@ fn a_nano_prompt_runs_on_the_units_only_over_the_types_they_read() {
             )
         });
         manifest.tensors = tensors.collect();
-        let fp16 = tenta_core_types::encoding_code::PLAN_FP16;
-        let entry = Role::request(role::PROMPT_ACTIVATION, requirement, fp16, [1, 0, 0, 0]);
+        let blocks = tenta_core_types::encoding_code::PLAN_Q8_BLOCKS;
+        let entry = Role::request(role::PROMPT_ACTIVATION, requirement, blocks, [0; 4]);
         let mut plan = resolve_plan(&[entry], Some(&shape)).expect("an entry the kernels have");
         plan.decide_nano(&manifest)
             .map(|()| (plan.nano_asked().units, plan.answers[0]))
@@ -548,7 +548,7 @@ fn a_nano_prompt_runs_on_the_units_only_over_the_types_they_read() {
             of(name, if swapped.0 == at { swapped.1 } else { encoding })
         });
         manifest.tensors = tensors.collect();
-        let fp16 = tenta_core_types::encoding_code::PLAN_FP16;
+        let blocks = tenta_core_types::encoding_code::PLAN_Q8_BLOCKS;
         let asked = [
             Role::request(
                 role::PROMPT_PASS,
@@ -556,7 +556,7 @@ fn a_nano_prompt_runs_on_the_units_only_over_the_types_they_read() {
                 Role::NATIVE,
                 [256, 0, word, 0],
             ),
-            Role::request(role::PROMPT_ACTIVATION, Role::PREFERRED, fp16, [1, 0, 0, 0]),
+            Role::request(role::PROMPT_ACTIVATION, Role::PREFERRED, blocks, [0; 4]),
         ];
         let mut plan = resolve_plan(&asked, Some(&shape)).expect("an entry the kernels have");
         plan.decide_nano(&manifest).expect("a preferred entry");
@@ -614,7 +614,7 @@ fn a_nano_prompt_runs_on_the_units_only_over_the_types_they_read() {
 #[test]
 fn a_nano_decode_row_is_coded_over_the_types_its_kernels_are_faster_in() {
     use crate::precision::{PromptProduct, resolve_plan};
-    use tenta_core_types::encoding_code::{PLAN_FP16, PLAN_INT16};
+    use tenta_core_types::encoding_code::{PLAN_INT16, PLAN_Q8_BLOCKS};
     use tenta_device::plugin::repr::{
         ModelShapeRepr, PrecisionRoleRepr as Role, precision_role as role,
     };
@@ -643,15 +643,15 @@ fn a_nano_decode_row_is_coded_over_the_types_its_kernels_are_faster_in() {
         let units = Role::request(
             role::PROMPT_ACTIVATION,
             Role::PREFERRED,
-            PLAN_FP16,
-            [1, 0, 0, 0],
+            PLAN_Q8_BLOCKS,
+            [0; 4],
         );
         let codes = Role::request(role::DECODE_ACTIVATION, requirement, PLAN_INT16, [0; 4]);
         let asked = [units, codes];
         let mut plan = resolve_plan(&asked[usize::from(!prompt)..], Some(&shape))?;
         plan.decide_nano(&manifest)?;
         let ran = |codes: bool| {
-            let effective = plan.effective(256, PromptProduct::Fp16 { codes }, None);
+            let effective = plan.effective(256, PromptProduct::Q8 { codes }, None);
             let own = effective
                 .iter()
                 .find(|entry| entry.role == role::DECODE_ACTIVATION);
