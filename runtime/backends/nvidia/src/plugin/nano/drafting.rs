@@ -16,7 +16,8 @@ use crate::nano_arena::{HEAD_ROWS, HeadInput, Readout, RowToken, SpanRow, SpanRu
 use std::collections::BTreeMap;
 use tenta_device::plugin::repr::{GreedyPickRepr, SampledPickRepr, SamplingParamsRepr};
 use tenta_pool_runtime::head_drafts::{
-    HeadAsk, HeadDraft, HeadPart, HeadRow, HeadSeat, HeadToken, READ_ROWS, drafted_beside,
+    CatchingUp, HeadAsk, HeadDraft, HeadPart, HeadRow, HeadSeat, HeadToken, READ_ROWS,
+    drafted_beside,
 };
 
 /// **The most tokens of a draft on a card of `target`**. A verify's rows are the row a round begins with and these. A lone
@@ -50,6 +51,8 @@ struct Noted {
 #[derive(Default)]
 pub(super) struct NanoDrafting {
     seats: Vec<HeadSeat<Readout>>,
+    /// What the head may still read of new prompts before the target's next pass.
+    catching_up: CatchingUp,
     /// The places that the next pass writes to, by seat, until its rows are noted.
     taken: BTreeMap<usize, Vec<Readout>>,
     /// The chunks of the prompt call that is open.
@@ -187,6 +190,7 @@ impl CudaNanoEngine {
             return;
         }
         let own = self.drafting.get_mut();
+        own.catching_up = CatchingUp::default();
         let wanted = own.seats[seat].reads(prompt, &(first..first + rows), READ_ROWS);
         let mut places = self.span.readouts(wanted, if prompt { SPARE } else { 0 });
         if places.is_empty() && prompt {
@@ -363,11 +367,10 @@ impl CudaNanoEngine {
         if let Some(kept) = self.drafting.get_mut().seats[seat].asks(position, token, depth) {
             return Ok(kept);
         }
-        loop {
-            let own = &mut self.drafting.get_mut().seats[seat];
-            let Some(rows) = own.owes(most, HEAD_ROWS) else {
-                break;
-            };
+        // rows from before the draft, which passes of their own read, as many as [`CatchingUp`] has for a round
+        while self.drafting.get_mut().catching_up.takes(HEAD_ROWS)
+            && let Some(rows) = self.drafting.get_mut().seats[seat].owes(most, HEAD_ROWS)
+        {
             let count = rows.len();
             let part = HeadPart {
                 seat,
@@ -375,7 +378,12 @@ impl CudaNanoEngine {
                 wants: 0,
             };
             self.head_pass(&[part])?;
-            self.drafting.get_mut().seats[seat].has_read(count);
+            let own = self.drafting.get_mut();
+            own.seats[seat].has_read(count);
+            own.catching_up.took(count);
+        }
+        if self.drafting.get_mut().seats[seat].is_behind(most) {
+            return Ok(Vec::new());
         }
         let able: Vec<_> = held
             .iter()
