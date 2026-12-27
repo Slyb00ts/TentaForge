@@ -4060,15 +4060,17 @@ fn nano_card(
 
 /// **Where the prompts of NemoChonk Nano leave the next decode round the time of its new rows**
 /// ([`tenta_serving::concurrent::BackendRules::leaves_room_for_rows`]): on one GB10, where a round of 17 rows takes 16 ms longer
-/// than one of 13 and clients waited past the gap of 125 ms for it (`evidence/TF-P02-142/rounds-that-grow-20261224.md`). On two
-/// R9700s a round grows by 2 ms at most, and a span over several NVIDIA cards has a gap of its own.
+/// than one of 13 and clients waited past the gap of 125 ms for it (`evidence/TF-P02-142/rounds-that-grow-20261224.md`), and on the Apple
+/// GPU, where every row takes 1.6 ms more (43 ms with 17, 61 with 32) and a pass can end several prompts
+/// (`evidence/TF-P02-142/apple-client-wait-20261227.md`). On two R9700s a round grows by 2 ms at most, and a span over several NVIDIA cards has a gap of its own.
 fn leaves_room_for_rows(
     backend: Backend,
     shape: &tenta_serving::plugin::ModelShapeRepr,
     cards: u32,
     compute_capability: Option<(u32, u32)>,
 ) -> bool {
-    nano_card(backend, shape, cards, compute_capability) == Some(("nvidia", "sm121a"))
+    let one_card = nano_card(backend, shape, cards, compute_capability);
+    one_card == Some(("nvidia", "sm121a")) || backend.is_apple_gpu() && shape.gdp != [0; 4]
 }
 
 /// **Whether a prompt's calls go on in a gap past their slice's hold** ([`tenta_serving::concurrent::BackendRules::share_outlasts_hold`]):
@@ -4103,8 +4105,13 @@ pub(crate) const fn decode_gap(backend: Backend) -> Option<std::time::Duration> 
 /// **The gap of NemoChonk Nano, by backend**, where it is shorter than the backend's own. On two R9700s a prompt that stops at a
 /// layer's end loses next to nothing, so a shorter gap costs it the decode rounds it lets through and no more. Beside 31 writers
 /// a prompt of 29,217 tokens was read in 3.68 s at 125 ms, 4.04 at 90 and 4.15 at 85, and the writers got 299, 388 and 422 tok/s
-/// meanwhile (`evidence/TF-P02-142/amd-nano-wide-chunk-20261225.md`).
-const NANO_GAPS: &[(&str, std::time::Duration)] = &[("amd", std::time::Duration::from_millis(90))];
+/// meanwhile (`evidence/TF-P02-142/amd-nano-wide-chunk-20261225.md`). **On the Apple GPU a client is to wait 250 ms at most, and the
+/// row is what leaves it that**: beside a round and a prompt's pass 1 to 1.5 ms lie between the server's steps, and a text reached
+/// its client up to 3 ms behind its round (`evidence/TF-P02-142/apple-client-wait-20261227.md`).
+const NANO_GAPS: &[(&str, std::time::Duration)] = &[
+    ("amd", std::time::Duration::from_millis(90)),
+    ("apple-gpu", std::time::Duration::from_millis(246)),
+];
 
 /// The gap a model of `shape` is served with: its row of [`NANO_GAPS`], or its backend's ([`decode_gap`]).
 fn served_gap(
@@ -10535,7 +10542,7 @@ mod pass_rules_tests {
     ///
     /// **Mutation.** Drop the shape from the filter: every AMD model stops its prompts after 90 ms.
     #[test]
-    fn nano_on_amd_has_a_shorter_gap() {
+    fn nano_has_a_shorter_gap_where_a_row_says_so() {
         let other = qwen38_27b();
         let nano = tenta_serving::plugin::ModelShapeRepr {
             gdp: [1; 4],
@@ -10545,6 +10552,11 @@ mod pass_rules_tests {
         assert_eq!(served_gap(Backend::Amd, &nano), Some(short));
         assert_eq!(served_gap(Backend::Cpu, &nano), decode_gap(Backend::Cpu));
         assert_eq!(served_gap(Backend::Amd, &other), decode_gap(Backend::Amd));
+        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+        {
+            let own = served_gap(Backend::AppleGpu, &nano).expect("a row");
+            assert!(decode_gap(Backend::AppleGpu).is_some_and(|whole| own < whole));
+        }
     }
 
     /// **Nano's three rows of the shared driver's rounds stand only where they were measured** (TF-P02-142): the first texts lead
@@ -10881,13 +10893,18 @@ mod pass_rules_tests {
         }
     }
 
-    /// **The prompts of NemoChonk Nano leave a growing round its time on one GB10**, and nowhere else.
+    /// **The prompts of NemoChonk Nano leave a growing round its time on one GB10 and on the Apple GPU**, and nowhere else.
     ///
     /// **Mutation caught.** One answer for every model, for every NVIDIA target or for a span fails its line.
     #[test]
-    fn nanos_prompts_leave_a_growing_round_its_time_on_one_gb10() {
+    fn nanos_prompts_leave_a_growing_round_its_time() {
         let nano = tenta_serving::plugin::ModelShapeRepr::nemochonk_nano();
         assert!(!leaves_room_for_rows(Backend::Amd, &nano, 2, None));
+        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+        {
+            let on = |shape| leaves_room_for_rows(Backend::AppleGpu, shape, 1, None);
+            assert!(on(&nano) && !on(&qwen38_27b()));
+        }
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
         {
             let on = |shape, cards, capability| {
