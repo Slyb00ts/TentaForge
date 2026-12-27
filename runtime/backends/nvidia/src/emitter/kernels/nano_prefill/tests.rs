@@ -143,7 +143,7 @@ fn compute(op: &str, a: &[u64]) -> u64 {
     let bits = |value: f32| u64::from(value.to_bits());
     let low = |i: usize| a[i] & 0xffff_ffff;
     match op {
-        "mov.b32" | "mov.u32" => a[0],
+        "mov.b32" | "mov.b64" | "mov.u32" => a[0],
         "add.u32" | "add.u64" => a[0].wrapping_add(a[1]),
         "sub.u32" | "sub.s32" => a[0].wrapping_sub(a[1]),
         "mul.lo.u32" => low(0) * low(1),
@@ -670,6 +670,90 @@ fn a_prompt_block_answers_the_one_token_kernels_bits() {
                 assert_same(&words(&memory.buffers[2].1), &expected, &case);
             }
         }
+    }
+}
+
+/// Matrices whose last tiles overlap, one of them as low as a tile, over whole tiles of tokens and part of one. Each of them
+/// starts at the smallest alignment that the module states, and lies in a buffer of its own.
+#[test]
+fn a_launch_over_several_matrices_answers_the_bits_of_each_alone() {
+    let mut random = Random(6);
+    for ggml in TYPES {
+        for (width, counts, tokens) in [
+            (256, vec![33, 8, 17], 3),
+            (512, vec![8, 40], 2),
+            (256, vec![24, 72, 9, 8, 41, 16], 5),
+            (256, vec![70, 33], 19),
+        ] {
+            let case = format!("type {ggml} width {width} {counts:?} over {tokens}");
+            let entry = BLOCKS.into_iter().find(|&least| least <= tokens).unwrap();
+            let kernel = prefill_parts(Target::Sm86, ggml, width, &counts, entry).unwrap();
+            let (launch, starts) = prefill_parts_grid(ggml, width, &counts, tokens).unwrap();
+            assert_eq!(starts[0], 0);
+            let inputs = random.activations(tokens * width);
+            let mut memory = Memory::default();
+            let input = memory.add(inputs.clone(), 8);
+            let mut args = Vec::new();
+            let mut expected = Vec::new();
+            for (part, (&rows, &start)) in counts.iter().zip(&starts).enumerate() {
+                let bytes = sizes(ggml, width, [rows, tokens]);
+                let weights = random.matrix(ggml, bytes[0], part != 1);
+                let from = memory.add(weights.clone(), encoding(ggml).unwrap().1);
+                let to = memory.add(vec![0xaa; bytes[2] as usize], 4);
+                if part == 0 {
+                    args.extend([from, input, to, u64::from(rows), u64::from(tokens)]);
+                } else {
+                    args.extend([from, to, u64::from(rows), u64::from(start)]);
+                }
+                let of = [weights.as_slice(), &inputs];
+                let axes = [rows, tokens];
+                expected.push(one_token_at_a_time(
+                    Target::Sm86,
+                    ggml,
+                    width,
+                    axes,
+                    of,
+                    false,
+                ));
+            }
+            interpret(&kernel, &launch, &args, &mut memory);
+            assert_eq!(
+                memory.stores.len() as u32,
+                counts.iter().sum::<u32>() * tokens
+            );
+            assert!(memory.stores.values().all(|&count| count == 1), "{case}");
+            for (part, expected) in expected.iter().enumerate() {
+                let own = words(&memory.buffers[2 + 2 * part].1);
+                assert_same(&own, expected, &format!("{case} matrix {part}"));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_launch_over_several_matrices_needs_whole_tiles_and_a_few_tokens() {
+    let gdp = [3072, 9216, 4608, 72, 24, 1536];
+    let (launch, starts) = prefill_parts_grid(8, 3072, &gdp, 4).unwrap();
+    let alone = gdp.map(|rows| {
+        let sizes = sizes(8, 3072, [rows, 4]);
+        prefill_grid(8, 3072, [rows, 4], sizes).unwrap()
+    });
+    let mut first = 0;
+    for (own, start) in alone.iter().zip(starts) {
+        // four tokens are below the rows of every one of them, so its own launch has its row blocks along y too
+        assert_eq!((first, own.grid[0], own.block), (start, 1, launch.block));
+        first += own.grid[1];
+    }
+    assert_eq!(launch.grid, [1, first, 1]);
+    for (rows, tokens) in [
+        (vec![64], 4),
+        (vec![64; MOST_PARTS + 1], 4),
+        (vec![64; 2], 1),
+        (vec![64; 2], 65),
+        (vec![64, 1], 4),
+    ] {
+        assert!(prefill_parts_grid(8, 3072, &rows, tokens).is_none());
+        assert!(prefill_parts(Target::Sm121a, 8, 3072, &rows, tokens).is_err());
     }
 }
 
@@ -1268,6 +1352,109 @@ mod card {
         }
     }
 
+    /// The six matrices of a recurrence of an MXFP4 file, each launched alone and all of them in one launch: the same bits for
+    /// every number of rows, and the time of both in turns. No launch finds its matrices in a cache.
+    #[test]
+    #[ignore = "opens card 0"]
+    fn six_matrices_of_one_launch_answer_the_bits_of_six_on_a_card() {
+        const ROWS: [u32; 6] = [3072, 9216, 4608, 72, 24, 1536];
+        const WIDTH: u32 = 3072;
+        const COPIES: usize = 6;
+        const MOST: u32 = 64;
+        let bench = Bench::open();
+        let target = bench.target;
+        let mut random = Random(63);
+        let sets: Vec<Vec<DeviceBuffer>> = (0..COPIES)
+            .map(|_| {
+                let mut file = |rows| random.matrix(8, sizes(8, WIDTH, [rows, 1])[0], true);
+                ROWS.map(|rows| bench.buffer(&file(rows), 0)).into()
+            })
+            .collect();
+        let inputs = bench.buffer(&random.activations(MOST * WIDTH), 0);
+        let lines: u32 = ROWS.iter().sum();
+        let outs = [0, 1].map(|_| bench.card.alloc((4 * lines * MOST) as usize).unwrap());
+        for tokens in (2..=9).chain([15, 16, 17, 31, 32, 33, 63, 64]) {
+            let entry = BLOCKS.into_iter().find(|&least| least <= tokens).unwrap();
+            let kernel = prefill_parts(target, 8, WIDTH, &ROWS, entry).unwrap();
+            let together = bench.load(&kernel);
+            let (launch, starts) = prefill_parts_grid(8, WIDTH, &ROWS, tokens).unwrap();
+            let alone = ROWS.map(|rows| {
+                let named = sizes(8, WIDTH, [rows, entry]);
+                let (kernel, _) =
+                    prefill_product(target, 8, WIDTH, [rows, entry], named, false).unwrap();
+                let own = sizes(8, WIDTH, [rows, tokens]);
+                let grid = prefill_grid(8, WIDTH, [rows, tokens], own).unwrap();
+                (bench.load(&kernel), grid)
+            });
+            let places: Vec<(usize, usize)> = ROWS
+                .iter()
+                .scan(0, |at, rows| {
+                    let own = (*at, (4 * rows * tokens) as usize);
+                    *at += own.1;
+                    Some(own)
+                })
+                .collect();
+            let run = |one: bool, set: usize| {
+                let out = &outs[usize::from(one)];
+                let views: Vec<_> = places
+                    .iter()
+                    .map(|&(at, len)| out.view(at, len).unwrap())
+                    .collect();
+                let set = &sets[set];
+                if one {
+                    let mut args = vec![Arg::Ptr(&set[0]), Arg::Ptr(&inputs), Arg::View(&views[0])];
+                    args.extend([ROWS[0], tokens].map(Arg::U32));
+                    for part in 1..ROWS.len() {
+                        args.extend([Arg::Ptr(&set[part]), Arg::View(&views[part])]);
+                        args.extend([ROWS[part], starts[part]].map(Arg::U32));
+                    }
+                    together.launch(&launch, &args, None).unwrap();
+                    return;
+                }
+                for (part, (module, grid)) in alone.iter().enumerate() {
+                    let views = [
+                        Arg::Ptr(&set[part]),
+                        Arg::Ptr(&inputs),
+                        Arg::View(&views[part]),
+                    ];
+                    let args = [views.as_slice(), &[ROWS[part], tokens].map(Arg::U32)].concat();
+                    module.launch(grid, &args, None).unwrap();
+                }
+            };
+            let mut ms = [Vec::new(), Vec::new()];
+            for turn in 0..14 {
+                let one = turn % 2 == 1;
+                run(one, COPIES - 1);
+                bench.card.synchronize().unwrap();
+                let started = Instant::now();
+                for _ in 0..4 {
+                    (0..COPIES).for_each(|set| run(one, set));
+                }
+                bench.card.synchronize().unwrap();
+                let took = started.elapsed().as_secs_f64() * 1e6 / (4 * COPIES) as f64;
+                ms[usize::from(one)].push(took);
+            }
+            let [six, one] = outs.each_ref().map(|out| {
+                let mut read = vec![0; (4 * lines * tokens) as usize];
+                let view = out.view(0, read.len()).unwrap();
+                view.read(&mut read).unwrap();
+                words(&read)
+            });
+            assert_same(&one, &six, &format!("{tokens} tokens"));
+            let [six, one] = ms.map(|mut of| {
+                of.sort_by(f64::total_cmp);
+                of[of.len() / 2]
+            });
+            let used = together.attributes();
+            eprintln!(
+                "{tokens} tokens: six launches {six:.1} us, one {one:.1} us, {:+.1} %, registers {} local {}",
+                100. * (one / six - 1.),
+                used.registers,
+                used.local_bytes
+            );
+        }
+    }
+
     /// A diagnostic for choosing `CUT`, never a gate result: kernel time alone, on random weights. A prompt
     /// reads each matrix once a block, so every launch here reads a copy of its own that no cache holds.
     #[test]
@@ -1339,7 +1526,7 @@ mod card {
                     products / ms / 1e6
                 );
                 for cut in cuts {
-                    let kernel = program(bench.target, ggml, width, cut, false).unwrap();
+                    let kernel = program(bench.target, ggml, width, cut, [1, 0]).unwrap();
                     let loaded = bench
                         .modules
                         .load(&bench.card, &kernel.descriptor, &kernel.image);

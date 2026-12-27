@@ -5,7 +5,7 @@
 // =============================================================================
 
 use super::NanoArenas;
-use super::side::SideRoad;
+use super::side::{SideRoad, forks_early};
 use super::tables::{LaneTable, LaneTables};
 use super::{HEAD_LAYER, branches, turned_down};
 use crate::driver::CLASS_GRANULE;
@@ -82,6 +82,8 @@ struct Matrices {
     merged: Vec<Merged>,
     /// Those that a pass of two rows and more takes, for each number of rows. Every other matrix has its tiles.
     few: Vec<Vec<Merged>>,
+    /// The launches that a pass of a few rows in FP32 takes several matrices in.
+    tiled: Vec<block::Tiled>,
     /// The copy of the only matrix that a few decode rows read, where the card holds one.
     turned: Option<Turned>,
 }
@@ -854,6 +856,7 @@ impl NanoFeedForward {
             let kinds: Vec<_> = list.iter().map(|m| (m.code, m.rows)).collect();
             let mut merged = Vec::new();
             let mut few: Vec<_> = (2..=MOST_WALKED).map(|_| Vec::new()).collect();
+            let mut tiled = Vec::new();
             for members in alike(&kinds) {
                 let of = &list[members[0].matrix];
                 let weights = Int8Weights::of(of.code).filter(|_| of.turns.is_some());
@@ -883,6 +886,16 @@ impl NanoFeedForward {
                 if members.len() == 1 {
                     continue;
                 }
+                // Where the rates have a road of their own, no launch may hold them with the planes.
+                let blocks = members.iter().all(|m| list[m.matrix].block.is_some());
+                if blocks && !forks_early(target) {
+                    let rows = members.iter().map(|m| list[m.matrix].rows).collect();
+                    let places = members.iter().map(|m| m.matrix).collect();
+                    let of = (of.code, of.columns);
+                    tiled.extend(block::Tiled::load(
+                        card, target, &modules, of, places, rows,
+                    )?);
+                }
                 let parts: Vec<_> = members
                     .iter()
                     .map(|m| (list[m.matrix].rows, list[m.matrix].bytes as u64))
@@ -904,6 +917,7 @@ impl NanoFeedForward {
                 list,
                 merged,
                 few,
+                tiled,
                 turned: None,
             })
         };

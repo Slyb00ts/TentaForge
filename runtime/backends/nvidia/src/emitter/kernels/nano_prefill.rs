@@ -24,6 +24,11 @@
 //! width]` and `out` `[tokens, rows]`, both FP32, contiguous and row-major. The width, the encoding and the
 //! tile are constants of the program, so one program serves every row and token count of the same tile.
 //!
+//! **Several matrices.** [`prefill_parts`] writes the same program for up to [`MOST_PARTS`] matrices of one encoding and width
+//! that read the same few rows. Behind the packet stand `weights`, `out`, `rows` and the first block of each further matrix, and
+//! a block looks up whose rows it has. A row's sums are those of its own launch, so its bits are too. A launch costs the card
+//! about 3 us whatever it reads, and the last blocks of one matrix leave the memory idle until the next begins.
+//!
 //! **Alignment.** `input` starts at a multiple of 8 bytes and `out` of 4. `weights` starts at a multiple of
 //! 16 for Q4_K and Q5_K, 8 for F32 and IQ4_XS, 4 for BF16 and 2 for Q8_0 and Q6_K. The Nano rank arena
 //! starts every tensor at a multiple of 256. [`prefill_views`] checks a launch's addresses.
@@ -44,6 +49,7 @@
 //! leaves a lane 255 registers, and allows no local memory, so a load refuses a build that spills.
 
 use super::nemochonk::block::{quotient, reciprocal};
+use super::nemochonk::int8::MOST_PARTS;
 use crate::emitter::{EmitError, KernelBuilder, PtxKernel, Reg, RegClass};
 use crate::kernel::{ArgKind, LaunchConfig, Target};
 use tenta_ngram::IQ4_NL_VALUES;
@@ -60,6 +66,8 @@ const TURN: u32 = 256;
 const WIDEST: u32 = 1 << 16;
 /// Tokens whose activations a lane holds at once. The whole tile's would cost it eight more registers.
 const READ: u32 = 4;
+/// Most tokens of a launch over several matrices: those of a pass of decode rows.
+const MOST_SHARED: u32 = 64;
 /// Launch limit of the grid's second extent.
 const MOST_ROW_BLOCKS: u32 = 65_535;
 /// Bytes that one load brings to the first cache.
@@ -260,22 +268,135 @@ pub fn prefill_product(
         return Err(invalid);
     };
     let cut = cut.ahead(target, ggml);
-    Ok((program(target, ggml, width, cut, activate)?, launch))
+    Ok((
+        program(target, ggml, width, cut, [1, u32::from(activate)])?,
+        launch,
+    ))
+}
+
+/// The launch over a few `tokens` of the matrices with so many `rows` each, and the block that each of them starts at. The views
+/// of every matrix are those that [`prefill_grid`] asks for.
+pub fn prefill_parts_grid(
+    ggml: u32,
+    width: u32,
+    rows: &[u32],
+    tokens: u32,
+) -> Option<(LaunchConfig, Vec<u32>)> {
+    row_bytes(ggml, width)?;
+    if !(2..=MOST_PARTS).contains(&rows.len()) || !(2..=MOST_SHARED).contains(&tokens) {
+        return None;
+    }
+    let whole = Cut::of(ggml, tokens);
+    let cut = whole.fit([whole.tile[0], tokens])?;
+    let mut starts = Vec::with_capacity(rows.len());
+    let mut blocks = 0_u32;
+    for &rows in rows {
+        // a matrix below a tile would need a program of its own
+        if whole.fit([rows, tokens])? != cut {
+            return None;
+        }
+        starts.push(blocks);
+        blocks = blocks.checked_add(rows.div_ceil(cut.tile[0] * cut.warps[0]))?;
+    }
+    let [row_warps, token_warps] = cut.warps;
+    let launch = LaunchConfig {
+        grid: [tokens.div_ceil(cut.tile[1] * token_warps), blocks, 1],
+        block: [32, token_warps, row_warps],
+        dynamic_shared_bytes: 0,
+    };
+    (blocks <= MOST_ROW_BLOCKS).then_some((launch, starts))
+}
+
+/// The program of [`prefill_product`] over several matrices at once. It depends on the number of matrices and on the entry of
+/// [`BLOCKS`] that the tokens fill, and no more.
+/// # Errors
+/// What [`prefill_parts_grid`] refuses, or invalid PTX.
+pub fn prefill_parts(
+    target: Target,
+    ggml: u32,
+    width: u32,
+    rows: &[u32],
+    tokens: u32,
+) -> Result<PtxKernel, EmitError> {
+    let whole = Cut::of(ggml, tokens);
+    let cut = whole.fit([whole.tile[0], tokens]);
+    let grid = prefill_parts_grid(ggml, width, rows, tokens);
+    let (Some(cut), Some(_)) = (cut, grid) else {
+        return Err(EmitError::BadOperand("invalid Nano matrices of a launch"));
+    };
+    let parts = rows.len() as u32;
+    program(target, ggml, width, cut.ahead(target, ggml), [parts, 0])
+}
+
+/// The matrix that a block of a launch over several works on.
+struct Part {
+    weights: Reg,
+    out: Reg,
+    rows: Reg,
+    /// The block's place among those of its matrix.
+    block: Reg,
+}
+
+impl Part {
+    fn of(k: &mut KernelBuilder, parts: u32) -> Result<Self, EmitError> {
+        let part = Self {
+            weights: k.ld_param("weights")?,
+            out: k.ld_param("out")?,
+            rows: k.ld_param("rows")?,
+            block: k.reg(RegClass::B32),
+        };
+        let [at, first] = std::array::from_fn(|_| k.reg(RegClass::B32));
+        let p = k.reg(RegClass::Pred);
+        k.line(format!("mov.u32 {at}, %ctaid.y;"));
+        k.line(format!("mov.b32 {first}, 0;"));
+        for i in 1..parts {
+            let start = k.ld_param(&format!("start{i}"))?;
+            k.line(format!("setp.ge.u32 {p}, {at}, {start};"));
+            k.line(format!("selp.b32 {first}, {start}, {first}, {p};"));
+            for (own, name) in [(part.weights, "weights"), (part.out, "out")] {
+                let next = k.ld_param(&format!("{name}{i}"))?;
+                k.line(format!("selp.b64 {own}, {next}, {own}, {p};"));
+            }
+            let next = k.ld_param(&format!("rows{i}"))?;
+            k.line(format!(
+                "selp.b32 {}, {next}, {}, {p};",
+                part.rows, part.rows
+            ));
+        }
+        k.line(format!("sub.u32 {}, {at}, {first};", part.block));
+        Ok(part)
+    }
 }
 
 // The warp's tile on one axis: the axis length, the first line the tile owns and the first line it reads.
 // The two differ only in a last tile that would pass the end.
-fn origin(k: &mut KernelBuilder, cut: Cut, axis: usize) -> Result<[Reg; 3], EmitError> {
-    let [rows, tokens] = [k.ld_param("rows")?, k.ld_param("tokens")?];
+fn origin(
+    k: &mut KernelBuilder,
+    cut: Cut,
+    axis: usize,
+    part: Option<&Part>,
+) -> Result<[Reg; 3], EmitError> {
+    let rows = match part {
+        Some(part) => part.rows,
+        None => k.ld_param("rows")?,
+    };
+    let tokens = k.ld_param("tokens")?;
     // where the blocks of the axis run over the grid as [`tokens_shared`] has them, and where otherwise
     let (lines, warp, [shared, apart]) = [(rows, "z", ["x", "y"]), (tokens, "y", ["y", "x"])][axis];
     let (tile, warps) = (cut.tile[axis], cut.warps[axis]);
     let [own, first] = std::array::from_fn(|_| k.reg(RegClass::B32));
-    let tokens_run = k.reg(RegClass::Pred);
-    k.line(format!("setp.gt.u32 {tokens_run}, {tokens}, {rows};"));
-    k.line(format!("mov.u32 {own}, %ctaid.{shared};"));
-    k.line(format!("mov.u32 {first}, %ctaid.{apart};"));
-    k.line(format!("selp.b32 {own}, {own}, {first}, {tokens_run};"));
+    match part {
+        // the rows of several matrices always run along y
+        Some(part) if axis == 0 => k.line(format!("mov.b32 {own}, {};", part.block)),
+        Some(_) => k.line(format!("mov.u32 {own}, %ctaid.x;")),
+        None => {
+            let tokens_run = k.reg(RegClass::Pred);
+            k.line(format!("setp.gt.u32 {tokens_run}, {tokens}, {rows};"));
+            k.line(format!("mov.u32 {own}, %ctaid.{shared};"));
+            k.line(format!("mov.u32 {first}, %ctaid.{apart};"));
+            k.line(format!("selp.b32 {own}, {own}, {first}, {tokens_run};"))
+        }
+    };
     k.line(format!("mov.u32 {first}, %tid.{warp};"));
     k.line(format!("mad.lo.u32 {own}, {own}, {warps}, {first};"));
     k.line(format!("mul.lo.u32 {own}, {own}, {tile};"));
@@ -746,8 +867,9 @@ fn program(
     ggml: u32,
     width: u32,
     cut: Cut,
-    activate: bool,
+    [parts, activate]: [u32; 2],
 ) -> Result<PtxKernel, EmitError> {
+    let activate = activate == 1;
     let unsupported = EmitError::BadOperand("Nano coordinator encoding");
     let (Some(stride), Some((turn, _))) = (row_bytes(ggml, width), encoding(ggml)) else {
         return Err(unsupported);
@@ -755,7 +877,12 @@ fn program(
     let [rows, tokens] = cut.tile;
     let held = rows / 2;
     let up = if activate { "_up" } else { "" };
-    let name = format!("nano_prefill{up}_{ggml}_{width}_{rows}x{tokens}");
+    let of = if parts > 1 {
+        format!("_of{parts}")
+    } else {
+        String::new()
+    };
+    let name = format!("nano_prefill{up}_{ggml}_{width}_{rows}x{tokens}{of}");
     let mut builder = KernelBuilder::new(target, &name)?;
     let k = &mut builder;
     k.exact_block([32, cut.warps[1], cut.warps[0]])?;
@@ -766,6 +893,17 @@ fn program(
     for name in ["rows", "tokens"] {
         k.param(name, ArgKind::U32)?;
     }
+    for i in 1..parts {
+        for (name, kind) in [
+            ("weights", ArgKind::Ptr),
+            ("out", ArgKind::Ptr),
+            ("rows", ArgKind::U32),
+            ("start", ArgKind::U32),
+        ] {
+            k.param(&format!("{name}{i}"), kind)?;
+        }
+    }
+    let part = (parts > 1).then(|| Part::of(k, parts)).transpose()?;
 
     // A tile past the end leaves. So does a program whose tile is wider than the axis, which its launch
     // never pairs. Neither has read anything yet.
@@ -773,7 +911,7 @@ fn program(
     let p = k.reg(RegClass::Pred);
     let mut firsts = Vec::new();
     for axis in 0..2 {
-        let [lines, own, first] = origin(k, cut, axis)?;
+        let [lines, own, first] = origin(k, cut, axis, part.as_ref())?;
         k.line(format!("setp.ge.u32 {p}, {own}, {lines};"));
         k.line(format!("@{p} ret;"));
         k.line(format!("setp.lt.u32 {p}, {lines}, {};", cut.tile[axis]));
@@ -781,7 +919,10 @@ fn program(
         firsts.push(first);
     }
     let [pair, half] = place(k);
-    let row = k.ld_param("weights")?;
+    let row = match &part {
+        Some(part) => part.weights,
+        None => k.ld_param("weights")?,
+    };
     let x = k.ld_param("input")?;
     k.line(format!("mad.lo.u32 {t}, {half}, {held}, {};", firsts[0]));
     k.line(format!("mad.wide.u32 {row}, {t}, {stride}, {row};"));
@@ -914,9 +1055,13 @@ fn program(
     let [pair, half] = place(k);
     let lines = tokens * held;
     let finished = finish_sums(k, sums, pair);
-    let [height, own_row, first_row] = origin(k, cut, 0)?;
-    let [count, own_token, first_token] = origin(k, cut, 1)?;
-    let y = k.ld_param("out")?;
+    let part = (parts > 1).then(|| Part::of(k, parts)).transpose()?;
+    let [height, own_row, first_row] = origin(k, cut, 0, part.as_ref())?;
+    let [count, own_token, first_token] = origin(k, cut, 1, part.as_ref())?;
+    let y = match &part {
+        Some(part) => part.out,
+        None => k.ld_param("out")?,
+    };
     k.line(format!(
         "mad.lo.u32 {first_row}, {half}, {held}, {first_row};"
     ));

@@ -11,9 +11,9 @@ use crate::kernel::Target;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 /// Whether a layer's expert branch and small launches run beside its attention. They do on the RTX 3090. The GB10 loses by
-/// it as soon as the next pass is queued behind this one, which a server always does: one client of MXFP4 decoded at
-/// 27 tok/s so and at 40 with the experts alone beside the shared branch
-/// (`evidence/TF-P02-142/nvidia-one-client-20261224.md`).
+/// it: the experts and the recurrence's matrices each read near the memory's full rate, so both grow by more than
+/// the time they share, 54 tok/s for one client of MXFP4 against 59 with the experts beside the shared branch alone
+/// (`evidence/TF-P02-142/nvidia-several-matrices-in-one-launch-20261227.md`, section 2).
 pub(super) const fn forks_early(target: Target) -> bool {
     !matches!(target, Target::Sm121a)
 }

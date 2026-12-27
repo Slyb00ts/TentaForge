@@ -35,7 +35,9 @@ use super::{
 use crate::driver::{
     Arg, CLASS_GRANULE, Card, DeviceBuffer, DeviceView, LoadedKernel, ModuleMap, Stream,
 };
-use crate::emitter::kernels::nano_prefill::{BLOCKS, prefill_grid, prefill_product, prefill_views};
+use crate::emitter::kernels::nano_prefill::{
+    BLOCKS, prefill_grid, prefill_parts, prefill_parts_grid, prefill_product, prefill_views,
+};
 use crate::emitter::kernels::nemochonk::block::{MOST_RUNS, MOST_TOKENS};
 use crate::emitter::kernels::nemochonk::int8::{
     Int8Codes, Int8Form, Int8Matrix, Int8Out, Int8Weights, int8_dense_grid, int8_lone_grid,
@@ -399,6 +401,61 @@ pub(super) fn programs(
     };
     let [a, b, c, d, e] = BLOCKS;
     Ok([load(a)?, load(b)?, load(c)?, load(d)?, load(e)?])
+}
+
+/// The launches of a few rows in FP32 over the matrices of one encoding that read them together.
+pub(super) struct Tiled {
+    code: u32,
+    columns: u32,
+    /// The places of the matrices in the list, and the rows of each.
+    members: Vec<usize>,
+    rows: Vec<u32>,
+    /// The program of each entry of [`BLOCKS`] that a pass of so few rows fills.
+    programs: [Option<Arc<LoadedKernel>>; BLOCKS.len()],
+}
+
+impl Tiled {
+    /// Load them, or answer nothing where one of the matrices has less rows than a tile.
+    pub(super) fn load(
+        card: &Arc<Card>,
+        target: Target,
+        modules: &ModuleMap,
+        (code, columns): (u32, u32),
+        members: Vec<usize>,
+        rows: Vec<u32>,
+    ) -> Result<Option<Self>, EngineError> {
+        let mut programs = [const { None }; BLOCKS.len()];
+        for (program, tokens) in programs.iter_mut().zip(BLOCKS) {
+            if prefill_parts_grid(code, columns, &rows, tokens).is_none() {
+                continue;
+            }
+            let named = |e: String| {
+                EngineError(format!(
+                    "Nano launch type {code} [{rows:?}, {columns}] over {tokens} tokens: {e}"
+                ))
+            };
+            let kernel = prefill_parts(target, code, columns, &rows, tokens)
+                .map_err(|e| named(format!("{e:?}")))?;
+            let loaded = modules.load(card, &kernel.descriptor, &kernel.image);
+            *program = Some(loaded.map_err(|e| named(e.to_string()))?);
+        }
+        let any = programs.iter().any(Option::is_some);
+        Ok(any.then_some(Self {
+            code,
+            columns,
+            members,
+            rows,
+            programs,
+        }))
+    }
+
+    /// The program over so many rows, its launch, and the first block of each matrix.
+    fn over(&self, tokens: u32) -> Option<(&LoadedKernel, LaunchConfig, Vec<u32>)> {
+        let entry = BLOCKS.iter().position(|&least| least <= tokens)?;
+        let program = self.programs[entry].as_deref()?;
+        let (launch, starts) = prefill_parts_grid(self.code, self.columns, &self.rows, tokens)?;
+        Some((program, launch, starts))
+    }
 }
 
 /// Load the block programs of a matrix of these weights and columns that reads rows of codes and stores `out`.
@@ -846,6 +903,7 @@ impl<'a> Planes<'a> {
         let few = block.few(matrices, tokens);
         let turned = matrices.turned.as_ref();
         let turned = turned.and_then(|t| Some((t, t.program(tokens)?)));
+        let tiled = &matrices.tiled;
         let matrices = &matrices.list;
         let columns = matrices.first().ok_or_else(invalid)?.columns;
         let count = u32::try_from(tokens).map_err(|_| invalid())?;
@@ -890,6 +948,11 @@ impl<'a> Planes<'a> {
             .map_err(|e: crate::driver::DriverError| EngineError::from(e))?;
         let reads = tokens.next_multiple_of(tile_tokens(form, tile));
         let codes = any.then(|| scratch.view(codes, line * reads)).transpose()?;
+        let together: Vec<_> = tiled
+            .iter()
+            .filter(|_| floats.is_some() && block.shape.codes.is_none())
+            .filter_map(|tiled| Some((tiled, tiled.over(count)?)))
+            .collect();
         let mut end = start;
         let mut jobs: Vec<Job<'_>> = Vec::with_capacity(matrices.len());
         for (member, matrix) in matrices.iter().enumerate() {
@@ -933,6 +996,36 @@ impl<'a> Planes<'a> {
                 continue;
             }
             let place = |v: &DeviceView<'_>| (v.address(), v.len() as u64);
+            let shared = together.iter().find_map(|(tiled, launch)| {
+                let at = tiled.members.iter().position(|&of| of == member)?;
+                Some((tiled.members[0], at, launch))
+            });
+            if let (Some(from), Some((first, at, (program, grid, starts)))) = (&floats, shared) {
+                if !prefill_views(matrix.code, [&weights, from, &output].map(place)) {
+                    return Err(invalid());
+                }
+                if at > 0 {
+                    let job = jobs.iter_mut().find(|job| job.members[0] == first);
+                    let job = job.ok_or_else(invalid)?;
+                    job.members.push(member);
+                    job.further
+                        .push((weights, output, [matrix.rows, starts[at]]));
+                    continue;
+                }
+                jobs.push(Job {
+                    members: vec![member],
+                    program,
+                    launch: *grid,
+                    weights,
+                    reads: Reads::Floats,
+                    output,
+                    words: vec![matrix.rows, count],
+                    table: None,
+                    further: Vec::new(),
+                    turns: None,
+                });
+                continue;
+            }
             let small = matrix.small.as_ref();
             let small = small.filter(|_| block.shape.codes == Some(Int8Codes::Eight));
             let mut job = Job {
