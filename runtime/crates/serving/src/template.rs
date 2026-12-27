@@ -2632,7 +2632,7 @@ mod tests {
 
 #[cfg(test)]
 #[test]
-#[ignore = "reads the four Nano target GGUF vocabularies and declared templates"]
+#[ignore = "reads two Nano target GGUF vocabularies and declared templates"]
 fn nano_declared_prompt() {
     use crate::ports::TurnImage;
     use tenta_model_formats::{
@@ -2642,12 +2642,8 @@ fn nano_declared_prompt() {
         AddedTokens, Tokenizer, TokenizerConstruction, TokenizerConstructionPurpose,
         VocabularyLimits,
     };
-    for weight in [
-        "MXFP4",
-        "UD-IQ2_XXS",
-        "UD-Q3_K_XL",
-        "UD-Q4_K_XL-00001-of-00002",
-    ] {
+    // (the release's own template, and the one of every UD quantization)
+    for weight in ["MXFP4", "UD-Q4_K_XL-00001-of-00002"] {
         let path = tenta_test_models::path(&format!(
             "whole/NemoChonk-Nano-95B-A7B-Preview-{weight}.gguf"
         ));

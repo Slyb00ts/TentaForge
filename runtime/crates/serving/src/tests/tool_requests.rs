@@ -466,7 +466,7 @@ fn the_templates_of_model_files_render_a_full_tool_request_as_llama_cpp() {
         ),
         (
             "nemochonk-nano-ud",
-            "whole/NemoChonk-Nano-95B-A7B-Preview-UD-Q3_K_XL.gguf",
+            "whole/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf",
         ),
     ] {
         let mut original = ModelAdmissionBody::prepare();

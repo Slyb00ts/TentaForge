@@ -4407,14 +4407,25 @@ pub(crate) mod tests {
 #[test]
 #[ignore = "reads real Nano targets, split members and MTP weights"]
 fn nano_target_admission() {
-    for (prefix, weight, target) in [
-        ("", "UD-IQ2_XXS", true),
+    nano_targets_are_admitted(&[
         ("", "MXFP4", true),
-        ("", "UD-Q3_K_XL", true),
         ("", "UD-Q4_K_XL-00001-of-00002", true),
         ("", "UD-Q4_K_XL-00002-of-00002", false),
         ("mtp-", "MXFP4", false),
-    ] {
+    ]);
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "reads Nano's UD-IQ2_XXS and UD-Q3_K_XL files, which the owner had removed from the Mac on 2026-12-27"]
+fn nano_target_admission_of_two_and_three_bits() {
+    nano_targets_are_admitted(&[("", "UD-IQ2_XXS", true), ("", "UD-Q3_K_XL", true)]);
+}
+
+/// The files are admitted as targets where they say so, and their weights cross.
+#[cfg(test)]
+fn nano_targets_are_admitted(files: &[(&str, &str, bool)]) {
+    for &(prefix, weight, target) in files {
         let path = tenta_test_models::path(&format!(
             "whole/{prefix}NemoChonk-Nano-95B-A7B-Preview-{weight}.gguf"
         ));

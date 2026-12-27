@@ -35,7 +35,7 @@ const PAIRS: [([&str; 2], &[&str]); 2] = [
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 const PAIRS: [([&str; 2], &[&str]); 1] = [(
     [
-        "whole/NemoChonk-Nano-95B-A7B-Preview-UD-Q3_K_XL.gguf",
+        "whole/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf",
         "whole/mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf",
     ],
     &["--backend", "nvidia", "--kv-cache", "fp8"],
@@ -64,7 +64,7 @@ const AMD_PAIRS: [([&str; 2], &[&str]); 1] = [(
 #[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
 const PAIRS: [([&str; 2], &[&str]); 1] = [(
     [
-        "whole/NemoChonk-Nano-95B-A7B-Preview-UD-Q3_K_XL.gguf",
+        "whole/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf",
         "whole/mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf",
     ],
     &[

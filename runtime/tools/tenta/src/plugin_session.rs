@@ -13755,9 +13755,19 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "reads the four retained Nano targets"]
+    #[ignore = "reads two retained Nano targets"]
     fn nano_target_snapshots_bind_the_retained_files_and_irregular_schedule() {
-        for name in ["UD-IQ2_XXS", "MXFP4", "UD-Q3_K_XL", "nano-pair"] {
+        nano_snapshots_bind(&["MXFP4", "nano-pair"]);
+    }
+
+    #[test]
+    #[ignore = "reads Nano's UD-IQ2_XXS and UD-Q3_K_XL files, which the owner had removed from the Mac on 2026-12-27"]
+    fn nano_target_snapshots_of_two_and_three_bits_bind() {
+        nano_snapshots_bind(&["UD-IQ2_XXS", "UD-Q3_K_XL"]);
+    }
+
+    fn nano_snapshots_bind(names: &[&str]) {
+        for &name in names {
             let pair = name == "nano-pair";
             let file = if pair {
                 name.to_owned()
