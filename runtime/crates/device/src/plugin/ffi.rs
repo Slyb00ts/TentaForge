@@ -3004,3 +3004,152 @@ impl Drop for FileMapping {
         }
     }
 }
+
+/// **Bring every page of this process's own memory that was swapped out back into memory, and keep it there**: its private
+/// anonymous mappings as they stand now are locked where the process's limit allows, and those that hold something in swap
+/// are read back whole. Only hints: what the kernel refuses comes back at its first use, as without this. A page that was
+/// never touched takes no memory for it. Memory that the process gives back by unmapping it loses its lock with it. Linux
+/// alone; elsewhere it does nothing.
+pub fn keep_own_pages() {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(maps) = std::fs::read_to_string("/proc/self/smaps") else {
+            return;
+        };
+        let own = own_pages(&maps);
+        let advise = |range: &OwnPages, advice| {
+            // SAFETY: neither advice that is given here changes a byte or a mapping. A range no longer mapped is refused.
+            let _only_a_hint = unsafe {
+                file_pages::madvise(
+                    std::ptr::with_exposed_provenance_mut(range.start),
+                    range.length,
+                    advice,
+                )
+            };
+        };
+        // the reads of all of them are on their way before the first is waited for
+        for range in own.iter().filter(|range| range.swapped) {
+            advise(range, file_pages::MADV_WILLNEED);
+        }
+        for range in &own {
+            // SAFETY: a lock changes no byte and no mapping, and a range no longer mapped is refused.
+            let _only_a_hint = unsafe {
+                mlock2(
+                    std::ptr::with_exposed_provenance(range.start),
+                    range.length,
+                    MLOCK_ONFAULT,
+                )
+            };
+            // (a mapping with nothing in swap is left alone: reading it would build page tables for what nobody touched)
+            if range.swapped {
+                advise(range, MADV_POPULATE_READ);
+            }
+        }
+    }
+}
+
+/// `MADV_POPULATE_READ` (Linux 5.14): fault the pages in as reads do, and wait for them.
+#[cfg(target_os = "linux")]
+const MADV_POPULATE_READ: i32 = 22;
+/// `MLOCK_ONFAULT` (Linux 4.4): lock what is in memory now, and the rest as it comes.
+#[cfg(target_os = "linux")]
+const MLOCK_ONFAULT: i32 = 1;
+
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    fn mlock2(address: *const std::ffi::c_void, length: usize, flags: i32) -> i32;
+}
+
+/// A mapping of the process's own memory.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, PartialEq, Eq)]
+struct OwnPages {
+    start: usize,
+    length: usize,
+    /// Whether any page of it is in swap.
+    swapped: bool,
+}
+
+/// The mappings of a `/proc/<pid>/smaps` text that are private, readable, writable and of no file.
+#[cfg(any(target_os = "linux", test))]
+fn own_pages(maps: &str) -> Vec<OwnPages> {
+    // the head of a mapping: `Some(None)` for one that is not the process's own, `None` for a line that is no head
+    let head = |line: &str| {
+        let mut words = line.split_ascii_whitespace();
+        let (start, end) = words.next()?.split_once('-')?;
+        let (kind, _offset, _device, inode) =
+            (words.next()?, words.next()?, words.next()?, words.next()?);
+        let [start, end] = [start, end].map(|word| usize::from_str_radix(word, 16));
+        let (start, end) = (start.ok()?, end.ok()?);
+        let own = kind.starts_with("rw") && kind.ends_with('p') && inode == "0" && end > start;
+        Some(own.then(|| OwnPages {
+            start,
+            length: end - start,
+            swapped: false,
+        }))
+    };
+    let mut own = Vec::new();
+    let mut now = None;
+    for line in maps.lines() {
+        if let Some(next) = head(line) {
+            own.extend(std::mem::replace(&mut now, next));
+        } else if let (Some(now), Some(swap)) = (&mut now, line.strip_prefix("Swap:")) {
+            now.swapped = swap.trim() != "0 kB";
+        }
+    }
+    own.extend(now);
+    own
+}
+
+#[cfg(test)]
+mod own_page_tests {
+    use super::{OwnPages, keep_own_pages, own_pages};
+
+    /// **A process's own pages are its private writable mappings of no file**, each with whether any of it is in swap. A
+    /// device's window, a file's and a reserved range are not.
+    ///
+    /// **Mutation.** Leave out the test of the inode or of the kind: its line is among them. Read `SwapPss:` for `Swap:`, or
+    /// give a mapping the figure of the one behind it: the marks move.
+    #[test]
+    fn own_pages_are_private_writable_and_of_no_file() {
+        let maps = "\
+aaaae0000000-aaaae3800000 r-xp 00000000 103:02 1234                 /opt/tenta
+Swap:                 12 kB
+aaaae3a00000-aaaae3b00000 rw-p 03800000 103:02 1234                 /opt/tenta
+Swap:                 12 kB
+aaaaf0000000-aaaaf0021000 rw-p 00000000 00:00 0                     [heap]
+Size:                132 kB
+Rss:                 100 kB
+Swap:                 32 kB
+SwapPss:               0 kB
+VmFlags: rd wr mr mw me ac
+e00000000000-e10000000000 ---p 00000000 00:00 0
+Swap:                  0 kB
+f00000000000-f00000400000 rw-p 00000000 00:00 0
+Swap:                  0 kB
+SwapPss:               4 kB
+f10000000000-f10000400000 rw-s 00000000 00:05 77                    /dev/nvidiactl
+Swap:                  8 kB
+not a line
+";
+        let own = |start, length, swapped| OwnPages {
+            start,
+            length,
+            swapped,
+        };
+        let expected = [
+            own(0xaaaa_f000_0000, 0x2_1000, true),
+            own(0xf000_0000_0000, 0x40_0000, false),
+        ];
+        assert_eq!(own_pages(maps), expected);
+    }
+
+    /// No byte of the process changes.
+    #[test]
+    fn pages_that_are_kept_have_their_bytes() {
+        let bytes: Vec<u8> = (0..1 << 22).map(|at| (at % 251) as u8).collect();
+        keep_own_pages();
+        let same = |(at, byte): (usize, &u8)| *byte == (at % 251) as u8;
+        assert!(bytes.iter().enumerate().all(same));
+    }
+}

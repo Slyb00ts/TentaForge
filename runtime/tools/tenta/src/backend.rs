@@ -2169,6 +2169,32 @@ pub(crate) fn process_resident_bytes() -> Option<u64> {
     })
 }
 
+/// **Bring back what the kernel swapped out of this process while it loaded, and keep it in memory**, on a device whose
+/// memory is the host's. The weights and the pool take the memory there faster than the kernel gives up file cache, and it
+/// swaps the server's own memory out beside them, for seconds behind the load too. The first prompts then wait for it page
+/// by page while the card has nothing to do: 0.3 to 0.6 s each on one GB10
+/// (`evidence/TF-P02-142/nvidia-own-memory-in-swap-20261227.md`). `--vram` and `--ram` charge this memory already. Not on
+/// the CPU backend, whose pool and copied weights are the process's own memory: locking those was not measured. Answers the
+/// line of the start, `None` for the CPU, for a device with memory of its own or where the platform does not say.
+pub(crate) fn keep_own_memory(backend: Backend) -> Option<String> {
+    let now = |key: &str| {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        status_bytes(&status, key)?
+    };
+    let before = now("VmSwap:")?;
+    if matches!(backend, Backend::Cpu) || !crate::memory_ceiling::unified_device_read() {
+        return None;
+    }
+    let started = std::time::Instant::now();
+    tenta_serving::plugin::keep_own_pages();
+    Some(format!(
+        "own_memory swapped_out={before} still_out={} locked={} secs={:.3}",
+        now("VmSwap:").unwrap_or(0),
+        now("VmLck:").unwrap_or(0),
+        started.elapsed().as_secs_f64()
+    ))
+}
+
 /// **What this process has allocated on the device that is inside its figure, by the device's own counter**
 /// ([`device_is_inside_the_process_figure`]): the Apple GPU's `MTLDevice.currentAllocatedSize`, read beside the
 /// footprint it comes off. `None` in a build without that backend: the caller then takes what the host tracks the
@@ -2199,20 +2225,22 @@ fn apple_process_footprint() -> Option<u64> {
 /// **The process's own memory of a `/proc/<pid>/status` text**, in bytes: its `RssAnon` line plus its `VmSwap` line (a
 /// text without `VmSwap` swaps nothing), `None` without a readable `RssAnon`, with an unreadable `VmSwap`, or past `u64`.
 fn process_memory_of(status: &str) -> Option<u64> {
-    let kib_of = |key: &str| -> Option<Option<u64>> {
-        match status.lines().find_map(|line| line.strip_prefix(key)) {
-            None => Some(None),
-            Some(line) => line
-                .trim()
-                .strip_suffix("kB")
-                .and_then(|number| number.trim().parse::<u64>().ok())
-                .and_then(|kib| kib.checked_mul(1024))
-                .map(Some),
-        }
-    };
-    let resident = kib_of("RssAnon:")??;
-    let swapped = kib_of("VmSwap:")?.unwrap_or(0);
+    let resident = status_bytes(status, "RssAnon:")??;
+    let swapped = status_bytes(status, "VmSwap:")?.unwrap_or(0);
     resident.checked_add(swapped)
+}
+
+/// The line `key` of a `/proc/<pid>/status` text in bytes: `Some(None)` for a text without it, `None` where it cannot be read.
+fn status_bytes(status: &str, key: &str) -> Option<Option<u64>> {
+    match status.lines().find_map(|line| line.strip_prefix(key)) {
+        None => Some(None),
+        Some(line) => line
+            .trim()
+            .strip_suffix("kB")
+            .and_then(|number| number.trim().parse::<u64>().ok())
+            .and_then(|kib| kib.checked_mul(1024))
+            .map(Some),
+    }
 }
 
 /// **Whether `backend` runs a drafter beside a target whose weights stream from disk**, for a target of `shape`: the Apple

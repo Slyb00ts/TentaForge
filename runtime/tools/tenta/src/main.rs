@@ -9694,6 +9694,10 @@ fn serve_over_http(
         },
         keep_alive_fields(host.keep_alive()),
     );
+    // behind every load and every pool's warm-up, which are what the kernel swaps for, and before a client is answered
+    if let Some(line) = backend::keep_own_memory(arguments.backend) {
+        println!("tenta serve {line}");
+    }
     // The bearer, on standard output, because this binary has no identity provider and a server
     // nothing can authenticate to is a server nothing can talk to. What that costs is written on
     // `ServingHost::credential` and repeated here, where an operator reads it. **One bearer for

@@ -260,6 +260,7 @@ pub mod plugin {
     };
     pub use tenta_device::plugin::api::{BackendCreateInfo, BindInfoRepr};
     pub use tenta_device::plugin::error::{PluginRefusal, PluginResult};
+    pub use tenta_device::plugin::ffi::keep_own_pages;
     #[cfg(unix)]
     pub use tenta_device::plugin::ffi::{end_by_signal, put_output_on, tell_stop_signals};
     pub use tenta_device::plugin::ffi::{end_process_at_once, restore_default_stop_signals};
