@@ -568,14 +568,16 @@ fn thirty_two_clients_a_gated_round_stays_within_its_calls() {
 /// GB10). Fails if the due plain round only adds one to the count.
 #[test]
 fn a_probe_that_verified_nothing_is_spent_and_backs_off() {
-    let (count, backoff) = probe_state_after(50, 1, false, 32, true);
+    let (count, backoff) = probe_state_after(50, 1, false, 32, true, false);
     assert_eq!((count, backoff), (0, 2));
-    let (count, backoff) = probe_state_after(50, 4, false, 32, true);
+    let (count, backoff) = probe_state_after(50, 4, false, 32, true, false);
     assert_eq!((count, backoff), (0, 8));
     // Not due: the count grows; a verify round resets it; one seat leaves it alone.
-    assert_eq!(probe_state_after(3, 2, false, 32, false), (4, 2));
-    assert_eq!(probe_state_after(50, 2, true, 32, true), (0, 2));
-    assert_eq!(probe_state_after(3, 2, false, 1, true), (3, 2));
+    assert_eq!(probe_state_after(3, 2, false, 32, false, false), (4, 2));
+    assert_eq!(probe_state_after(50, 2, true, 32, true, false), (0, 2));
+    assert_eq!(probe_state_after(3, 2, false, 1, true, false), (3, 2));
+    // (a probe that found no memory for its rows restarts the count and is asked again as soon)
+    assert_eq!(probe_state_after(50, 4, false, 32, true, true), (0, 4));
 }
 
 /// A probe or an unpriced round where verify lanes limit the seats drafts at most three tokens a

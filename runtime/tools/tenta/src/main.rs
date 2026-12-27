@@ -9890,7 +9890,7 @@ fn serve_over_http(
                 println!(
                     "tenta speculation_gate model={} plain_rounds={} verify_rounds={} flips={} \
                      verify_steps={} drafted={} accepted={} lanes={} lane_limited_rounds={} \
-                     lane_cuts={} verify_short_rounds={} table_rounds={} table_plain={} let_go={} reprobes={} undrafted={} \
+                     lane_cuts={} verify_short_rounds={} no_room_rounds={} table_rounds={} table_plain={} let_go={} reprobes={} undrafted={} \
                      cut_held={}",
                     model.label(),
                     counts.gate_plain_rounds,
@@ -9903,6 +9903,7 @@ fn serve_over_http(
                     counts.lane_limited_rounds,
                     counts.lane_cuts,
                     counts.verify_short_rounds,
+                    counts.no_room_rounds,
                     counts.gate_table_rounds,
                     counts.gate_table_plain,
                     counts.gate_let_go,
@@ -10347,7 +10348,7 @@ fn print_speculation(prefix: &str, counts: Option<tenta_serving::execute::Specul
         "{prefix} speculation={} verify={} verify_steps={} verifies_refused={} drafted={} \
          accepted={} acceptance_rate={rate:.4} rows={} lookup_steps={} lookup_drafted={} \
          lookup_accepted={} drafter_empty={} gate_plain_rounds={} gate_verify_rounds={} gate_flips={} lanes={} \
-         lane_limited_rounds={} lane_cuts={} verify_short_rounds={}",
+         lane_limited_rounds={} lane_cuts={} verify_short_rounds={} no_room_rounds={}",
         if counts.drafter {
             "dflash"
         } else {
@@ -10374,6 +10375,7 @@ fn print_speculation(prefix: &str, counts: Option<tenta_serving::execute::Specul
         counts.lane_limited_rounds,
         counts.lane_cuts,
         counts.verify_short_rounds,
+        counts.no_room_rounds,
     );
 }
 

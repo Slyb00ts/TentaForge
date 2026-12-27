@@ -1985,8 +1985,9 @@ fn seats_that_leave_a_verify_no_room_are_not_asked_every_round() {
     let (plain, ..) = run(8, usize::MAX, false);
     let (texts, copied, refused) = run(8, 8, true);
     assert_eq!(texts, plain);
-    // (plain for 8 rounds, then twice as many up to 512: seven tries in the 520 rounds of eight seats, each cut run by run)
-    assert!((1..=7 * 8).contains(&refused), "{refused}");
+    // (plain for 8 rounds, then twice as many up to 64: eleven tries in the 520 rounds of eight seats, each cut run by run)
+    // (fewer than eight, and room that comes back would wait hundreds of rounds for its first check)
+    assert!((8 * 8..=11 * 8).contains(&refused), "{refused}");
     let (_, seven, none) = run(7, 8, true);
     assert_eq!(none, 0);
     assert!(copied * 4 >= seven * 3, "{copied} copied beside {seven}");
@@ -2146,6 +2147,8 @@ struct Card {
     unqueued: f64,
     /// What the first check behind plain rounds takes more: the head reads what it owes.
     cold: f64,
+    /// What the server takes that for until its first check: a figure left by another load.
+    believed: f64,
     /// The rows of one pass, zero where a check is one.
     pass_rows: usize,
     /// The segments of a prompt of 1K between plain rounds, and one's time.
@@ -2153,6 +2156,8 @@ struct Card {
     segment: f64,
     /// What a running request may wait, where the gate is told.
     gap: Option<f64>,
+    /// The first rounds of the server, in which no check of several requests finds memory for its rows.
+    roomless: usize,
 }
 
 /// Two R9700s, NemoChonk Nano MXFP4, 1K prompts, read off AMD's round logs of 2026-12-27.
@@ -2173,10 +2178,12 @@ const R9700_PAIR: Card = Card {
     ],
     unqueued: 2.2,
     cold: 0.0,
+    believed: 0.0,
     pass_rows: 0,
     segments: 1,
     segment: 100.0,
     gap: None,
+    roomless: 0,
 };
 
 /// One GB10, the same release, `gt-gnew.log` and `gt-gone.log` of 2026-12-27: a check of more than 32 rows is two passes.
@@ -2208,10 +2215,12 @@ const GB10: Card = Card {
     ],
     unqueued: 1.5,
     cold: 19.0,
+    believed: 0.0,
     pass_rows: 32,
     segments: 6,
     segment: 58.0,
     gap: None,
+    roomless: 0,
 };
 
 /// Seconds of a step over `rows` rows on `card`, `verify` for a round that checks drafts.
@@ -2334,6 +2343,9 @@ fn replayed(
     if let Some(points) = points {
         steps = steps.breaking_even(points);
     }
+    if card.roomless > 0 {
+        steps = steps.holding_lanes(clients).crowded_from(2);
+    }
     steps.gap = card
         .gap
         .map(|gap| std::time::Duration::from_secs_f64(gap / 1e3));
@@ -2445,13 +2457,21 @@ fn replayed(
         let wrote: usize = steps.cut_calls[segments..].iter().map(Vec::len).sum();
         let wrote = wrote as f64 * card.segment / 1e3;
         drop(steps);
-        world.steps.borrow_mut().cold_check = cold;
+        let first = rounds == 0 && !warm;
+        let told = if first { card.believed / 1e3 } else { 0.0 };
+        world.steps.borrow_mut().cold_check = told.max(cold);
         // (a round is told once it is whole: its seats step or commit a turn each)
         let (took, checks) = (seconds - before, rounds > checked);
         let ended = round.verify || round.tokens >= round.seats as u64;
         if took > 0.0 && round.seats > 1 && (checks || ended) {
             world.steps.borrow_mut().crowd_round = Some(round);
             round.dispatch += 1;
+            if round.dispatch == card.roomless as u64 + 1 {
+                // (nothing judged the drafts of rounds that had no room for a check)
+                let counts = world.runtime.speculation_counts();
+                assert_eq!(counts.map_or(0, |counts| counts.gate_undrafted), 0);
+                world.steps.borrow_mut().crowded_from = usize::MAX;
+            }
             (round.tokens, round.seconds, round.verify) = (0, 0.0, false);
         }
         round.seats = live;
@@ -2573,6 +2593,50 @@ fn a_round_of_drafts_keeps_the_gap() {
     assert!(tight.3 == 0 && tight.1 > 0, "{tight:?}");
     assert!(kept.0 > plain.0 && kept.0 > free.0, "{kept:?} {free:?}");
     assert!(poor.0 > plain.0 * 0.96, "{poor:?} {plain:?}");
+}
+
+/// **A figure for the first check that is too high does not shut the checks out for good** (`SHUT_OUT_ROUNDS`): it is learned from
+/// checks alone. Twelve requests on one GB10 whose server takes the head's reading for 80 ms, where it is 19, check their
+/// drafts all the same and serve more than plain rounds; no check is longer than the gap.
+///
+/// **Mutation caught.** The smallest check never let through: the load runs no check at all.
+#[test]
+fn a_wrong_price_does_not_shut_the_checks_out() {
+    let misled = Card {
+        gap: Some(125.0),
+        believed: 80.0,
+        ..GB10
+    };
+    let [plain, misled] = std::thread::scope(|scope| {
+        [false, true]
+            .map(|drafts| scope.spawn(move || replayed(misled, &[12], 2, &[0.9], None, drafts)))
+            .map(|run| run.join().expect("a replay"))
+    });
+    assert!(misled.1 > 8 && misled.0 > plain.0, "{misled:?} {plain:?}");
+    assert_eq!(misled.3, 0, "{misled:?}");
+}
+
+/// **Checks refused for want of memory do not teach the gate that drafts lose** (`SpeculationTally::note_no_room`): eight requests
+/// on two R9700s whose checks find no room in the server's first 130 rounds of some 600 draft from then on, nearly as if room
+/// had always been there. 32 requests of 5K had each of their ten probes refused and ran without one check (2026-12-27).
+///
+/// **Mutation caught.** The rounds without room read by the load's record.
+#[test]
+fn refused_checks_do_not_leave_the_drafts_off() {
+    let crowded = Card {
+        roomless: 130,
+        ..R9700_PAIR
+    };
+    let [plain, free, back] = std::thread::scope(|scope| {
+        [(R9700_PAIR, false), (R9700_PAIR, true), (crowded, true)]
+            .map(|(card, drafts)| {
+                scope.spawn(move || replayed(card, &[8], 4, &[0.9], None, drafts))
+            })
+            .map(|run| run.join().expect("a replay"))
+    });
+    println!("plain {plain:?} free {free:?} back {back:?}");
+    assert!(back.1 * 10 >= free.1 * 7, "{back:?} {free:?}");
+    assert!(back.0 > plain.0, "{back:?} {plain:?}");
 }
 
 /// The clients of each load and the hit rates its requests take in turn.

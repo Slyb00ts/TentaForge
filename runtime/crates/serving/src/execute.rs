@@ -4524,6 +4524,9 @@ pub struct AdapterModelStepExecutor {
     /// rounds where no seat drafted (a drafter that proposes nothing). While due, no step rides the chain: a chained
     /// step holds the next one prepared, and a drafter refuses its draft beside a chain in flight.
     probe_now: usize,
+    /// **The rounds in which a probe that did not verify is no lost one**, because a check was refused for want of room
+    /// ([`NO_ROOM_ROUNDS`]): that says nothing of what drafts are worth. Zero again with the next verify pass.
+    no_room: std::cell::Cell<usize>,
     /// **Verify rounds over several seats since the last plain round** (the plain price's age,
     /// [`PLAIN_REFRESH_ROUNDS`]) and how many times longer than that the gate waits: doubled (to
     /// [`ROUND_PROBE_BACKOFF_MOST`]) while a refreshed plain price confirms the old one, one again
@@ -5140,6 +5143,7 @@ impl AdapterModelStepExecutor {
             round_fed: true,
             probe_backoff: 1,
             probe_now: 0,
+            no_room: std::cell::Cell::new(0),
             verify_rounds_since_plain: 0,
             plain_refresh_backoff: 1,
             flushed_seconds: std::cell::Cell::new(0.0),
@@ -5800,6 +5804,7 @@ impl AdapterModelStepExecutor {
             }
             if verify {
                 self.verify_short.set(Some(short));
+                self.no_room.set(NO_ROOM_ROUNDS);
             }
         }
     }
@@ -9203,14 +9208,20 @@ impl AdapterModelStepExecutor {
         // and ran plain (no seat drafted: its drafter's context unknown after a swap, a mixed pass
         // or a seat start) runs no verify pass, so the count would stay past its threshold and hold the
         // gate open for good (295 of ~315 rounds at 32 clients on the GB10). It backs off like a
-        // probe that lost.
+        // probe that lost. **One whose check found no room is asked again as soon as before** ([`Self::no_room`]).
         let (count, backoff) = probe_state_after(
             self.plain_rounds_since_verify,
             self.probe_backoff,
             verify,
             seats,
             was_due,
+            self.no_room.get() > 0,
         );
+        self.no_room.set(if verify {
+            0
+        } else {
+            self.no_room.get().saturating_sub(1)
+        });
         self.plain_rounds_since_verify = count;
         self.probe_backoff = backoff;
         // a verify pass over several seats is the probe the load's move asked for; a plain round leaves it due a while
@@ -16592,6 +16603,8 @@ pub struct SpeculationCounts {
     pub lane_cuts: u64,
     /// Verify rounds cut, or stepped plain, because the device had no room for their rows.
     pub verify_short_rounds: u64,
+    /// Those stepped plain whole: no draft of the round found room.
+    pub no_room_rounds: u64,
 }
 
 impl SpeculationCounts {
@@ -16645,6 +16658,7 @@ impl SpeculationCounts {
             lane_cuts: self.lane_cuts.saturating_sub(earlier.lane_cuts),
             verify_short_rounds: { self.verify_short_rounds }
                 .saturating_sub(earlier.verify_short_rounds),
+            no_room_rounds: self.no_room_rounds.saturating_sub(earlier.no_room_rounds),
         }
     }
 }
@@ -16880,6 +16894,9 @@ pub(crate) struct SpeculationTally {
     first_texts: std::cell::RefCell<Vec<RequestSlotId>>,
     /// How long the clients that read have waited when the round is gathered, in seconds.
     texts_waited: std::cell::Cell<f64>,
+    /// Rounds of a load that drafts, one behind another and with no check among them, in which only what the head has yet to
+    /// read forbade every draft ([`SHUT_OUT_ROUNDS`]), and the dispatch of the last.
+    shut_out: std::cell::Cell<(u64, u32)>,
     /// **The drafting seats held plain beside a cut prompt** ([`Self::hold_beside_a_cut_prompt`]): they draft nothing,
     /// are priced as drafting nothing and ride the chain until no cut prompt waits.
     seats_cut_held: RefCell<std::collections::HashSet<RequestSlotId>>,
@@ -16918,6 +16935,12 @@ pub(crate) struct SpeculationTally {
     lane_cuts: std::cell::Cell<u64>,
     /// [`SpeculationCounts::verify_short_rounds`].
     verify_short_rounds: std::cell::Cell<u64>,
+    /// [`SpeculationCounts::no_room_rounds`], and those since a check last ran.
+    no_room_rounds: std::cell::Cell<u64>,
+    no_room_since: std::cell::Cell<u32>,
+    /// **The dispatch up to which no round says anything of a load's drafts** ([`Self::note_no_room`]): the last without room,
+    /// or every one while checks find none.
+    unread_until: std::cell::Cell<u64>,
     /// **Each live seat's decayed draft acceptance** (successes, failures), the same counts the
     /// request keeps for itself, readable by the gate; a seat's entry goes with its request.
     seat_acceptance: RefCell<std::collections::HashMap<RequestSlotId, (f64, f64)>>,
@@ -17177,8 +17200,8 @@ impl SpeculationTally {
     }
 
     /// **The runs of `slots` found no room in a round of `crowd` seats**, for a reason that names no seat: they step plain, on
-    /// their chain, for [`CROWDED_VERIFY_ROUNDS`] rounds, twice as many behind each further refusal, until the round has fewer
-    /// seats. NemoChonk Nano's 32 clients on two R9700s leave the rows of a verify no memory; offered in every round, one start
+    /// their chain, for [`CROWDED_VERIFY_ROUNDS`] rounds, twice as many behind each further refusal, up to
+    /// [`CROWDED_VERIFY_MOST`], until the round has fewer seats. NemoChonk Nano's 32 clients on two R9700s leave the rows of a verify no memory; offered in every round, one start
     /// had 23,654 refused words, each round's chain broken for them (2026-12-26).
     fn note_crowded_verify(&self, slots: impl Iterator<Item = RequestSlotId>, crowd: usize) {
         if let Ok(mut refused) = self.verify_refused.try_borrow_mut() {
@@ -17189,6 +17212,32 @@ impl SpeculationTally {
                 seat.crowd = Some(crowd);
                 seat.note();
             }
+        }
+    }
+
+    /// **No draft of a round found room.** The rounds from here to the next check are no rounds of drafts, so the load's record
+    /// reads none of them ([`tenta_speculative::DraftedLoads`]): 32 requests of 5K on two R9700s were refused each of their
+    /// ten probes and stood as a load whose drafts do not pay (2026-12-27). The operator is told once a stretch.
+    fn note_no_room(&self, seats: usize) {
+        self.unread_until.set(u64::MAX);
+        Self::add(&self.no_room_rounds, 1);
+        let since = self.no_room_since.get().saturating_add(1);
+        self.no_room_since.set(since);
+        if since == NO_ROOM_SAID {
+            eprintln!(
+                "tenta serve checks_without_room seats={seats} refused={since} total={}: the device has no memory for the rows \
+                 of a check beside these requests, so they run without drafts and are asked again now and then",
+                self.no_room_rounds.get()
+            );
+        }
+    }
+
+    /// A check ran, behind the round that `before` opened.
+    fn note_room(&self, before: u64) {
+        self.no_room_since.set(0);
+        self.shut_out.set((0, 0));
+        if self.unread_until.get() == u64::MAX {
+            self.unread_until.set(before);
         }
     }
 
@@ -17327,6 +17376,7 @@ impl SpeculationTally {
             lane_limited_rounds: self.lane_limited.get(),
             lane_cuts: self.lane_cuts.get(),
             verify_short_rounds: self.verify_short_rounds.get(),
+            no_room_rounds: self.no_room_rounds.get(),
         }
     }
 
@@ -18479,6 +18529,12 @@ pub fn blended_rate(own: Option<(f64, f64)>, pooled: (f64, f64)) -> f64 {
     )))
 }
 
+/// **The rounds a load that drafts steps plain because of what its head has yet to read, before the smallest check goes
+/// anyway**: that time ([`ModelStepExecutor::cold_check_seconds`]) is learned from checks alone, so a figure too high would shut
+/// them all out and never be corrected. Twelve requests on one GB10 ran 391 plain rounds in stretches of eight and more where
+/// 118 ran without the gap's limit (TF-P02-142, 2026-12-27).
+const SHUT_OUT_ROUNDS: u32 = 8;
+
 /// What one check behind plain rounds weighs in [`ModelStepExecutor::cold_check_seconds`].
 const COLD_CHECK_WEIGHT: f64 = 0.25;
 
@@ -18875,6 +18931,10 @@ impl ProbeSchedule {
 /// asking seat's drafts come from. At 32 the coordinated round met eight such passes and priced
 /// drafting at that; at 16 the seats are still fed.
 pub const ROUND_PROBE_PLAIN_ROUNDS: usize = 16;
+
+/// The rounds behind a check refused for want of room in which a probe that verifies nothing is no lost one: what its seats
+/// wait at the most ([`CROWDED_VERIFY_MOST`]) and one usual probe's wait.
+const NO_ROOM_ROUNDS: usize = CROWDED_VERIFY_MOST as usize + ROUND_PROBE_PLAIN_ROUNDS;
 
 /// The most the coordinated probe's period is stretched to while drafting does not pay.
 const ROUND_PROBE_BACKOFF_MOST: usize = 16;
@@ -19274,7 +19334,8 @@ pub fn probe_wait(
 /// **The probe counter and its backoff after a round** (TF-P02-130): a verify round resets the
 /// count, a plain round over several seats adds one, and a plain round that was due to probe
 /// (`due`) is a probe that verified nothing, spent like a lost one: the count restarts and the
-/// backoff doubles, so a probe that cannot verify never holds the round gate open.
+/// backoff doubles, so a probe that cannot verify never holds the round gate open. One that found no memory for its rows
+/// (`no_room`) restarts the count alone: it says nothing of what drafts are worth.
 #[must_use]
 pub fn probe_state_after(
     count: usize,
@@ -19282,9 +19343,14 @@ pub fn probe_state_after(
     verify: bool,
     seats: usize,
     due: bool,
+    no_room: bool,
 ) -> (usize, usize) {
     if !verify && seats > 1 && due {
-        return (0, backoff.saturating_mul(2).min(ROUND_PROBE_BACKOFF_MOST));
+        let longer = if no_room { 1 } else { 2 };
+        return (
+            0,
+            backoff.saturating_mul(longer).min(ROUND_PROBE_BACKOFF_MOST),
+        );
     }
     (plain_rounds_after(count, verify, seats), backoff)
 }
@@ -36261,6 +36327,7 @@ impl FlowRuntime for ExecutorFlowRuntime {
                         said(short, multi, "plain-round", 0);
                         if let Some(tally) = self.speculation.as_ref().filter(|_| crowded) {
                             tally.note_crowded_verify(runs.iter().map(|run| run.slot), runs.len());
+                            tally.note_no_room(runs.len());
                         }
                         plain_round(&self.speculation);
                         return Ok(0);
@@ -36291,11 +36358,22 @@ impl FlowRuntime for ExecutorFlowRuntime {
                         offered = cut;
                     } else {
                         said(executor.verify_short(), multi, "plain-round", 0);
+                        if let Some(tally) = &self.speculation {
+                            tally.note_no_room(runs.len());
+                        }
                         plain_round(&self.speculation);
                         return Ok(0);
                     }
                 }
                 answer => {
+                    if matches!(answer, Ok(taken) if taken > 0)
+                        && multi_token_runs(&offered) > 0
+                        && let Some(tally) = &self.speculation
+                    {
+                        // (the pass closed the round before it)
+                        let before = executor.last_crowd_round();
+                        tally.note_room(before.map_or(0, |round| round.dispatch));
+                    }
                     // a cut ran: the runs whose drafts it cut draft nothing more this round and step plain in its pass
                     if answer.is_ok()
                         && let Some(tally) = &self.speculation
@@ -36785,6 +36863,13 @@ const CROWDED_VERIFY_ROUNDS: u32 = 8;
 /// The most of them behind any refusal: a refused word and a round off the chain in 512, under 1 % of the time.
 const REFUSED_VERIFY_MOST: u32 = 512;
 
+/// **The most of them behind a refusal for want of room**: room comes back, with a request that ends or a prefix that goes, and
+/// the seats are not told. A try costs two R9700s a refused word and a round off the chain, 2 to 4 ms of 64 rounds of 24.
+const CROWDED_VERIFY_MOST: u32 = 64;
+
+/// The refusals for want of room, with no check between them, behind which the operator is told.
+const NO_ROOM_SAID: u32 = 4;
+
 /// A seat whose verify was refused because its request is promised undrafted ([`SpeculationTally::note_refused_verify`]) or the
 /// round's seats left it no room ([`SpeculationTally::note_crowded_verify`]).
 #[derive(Clone, Copy, Debug)]
@@ -36815,8 +36900,13 @@ impl RefusedVerify {
 
     /// A refusal.
     fn note(&mut self) {
-        self.left = self.next;
-        self.next = self.next.saturating_mul(2).min(REFUSED_VERIFY_MOST);
+        let most = if self.crowd.is_some() {
+            CROWDED_VERIFY_MOST
+        } else {
+            REFUSED_VERIFY_MOST
+        };
+        self.left = self.next.min(most);
+        self.next = self.next.saturating_mul(2).min(most);
     }
 }
 
@@ -37147,7 +37237,9 @@ impl ExecutorFlowRuntime {
         let Ok(mut executor) = self.executor.try_borrow_mut() else {
             return BreakEvenTurn::default();
         };
+        // (a round without room for its checks says nothing of them)
         if let Some(round) = executor.last_crowd_round()
+            && round.dispatch > tally.unread_until.get()
             && let Ok(mut loads) = tally.loads.try_borrow_mut()
         {
             loads.ran(&round);
@@ -37341,12 +37433,28 @@ impl ExecutorFlowRuntime {
         // **No round of as many requests as the backend's row names drafts past the gap** ([`RoundPrices::rows_within`]). Of a drafter that pays a pass a
         // token alone: the others' cells were measured without it.
         let gap = gap.filter(|_| tally.pass_a_token.get());
-        let waited = prices
-            .clone()
-            .off_the_chain(cold + tally.texts_waited.get());
+        let within = |before: f64, drafted: usize, more: usize| {
+            let waited = prices.clone().off_the_chain(before);
+            waited.rows_within(gap, (seats.len(), drafted), more)
+        };
+        let waited = tally.texts_waited.get();
         let most_rows = widest.saturating_mul(calls);
-        let room = most_rows.saturating_sub(seats.len());
-        let room = waited.rows_within(gap, (seats.len(), 0), room);
+        let most = most_rows.saturating_sub(seats.len());
+        let mut room = within(cold + waited, 0, most);
+        // **A load that drafts whole checks every round** ([`SpeculationTally::hold_by_load`])
+        let whole = tally.pass_a_token.get()
+            && tally.prompts_waiting.get() == 0
+            && !tally.holds_the_round_plain()
+            && seats.iter().all(|slot| !tally.undrafted(*slot));
+        if room > 0 {
+            tally.shut_out.set((0, 0));
+        } else if whole && within(waited, 0, most.min(1)) > 0 {
+            // (a round may be gathered more than once; the check stays allowed until one ran: [`SpeculationTally::note_room`])
+            let (last, before) = tally.shut_out.get();
+            let rounds = before.saturating_add(u32::from(last != next_dispatch));
+            tally.shut_out.set((next_dispatch, rounds));
+            room = usize::from(rounds > SHUT_OUT_ROUNDS);
+        }
         let most_rows = most_rows.min(seats.len() + room);
         let (mut lengths, verify_served, plain_served) = round_draft_choice(
             (&rates, &yields),
@@ -37358,24 +37466,22 @@ impl ExecutorFlowRuntime {
         );
         // **A plain price that has not been measured for a long run of verify rounds is measured
         // by two plain rounds** ([`PLAIN_REFRESH_ROUNDS`], [`record_plain`]); the next decision reads the new price.
-        // **A load that drafts whole checks every round** ([`SpeculationTally::hold_by_load`]): its plain rounds are off the
-        // chain, slower than those it is weighed against, and say nothing of its drafts. Where no draft seems to pay each seat
-        // drafts one, and the load's own seconds decide.
-        let whole = tally.pass_a_token.get()
-            && tally.prompts_waiting.get() == 0
-            && !tally.holds_the_round_plain()
-            && seats.iter().all(|slot| !tally.undrafted(*slot));
+        // (the plain rounds of a load that drafts whole are off the chain, slower than those it is weighed against, and say
+        // nothing of its drafts: where no draft seems to pay each seat drafts one, and the load's own seconds decide)
         let refreshing = !whole && plain_stale && lengths.iter().any(|length| *length > 0);
         if refreshing {
             lengths.iter_mut().for_each(|length| *length = 0);
         }
         if whole && lengths.iter().all(|length| *length == 0) {
-            for (length, slot) in lengths.iter_mut().zip(seats).take(room) {
-                let may = !tally.let_go(*slot)
+            let may = |slot: &RequestSlotId| {
+                !tally.let_go(*slot)
                     && !tally.verify_refused(*slot)
                     && !tally.cut_held(*slot)
-                    && holders.as_ref().is_none_or(|held| held.contains(slot));
-                *length = usize::from(may).min(limit);
+                    && holders.as_ref().is_none_or(|held| held.contains(slot))
+            };
+            let seats = lengths.iter_mut().zip(seats);
+            for (length, _) in seats.filter(|(_, slot)| may(slot)).take(room) {
+                *length = 1.min(limit);
             }
         }
         // **Only a round over the same seats as the one before it is held to its expectation**:
@@ -37514,7 +37620,7 @@ impl ExecutorFlowRuntime {
             let rows = seats.len() + drafted;
             let calls_chosen = verify_round_calls_of(rows, tally.call_rows.get());
             let room = room_in_passes(rows, calls_chosen * widest, prices.pass_rows, 0);
-            let room = waited.rows_within(gap, (seats.len(), drafted), room);
+            let room = within(cold + waited, drafted, room);
             tally.gate_room.set(room);
             tally.gate_calls.set(calls_chosen);
             if tally.pass_a_token.get() {
