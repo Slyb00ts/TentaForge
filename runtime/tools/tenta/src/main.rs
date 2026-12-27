@@ -280,8 +280,8 @@ tenta --model <m> <command> ... [--backend <amd|apple-gpu>] [--diagnostics <name
                      W4A8 decode numerics vLLM's Quark MXFP4 road runs; prompt passes keep `--prompt-precision`).
                      Nothing written is the exact path; `--precision` never names it. Answers differently
   --kv-cache <c>     `f16` or `fp8` (E4M3 keys and values). The scale depends on the model. FP8 can change
-                     answers and uses about half the storage per KV pair. NemoChonk Nano requires an explicit
-                     FP8 request for the target, with scale one for keys, values and index. Use `--kv-cache fp8`.
+                     answers and uses about half the storage per KV pair. NemoChonk Nano has the FP8 one
+                     alone, whichever backend serves it: it is served where nothing is written, and `f16` is refused.
                      Unwritten, a release that declares
                      its FP8 cache takes it where a row of `RELEASE_CACHE_ROWS` lists the model on one card (nvidia:
                      Gemma 4 on the GB10, ADR-0050 amendment of 2026-12-16); `f16` opts out. Each part option beats `--precision`. Written bare it is
@@ -22859,11 +22859,11 @@ fn precision_of(
             });
         }
     }
-    // `bench` and `gate` of a model that is served only over a cache the operator names take that word too
+    // `bench` and `gate` of a model that has one cache alone take a written word for it too
     let takes = takes
         || (matches!(arguments.command, Command::Bench | Command::GateServing)
             && arguments.backend.takes_precision()
-            && precision::cache_must_be_named(&classes));
+            && precision::only_cache(&classes).is_some());
     let mut resolved = precision::resolve(
         &options_of(arguments, models),
         &classes,

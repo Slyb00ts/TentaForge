@@ -388,6 +388,8 @@ pub(crate) enum Chooser {
     Option,
     /// The model's declared default (`--precision auto`, or nothing written).
     Model,
+    /// The one form the model has ([`only_cache`]): nothing else could be served, so the plan requires it.
+    Only,
     /// The exact path because nothing else applies: the model declares no lossy default, the
     /// models of one server disagree, the command takes no precision, or the backend computes only
     /// the exact path.
@@ -399,6 +401,7 @@ impl Chooser {
         match self {
             Self::Option => "option",
             Self::Model => "model",
+            Self::Only => "only-form",
             Self::Exact => "exact-default",
         }
     }
@@ -524,7 +527,7 @@ const F32_ACTIVATION: u32 = 0;
 /// default and the exact path nobody chose are preferred.
 const fn requirement(chooser: Chooser) -> u32 {
     match chooser {
-        Chooser::Option => Role::REQUIRED,
+        Chooser::Option | Chooser::Only => Role::REQUIRED,
         Chooser::Model | Chooser::Exact => Role::PREFERRED,
     }
 }
@@ -1907,7 +1910,7 @@ pub(crate) fn release_cache_default(
     models: &[ModelClass],
 ) -> bool {
     takes
-        && cache.1 != Chooser::Option
+        && matches!(cache.1, Chooser::Model | Chooser::Exact)
         && !models.is_empty()
         && models.iter().all(|model| model.release_cache_fp8)
 }
@@ -1919,17 +1922,48 @@ pub(crate) fn declared_cache_goes_with_prompt(models: &[ModelClass]) -> bool {
     declared_lineage(models).is_some_and(|lineage| lineage.cache_with_prompt)
 }
 
-/// **Whether a model is served only over the cache its operator names**: NemoChonk Nano's FP8 keys and values.
-pub(crate) fn cache_must_be_named(models: &[ModelClass]) -> bool {
+/// **The one key/value cache every backend holds a model of `models` in**, none where it has a choice: NemoChonk Nano's FP8
+/// E4M3 (ADR-0050 amendments of 2026-12-21 and 2026-12-27). It is the family's and not a file's declaration, so a quantization or a
+/// fine-tune that says nothing of its cache is served too.
+pub(crate) fn only_cache(models: &[ModelClass]) -> Option<KvCache> {
     models
         .iter()
         .any(|m| m.kind == tenta_serving::ResidentProfileKind::NemoChonkNano)
+        .then_some(KvCache::Fp8)
+}
+
+/// [`resolve_parts`], with the cache of a model that has one form alone ([`only_cache`]): it is served where nothing is written,
+/// `--precision exact` included, and another one written is refused by name.
+///
+/// # Errors
+///
+/// Those of [`resolve_parts`], or a written cache the model has not.
+pub(crate) fn resolve(
+    options: &Options,
+    models: &[ModelClass],
+    takes_precision: bool,
+    cache_alone: bool,
+) -> Result<Resolved, String> {
+    let mut resolved = resolve_parts(options, models, takes_precision, cache_alone)?;
+    if let Some(only) = only_cache(models) {
+        if options.kv_cache.is_some_and(|written| written != only) {
+            return Err(format!(
+                "NemoChonk Nano holds its keys and values in FP8 E4M3 alone, whichever backend serves it: leave --kv-cache out, or write \
+                 --kv-cache {}",
+                only.as_str()
+            ));
+        }
+        if resolved.kv_cache != (only, Chooser::Option) {
+            resolved.kv_cache = (only, Chooser::Only);
+        }
+    }
+    Ok(resolved)
 }
 
 /// **Resolves the options against the models a process serves.**
 ///
 /// `takes_precision` is false for every command but `serve`, `run`, a `quality` with a precision word and a `bench` or `gate` of a
-/// model whose cache must be named ([`cache_must_be_named`]), and for a backend that computes only the exact path: those resolve to the exact path, and an option written for them
+/// model that has one cache alone ([`only_cache`]), and for a backend that computes only the exact path: those resolve to the exact path, and an option written for them
 /// is refused rather than ignored. `--activation-storage` is the exception: it is a graph model's option, judged at each graph's
 /// load (a `half` no backend computes there is refused by name), and a command or a model that loads no graph has nothing it
 /// reaches, as `--help` says. A lossy prompt or decode part asked for a model whose products
@@ -1942,7 +1976,7 @@ pub(crate) fn cache_must_be_named(models: &[ModelClass]) -> bool {
 ///
 /// An option the command does not take, an FP8 part for a model that has no MXFP4 products, or an FP8 prompt or decode part on
 /// a `cache_alone` backend.
-pub(crate) fn resolve(
+fn resolve_parts(
     options: &Options,
     models: &[ModelClass],
     takes_precision: bool,
@@ -2084,14 +2118,6 @@ pub(crate) fn resolve(
     }
     if let Some(kv_cache) = options.kv_cache {
         resolved.kv_cache = (kv_cache, Chooser::Option);
-    }
-    // ADR-0050 requires a matching explicit request for Nano. A preferred
-    // release cache cannot pin the target's stored key and value codes.
-    if cache_must_be_named(models) && resolved.kv_cache != (KvCache::Fp8, Chooser::Option) {
-        return Err(
-            "NemoChonk Nano requires an explicit FP8 E4M3 cache request. Use --kv-cache fp8"
-                .to_owned(),
-        );
     }
     if let Some(state) = options.state {
         resolved.state = state;
@@ -4299,30 +4325,44 @@ mod tests {
         assert_eq!(declared_of(measured), auto);
     }
 
+    /// **NemoChonk Nano is served over its one cache where nothing is written** (ADR-0050 amendment of 2026-12-27), on every
+    /// backend of this build and for every command, beside a written exact arithmetic too: both cache roles are asked FP8 E4M3 and
+    /// required, as each backend's own `resolve_plan` wants them. The class says nothing of a declaration (`release_cache_fp8`), so a
+    /// file that lost it is served. A written `f16` is refused by name, and a model with a choice keeps its own default.
+    ///
+    /// **Mutation.** Leave the part to [`Chooser::Model`], or read the release's declaration: this fails.
     #[test]
-    fn nano_target_requires_an_explicit_cache_on_both_roles() {
+    fn nano_is_served_over_its_one_cache_where_nothing_is_written() {
         let nano = ModelClass {
             family: tenta_serving::ModelFamily::NemoChonkNano,
             kind: tenta_serving::ResidentProfileKind::NemoChonkNano,
+            release_cache_fp8: false,
             ..MXFP4
         };
-        for cache_only in [false, true] {
-            for args in [
-                &[][..],
-                &[("--precision", "auto")],
-                &[("--precision", "exact")],
-                &[("--kv-cache", "f16")],
-                &[("--precision", "fp8"), ("--kv-cache", "f16")],
-            ] {
-                let err = resolve(&options(args).unwrap(), &[nano], true, cache_only).unwrap_err();
-                assert!(err.contains("--kv-cache fp8"), "{err}");
-            }
-            for args in [
-                &[("--precision", "fp8")],
-                &[("--kv-cache", "fp8")][..],
-                &[("--precision", "exact"), ("--kv-cache", "fp8")],
-            ] {
-                let got = resolve(&options(args).unwrap(), &[nano], true, cache_only).unwrap();
+        for backend in [
+            crate::backend::Backend::Amd,
+            crate::backend::Backend::Cpu,
+            #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+            crate::backend::Backend::AppleGpu,
+            #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+            crate::backend::Backend::Nvidia,
+        ] {
+            let alone = backend.fp8_is_the_cache_alone();
+            let of = |args: &[(&str, &str)], takes| {
+                resolve(&options(args).unwrap(), &[nano], takes, alone)
+            };
+            let served = [
+                (of(&[], true), Chooser::Only),
+                (of(&[], false), Chooser::Only),
+                (of(&[("--precision", "auto")], true), Chooser::Only),
+                (of(&[("--precision", "exact")], true), Chooser::Only),
+                (of(&[("--precision", "exact")], false), Chooser::Only),
+                (of(&[("--precision", "fp8")], true), Chooser::Option),
+                (of(&[("--kv-cache", "fp8")], true), Chooser::Option),
+            ];
+            for (at, (got, chooser)) in served.into_iter().enumerate() {
+                let got = got.unwrap_or_else(|error| panic!("{backend:?} {at}: {error}"));
+                assert_eq!(got.kv_cache, (KvCache::Fp8, chooser), "{backend:?} {at}");
                 let plan = plan_of(&got, 512, false, false);
                 for which in [role::KV_CACHE_KEY, role::KV_CACHE_VALUE] {
                     let entry = plan.iter().find(|r| r.role == which).unwrap();
@@ -4330,7 +4370,21 @@ mod tests {
                     assert_eq!(entry.encoding, FP8_E4M3);
                 }
             }
+            for args in [
+                &[("--kv-cache", "f16")][..],
+                &[("--precision", "fp8"), ("--kv-cache", "f16")],
+            ] {
+                let refused = of(args, true).unwrap_err();
+                assert!(refused.contains("FP8 E4M3 alone"), "{refused}");
+            }
         }
+        // the release's row of another model takes nothing from it
+        let only = (KvCache::Fp8, Chooser::Only);
+        let declares = ModelClass {
+            release_cache_fp8: true,
+            ..nano
+        };
+        assert!(!release_cache_default(only, true, &[declares]));
         let other = resolve(&Options::default(), &[MXFP4], true, true).unwrap();
         assert_eq!(other, Resolved::EXACT);
     }
