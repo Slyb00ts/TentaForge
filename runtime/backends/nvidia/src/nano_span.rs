@@ -61,8 +61,8 @@ const PASS_ROWS: usize = 256;
 const WIDTH_STEP: usize = 64;
 /// The most rows of a decode round, a row a seat: as many seats as the host lets step together.
 pub const ROUND_ROWS: usize = 128;
-/// The most rows of a round that cross the stages together: a decode pass.
-pub(in crate::nano_arena) const GROUP_ROWS: usize = PromptShape::ROWS.rows;
+/// The most rows of a round that cross the stages together: a decode pass, and a pass of a verify.
+pub const GROUP_ROWS: usize = PromptShape::ROWS.rows;
 /// The most chunks of a prompt call whose scores are kept.
 const PROMPT_ROWS: usize = 32;
 /// The rounds that may be behind the stages at once: the one whose picks the driver reads and the one that reads them.

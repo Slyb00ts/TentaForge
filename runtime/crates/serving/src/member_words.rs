@@ -1637,6 +1637,7 @@ mod tests {
         let (mut leading, _ran) = Recording::new();
         let row = tenta_schedule::planner::DraftBreakEven {
             points: &[(8, 0.70), (12, 0.95)],
+            most_drafts: &[],
         };
         leading.break_even = Some(row);
         let (sink, stated, _broken) = Listed::new(false);

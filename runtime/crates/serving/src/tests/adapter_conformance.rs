@@ -10693,6 +10693,15 @@ impl RoundClock {
         }
     }
 
+    /// A chained round of `milliseconds` in which the answers of steps of `landed` seats each were taken.
+    fn run_chained(&mut self, milliseconds: u64, landed: &[usize]) {
+        self.executor.chain_the_next_dispatch();
+        for seats in landed {
+            self.executor.a_step_landed(self.now, *seats);
+        }
+        self.run(1, self.seats, milliseconds);
+    }
+
     /// The drafted tokens a round of the seats would take now, each seat keeping four drafts in five.
     fn drafts(&mut self) -> usize {
         // (the round last opened is priced when the next one opens)
@@ -10752,8 +10761,9 @@ fn the_plain_steps_around_copies_pay_for_the_turn() {
         let turn_of = |rounds: &RoundClock| rounds.executor.copy_turn_seconds(8) * 1e3;
         let mut position = 0;
         rounds.run(6, 8, 17);
-        rounds.executor.chain_the_next_dispatch();
-        rounds.run(1, 8, before);
+        // (a seat that cannot rewind keeps the step ahead: its round holds two)
+        let landed: &[usize] = if rewinds { &[8] } else { &[8, 8] };
+        rounds.run_chained(before, landed);
         let guessed = if rewinds { 17.0 } else { 0.0 };
         assert!((turn_of(&rounds) - guessed).abs() < 1e-6);
         for _ in 0..12 {
@@ -10767,8 +10777,7 @@ fn the_plain_steps_around_copies_pay_for_the_turn() {
             }
             rounds.run(1, 8, 27);
             rounds.run(4, 8, 17);
-            rounds.executor.chain_the_next_dispatch();
-            rounds.run(1, 8, before);
+            rounds.run_chained(before, landed);
         }
         let measured = turn_of(&rounds);
         assert!((measured - turn).abs() < turn * 0.12, "{measured} {turn}");
@@ -10777,6 +10786,47 @@ fn the_plain_steps_around_copies_pay_for_the_turn() {
         assert!((prices.verify[0].seconds - 0.04).abs() < 1e-6);
         fixture.shutdown();
     }
+}
+
+/// **A plain price is one step's, not one dispatch's** (2026-12-27, NemoChonk Nano on one GB10): sixteen seats step plain in 60 ms.
+/// Where the chain ends, a round waits for the step queued behind its own (120 ms for two), and the next dispatch is answered
+/// from that one in 1 ms and runs none. A seat fresh from its prompt that steps beside the fifteen on the chain makes one step
+/// with them, and one that steps while the fifteen are answered from the step before leaves its time to the next round.
+///
+/// **Mutations caught:** a dispatch taken for a step (the price falls to 1 ms or rises to 120); the time or the seats of an
+/// answered round dropped; two tickets of one round's seats taken for two steps.
+#[test]
+fn a_plain_price_is_one_steps_and_not_one_dispatchs() {
+    let (mut fixture, executor, _execution) = create_conforming_executor(16);
+    let mut rounds = RoundClock {
+        executor,
+        now: Instant::now(),
+        seats: 16,
+    };
+    let priced = |rounds: &RoundClock| {
+        let price = rounds.executor.copy_prices(16).expect("a plain step").plain;
+        price * 1e3
+    };
+    for _ in 0..4 {
+        rounds.run_chained(60, &[16]);
+    }
+    for turn in 0..40 {
+        for (milliseconds, landed) in [
+            (120, &[16, 16][..]),
+            (1, &[]),
+            (59, &[16]),
+            (60, &[1, 15]),
+            (120, &[16, 16]),
+            (9, &[1]),
+            (51, &[16]),
+            (60, &[16]),
+        ] {
+            rounds.run_chained(milliseconds, landed);
+            let price = priced(&rounds);
+            assert!((price - 60.0).abs() < 1.5, "turn {turn}: {price}");
+        }
+    }
+    fixture.shutdown();
 }
 
 /// **Copies whose seats draw have a price of their own** (2026-12-26, Gemma 4 12B on one R9700): rounds of 25 ms where every seat

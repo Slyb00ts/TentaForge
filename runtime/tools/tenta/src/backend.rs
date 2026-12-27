@@ -3102,6 +3102,7 @@ pub(crate) fn compose_pass_rules(
         draft_break_even: draft_break_even(backend, &facts, compute_capability),
         first_probe_after: first_probe_after(backend, &facts, compute_capability),
         verify_run_rows: verify_run_rows(backend, facts.shape, compute_capability),
+        verify_pass_rows: verify_pass_rows(backend, facts.shape, compute_capability),
         draft_pass_a_token: facts.drafter_table == DrafterTable::PassAToken,
         drafter_ends_drafts: drafter_ends_drafts(backend, &facts, compute_capability),
         draft_verify_share: draft_verify_share(backend, &facts),
@@ -3112,6 +3113,21 @@ pub(crate) fn compose_pass_rules(
         tail_balance: tail_balance(backend, &facts, compute_capability),
     };
     (rules, line)
+}
+
+/// **The rows one pass of a verify holds** ([`tenta_serving::concurrent::BackendRules::verify_pass_rows`]): one GB10 (sm_121a) checks
+/// NemoChonk Nano's rows in as many passes as its decode groups.
+fn verify_pass_rows(
+    backend: Backend,
+    shape: &tenta_serving::plugin::ModelShapeRepr,
+    compute_capability: Option<(u32, u32)>,
+) -> usize {
+    #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+    if backend == Backend::Nvidia && shape.gdp[0] != 0 && compute_capability == Some((12, 1)) {
+        return tenta_backend_nvidia::nano_arena::GROUP_ROWS;
+    }
+    let _ = (backend, shape, compute_capability);
+    0
 }
 
 /// **What the verify of a drafted token costs beside other seats, in passes of the head for it**
@@ -3357,6 +3373,7 @@ const AMD_ROUTED_STREAM_RUN_WORD: usize = 2_048;
 const NVIDIA_SM86_PAIR_GEMMA4_DFLASH: tenta_serving::concurrent::DraftBreakEven =
     tenta_serving::concurrent::DraftBreakEven {
         points: &[(8, 0.70), (12, 0.95)],
+        most_drafts: &[],
     };
 
 /// **Gemma 4 31B's DFlash drafter on one R9700**: a measured row ([`tenta_serving::concurrent::DraftBreakEven`]; HTTP,
@@ -3371,6 +3388,7 @@ const NVIDIA_SM86_PAIR_GEMMA4_DFLASH: tenta_serving::concurrent::DraftBreakEven 
 const AMD_ONE_CARD_GEMMA4_DFLASH: tenta_serving::concurrent::DraftBreakEven =
     tenta_serving::concurrent::DraftBreakEven {
         points: &[(8, 0.49), (12, 0.78)],
+        most_drafts: &[],
     };
 
 /// **Gemma 4 31B's DFlash drafter on a tensor group of two R9700s** (`Q4_0`): a measured row (the same note). At 8
@@ -3380,6 +3398,7 @@ const AMD_ONE_CARD_GEMMA4_DFLASH: tenta_serving::concurrent::DraftBreakEven =
 const AMD_PAIR_GEMMA4_DFLASH: tenta_serving::concurrent::DraftBreakEven =
     tenta_serving::concurrent::DraftBreakEven {
         points: &[(8, 0.49), (12, 0.57)],
+        most_drafts: &[],
     };
 
 /// **Gemma 4 12B's DFlash drafter on one R9700** (`Q4_0`): a measured row ([`tenta_serving::concurrent::DraftBreakEven`];
@@ -3393,6 +3412,7 @@ const AMD_PAIR_GEMMA4_DFLASH: tenta_serving::concurrent::DraftBreakEven =
 const AMD_ONE_CARD_GEMMA4_12B_DFLASH: tenta_serving::concurrent::DraftBreakEven =
     tenta_serving::concurrent::DraftBreakEven {
         points: &[(4, 0.40), (8, 0.45)],
+        most_drafts: &[],
     };
 
 /// **Gemma 4 12B's DFlash drafter on a tensor group of two R9700s** (`Q4_0`): a measured row (the same note). At 4 clients
@@ -3402,6 +3422,7 @@ const AMD_ONE_CARD_GEMMA4_12B_DFLASH: tenta_serving::concurrent::DraftBreakEven 
 const AMD_PAIR_GEMMA4_12B_DFLASH: tenta_serving::concurrent::DraftBreakEven =
     tenta_serving::concurrent::DraftBreakEven {
         points: &[(4, 0.50), (8, 0.62)],
+        most_drafts: &[],
     };
 
 /// **Whether `shape` is Gemma 4 12B's** (48 layers of a 3,840-wide residual, its own `gemma4.*` keys): its drafter's rows
@@ -3420,6 +3441,7 @@ const fn gemma4_12b(shape: &tenta_serving::plugin::ModelShapeRepr) -> bool {
 const AMD_ONE_CARD_QWEN4_DFLASH: tenta_serving::concurrent::DraftBreakEven =
     tenta_serving::concurrent::DraftBreakEven {
         points: &[(2, 0.52), (8, 0.67)],
+        most_drafts: &[],
     };
 
 /// **Qwen4-35B-A3B's DFlash 2 drafter on a tensor group of two R9700s**: a measured row
@@ -3430,19 +3452,22 @@ const AMD_ONE_CARD_QWEN4_DFLASH: tenta_serving::concurrent::DraftBreakEven =
 const AMD_PAIR_QWEN4_DFLASH: tenta_serving::concurrent::DraftBreakEven =
     tenta_serving::concurrent::DraftBreakEven {
         points: &[(2, 0.42), (8, 0.46)],
+        most_drafts: &[],
     };
 
 /// **NemoChonk Nano's own prediction head on a tensor group of two R9700s**: a measured row
 /// ([`tenta_serving::concurrent::DraftBreakEven`]; HTTP, T = 0, MXFP4, measured 2026-12-25,
 /// `evidence/TF-P02-142/amd-mtp-20261225.md`). A plain round, which has the next one queued behind it, takes 10.6 ms for
-/// four seats, 13.9 for eight and 26.6 for 32. A round of one draft a seat takes 16, 22 and 51 with what the host does between
-/// its passes: ties at a per-token acceptance of 0.52, 0.57 and 0.92. Up to four seats the gate decides alone. Past them a load
-/// that it steps plain is held plain as a whole, and only then its rounds queue. So at sixteen seats the row of 32 stands: a seat
-/// that the gate lets go alone takes all the others off the queue, and 1.2 such rounds in a hundred tokens cost 2.8 %
-/// (measured 2026-12-27, `evidence/TF-P02-142/amd-head-view-20261227.md`).
+/// four seats and 13.9 for eight; a round of one draft a seat takes 16 and 22 with what the host does between its passes: ties
+/// at a per-token acceptance of 0.52 and 0.57. Past eight seats a load begins plain and finds its side by itself
+/// (`tenta_speculative::DraftedLoads`).
+///
+/// **From sixteen seats on a request drafts one token at most**: only a round of one draft a seat has the next one made behind it
+/// (measured 2026-12-27). Such a round takes 23.3 ms for sixteen seats and 36.6 for 32, a plain one 16.0 and 24.4.
 const AMD_PAIR_NANO_HEAD: tenta_serving::concurrent::DraftBreakEven =
     tenta_serving::concurrent::DraftBreakEven {
-        points: &[(4, 0.52), (8, 0.57), (16, 0.92), (32, 0.92)],
+        points: &[(4, 0.52), (8, 0.57)],
+        most_drafts: &[(16, 1)],
     };
 
 /// **NemoChonk Nano's own prediction head on the Apple GPU**: a measured row
@@ -3455,6 +3480,7 @@ const AMD_PAIR_NANO_HEAD: tenta_serving::concurrent::DraftBreakEven =
 const APPLE_NANO_HEAD: tenta_serving::concurrent::DraftBreakEven =
     tenta_serving::concurrent::DraftBreakEven {
         points: &[(8, 0.56), (9, 1.01)],
+        most_drafts: &[],
     };
 
 /// **NemoChonk Nano's own prediction head on three RTX 3090s**: a measured row
@@ -3462,10 +3488,15 @@ const APPLE_NANO_HEAD: tenta_serving::concurrent::DraftBreakEven =
 /// `evidence/TF-P02-142/nvidia-prediction-head-20261224.md`). A plain round behind another takes 7.9 ms for one seat, 8.9 for
 /// two, 10.9 for four and 15.4 for eight: its groups keep the cards busy. A round of three drafts a seat and their verify
 /// crosses the cards alone: 15.0, 20.2, 28.7 and 45.1 ms, which tie at a per-token acceptance of 0.51, 0.63, 0.72 and 0.80.
+///
+/// **From seven seats on none drafts** (measured 2026-12-27, four cards, MXFP4): weighed by their own rounds, loads of 8, 16 and
+/// 32 clients served up to 7 % less than without drafts and 0.6 % more at best
+/// (`evidence/TF-P02-142/a-busy-load-never-drafted-20261227.md`). Seven, because a load of eight is seven while a prompt is written.
 #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
 const NVIDIA_SM86_NANO_HEAD: tenta_serving::concurrent::DraftBreakEven =
     tenta_serving::concurrent::DraftBreakEven {
         points: &[(1, 0.51), (2, 0.63), (4, 0.72), (8, 0.80)],
+        most_drafts: &[(7, 0)],
     };
 
 /// **NemoChonk Nano's own prediction head on one GB10**: a measured row
@@ -3473,10 +3504,16 @@ const NVIDIA_SM86_NANO_HEAD: tenta_serving::concurrent::DraftBreakEven =
 /// 30.6 for two, 38.9 for four and 50.8 for eight, and a round of three drafts a seat and their verify 40.9, 54.6, 77.2 and
 /// 128.9 ms: ties at a per-token acceptance of 0.42, 0.47, 0.54 and 0.70. Up to four seats the gate decides alone, and the
 /// line passes one at sixteen.
+///
+/// **From nine seats on one draft a request, from thirteen none** (measured 2026-12-27, sixteen clients,
+/// `evidence/TF-P02-142/a-busy-load-never-drafted-20261227.md`). This card checks 32 rows a pass. A check that fits one serves
+/// 253 to 261 tokens a second there and plain rounds behind one another 255; one of two passes stands for 150 to 200 ms, where a
+/// running answer may wait 125. Up to twelve requests a draft each fits (calculated, no load of nine to twelve was served).
 #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
 const NVIDIA_SM121A_NANO_HEAD: tenta_serving::concurrent::DraftBreakEven =
     tenta_serving::concurrent::DraftBreakEven {
         points: &[(4, 0.54), (8, 0.70)],
+        most_drafts: &[(9, 1), (13, 0)],
     };
 
 /// **Where `backend`'s attached drafter stops paying, by card, drafter, target and cards**
@@ -11397,6 +11434,7 @@ mod pass_rules_tests {
                 verify_run_rows: None,
                 draft_pass_a_token: false,
                 drafter_ends_drafts: false,
+                verify_pass_rows: 0,
                 draft_verify_share: 0.0,
                 draft_rounds: None,
                 late_probes: false,

@@ -140,7 +140,7 @@ pub(super) fn speculating_world_opening(
         TenantGovernor::new().with(
             tenant(),
             TenantQuota::of(
-                clients * 4,
+                clients * 64,
                 60,
                 clients,
                 1 << 30,
@@ -1733,6 +1733,65 @@ fn a_copy_beside_drafts_beats_most_of_what_they_lose() {
     assert_eq!(ask(0.97), [3, 3]);
 }
 
+/// **Copies stay in the pass that a round's drafts fill, unless a further one pays as a whole** (2026-12-27, NemoChonk Nano, sixteen
+/// requests on one GB10): a pass holds 32 rows, so many as sixteen requests with a draft each. One takes 103 ms, two 144 with
+/// four rows in the second and 1.3 more for each further one. The copies of two requests are no reason for a second pass, those
+/// of all sixteen are, and where a call is one pass the copies take its rows as before.
+///
+/// **Mutations caught.** The room counted in the rows of a call; no further pass ever opened; one opened whatever it takes.
+#[test]
+fn copies_stay_in_the_pass_that_the_drafts_fill() {
+    use crate::execute::VerifyRoundPrice;
+    let seats: Vec<_> = (0..16)
+        .map(tenta_executor::slot::RequestSlotId::new)
+        .collect();
+    let rows = |copying: usize, pass_rows: usize| {
+        let price = |calls, extra_rows, seconds, slope| VerifyRoundPrice {
+            calls,
+            extra_rows,
+            seconds,
+            slope: Some(slope),
+        };
+        let mut steps = ScriptedSteps::new(Vec::new())
+            .timing_lone_rounds(0.06, 0.103)
+            .pricing_whole_rounds(vec![(
+                16,
+                crate::execute::RoundPrices {
+                    plain: 0.06,
+                    verify: vec![price(1, 16.0, 0.103, 0.0005), price(2, 20.0, 0.144, 0.0013)],
+                    pass_rows,
+                },
+            )]);
+        steps.verifies = true;
+        steps.copies_said.push((0, 1, 1));
+        let executor: crate::execute::SharedExecutor =
+            std::rc::Rc::new(std::cell::RefCell::new(steps));
+        let offer = |slot| {
+            let offer = crate::execute::CopyOffer {
+                position: 9,
+                holds: (1..=3).map(|tokens| 0.98_f64.powi(tokens)).collect(),
+                untried: false,
+                drafts_kept: None,
+            };
+            (slot, offer)
+        };
+        let offers = seats.iter().copied().take(copying).map(offer).collect();
+        let tally = crate::execute::SpeculationTally::default();
+        for slot in &seats {
+            tally.may_draft(*slot);
+            tally.drafter_kept(*slot, 70.0, 30.0);
+        }
+        tally.leave_room(if pass_rows == 0 { 32 } else { 0 });
+        let gate: Vec<_> = seats.iter().map(|slot| (*slot, 1)).collect();
+        let (lengths, _) =
+            crate::execute::copy_lengths(&executor, &tally, &seats, Some(&gate), &offers);
+        // (a request that copies nothing checks its one draft)
+        16 + lengths.iter().map(|copied| (*copied).max(1)).sum::<usize>()
+    };
+    assert_eq!((rows(2, 32), rows(2, 0)), (32, 36));
+    assert_eq!((rows(16, 32), rows(16, 0)), (64, 64));
+}
+
 /// **A round no gate decided is a round of copies where each seat that may draft holds one** (2026-12-26, Gemma 4 12B on one
 /// R9700: one seat of seven might draft, and eight rounds of 81 ms followed each other beside a plain step of 17). At a price of
 /// 80 ms nothing is copied and the price stood against it; at 25 every copy runs; a seat that may draft and holds no copy
@@ -2075,4 +2134,460 @@ fn a_seat_without_a_copy_waits_no_longer_than_the_gap() {
     // (115 ms and 4.375 a row)
     assert!(kept <= 2, "{kept}");
     assert_eq!(copied(8, Some(125)), copied(8, None));
+}
+
+/// **A card as its round logs show it**, for a replay of the gate; times are milliseconds.
+#[derive(Clone, Copy)]
+struct Card {
+    /// A plain step queued ahead, and a check, by their rows.
+    plain: &'static [(f64, f64)],
+    verify: &'static [(f64, f64)],
+    /// What a plain round takes more where a request may draft, so that none is queued ahead.
+    unqueued: f64,
+    /// What the first check behind plain rounds takes more: the head reads what it owes.
+    cold: f64,
+    /// The rows of one pass, zero where a check is one.
+    pass_rows: usize,
+    /// The segments of a prompt of 1K between plain rounds, and one's time.
+    segments: usize,
+    segment: f64,
+}
+
+/// Two R9700s, NemoChonk Nano MXFP4, 1K prompts, read off AMD's round logs of 2026-12-27.
+const R9700_PAIR: Card = Card {
+    plain: &[
+        (1.0, 7.5),
+        (8.0, 11.5),
+        (16.0, 15.5),
+        (32.0, 23.0),
+        (64.0, 40.0),
+    ],
+    verify: &[
+        (8.0, 12.5),
+        (16.0, 17.0),
+        (32.0, 26.0),
+        (64.0, 42.0),
+        (128.0, 76.0),
+    ],
+    unqueued: 2.2,
+    cold: 0.0,
+    pass_rows: 0,
+    segments: 1,
+    segment: 100.0,
+};
+
+/// One GB10, the same release, `gt-gnew.log` and `gt-gone.log` of 2026-12-27: a check of more than 32 rows is two passes.
+const GB10: Card = Card {
+    plain: &[
+        (1.0, 25.6),
+        (3.0, 29.3),
+        (5.0, 37.6),
+        (8.0, 43.8),
+        (16.0, 60.4),
+        (32.0, 99.1),
+        (64.0, 180.0),
+    ],
+    verify: &[
+        (2.0, 27.4),
+        (4.0, 34.4),
+        (6.0, 40.0),
+        (10.0, 52.0),
+        (16.0, 63.3),
+        (20.0, 79.0),
+        (26.0, 98.0),
+        (32.0, 103.0),
+        (32.5, 144.0),
+        (36.0, 153.0),
+        (40.0, 163.0),
+        (48.0, 168.0),
+        (64.0, 185.0),
+        (128.0, 370.0),
+    ],
+    unqueued: 1.5,
+    cold: 19.0,
+    pass_rows: 32,
+    segments: 6,
+    segment: 58.0,
+};
+
+/// Seconds of a step over `rows` rows on `card`, `verify` for a round that checks drafts.
+fn card_seconds(card: Card, rows: usize, verify: bool) -> f64 {
+    let points = if verify { card.verify } else { card.plain };
+    let at = rows as f64;
+    let pair = points
+        .windows(2)
+        .find(|pair| at <= pair[1].0)
+        .unwrap_or(&points[points.len() - 2..]);
+    let ((x0, y0), (x1, y1)) = (pair[0], pair[1]);
+    (y0 + (y1 - y0) * (at - x0) / (x1 - x0)).max(y0.min(y1) * 0.5) / 1e3
+}
+
+/// Whether a replay says what each request drafts.
+static SAYS_RUNS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The words of [`drawn_text`], and behind them the end of a text.
+const DRAWN_WORDS: u32 = 400;
+
+/// Words enough that a drawn text says hardly any two of them twice, so that nothing is copied from it.
+fn drawn_words() -> &'static [&'static [u8]] {
+    static WORDS: std::sync::OnceLock<Vec<&'static [u8]>> = std::sync::OnceLock::new();
+    WORDS.get_or_init(|| {
+        let word = |at: u32| -> &'static [u8] { format!(" w{at}").into_bytes().leak() };
+        (0..=DRAWN_WORDS).map(word).collect()
+    })
+}
+
+/// A text of `length` words drawn for `seat`, its end, and the words a draft that runs past the end is checked against.
+fn drawn_text(seat: usize, length: usize) -> Vec<u32> {
+    let mut z = seat as u64 + 1;
+    let words = (0..length).map(|_| {
+        z = z
+            .wrapping_mul(0x5851_F42D_4C95_7F2D)
+            .wrapping_add(0x1405_7B7E_F767_814F);
+        ((z >> 33) % u64::from(DRAWN_WORDS)) as u32
+    });
+    words
+        .chain([DRAWN_WORDS])
+        .chain(0..crate::execute::DRAFTER_MAX_DRAFT as u32 + 1)
+        .collect()
+}
+
+/// `loads` one behind another, each of so many closed loops of `turns` answers a loop, under `points`; the head is right with
+/// the chance `hits`, a request the next of them: tokens a second by [`card_seconds`], the verify rounds and the drafts.
+fn replayed(
+    card: Card,
+    loads: &[usize],
+    turns: usize,
+    hits: &[f64],
+    points: Option<&'static [(usize, f64)]>,
+    speculating: bool,
+) -> (f64, usize, u64) {
+    let clients = loads.iter().copied().max().expect("a load");
+    let scripts: Vec<Vec<u32>> = (0..clients)
+        .map(|seat| drawn_text(seat, 160 + seat * 222 / clients))
+        .collect();
+    // (a plain round is priced as the ones that ran: dearer until one was queued ahead)
+    let whole = |ahead: bool| -> Vec<(usize, crate::execute::RoundPrices)> {
+        [1, 2, 4, 8, 16, 32]
+            .into_iter()
+            .map(|seats| {
+                let wide = card_seconds(card, seats * 3, true);
+                let round = card_seconds(card, seats * 2, true);
+                let mut verify = vec![tenta_schedule::planner::VerifyRoundPrice {
+                    calls: 1,
+                    extra_rows: seats as f64,
+                    seconds: round,
+                    slope: Some((wide - round) / seats as f64),
+                }];
+                if card.pass_rows > 0 {
+                    // (rounds of one pass and of two, each with the rows and the slope of its own)
+                    let rows = (seats * 2).min(card.pass_rows);
+                    let at = |rows: usize| card_seconds(card, rows, true);
+                    let slope = (at(rows) - at(rows * 3 / 4)) / (rows - rows * 3 / 4).max(1) as f64;
+                    verify = vec![
+                        tenta_schedule::planner::VerifyRoundPrice {
+                            calls: 1,
+                            extra_rows: rows.saturating_sub(seats) as f64,
+                            seconds: at(rows),
+                            slope: Some(slope),
+                        },
+                        tenta_schedule::planner::VerifyRoundPrice {
+                            calls: 2,
+                            extra_rows: (card.pass_rows + 4).saturating_sub(seats) as f64,
+                            seconds: at(card.pass_rows + 4),
+                            slope: Some(0.0013),
+                        },
+                    ];
+                }
+                let prices = crate::execute::RoundPrices {
+                    plain: card_seconds(card, seats, false)
+                        + if ahead { 0.0 } else { card.unqueued / 1e3 },
+                    verify,
+                    pass_rows: if card.pass_rows == 0 {
+                        128
+                    } else {
+                        card.pass_rows
+                    },
+                };
+                (seats, prices)
+            })
+            .collect()
+    };
+    let mut steps = ScriptedSteps::over(drawn_words(), DRAWN_WORDS, Vec::new())
+        .holding(scripts)
+        .not_rewinding()
+        .verifying()
+        .drafting_per_seat(vec![0; clients])
+        .hitting_each(hits)
+        .paying_a_pass_a_token()
+        .pricing_rows(0.12)
+        .pricing_rounds(0.2)
+        .cutting_rounds(2)
+        .packing_prefill()
+        .cutting_passes(card.segments)
+        .pricing_whole_rounds(whole(false));
+    if let Some(points) = points {
+        steps = steps.breaking_even(points);
+    }
+    let seats = u32::try_from(clients).expect("clients");
+    let mut world = speculating_world_opening(steps, seats, 470, speculating, 32);
+    // (every prompt beside decoders goes in segments, a plain round between two of them)
+    world
+        .serving
+        .set_rules(&tenta_schedule::planner::BackendRules {
+            decode_gap: Some(std::time::Duration::from_millis(125)),
+            prompt_cut: Some(0),
+            ..tenta_schedule::planner::BackendRules::UNBATCHED
+        });
+    let request =
+        || ServingRequest::generation(credential(), MODEL, vec![PromptTurn::of("user", "Witaj")]);
+    let mut loads = loads.iter().copied();
+    let mut open = loads.next().expect("a load");
+    let mut left = open * turns;
+    let (mut seconds, mut tokens, mut rounds) = (0.0, 0_usize, 0_usize);
+    let mut went_ahead = false;
+    let mut round = tenta_speculative::CrowdRound {
+        dispatch: 1,
+        seats: 0,
+        tokens: 0,
+        seconds: 0.0,
+        verify: false,
+    };
+    // (plain rounds off and on the chain: their seconds, how many)
+    let mut spent = [0.0_f64; 4];
+    // (checks of one request beside others: its part of the round's check was lost)
+    let mut alone = 0_usize;
+    // (the requests so far, and those whose prompt is written)
+    let (mut seated, mut written) = (0_usize, 0_usize);
+    // (whether the last round checked; the checks of more than one pass; the prompts' seconds)
+    let (mut warm, mut wide, mut prompts) = (false, 0_usize, 0.0);
+    loop {
+        // (a warm load: the loops that ended are begun again at once, the last ones are not counted)
+        while left > 0 && world.serving.in_flight() < open {
+            world.seat(&request()).expect("a request is seated");
+            seated += 1;
+            left -= 1;
+            if left == 0
+                && let Some(next) = loads.next()
+            {
+                (open, left) = (next, next * turns);
+            }
+        }
+        if left == 0 || world.serving.in_flight() == 0 {
+            break;
+        }
+        let (passes, commits, ran, segments) = {
+            let steps = world.steps.borrow();
+            (
+                steps.verify_passes.len(),
+                steps.commits.len(),
+                steps.order.len(),
+                steps.cut_calls.len(),
+            )
+        };
+        let (before, checked) = (seconds, rounds);
+        let turn = world.advance().expect("a round");
+        let steps = world.steps.borrow();
+        // (a request whose prompt is not written yet takes no part in a round)
+        written += steps.order[ran..]
+            .iter()
+            .filter(|(_, kind)| *kind == super::StepKind::Prefill)
+            .count();
+        let live = (world.serving.in_flight() + written)
+            .saturating_sub(seated)
+            .max(1);
+        for pass in &steps.verify_passes[passes..] {
+            if SAYS_RUNS.load(std::sync::atomic::Ordering::Relaxed) {
+                let runs = pass.iter().map(|(seat, _, run)| (*seat, run.len() - 1));
+                println!("runs {:?}", runs.collect::<Vec<_>>());
+            }
+            alone += usize::from(pass.len() == 1 && live > 1);
+            let rows = pass.iter().map(|(_, _, run)| run.len()).sum::<usize>();
+            let second = card.pass_rows > 0 && rows > card.pass_rows;
+            wide += usize::from(second);
+            seconds += card_seconds(card, rows, true);
+            seconds += if warm { 0.0 } else { card.cold / 1e3 };
+            warm = true;
+            rounds += 1;
+        }
+        // (a plain round is one step of every seat: each seat's step is its share of one)
+        let stepped = steps.order[ran..]
+            .iter()
+            .filter(|(_, kind)| *kind == super::StepKind::Decode)
+            .count();
+        warm &= stepped == 0;
+        // (a request that left says nothing of the ones that step)
+        let ahead = !steps.order[ran..]
+            .iter()
+            .any(|(seat, _)| steps.may_draft.contains(seat));
+        let plain = card_seconds(card, live, false) + if ahead { 0.0 } else { card.unqueued / 1e3 };
+        seconds += stepped as f64 * plain / live as f64;
+        spent[usize::from(ahead)] += stepped as f64 * plain / live as f64;
+        spent[2 + usize::from(ahead)] += stepped as f64 / live as f64;
+        tokens += stepped;
+        let kept = steps.commits[commits..].iter().map(|(_, kept)| *kept);
+        tokens += usize::try_from(kept.sum::<u64>()).expect("tokens");
+        let kept: u64 = steps.commits[commits..].iter().map(|(_, kept)| *kept).sum();
+        // (a prompt's time is told apart from the round it rode)
+        let wrote: usize = steps.cut_calls[segments..].iter().map(Vec::len).sum();
+        let wrote = wrote as f64 * card.segment / 1e3;
+        drop(steps);
+        // (a round is told once it is whole: its seats step or commit a turn each)
+        let (took, checks) = (seconds - before, rounds > checked);
+        let ended = round.verify || round.tokens >= round.seats as u64;
+        if took > 0.0 && round.seats > 1 && (checks || ended) {
+            world.steps.borrow_mut().crowd_round = Some(round);
+            round.dispatch += 1;
+            (round.tokens, round.seconds, round.verify) = (0, 0.0, false);
+        }
+        round.seats = live;
+        round.tokens += stepped as u64 + kept;
+        round.seconds += took;
+        round.verify |= checks;
+        seconds += wrote;
+        prompts += wrote;
+        if ahead && stepped > 0 && !went_ahead {
+            went_ahead = true;
+            world.steps.borrow_mut().whole_round_prices = whole(true);
+        }
+        drop(world.serving.take_answers());
+        assert_ne!(turn, Turn::Idle);
+    }
+    let drafted = world
+        .runtime
+        .speculation_counts()
+        .map_or(0, |counts| counts.drafted);
+    println!(
+        "-- x{clients} right {hits:?} row {} spec {speculating}: tokens {tokens} seconds {seconds:.2}, plain off the chain {:.2} s in {:.0}, on it {:.2} s in {:.0}, checks {rounds} ({alone} of one request, {wide} of two passes) drafts {drafted}, prompts {prompts:.1} s",
+        points.is_some(),
+        spent[0],
+        spent[2],
+        spent[1],
+        spent[3]
+    );
+    (tokens as f64 / seconds, rounds, drafted)
+}
+
+/// What the gate makes of loads that are busy from their first request on, beside one draft a request in every round.
+fn replay_busy_loads(name: &str, card: Card, row: &'static [(usize, f64)], loads: &[Busy]) {
+    let one_rate = &|(clients, hits): &Busy| {
+        let turns = if clients.len() > 1 { 2 } else { 3 };
+        let off = replayed(card, clients, turns, hits, None, false);
+        let past = replayed(card, clients, turns, hits, Some(row), true);
+        let gate = replayed(card, clients, turns, hits, None, true);
+        let right = hits.iter().sum::<f64>() / hits.len() as f64;
+        let n = clients[0];
+        let one = (1.0 + right) * card_seconds(card, n, false) / card_seconds(card, n * 2, true);
+        let mut said = hits.iter().map(f64::to_string).collect::<Vec<_>>();
+        if said.len() > 4 {
+            said.truncate(3);
+            said.push(format!(".. mean {right:.2}"));
+        }
+        format!(
+            "== {name} x{clients:?} right {}: plain {:>5.0} | row {:+6.1} % ({}, {}) | gate {:+6.1} % ({}, {}) | one each {:+6.1} %\n",
+            said.join(" "),
+            off.0,
+            (past.0 / off.0 - 1.0) * 100.0,
+            past.1,
+            past.2,
+            (gate.0 / off.0 - 1.0) * 100.0,
+            gate.1,
+            gate.2,
+            (one - 1.0) * 100.0
+        )
+    };
+    let said: String = std::thread::scope(|scope| {
+        let rates: Vec<_> = loads
+            .iter()
+            .map(|load| scope.spawn(move || one_rate(load)))
+            .collect();
+        rates
+            .into_iter()
+            .map(|rate| rate.join().expect("a replay"))
+            .collect()
+    });
+    print!("{said}");
+}
+
+/// **A load that is busy from its first request on finds out whether its drafts pay**, on the measured round times of two
+/// R9700s: past the row's first point nobody would have drafted. Drafts that do not pay cost it little.
+///
+/// **Mutations.** No look at the other side; a look the round gate may hold plain.
+#[test]
+fn a_busy_load_finds_out_whether_its_drafts_pay() {
+    for (hits, least, most) in [(0.9, 1.2, 2.0), (0.3, 0.97, 1.0)] {
+        let plain = replayed(R9700_PAIR, &[8], 2, &[hits], None, false).0;
+        let (served, checks, _) = replayed(R9700_PAIR, &[8], 2, &[hits], Some(R9700_ROW), true);
+        let served = served / plain;
+        assert!(served > least && served < most, "{hits}: {served}");
+        assert!(checks >= 8, "a look of {checks} checks at {hits}");
+    }
+}
+
+/// The clients of each load and the hit rates its requests take in turn.
+type Busy = (Vec<usize>, Vec<f64>);
+
+/// The hit rates of the 28 requests of 1K that drafted at 16 clients and T = 0.7 on two R9700s (2026-12-27), as they came apart
+/// by request, shuffled.
+const SERVED_WARM: [f64; 28] = [
+    0.93, 0.67, 0.98, 0.72, 0.99, 0.65, 0.77, 0.96, 0.74, 0.88, 0.98, 0.66, 0.97, 0.76, 0.92, 0.65,
+    0.99, 0.73, 0.96, 0.67, 0.81, 0.97, 0.72, 0.98, 0.76, 0.94, 0.87, 0.96,
+];
+
+fn replay_a_busy_load(name: &str, card: Card, row: &'static [(usize, f64)], clients: usize) {
+    let mut loads: Vec<Busy> = [0.3, 0.5, 0.65, 0.8, 0.9]
+        .map(|hits| (vec![clients], vec![hits]))
+        .to_vec();
+    let mut one_poor = vec![0.8; clients];
+    one_poor[clients / 2] = 0.3;
+    loads.push((vec![clients], vec![0.8, 0.3]));
+    loads.push((vec![clients], one_poor));
+    loads.push((vec![clients], SERVED_WARM.to_vec()));
+    replay_busy_loads(name, card, row, &loads);
+}
+
+const R9700_ROW: &[(usize, f64)] = &[(4, 0.52), (8, 0.57)];
+const GB10_ROW: &[(usize, f64)] = &[(4, 0.54), (8, 0.70)];
+
+/// A replay, not a rule, a load a test so that they run beside one another.
+macro_rules! busy_loads {
+    ($($name:ident: $card:expr, $row:expr, $clients:expr;)*) => {$(
+        #[test]
+        #[ignore = "a replay of measured round times, read by an engineer"]
+        fn $name() {
+            replay_a_busy_load(stringify!($card), $card, $row, $clients);
+        }
+    )*};
+}
+busy_loads! {
+    busy_r9700_4: R9700_PAIR, R9700_ROW, 4;
+    busy_r9700_8: R9700_PAIR, R9700_ROW, 8;
+    busy_r9700_16: R9700_PAIR, R9700_ROW, 16;
+    busy_r9700_32: R9700_PAIR, R9700_ROW, 32;
+    busy_gb10_4: GB10, GB10_ROW, 4;
+    busy_gb10_8: GB10, GB10_ROW, 8;
+    busy_gb10_16: GB10, GB10_ROW, 16;
+    busy_gb10_32: GB10, GB10_ROW, 32;
+}
+
+#[test]
+#[ignore = "a replay of measured round times, read by an engineer"]
+fn busy_sizes_that_change() {
+    let loads: Vec<Busy> = [0.3, 0.65, 0.8, 0.9]
+        .map(|hits| (vec![8, 16, 8], vec![hits]))
+        .into_iter()
+        .chain([(vec![8, 16, 8], SERVED_WARM.to_vec())])
+        .collect();
+    replay_busy_loads("R9700_PAIR", R9700_PAIR, R9700_ROW, &loads);
+    replay_busy_loads("GB10", GB10, GB10_ROW, &loads);
+}
+
+/// Every decision of the gate over one such load.
+#[test]
+#[ignore = "a replay of measured round times, read by an engineer"]
+fn traced_r9700_16() {
+    crate::execute::trace_speculation_gate();
+    SAYS_RUNS.store(true, std::sync::atomic::Ordering::Relaxed);
+    let said = replayed(R9700_PAIR, &[16], 2, &[0.8], Some(R9700_ROW), true);
+    println!("== {said:?}");
 }

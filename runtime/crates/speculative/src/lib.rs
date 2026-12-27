@@ -68,6 +68,7 @@ pub mod drafter;
 pub mod driver;
 pub mod error;
 pub mod flow;
+pub mod load;
 pub mod lookup;
 pub mod mask;
 pub mod metrics;
@@ -95,6 +96,7 @@ pub use config::{
 pub use copy::{COPY_LEAST_MATCH, COPY_LONG_MATCH, Copy, CopyRecord, TextIndex};
 pub use driver::PlainDecoder;
 pub use error::{SpeculationRefusal, SpeculationResult};
+pub use load::{CrowdRound, DraftedLoads, LoadSide};
 pub use lookup::{GreedyWalk, LookupDrafter, WalkStep, argmax};
 pub use mask::{PositionDraw, draw_at};
 pub use metrics::{AcceptanceStatistic, SpeculationMetrics};

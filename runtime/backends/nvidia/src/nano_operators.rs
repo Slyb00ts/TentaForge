@@ -589,8 +589,8 @@ pub use session::{HEAD_ROWS, NanoSession, SeatRows, nano_head_bytes, nano_head_e
 #[path = "nano_span.rs"]
 mod span;
 pub(crate) use span::PageCopy;
-pub(super) use span::{GROUP_ROWS, GROUP_SLOTS, beside, pinned_bytes};
-pub use span::{HeadInput, NanoSpan, ROUND_ROWS, Readout, SpanRow, SpanRun, SpanToken};
+pub use span::{GROUP_ROWS, HeadInput, NanoSpan, ROUND_ROWS, Readout, SpanRow, SpanRun, SpanToken};
+pub(super) use span::{GROUP_SLOTS, beside, pinned_bytes};
 
 impl NanoOperators {
     /// Queue the router of a routed layer's block, whose rows are there before its attention operator. The host then

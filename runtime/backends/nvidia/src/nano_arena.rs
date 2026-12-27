@@ -738,11 +738,11 @@ mod tables;
 #[path = "nano_operators.rs"]
 mod operators;
 pub(crate) use operators::PageCopy;
-use operators::{GROUP_ROWS, GROUP_SLOTS, HEAD_TOKENS, STREAMS, unsure_bytes};
 pub use operators::{
-    HEAD_ROWS, HeadInput, NanoOperators, NanoSession, NanoSpan, ROUND_ROWS, Readout, RowToken,
-    SeatRows, SpanRow, SpanRun, SpanToken, nano_head_bytes, nano_head_ends_drafts,
+    GROUP_ROWS, HEAD_ROWS, HeadInput, NanoOperators, NanoSession, NanoSpan, ROUND_ROWS, Readout,
+    RowToken, SeatRows, SpanRow, SpanRun, SpanToken, nano_head_bytes, nano_head_ends_drafts,
 };
+use operators::{GROUP_SLOTS, HEAD_TOKENS, STREAMS, unsure_bytes};
 
 /// Every loaded form is `Send` and `Sync`. A part that is only `Send`, such as
 /// the stream of a cached target, must not take either away from callers.

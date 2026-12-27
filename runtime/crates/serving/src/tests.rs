@@ -3186,6 +3186,14 @@ struct ScriptedSteps {
     /// Per seat, the drafter's `wrong` index in place of [`Self::drafter`]'s (TF-P02-124), so
     /// one seat's drafts can be accepted less often than its neighbours'.
     drafter_wrong_by_seat: Vec<usize>,
+    /// The share of a drafter's tokens that are right, each drawn by its place and its draft; in place of the wrong index.
+    drafter_hits: Option<f64>,
+    /// The hit rates the requests take in turn ([`Self::hitting_each`]), how many took one, and each seat's.
+    request_hits: (Vec<f64>, usize, Vec<f64>),
+    /// The seats whose requests may draft now: a plain round beside one is not queued ahead.
+    may_draft: std::collections::BTreeSet<u32>,
+    /// The round a replay says ran last.
+    crowd_round: Option<tenta_speculative::CrowdRound>,
     /// Seats the drafter's ring pool left dry (AMD, 2026-11-07): their `draft` answers `Ok` with no tokens.
     ringless_seats: Vec<usize>,
     /// What [`crate::execute::ModelStepExecutor::verify_round_calls`] answers (zero for one).
@@ -3693,6 +3701,10 @@ impl ScriptedSteps {
             row_cost: 0.0,
             fixed_cost: 0.0,
             drafter_wrong_by_seat: Vec::new(),
+            drafter_hits: None,
+            request_hits: (Vec::new(), 0, Vec::new()),
+            may_draft: std::collections::BTreeSet::new(),
+            crowd_round: None,
             ringless_seats: Vec::new(),
             round_calls: 0,
             lanes: None,
@@ -4356,6 +4368,14 @@ impl ScriptedSteps {
         self
     }
 
+    /// A drafter each of whose tokens is right with a chance: a request takes the next of `hits`, from the first one again behind
+    /// the last.
+    fn hitting_each(mut self, hits: &[f64]) -> Self {
+        self.drafter_hits = hits.first().copied();
+        self.request_hits = (hits.to_vec(), 0, Vec::new());
+        self
+    }
+
     /// A drafter whose `wrong` index is chosen per seat (seat `i` takes `wrong[i]`).
     fn drafting_per_seat(mut self, wrong: Vec<usize>) -> Self {
         self.drafter = Some(wrong.first().copied().unwrap_or(0));
@@ -4503,7 +4523,10 @@ impl ScriptedSteps {
 
     /// States where the drafter's drafts stop paying (`BackendRules::draft_break_even`).
     const fn breaking_even(mut self, points: &'static [(usize, f64)]) -> Self {
-        self.break_even = Some(crate::concurrent::DraftBreakEven { points });
+        self.break_even = Some(crate::concurrent::DraftBreakEven {
+            points,
+            most_drafts: &[],
+        });
         self
     }
 
@@ -4850,7 +4873,7 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
             };
             (1 + self.cut_calls.len() + decodes) as u64
         } else {
-            0
+            self.crowd_round.map_or(0, |round| round.dispatch)
         }
     }
 
@@ -5173,16 +5196,22 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
 
     fn open_request(&mut self, slot: tenta_executor::slot::RequestSlotId, drafts: bool) {
         self.opened.push((slot.get(), drafts));
+        self.may_draft.remove(&slot.get());
+        if drafts {
+            self.may_draft.insert(slot.get());
+        }
         // nothing held for the seat's last request is handed to this one
         self.held_picks.retain(|held| held.0 != slot.get());
     }
 
     fn stop_drafting(&mut self, slot: tenta_executor::slot::RequestSlotId) {
         self.drafting_told.push((slot.get(), false));
+        self.may_draft.remove(&slot.get());
     }
 
     fn resume_drafting(&mut self, slot: tenta_executor::slot::RequestSlotId) {
         self.drafting_told.push((slot.get(), true));
+        self.may_draft.insert(slot.get());
     }
 
     fn let_go_drafting(&mut self, slot: tenta_executor::slot::RequestSlotId) {
@@ -5215,6 +5244,10 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
 
     fn reprobe(&mut self) {
         self.reprobes += 1;
+    }
+
+    fn last_crowd_round(&self) -> Option<tenta_speculative::CrowdRound> {
+        self.crowd_round
     }
 
     fn plain_price_stale(&self, _seats: usize) -> bool {
@@ -5317,7 +5350,7 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
         Some(crate::execute::RoundPrices {
             plain,
             verify: vec![verify],
-            call_rows: 0,
+            pass_rows: 0,
         })
     }
 
@@ -5378,6 +5411,19 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
             .map(|script| script.iter().skip(start).take(limit).copied().collect())
             .unwrap_or_default();
         let spelled = u32::try_from(self.vocabulary.len().saturating_sub(1)).unwrap_or(1);
+        let own = self.request_hits.2.get(seat).copied();
+        let wrong = own.or(self.drafter_hits).map_or(wrong, |hits| {
+            let drafts = self.drafted.len() as u64;
+            (0..tokens.len())
+                .find(|&place| {
+                    // (splitmix64 of the draft and the token's place)
+                    let mut z = (drafts * 64 + place as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                    (z ^ (z >> 31)) as f64 / u64::MAX as f64 >= hits
+                })
+                .unwrap_or(usize::MAX)
+        });
         if let Some(token) = tokens.get_mut(wrong) {
             *token = (*token + 1) % spelled.max(1);
         }
@@ -6953,6 +6999,18 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
             self.spend(pause);
         }
         self.write_region(seat, first_position, tokens)?;
+        if self.drafter_hits.is_some()
+            && first_position == 0
+            && let Some(answered) = self.answered.get_mut(seat)
+        {
+            *answered = 0;
+            let (hits, taken, seats) = &mut self.request_hits;
+            if !hits.is_empty() {
+                seats.resize(seats.len().max(seat + 1), 0.0);
+                seats[seat] = hits[*taken % hits.len()];
+                *taken += 1;
+            }
+        }
         self.order.push((slot.get(), StepKind::Prefill));
         self.order_times.push(self.virtual_elapsed());
         self.prefilled

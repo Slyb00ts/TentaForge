@@ -1210,18 +1210,17 @@ pub fn verify_calls(
 pub struct RoundPrices {
     /// Seconds of a plain batched step over the seats.
     pub plain: f64,
-    /// Verify rounds, one entry per number of verify calls measured.
+    /// Verify rounds, one entry per number of passes measured.
     pub verify: Vec<VerifyRoundPrice>,
-    /// **The rows one verify call of the model carries** (ABI 84, the model's `verify_call_rows`),
-    /// zero for [`SPECULATION_PASS_DEFAULT_ROWS`]: a round's calls are counted by it
-    /// ([`verify_round_calls_of`]).
-    pub call_rows: usize,
+    /// **The rows one pass of a verify holds** ([`BackendRules::verify_pass_rows`]), zero for
+    /// [`SPECULATION_PASS_DEFAULT_ROWS`]: a round's passes are counted by it ([`verify_round_calls_of`]).
+    pub pass_rows: usize,
 }
 
-/// One kind of verify round in [`RoundPrices`]: those that made `calls` verify calls.
+/// One kind of verify round in [`RoundPrices`]: those of `calls` passes.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct VerifyRoundPrice {
-    /// Verify calls the round made.
+    /// The passes the round ran.
     pub calls: usize,
     /// The mean drafted rows of such a round: its rows less one a seat.
     pub extra_rows: f64,
@@ -1281,6 +1280,20 @@ impl RoundPrices {
         let calls_apart = calls as f64 - nearest.calls as f64;
         Some((along + calls_apart * self.plain).max(self.plain))
     }
+}
+
+/// **The rows a round of `rows` rows has left** up to `most`: those of the pass its last row lies in and of `more` passes behind it.
+/// Up to `most` alone where a round is one pass (`pass_rows` zero).
+#[must_use]
+pub const fn room_in_passes(rows: usize, most: usize, pass_rows: usize, more: usize) -> usize {
+    let end = if pass_rows == 0 {
+        most
+    } else {
+        rows.div_ceil(pass_rows)
+            .saturating_add(more)
+            .saturating_mul(pass_rows)
+    };
+    if end < most { end } else { most }.saturating_sub(rows)
 }
 
 /// The verify calls a round of `rows` rows is counted as making: one per `call_rows` rows, the
@@ -1421,7 +1434,7 @@ pub fn round_draft_choice(
         }
         expected += worth;
         let Some(seconds) =
-            prices.verify_seconds(drafted, verify_round_calls_of(rows, prices.call_rows))
+            prices.verify_seconds(drafted, verify_round_calls_of(rows, prices.pass_rows))
         else {
             return (lengths, 0.0, 0.0);
         };
@@ -1525,7 +1538,7 @@ pub fn round_copy_lengths(
         if let Some(copies) = copies.get_mut(*seat) {
             *copies = true;
         }
-        let calls = verify_round_calls_of(seats + copied, prices.call_rows);
+        let calls = verify_round_calls_of(seats + copied, prices.pass_rows);
         let Some(seconds) = prices.verify_seconds(copied, calls) else {
             break;
         };
@@ -1630,9 +1643,20 @@ impl MixedRounds {
 pub struct DraftBreakEven {
     /// The points, ascending in seats.
     pub points: &'static [(usize, f64)],
+    /// **The most tokens a request drafts from so many live ones on**, ascending in them, empty where the gate chooses alone: where a
+    /// round of short drafts is queued behind the one before it and one of longer drafts is not, the longer ones cost what the
+    /// price of a row does not say.
+    pub most_drafts: &'static [(usize, usize)],
 }
 
 impl DraftBreakEven {
+    /// **The most tokens a request drafts beside `live` ones**, any number where the row states none.
+    #[must_use]
+    pub fn most_drafts_beside(&self, live: usize) -> usize {
+        let from = self.most_drafts.iter().rev().find(|row| row.0 <= live);
+        from.map_or(usize::MAX, |row| row.1)
+    }
+
     /// **The acceptance a draft needs beside `live` seats**, `None` at or below the break-even (the first point's
     /// seats) and for a row of no point.
     #[must_use]
@@ -1749,6 +1773,10 @@ pub struct BackendRules {
     /// a state it cannot take back and has room for fewer than the ABI's thirty-two: no request drafts more, whoever proposes.
     /// `None` elsewhere.
     pub verify_run_rows: Option<usize>,
+    /// **The rows one pass of a verify holds**, where a verify call of more runs a second pass: a round is priced by its passes.
+    /// One GB10 checks 40 rows of NemoChonk Nano in two passes of 32 and takes 152 ms where a line through its rounds of one
+    /// said 121 (2026-12-27). Zero where a call is one pass.
+    pub verify_pass_rows: usize,
     /// **Whether each token of a draft costs the attached drafter a pass of its own**, as a prediction head's does, which reads
     /// the token before it: a request then asks it for the tokens its round verifies and no more. `false` for a drafter that
     /// proposes a block in one pass: that is asked for every request's share, so a pass that drafts for others drafts what they
@@ -1973,6 +2001,7 @@ impl BackendRules {
         first_probe_after: None,
         verify_run_rows: None,
         draft_pass_a_token: false,
+        verify_pass_rows: 0,
         draft_verify_share: 0.0,
         draft_rounds: None,
         drafter_ends_drafts: false,
@@ -2409,8 +2438,21 @@ mod copy_tests {
         RoundPrices {
             plain: 0.01,
             verify: vec![copy_round_unmeasured(0.01, seats, 0.0)],
-            call_rows: 0,
+            pass_rows: 0,
         }
+    }
+
+    /// **The rows left are those of the pass the last row lies in**, of the passes behind it, and never past the round's most.
+    #[test]
+    fn a_round_has_the_rows_of_its_last_pass_left() {
+        use super::room_in_passes;
+        assert_eq!(room_in_passes(20, 64, 32, 0), 12);
+        assert_eq!(room_in_passes(32, 64, 32, 0), 0);
+        assert_eq!(room_in_passes(33, 128, 32, 0), 31);
+        assert_eq!(room_in_passes(32, 128, 32, 1), 32);
+        assert_eq!(room_in_passes(60, 64, 32, 4), 4);
+        assert_eq!(room_in_passes(70, 64, 32, 1), 0);
+        assert_eq!(room_in_passes(20, 64, 0, 0), 44);
     }
 
     /// **A lone seat copies a likely run whole, stops where its tokens no longer pay, and copies nothing on a poor chance.**
@@ -2471,7 +2513,7 @@ mod copy_tests {
         let prices = |seat: f64| RoundPrices {
             plain: 0.098_7,
             verify: vec![copy_round_unmeasured(0.098_7, 32, seat)],
-            call_rows: 0,
+            pass_rows: 0,
         };
         let copied = |(copying, tokens): (usize, usize), seat: f64, gap: Option<f64>| {
             let holds: Vec<Vec<f64>> = (0..32)
@@ -2601,6 +2643,7 @@ mod tests {
     fn a_break_even_follows_the_line_through_its_points() {
         let row = super::DraftBreakEven {
             points: &[(8, 0.70), (12, 0.95)],
+            most_drafts: &[],
         };
         assert_eq!(row.acceptance_beside(1), None);
         assert_eq!(row.acceptance_beside(8), None);
@@ -2615,11 +2658,16 @@ mod tests {
         near(16, 1.20);
         let one = super::DraftBreakEven {
             points: &[(4, 0.5)],
+            most_drafts: &[],
         };
         assert_eq!(one.acceptance_beside(4), None);
         assert_eq!(one.acceptance_beside(32), Some(0.5));
         assert_eq!(
-            super::DraftBreakEven { points: &[] }.acceptance_beside(32),
+            super::DraftBreakEven {
+                points: &[],
+                most_drafts: &[],
+            }
+            .acceptance_beside(32),
             None
         );
         assert_eq!(BackendRules::UNBATCHED.draft_break_even, None);
