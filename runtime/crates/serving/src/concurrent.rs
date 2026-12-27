@@ -947,6 +947,11 @@ pub struct ConcurrentServing<R: FlowRuntime> {
     /// slice clock and inside this driver's turns only (never the boundary's other work, nor another model's turns on
     /// the loop), decayed by a quarter a round. `None` before a round was seen.
     round_cost: Option<std::time::Duration>,
+    /// **What a round costs in which nobody's drafts are checked**, by the same clock and rule: what the rounds beside a
+    /// prompt cost where all of them are plain ([`Self::cost_beside_a_prompt`]).
+    plain_cost: Option<std::time::Duration>,
+    /// Whether the open round checks drafts ([`Self::offer_batched_decode`]).
+    round_checks: std::cell::Cell<bool>,
     /// What a round costs by its rows, by the same clock ([`Self::room_for_rows`]).
     row_prices: tenta_schedule::planner::RowPrices,
     /// What a prompt row costs beside a round: what the next round's piece is sized by ([`Self::mixed_call`]).
@@ -1113,6 +1118,8 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             passed_by_refused: Vec::new(),
             cut_start_overrun: std::time::Duration::ZERO,
             round_cost: None,
+            plain_cost: None,
+            round_checks: std::cell::Cell::new(false),
             row_prices: tenta_schedule::planner::RowPrices::default(),
             piece_cost: tenta_schedule::planner::PieceCost::default(),
             round_rows: [0; 2],
@@ -2199,6 +2206,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             // a round opens here: of the seats offered, or of this turn's one step where none was
             self.round_spent = Some(std::time::Duration::ZERO);
             self.round_passes = runtime.device_passes();
+            self.round_checks.set(false);
             // **The rows a mixed call computed form this round** (TF-P02-128): every riding seat
             // takes the row held for its step, so nothing is gathered or dispatched again.
             let riding = std::mem::take(&mut self.mixed_riding);
@@ -3030,9 +3038,12 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
     /// no round verifies: a verify round costs the prompt the time it adds over a plain step between every two of its
     /// segments, so the prompt keeps the share of the card it has beside plain decoders.
     fn cut_prompt_waits(&self, runtime: &R) -> bool {
-        self.rules.decode_gap.is_some()
-            && self.rules.prompt_cut.is_some()
-            && runtime.prefills_rows()
+        self.rules.decode_gap.is_some() && runtime.prefills_rows() && self.a_cut_prompt_is_written()
+    }
+
+    /// Whether a seated prompt past the cut line is still being written ([`tenta_schedule::planner::prompt_is_cut`]).
+    fn a_cut_prompt_is_written(&self) -> bool {
+        self.rules.prompt_cut.is_some()
             && self.seated.iter().any(|seat| {
                 seat.flight.is_generating()
                     && seat.flight.prefill_remaining() > 0
@@ -3157,6 +3168,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             runtime.gather_beside_verify(None);
         }
         runtime.gate_round(None);
+        self.round_checks.set(drafts);
         gather.stop(tenta_device::hot_trace::Point::DriverGather);
         if steps.len() < tenta_schedule::planner::BATCH_LEAST_ROWS {
             return Ok(None);
@@ -3178,6 +3190,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             if !runtime.round_steps_plain() {
                 return Ok(Some(steps.iter().map(|step| step.slot).collect()));
             }
+            self.round_checks.set(false);
         }
         // **A refused offer is not a refused round.** With a pool of a declared size the batched
         // dispatch can find no block for one stream's next position. This was a `?`, so that
@@ -3503,11 +3516,39 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             gap: gap.saturating_sub(self.room_for_rows()),
             offer,
             segment,
-            round_cost: self.round_cost.unwrap_or_default(),
+            round_cost: self.cost_beside_a_prompt().unwrap_or_default(),
             percent: self.rules.cut_share_percent,
             written: self.gap_written,
             owed: self.gap_owed,
         })
+    }
+
+    /// **What the round behind a prompt's segment costs**: a plain one's price where the runtime holds every round plain beside
+    /// the prompts being written ([`Self::rounds_are_plain`]), else that of the rounds before. A segment is a share of the
+    /// round that comes. Sized by the checks before it, it ran twice its share: on one GB10 NemoChonk Nano's clients waited
+    /// 175 to 193 ms behind checks of 120 to 160, where a segment and a plain round are 120 (2026-12-27).
+    /// Where no plain round was seen yet there is no share, and a segment gets what the gap leaves.
+    fn cost_beside_a_prompt(&self) -> Option<std::time::Duration> {
+        if self.rounds_are_plain() {
+            self.plain_cost
+        } else {
+            self.round_cost
+        }
+    }
+
+    /// **How much sooner than a plain round one ended that took under half as long**; `None` for a round that checked drafts
+    /// and before a plain one was seen.
+    fn sooner_than_a_plain_round(&self, round: std::time::Duration) -> Option<std::time::Duration> {
+        let cost = self.plain_cost.filter(|_| !self.round_checks.get())?;
+        (round < cost / 2).then(|| cost.saturating_sub(round))
+    }
+
+    /// **Whether no round checks drafts now, for a prompt is being written**: its passes are cut for the decoders
+    /// ([`Self::a_cut_prompt_is_written`]), or each token of a draft costs the drafter a pass
+    /// ([`FlowRuntime::note_first_text_waits`]).
+    fn rounds_are_plain(&self) -> bool {
+        self.a_cut_prompt_is_written()
+            || self.rules.draft_pass_a_token && self.seated.iter().any(Seat::awaits_first_text)
     }
 
     /// **What the decode gap leaves beside a round** ([`FlowRuntime::note_gap_left`]): `None` with nobody waiting to decode.
@@ -3602,32 +3643,39 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             // asked for comes with the offer, so the gap to the next text began a round sooner, and the round's time is no price
             // (32 writers of Gemma 4 31B beside a 12.6K prompt on one R9700: 2 ms of a round of 48 left the prompts the whole
             // gap, and the next text came 171 ms behind it, TF-P02-142). Two such rounds in a row are a price that fell.
+            // **Nor is a plain round half as long as they are**: the seats whose step had run on were answered with the offer, and
+            // the pass was that of one that had just joined. NemoChonk Nano on one GB10: 25 ms of a round of 59 left the prompt
+            // 99, and the other fourteen waited 150 (2026-12-27).
             let over = { self.row_prices.over_before(self.round_rows[0], round) }
+                .or_else(|| self.sooner_than_a_plain_round(round))
                 .filter(|_| !self.round_was_over);
             self.round_was_over = over.is_some();
             if let Some(sooner) = over {
                 self.last_offer = self.last_offer.and_then(|offer| offer.checked_sub(sooner));
             }
-            let share = self
-                .rules
-                .decode_gap
-                .zip(self.round_cost)
-                .map(|(gap, cost)| tenta_schedule::planner::GapShare {
-                    gap,
-                    round_cost: cost,
-                    percent: self.rules.cut_share_percent,
-                    written: self.gap_written,
-                    owed: self.gap_owed,
-                });
+            let share =
+                self.rules
+                    .decode_gap
+                    .zip(self.cost_beside_a_prompt())
+                    .map(|(gap, cost)| tenta_schedule::planner::GapShare {
+                        gap,
+                        round_cost: cost,
+                        percent: self.rules.cut_share_percent,
+                        written: self.gap_written,
+                        owed: self.gap_owed,
+                    });
             self.gap_owed = share.map_or(std::time::Duration::ZERO, |share| share.owes());
             self.gap_written = std::time::Duration::ZERO;
             if over.is_some() || round_was_walked(passes.wrapping_sub(self.round_passes)) {
                 return;
             }
-            self.round_cost = Some(
-                self.round_cost
-                    .map_or(round, |cost| (cost.saturating_mul(3) + round) / 4),
-            );
+            let told = |cost: Option<std::time::Duration>| {
+                cost.map_or(round, |cost| (cost.saturating_mul(3) + round) / 4)
+            };
+            self.round_cost = Some(told(self.round_cost));
+            if !self.round_checks.get() {
+                self.plain_cost = Some(told(self.plain_cost));
+            }
             self.row_prices.told(self.round_rows[0], round);
         }
     }

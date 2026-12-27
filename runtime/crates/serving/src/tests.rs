@@ -2920,6 +2920,8 @@ struct ScriptedSteps {
     order_times: Vec<Duration>,
     /// **How long every decode step takes** ([`Self::pausing_decode`]), so a decode round costs time on purpose.
     decode_pause: Duration,
+    /// What a round of checked drafts takes ([`ScriptedSteps::pausing_verify`]).
+    verify_pause: Duration,
     /// Whether this executor has a host store at all.
     ///
     /// **Not a bound.** The runtime holds the budget and makes room before it asks, so a second
@@ -3612,6 +3614,7 @@ impl ScriptedSteps {
             order: Vec::new(),
             order_times: Vec::new(),
             decode_pause: Duration::ZERO,
+            verify_pause: Duration::ZERO,
             parks: false,
             lifecycle: None,
             records_short: false,
@@ -4637,7 +4640,7 @@ impl ScriptedSteps {
         }
     }
 
-    /// Counts its device passes: every segment of a cut call and every decode step.
+    /// Counts its device passes: every segment of a cut call, every decode step and every check of drafts.
     fn counting_passes(mut self) -> Self {
         self.counts_passes = true;
         self
@@ -4678,6 +4681,12 @@ impl ScriptedSteps {
     /// Takes `pause` over every decode step.
     fn pausing_decode(mut self, pause: Duration) -> Self {
         self.decode_pause = pause;
+        self
+    }
+
+    /// A round that checks drafts takes `pause`.
+    fn pausing_verify(mut self, pause: Duration) -> Self {
+        self.verify_pause = pause;
         self
     }
 
@@ -4871,7 +4880,7 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
                 Some(_) => self.decode_passes,
                 None => self.decoded.len(),
             };
-            (1 + self.cut_calls.len() + decodes) as u64
+            (1 + self.cut_calls.len() + decodes + self.verify_passes.len()) as u64
         } else {
             self.crowd_round.map_or(0, |round| round.dispatch)
         }
@@ -5603,6 +5612,7 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
             let rows = self.verify_rows_of(run)?;
             self.verify_stash.push((run.clone(), rows));
         }
+        self.spend(self.verify_pause);
         Ok(runs.len())
     }
 

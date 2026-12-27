@@ -1403,6 +1403,83 @@ fn calls_of_one_gap_share_one_share_and_a_prompt_moves_in_every_gap() {
     }
 }
 
+/// **A prompt's segment is a share of the plain round behind it, not of the checks before it** (2026-12-27). Two drafting
+/// clients check every round, 140 ms each; a plain round is 60, the gap 125 and the share 85 %. Then a prompt arrives, beside
+/// which nobody drafts. A segment is what the gap leaves of a plain round, 65 ms, or its share, 51, with at most 24 owed.
+///
+/// **Mutation (run).** Take the share of the rounds before (`cost_beside_a_prompt` answering `round_cost`): the first
+/// segments run 119 and 102 ms, so a client waits 179 ms for its next word.
+#[test]
+fn a_segment_behind_checks_is_a_share_of_the_plain_round_to_come() {
+    use super::speculation_policy::{script, speculating_world};
+    let steps = ScriptedSteps::new(Vec::new())
+        .holding(vec![script(0, 200), script(1, 200), script(2, 60)])
+        .not_rewinding()
+        .verifying()
+        .drafting_per_seat(vec![99; 3])
+        .pricing_rows(0.015)
+        .pricing_rounds(0.2)
+        .paying_a_pass_a_token()
+        .pausing_prefill_per_token(Duration::from_millis(2))
+        .pausing_decode(Duration::from_millis(60))
+        .pausing_verify(Duration::from_millis(140))
+        .on_virtual_time()
+        .packing_prefill()
+        .cutting_by_budget()
+        .counting_passes();
+    let mut world = speculating_world(steps, 3, 120, true);
+    world.serving.set_rules(&BackendRules {
+        decode_gap: Some(Duration::from_millis(125)),
+        prefill_call_rows: 128,
+        cut_share_percent: 85,
+        draft_pass_a_token: true,
+        packed_cut: Some(tenta_schedule::planner::PackedCut {
+            runs: 1,
+            least: 32,
+            seats: 4,
+            burst_lead: 0,
+            led_whole: 0,
+        }),
+        share_outlasts_hold: true,
+        ..BackendRules::UNBATCHED
+    });
+    for _ in 0..2 {
+        world
+            .seat(&generation().overriding(ConfigKey::MaxTokens, 120))
+            .expect("a decoding request");
+    }
+    let checks = |world: &ConcurrentWorld| {
+        let steps = world.steps.borrow();
+        let drafts = |pass: &&Vec<(u32, u64, Vec<u32>)>| pass.iter().any(|run| run.2.len() > 1);
+        steps.verify_passes.iter().filter(drafts).count()
+    };
+    for _ in 0..1_000 {
+        if checks(&world) >= 6 {
+            break;
+        }
+        world.advance().expect("the decoders step");
+    }
+    assert!(checks(&world) >= 6, "the decoders draft");
+    let before = world.steps.borrow().cut_offers.len();
+    world.seat(&prompt_of(60)).expect("the prompt, seat 2");
+    for _ in 0..100_000 {
+        if world.advance().expect("a turn") == Turn::Idle || world.serving.in_flight() == 0 {
+            break;
+        }
+    }
+    let steps = world.steps.borrow();
+    let segments: Vec<Duration> = steps.cut_offers[before..]
+        .iter()
+        .map(|(_, began, ended)| *ended - *began)
+        .collect();
+    assert!(segments.len() > 3, "the prompt was cut: {segments:?}");
+    assert!(
+        segments.iter().all(|ran| *ran <= Duration::from_millis(75)),
+        "{segments:?} of {:?}",
+        &steps.cut_offers[before..]
+    );
+}
+
 /// **A late short prompt goes ahead of a long one after a slice's hold, wherever the long one's passes end** (TF-P02-142):
 /// rounds take 48 ms beside a gap of 125 and every pass of the long prompt ends 20 ms behind a round, so none ends with the
 /// gap's share. The slice holds 60 ms, a pass and a half; the short prompt arrives behind the first.
@@ -1480,12 +1557,20 @@ fn a_late_short_prompt_waits_a_hold_and_not_for_a_long_ones_end() {
 
 /// **A round that was over when it was asked for leaves the prompts no more of the gap** (TF-P02-142): rounds take 48 ms
 /// beside a gap of 125, so every call behind a round is offered 77. One round in the middle ran behind the call before it and
-/// takes 2 ms. Its text came with the offer, so the call behind it is offered 77 as well, and the round's price stands.
+/// takes 2 ms. Its text came with the offer, so the call behind it is offered 77 as well, and the round's price stands. So it
+/// is where the round takes 20 ms, the pass of a seat that had just joined.
 ///
 /// **Mutation caught.** Measuring the gap from the offer whatever the round took (`over_before` left out) offers the call
-/// 123 ms, and the decoder's next text comes 171 ms behind its last; taking the 2 ms for a price leaves less than 48.
+/// 123 ms, and the decoder's next text comes 171 ms behind its last; taking the 2 ms for a price leaves less than 48. Leaving
+/// `sooner_than_a_plain_round` out offers 105 behind the round of 20 ms.
 #[test]
 fn a_round_that_was_over_when_asked_for_leaves_the_prompts_no_more_of_the_gap() {
+    for took in [2, 20] {
+        a_round_in_the_middle_takes(Duration::from_millis(took));
+    }
+}
+
+fn a_round_in_the_middle_takes(took: Duration) {
     let round = Duration::from_millis(48);
     let steps = ScriptedSteps::new(Vec::new())
         .holding(vec![vec![0; 600], vec![1, 0, 1, 0]])
@@ -1532,11 +1617,7 @@ fn a_round_that_was_over_when_asked_for_leaves_the_prompts_no_more_of_the_gap() 
             early = Some(decoded);
         }
         let is_over = early == Some(decoded);
-        world.steps.borrow_mut().decode_pause = if is_over {
-            Duration::from_millis(2)
-        } else {
-            round
-        };
+        world.steps.borrow_mut().decode_pause = if is_over { took } else { round };
         if world.advance().expect("a turn") == Turn::Idle || offers >= 8 {
             break;
         }
@@ -1550,7 +1631,7 @@ fn a_round_that_was_over_when_asked_for_leaves_the_prompts_no_more_of_the_gap() 
     assert!(early.is_some() && offers >= 8, "{budgets:?}");
     assert!(
         budgets.iter().skip(1).all(|budget| *budget <= 77),
-        "{budgets:?}"
+        "{took:?}: {budgets:?}"
     );
     assert_eq!(world.serving.decode_gap_counts().2, Some(round));
 }
