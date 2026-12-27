@@ -1977,3 +1977,39 @@ fn copies_that_lose_by_time_stop_at_the_first_measured_round() {
     assert_eq!(texts[0], script[..400]);
     assert_eq!(counts.lookup_steps, 1, "{counts:?}");
 }
+
+/// **A round of copies keeps the gap of the seats that copy nothing, and spends it where all copy** (2026-12-26, 32 clients on one
+/// GB10: rounds of 157 to 247 ms beside plain steps of 101): eight seats at a plain step of 100 ms and a gap of 125.
+///
+/// **Mutation caught.** The gap of the card not handed to the choice.
+#[test]
+fn a_seat_without_a_copy_waits_no_longer_than_the_gap() {
+    let seats: Vec<_> = (0..8)
+        .map(tenta_executor::slot::RequestSlotId::new)
+        .collect();
+    let copied = |copying: usize, gap: Option<u64>| {
+        let mut steps = ScriptedSteps::new(Vec::new()).timing_lone_rounds(0.1, 0.1);
+        steps.gap = gap.map(std::time::Duration::from_millis);
+        let executor: crate::execute::SharedExecutor =
+            std::rc::Rc::new(std::cell::RefCell::new(steps));
+        let offer = |slot| {
+            let offer = crate::execute::CopyOffer {
+                position: 9,
+                holds: vec![0.98; 6],
+                untried: false,
+                drafts_kept: None,
+            };
+            (slot, offer)
+        };
+        let offers = seats.iter().copied().take(copying).map(offer).collect();
+        let tally = crate::execute::SpeculationTally::default();
+        let (lengths, _) =
+            crate::execute::copy_lengths(&executor, &tally, &seats, Some(&[]), &offers);
+        lengths.iter().sum::<usize>()
+    };
+    assert!(copied(4, None) > 18, "{}", copied(4, None));
+    let kept = copied(4, Some(125));
+    // (115 ms and 4.375 a row)
+    assert!(kept <= 2, "{kept}");
+    assert_eq!(copied(8, Some(125)), copied(8, None));
+}

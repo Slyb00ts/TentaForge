@@ -404,8 +404,9 @@ struct CopyCost {
 
 impl CopyCost {
     /// The price of a round, before one was measured beside a plain step of `plain` seconds.
-    fn price(&self, plain: f64, seats: usize) -> VerifyRoundPrice {
-        let guess = copy_round_unmeasured(plain, seats);
+    /// `seat` is what one more seat adds to it ([`ModelStepExecutor::seat_seconds`]).
+    fn price(&self, plain: f64, seats: usize, seat: f64) -> VerifyRoundPrice {
+        let guess = copy_round_unmeasured(plain, seats, seat);
         self.fit
             .mean()
             .map_or(guess, |(rows, seconds)| VerifyRoundPrice {
@@ -414,15 +415,15 @@ impl CopyCost {
                 seconds,
                 // (what the rounds take over the guess is as much the copied rows' as the round's, until two sizes tell them apart)
                 slope: self.fit.slope().or_else(|| {
-                    let over = self.over_the_guess(plain, seats).unwrap_or(1.0);
+                    let over = self.over_the_guess(plain, seats, seat).unwrap_or(1.0);
                     guess.slope.map(|slope| slope * over)
                 }),
             })
     }
 
     /// How many times the guess these rounds took, beside a plain step of `plain` seconds; `None` where they took no more.
-    fn over_the_guess(&self, plain: f64, seats: usize) -> Option<f64> {
-        let guess = copy_round_unmeasured(plain, seats);
+    fn over_the_guess(&self, plain: f64, seats: usize, seat: f64) -> Option<f64> {
+        let guess = copy_round_unmeasured(plain, seats, seat);
         let (rows, seconds) = self.fit.mean()?;
         let over = seconds / (guess.seconds + guess.slope.unwrap_or(0.0) * rows);
         (over.is_finite() && over > 1.0).then_some(over)
@@ -3530,6 +3531,18 @@ pub trait ModelStepExecutor: fmt::Debug {
         None
     }
 
+    /// **What one more seat adds to a plain step**, by the measured steps of `seats` seats and of the most that are no more than
+    /// half as many. Zero before both were measured.
+    fn seat_seconds(&self, _seats: usize) -> f64 {
+        0.0
+    }
+
+    /// **The longest gap a running client may see** (`BackendRules::decode_gap`), which a round that checks copies keeps. `None`
+    /// where the backend states none.
+    fn decode_gap(&self) -> Option<std::time::Duration> {
+        None
+    }
+
     /// A round of `seats` seats stepped plain though a text of theirs proposed a likely copy: its price stood against it.
     fn passed_copies_over(&mut self, _seats: usize) {}
 
@@ -4536,6 +4549,8 @@ pub struct AdapterModelStepExecutor {
     /// pays a drafter pass a seat (on the pair at sixteen clients 74-90 ms against 54-57), a
     /// price of changing side, not of drafting, which the round gate does not read.
     round_warm: bool,
+    /// The longest gap of a running client the card's row states (`BackendRules::decode_gap`).
+    decode_gap: Option<std::time::Duration>,
     /// **Dispatches recorded so far, and the one that opened the current round** (TF-P02-130): a
     /// verify round's sample names the dispatch that opened it, so the round gate reads it against
     /// what it expected of exactly that round ([`ModelStepExecutor::dispatches`]).
@@ -5097,6 +5112,7 @@ impl AdapterModelStepExecutor {
             plain_rounds_since_verify: 0,
             round: None,
             round_warm: false,
+            decode_gap: None,
             dispatches: 0,
             round_dispatch: 0,
             drafting_seconds: 0.0,
@@ -11346,10 +11362,12 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         let kind = (seats, self.plan_draws);
         let costs = self.copy_costs_with_the_round_in_hand();
         let cost = costs.get(&kind).copied().unwrap_or_default();
-        let mut price = cost.price(plain, seats);
+        let mut price = cost.price(plain, seats, self.seat_seconds(seats));
         if let Some(over) = Self::copies_lender(&costs, kind).and_then(|near| {
             let beside = plain_seconds_near(&self.plain_costs, near.0)?;
-            costs.get(&near)?.over_the_guess(beside, near.0)
+            costs
+                .get(&near)?
+                .over_the_guess(beside, near.0, self.seat_seconds(near.0))
         }) {
             price.seconds *= over;
             price.slope = price.slope.map(|slope| slope * over);
@@ -11359,6 +11377,22 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
             verify: vec![price],
             call_rows: self.verify_call_rows,
         })
+    }
+
+    fn seat_seconds(&self, seats: usize) -> f64 {
+        let step = |seats: &usize| Some(self.plain_costs.get(seats)?.mean()?.1);
+        let fewer = self.plain_costs.keys().rev();
+        let mut fewer = fewer.filter(|count| **count > 1 && **count * 2 <= seats);
+        fewer
+            .find_map(|count| {
+                let adds = plain_seconds_near(&self.plain_costs, seats)? - step(count)?;
+                Some(adds.max(0.0) / (seats - *count) as f64)
+            })
+            .unwrap_or(0.0)
+    }
+
+    fn decode_gap(&self) -> Option<std::time::Duration> {
+        self.decode_gap
     }
 
     fn copy_turn_seconds(&self, seats: usize) -> f64 {
@@ -11925,6 +11959,7 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         self.draft_pass_a_token = rules.draft_pass_a_token;
         self.drafter_ends_drafts = rules.drafter_ends_drafts;
         self.draft_verify_share = rules.draft_verify_share.max(0.0);
+        self.decode_gap = rules.decode_gap;
         self.depth_prices = rules
             .draft_rounds
             .filter(|_| rules.draft_pass_a_token)
@@ -36534,6 +36569,10 @@ pub(crate) fn copy_lengths(
         });
         // (and several leave it at what such turns took of their plain steps: [`CopyCost::turn`])
         let turn = if leaves { prices.plain } else { turn };
+        let (seat, gap) = (executor.try_borrow()).map_or((0.0, None), |executor| {
+            let gap = executor.decode_gap().map(|gap| gap.as_secs_f64());
+            (executor.seat_seconds(seats.len()), gap)
+        });
         let mut stood_against = likely;
         if leaves {
             for holds in &mut holds {
@@ -36542,15 +36581,15 @@ pub(crate) fn copy_lengths(
         }
         if turn > 0.0 || seats.len() > 1 {
             let unmeasured = RoundPrices {
-                verify: vec![copy_round_unmeasured(prices.plain, seats.len())],
+                verify: vec![copy_round_unmeasured(prices.plain, seats.len(), seat)],
                 ..prices.clone()
             }
             .off_the_chain(turn.min(prices.plain));
             prices = prices.off_the_chain(turn);
-            let guessed = round_copy_lengths(&holds, widest, &unmeasured, waiting, beside);
+            let guessed = round_copy_lengths(&holds, widest, &unmeasured, waiting, beside, gap);
             stood_against = guessed.iter().any(|tokens| *tokens > 0);
         }
-        let lengths = round_copy_lengths(&holds, widest, &prices, waiting, beside);
+        let lengths = round_copy_lengths(&holds, widest, &prices, waiting, beside, gap);
         if gate_trace() && holds.iter().any(|holds| !holds.is_empty()) {
             let expected: f64 = holds
                 .iter()
@@ -37367,17 +37406,20 @@ mod lookup_share_tests {
     #[test]
     fn a_price_that_stands_against_copies_is_asked_again() {
         let mut cost = super::CopyCost::default();
-        let guess = cost.price(0.01, 1).seconds;
+        let guess = cost.price(0.01, 1, 0.0).seconds;
         for wait in [32, 64, 128] {
             cost.fit.record(8, 0.4);
             cost.credit(0.1);
             for _ in 1..wait {
                 cost.passed_over();
             }
-            assert!((cost.price(0.01, 1).seconds - 0.5).abs() < 1e-12, "{wait}");
+            assert!(
+                (cost.price(0.01, 1, 0.0).seconds - 0.5).abs() < 1e-12,
+                "{wait}"
+            );
             cost.passed_over();
             assert!(
-                (cost.price(0.01, 1).seconds - guess).abs() < 1e-12,
+                (cost.price(0.01, 1, 0.0).seconds - guess).abs() < 1e-12,
                 "{wait}"
             );
         }

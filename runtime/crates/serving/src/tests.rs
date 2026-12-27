@@ -3153,6 +3153,8 @@ struct ScriptedSteps {
     lone_rounds: Option<[f64; 5]>,
     /// What a turn to copies costs ([`Self::turning_to_copies`]).
     copy_turn: f64,
+    /// The longest gap a running client may see ([`crate::execute::ModelStepExecutor::decode_gap`]).
+    gap: Option<Duration>,
     /// **Row buffers the serving core handed back**, kept for the next row to be written into.
     ///
     /// One per declared seat at most, which is the bound `PreparedRows` keeps on the real path:
@@ -3681,6 +3683,7 @@ impl ScriptedSteps {
             run_rows: None,
             lone_rounds: None,
             copy_turn: 0.0,
+            gap: None,
             verifies: false,
             verify_start: Vec::new(),
             verify_passes: Vec::new(),
@@ -5297,13 +5300,17 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
         }
     }
 
+    fn decode_gap(&self) -> Option<Duration> {
+        self.gap
+    }
+
     fn copy_turn_seconds(&self, seats: usize) -> f64 {
         if seats > 1 { self.copy_turn } else { 0.0 }
     }
 
     fn copy_prices(&self, seats: usize) -> Option<crate::execute::RoundPrices> {
         let (plain, seconds) = self.lone_seconds?;
-        let mut verify = tenta_schedule::planner::copy_round_unmeasured(plain, seats);
+        let mut verify = tenta_schedule::planner::copy_round_unmeasured(plain, seats, 0.0);
         if !self.copies_said.is_empty() {
             (verify.seconds, verify.slope) = (seconds, Some(0.0));
         }

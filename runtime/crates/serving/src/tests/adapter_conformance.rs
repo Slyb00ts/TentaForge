@@ -10818,6 +10818,33 @@ fn copies_whose_seats_draw_have_a_price_of_their_own() {
     fixture.shutdown();
 }
 
+/// **A copied row is guessed at what a seat adds to the measured plain steps where that is more than its share**: four seats step in
+/// 10 ms and eight in 18, so a row is 2 ms and not 0.79 (2026-12-26, one GB10: 32 seats in 101 ms, eight in 46, and rounds of
+/// copies at 157 to 247 where the share said 125 to 145). Steps that take the same at both leave the share.
+///
+/// **Mutations caught:** the share alone; the step of more than half as many seats taken for the narrow one.
+#[test]
+fn a_copied_row_is_guessed_by_what_a_seat_adds_to_the_plain_step() {
+    for (narrow, wide, row) in [(10, 18, 2.0), (17, 17, 17.0 * 0.35 / 8.0)] {
+        let (mut fixture, executor, _execution) = create_conforming_executor(16);
+        let mut rounds = RoundClock {
+            executor,
+            now: Instant::now(),
+            seats: 4,
+        };
+        rounds.run(6, 4, narrow);
+        rounds.seats = 7;
+        rounds.run(6, 7, wide);
+        rounds.seats = 8;
+        rounds.run(6, 8, wide);
+        rounds.run(1, 8, wide);
+        let prices = rounds.executor.copy_prices(8).expect("a plain step");
+        let slope = prices.verify[0].slope.expect("a guess") * 1e3;
+        assert!((slope - row).abs() < 0.05, "{slope} {row}");
+        fixture.shutdown();
+    }
+}
+
 /// **A crowd that ends one by one pays a dear round of copies once, not once at each number of seats** (2026-12-26, Gemma 4 12B on
 /// one R9700, T = 0.7: a round took 186 ms where the guess was 25). Seven seats are priced from what eight measured, in proportion
 /// to their own plain step; the price is asked again after the usual wait; greedy rounds and a seat alone borrow nothing.

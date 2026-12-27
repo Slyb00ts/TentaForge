@@ -1461,15 +1461,18 @@ pub fn round_draft_choice(
 }
 
 /// **What a verify round that only checks copies of the text costs before one was measured**, against the plain step: the round,
-/// and each copied row for a seat alone and, beside others, at most a third of a seat's share of the step. The first such round
-/// replaces it.
+/// and each copied row for a seat alone and, beside others, at most a third of a seat's share of the step, or `seat`, what one
+/// more seat adds to the measured plain steps, where that is more: on one GB10 32 seats step in 101 ms and eight in 46, and a
+/// round of 32 seats with 23 copied rows took 186 where the share said 138 (2026-12-26). The first such round replaces it.
 #[must_use]
-pub fn copy_round_unmeasured(plain: f64, seats: usize) -> VerifyRoundPrice {
+pub fn copy_round_unmeasured(plain: f64, seats: usize, seat: f64) -> VerifyRoundPrice {
     VerifyRoundPrice {
         calls: 1,
         extra_rows: 0.0,
         seconds: plain * 1.15,
-        slope: Some(plain * (0.35 / seats.max(7) as f64)),
+        slope: Some(
+            (plain * (0.35 / seats.max(7) as f64)).max(seat.min(plain / seats.max(1) as f64)),
+        ),
     }
 }
 
@@ -1478,6 +1481,9 @@ pub fn copy_round_unmeasured(plain: f64, seats: usize) -> VerifyRoundPrice {
 /// kept, empty for a seat with none. As [`round_draft_lengths`] does, the round takes the tokens worth most while they serve more
 /// a second, and none where that is not [`ROUND_GATE_MARGIN`] over the plain step of a lone seat, [`CROWD_COPY_MARGIN`] over that
 /// of several, and over `beside`, the tokens a second the seats' drafter serves them at now. `prices` are those of rounds that check copies: no pass of a drafter is in them.
+///
+/// **A seat that copies nothing waits for one token**, so a round with such a seat takes no longer than `gap` seconds, what a
+/// running client may wait (`BackendRules::decode_gap`). A seat that copies gets its tokens for the wait.
 #[must_use]
 pub fn round_copy_lengths(
     holds: &[Vec<f64>],
@@ -1485,6 +1491,7 @@ pub fn round_copy_lengths(
     prices: &RoundPrices,
     waiting: usize,
     beside: f64,
+    gap: Option<f64>,
 ) -> Vec<usize> {
     let seats = holds.len();
     let mut lengths = vec![0; seats];
@@ -1508,16 +1515,23 @@ pub fn round_copy_lengths(
         ROUND_GATE_MARGIN
     };
     let mut best = (plain.max(beside) * (1.0 + margin), 0);
-    for (index, (held, _)) in tokens.iter().enumerate() {
+    let mut copies = vec![false; seats];
+    for (index, (held, seat)) in tokens.iter().enumerate() {
         let copied = index + 1;
         if seats + copied > most_rows {
             break;
         }
         expected += held;
+        if let Some(copies) = copies.get_mut(*seat) {
+            *copies = true;
+        }
         let calls = verify_round_calls_of(seats + copied, prices.call_rows);
         let Some(seconds) = prices.verify_seconds(copied, calls) else {
             break;
         };
+        if gap.is_some_and(|gap| seconds > gap) && copies.contains(&false) {
+            continue;
+        }
         let served = (expected + waiting) / seconds;
         if served > best.0 {
             best = (served, copied);
@@ -2394,7 +2408,7 @@ mod copy_tests {
     fn copy_prices(seats: usize) -> RoundPrices {
         RoundPrices {
             plain: 0.01,
-            verify: vec![copy_round_unmeasured(0.01, seats)],
+            verify: vec![copy_round_unmeasured(0.01, seats, 0.0)],
             call_rows: 0,
         }
     }
@@ -2406,7 +2420,8 @@ mod copy_tests {
     #[test]
     fn a_lone_seat_copies_while_it_pays() {
         let prices = copy_prices(1);
-        let copy = |holds: Vec<f64>, beside| round_copy_lengths(&[holds], 64, &prices, 0, beside);
+        let copy =
+            |holds: Vec<f64>, beside| round_copy_lengths(&[holds], 64, &prices, 0, beside, None);
         assert_eq!(copy(vec![0.9; 8], 0.0), [8]);
         assert_eq!(copy(vec![0.9, 0.9, 0.9, 0.01, 0.01], 0.0), [3]);
         assert_eq!(copy(vec![0.2, 0.05], 0.0), [0]);
@@ -2429,7 +2444,7 @@ mod copy_tests {
             let holds: Vec<Vec<f64>> = (0..8)
                 .map(|seat| vec![0.95; held.get(seat).copied().unwrap_or(0)])
                 .collect();
-            round_copy_lengths(&holds, rows, &prices, 0, 0.0)
+            round_copy_lengths(&holds, rows, &prices, 0, 0.0, None)
         };
         assert_eq!(round(&[2], 64), [0; 8]);
         assert_eq!(round(&[1; 4], 64), [0; 8]);
@@ -2441,9 +2456,36 @@ mod copy_tests {
         dear.verify[0].seconds = 0.03;
         dear.verify[0].slope = Some(0.0);
         assert_eq!(
-            round_copy_lengths(&vec![vec![0.95; 2]; 8], 64, &dear, 0, 0.0),
+            round_copy_lengths(&vec![vec![0.95; 2]; 8], 64, &dear, 0, 0.0, None),
             [0; 8]
         );
+    }
+
+    /// **No round of copies keeps a seat without one waiting past the gap**: 32 seats at a plain step of 98.7 ms and seven of them
+    /// with four likely tokens, the round of one GB10 that took 186 to 247 ms (2026-12-26). The share of a seat puts it at 144; by
+    /// what a seat adds to the measured plain steps it is worth nothing. Where every seat copies nobody waits for one token.
+    ///
+    /// **Mutations caught.** The gap not asked; asked of a round in which every seat copies; what a seat adds left out of the guess.
+    #[test]
+    fn a_round_of_copies_keeps_the_gap_of_those_that_copy_nothing() {
+        let prices = |seat: f64| RoundPrices {
+            plain: 0.098_7,
+            verify: vec![copy_round_unmeasured(0.098_7, 32, seat)],
+            call_rows: 0,
+        };
+        let copied = |(copying, tokens): (usize, usize), seat: f64, gap: Option<f64>| {
+            let holds: Vec<Vec<f64>> = (0..32)
+                .map(|slot| vec![0.98; if slot < copying { tokens } else { 0 }])
+                .collect();
+            round_copy_lengths(&holds, 256, &prices(seat), 0, 0.0, gap)
+                .iter()
+                .sum::<usize>()
+        };
+        assert_eq!(copied((7, 4), 0.0, None), 28);
+        assert_eq!(copied((7, 4), 0.0, Some(0.125)), 0);
+        assert_eq!(copied((7, 4), 0.0, Some(0.25)), 28);
+        assert_eq!(copied((7, 4), 0.002_3, None), 0);
+        assert_eq!(copied((32, 1), 0.0, Some(0.125)), 32);
     }
 
     /// **In a round of drafts the source that is worth more over its rows is verified**, and a copy ends at the token that is
