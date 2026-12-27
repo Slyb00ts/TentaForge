@@ -1486,7 +1486,7 @@ impl NanoEngine {
                     .head
                     .reads(kind != RowKind::Decode, positions, share)
             });
-            own.drafting.behind = None;
+            own.drafting.head.forget_behind();
             let verify = own.waiting.pending.is_some_and(|own| own.ran == 0);
             let plain = own.waiting.pending.is_none() && kind == RowKind::Decode;
             let whole = (verify || plain && call.starts.tokens.len() == 1) && !copied;
@@ -1568,7 +1568,8 @@ impl NanoEngine {
             *kept = readouts.next().unwrap_or([0..0, 0..0]);
         }
         if let (Some(drafted), [part]) = (drafted, parts) {
-            self.seats[calls[part.call].seat].drafting.behind = Some(drafted);
+            let own = &mut self.seats[calls[part.call].seat];
+            own.drafting.head.drafted_behind(drafted);
         }
         Ok((seconds, next))
     }

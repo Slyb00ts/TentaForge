@@ -21,6 +21,12 @@
 //! **A draft ends where the head is unsure**, by [`crate::head_chance`], on a backend whose head says how sure it is
 //! ([`HeadToken::share`]). It may end up empty, and that is what its seat is answered: no pass runs again for it.
 //!
+//! **A draft may be made behind a check that nobody has read** ([`rides_behind`]): the device chooses the rows the head goes on
+//! from by its own picks, while the host commits and sends what the check answered. What the host commits may be another text, so
+//! such a draft answers a seat only where the rows it read are the ones the seat now owes ([`HeadDraft::answered_behind`]), and
+//! is dropped otherwise. Nothing is taken back: the ring's rows behind the seat's own are written over by the next draft, as
+//! those of a refused draft are.
+//!
 //! **A ring is a request's, from its first rows until it ends or the gate lets it go** ([`HeadRings`]). There are fewer rings than
 //! seats: a crowd that is larger writes faster without drafts, and a ring for each of its seats would take the memory of their
 //! caches.
@@ -163,6 +169,8 @@ pub struct HeadSeat<R> {
     /// What the target picked behind the last position.
     picked: Option<u32>,
     kept: Option<Kept>,
+    /// The draft the device made behind the seat's last check, until the seat asks or its rows move on.
+    behind: Option<DraftedBehind>,
     /// Whether the host asks it for drafts, how many it last asked for and at which position, and the drafts made for it
     /// since.
     asked: bool,
@@ -185,6 +193,7 @@ impl<R> Default for HeadSeat<R> {
             begun: None,
             picked: None,
             kept: None,
+            behind: None,
             asked: false,
             wants: 0,
             answered: None,
@@ -328,6 +337,17 @@ impl<R: Clone> HeadSeat<R> {
             .then_some((self.read + 1, self.wants))
     }
 
+    /// **What the device drafted behind the seat's last check**, told once the host has read it. The next pass over the seat's
+    /// rows drops what nobody asked for.
+    pub fn drafted_behind(&mut self, drafted: DraftedBehind) {
+        self.behind = Some(drafted);
+    }
+
+    /// Another pass runs over rows of the seat, so what was drafted behind the last one is none.
+    pub fn forget_behind(&mut self) {
+        self.behind = None;
+    }
+
     /// **The seat asks for `depth` tokens behind `token` at `position`**: those kept for it, no more than it asks for, or `None`
     /// where a draft has to run. A kept draft may be empty: the head was unsure of its first token.
     pub fn asks(&mut self, position: usize, token: u32, depth: usize) -> Option<Vec<u32>> {
@@ -373,6 +393,9 @@ pub struct HeadAsk {
 /// **The other seats drafted for beside `seat`**, as many as a pass of `pass_rows` holds the rows of: those that have been
 /// asking, were not answered at the position they stand at, and whose next token their last pass chose. `held` are the
 /// positions of each seat, none for one that cannot be drafted for now.
+///
+/// Beside a seat whose draft was made behind its check only the others that have one too: no pass runs for the first, and one for
+/// the others alone may be for seats that nobody asks for.
 pub fn drafted_beside<R: Clone>(
     seats: &mut [impl DraftsWithHead<R>],
     seat: usize,
@@ -382,11 +405,15 @@ pub fn drafted_beside<R: Clone>(
     let rows = |own: &HeadSeat<R>| own.owed.len() + 1;
     let mine = seats.get_mut(seat).map_or(0, |own| rows(own.head_seat()));
     let mut left = pass_rows.saturating_sub(mine);
+    let rides = seats
+        .get_mut(seat)
+        .is_some_and(|own| own.head_seat().behind.is_some());
     let mut asks = Vec::new();
     for (other, (own, held)) in seats.iter_mut().zip(held).enumerate() {
         let own = own.head_seat();
-        let Some(position) = held.filter(|&held| other != seat && own.asked && own.can_draft(held))
-        else {
+        let Some(position) = held.filter(|&held| {
+            other != seat && own.asked && own.can_draft(held) && (own.behind.is_some() || !rides)
+        }) else {
             continue;
         };
         let Some(token) = own.picked.filter(|_| own.answered != Some(position)) else {
@@ -438,6 +465,88 @@ impl HeadTokens {
         let no_number = tokens.len() < wants;
         Self { tokens, no_number }
     }
+}
+
+/// **A draft to make behind a run of a check, before the check has answered**: the seat, how many rows of its the head will have
+/// read once the run's first one is the seat's, how many rows the run has, and how many tokens the seat wants next. The head reads
+/// a row for every row of the run that the target keeps: the token picked behind it beside its readout. The last of them asks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RideBehind {
+    pub seat: usize,
+    pub taken: usize,
+    pub rows: usize,
+    pub wants: usize,
+}
+
+/// **What such a draft came to**: the tokens of the rows the head read behind `taken` others, which are those of the run the
+/// target kept but for the first and then its own last pick, and of the `wants` tokens asked for those proposed behind them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DraftedBehind {
+    pub taken: usize,
+    pub rows: Vec<u32>,
+    pub wants: usize,
+    pub tokens: HeadTokens,
+}
+
+impl DraftedBehind {
+    /// What the draft answers for `part`, the seat's rows behind `written` others: nothing where the head read other rows or
+    /// was asked for less than the part wants and did not end by itself.
+    fn answers<R>(self, written: usize, part: &HeadPart<R>) -> Option<HeadTokens> {
+        let mut told = self.tokens;
+        let same = self.taken == written && part.rows.iter().map(|row| row.token).eq(self.rows);
+        let whole = part.wants <= self.wants || told.tokens.len() < self.wants;
+        if !same || !whole || told.no_number {
+            return None;
+        }
+        told.tokens.truncate(part.wants);
+        Some(told)
+    }
+}
+
+/// **The drafts to make behind the runs of a check** (`seat`, its first position, its tokens), as many as a pass of `pass_rows`
+/// holds the rows of: those of the seats that ask for drafts and whose rows before the run the head has read. A seat that asks for
+/// more than `most` tokens has none made, for a shorter draft would not answer it ([`HeadDraft::answered_behind`]). A seat that
+/// leaves [`QUIET_DRAFTS`] of them has none made any more until it asks again.
+///
+/// Beside the drafts it names it only forgets the last ones and counts these as unused, so it is called once the check is admitted.
+///
+/// A run has at most [`AHEAD_ROWS`] rows here: what the target refuses of it may lie in the ring behind the seat's own rows.
+pub fn rides_behind<R: Clone>(
+    seats: &mut [impl DraftsWithHead<R>],
+    runs: &[(usize, usize, &[u32])],
+    pass_rows: usize,
+    most: usize,
+) -> Vec<RideBehind> {
+    let mut left = pass_rows;
+    let mut rides = Vec::with_capacity(runs.len());
+    for &(seat, first, tokens) in runs {
+        let Some(own) = seats.get_mut(seat).map(DraftsWithHead::head_seat) else {
+            continue;
+        };
+        own.behind = None;
+        let rows = tokens.len();
+        let goes_on = tokens
+            .first()
+            .and_then(|&token| own.goes_on_behind(first, token));
+        let Some((taken, wants)) =
+            goes_on.filter(|&(_, wants)| rows <= left && rows <= AHEAD_ROWS && wants <= most)
+        else {
+            continue;
+        };
+        own.quiet += 1;
+        if own.quiet > QUIET_DRAFTS {
+            own.asked = false;
+            continue;
+        }
+        left -= rows;
+        rides.push(RideBehind {
+            seat,
+            taken,
+            rows,
+            wants,
+        });
+    }
+    rides
 }
 
 /// **What a pass answers behind the last row of a part**: the head's best token, the row's own readout and the token's share of the
@@ -492,6 +601,29 @@ impl HeadDraft {
             asks,
         };
         Some((own, parts))
+    }
+
+    /// **The parts of the first pass that a draft made behind their seat's check answers are answered by it**: what is left is what
+    /// the pass still has to read. Nothing left is a draft that waited for nobody.
+    pub fn answered_behind<R: Clone>(
+        &mut self,
+        seats: &mut [impl DraftsWithHead<R>],
+        parts: Vec<HeadPart<R>>,
+    ) -> Vec<HeadPart<R>> {
+        let first = std::mem::take(&mut self.on).into_iter();
+        let mut left = Vec::with_capacity(parts.len());
+        for ((at, owed), part) in first.zip(std::mem::take(&mut self.owed)).zip(parts) {
+            let own = seats.get_mut(part.seat).map(DraftsWithHead::head_seat);
+            match own.and_then(|own| own.behind.take()?.answers(own.written(), &part)) {
+                Some(answer) => self.tell(seats, (at, owed), answer),
+                None => {
+                    self.on.push(at);
+                    self.owed.push(owed);
+                    left.push(part);
+                }
+            }
+        }
+        left
     }
 
     /// The pass over the last parts answered, a token for each, none where its row has no number: what the next pass reads, nothing
@@ -556,21 +688,33 @@ impl HeadDraft {
         seats: &mut [impl DraftsWithHead<R>],
         answers: Vec<HeadTokens>,
     ) {
-        let every = self.asks.iter().zip(&mut self.drafts).zip(&self.owed);
-        for (((ask, drafts), owed), answer) in every.zip(answers) {
-            let Some(own) = seats.get_mut(ask.seat).map(DraftsWithHead::head_seat) else {
-                continue;
-            };
-            own.read += owed;
-            own.begun = Some((ask.position, ask.token));
-            own.drafted = ask.depth;
-            if answer.no_number {
-                own.clear();
-            }
-            *drafts = answer.tokens;
-            drafts.truncate(ask.depth);
+        let (on, owed) = (std::mem::take(&mut self.on), std::mem::take(&mut self.owed));
+        for (of, answer) in on.into_iter().zip(owed).zip(answers) {
+            self.tell(seats, of, answer);
         }
-        self.on.clear();
+    }
+
+    /// The whole draft of the ask at `at`, whose first pass read `owed` rows of the seat's own before the one that asks.
+    fn tell<R: Clone>(
+        &mut self,
+        seats: &mut [impl DraftsWithHead<R>],
+        (at, owed): (usize, usize),
+        answer: HeadTokens,
+    ) {
+        let (Some(ask), Some(drafts)) = (self.asks.get(at), self.drafts.get_mut(at)) else {
+            return;
+        };
+        let Some(own) = seats.get_mut(ask.seat).map(DraftsWithHead::head_seat) else {
+            return;
+        };
+        own.read += owed;
+        own.begun = Some((ask.position, ask.token));
+        own.drafted = ask.depth;
+        if answer.no_number {
+            own.clear();
+        }
+        *drafts = answer.tokens;
+        drafts.truncate(ask.depth);
     }
 
     /// The drafts are made: the first seat's are answered, the others' kept until their seat asks.

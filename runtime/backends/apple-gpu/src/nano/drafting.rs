@@ -21,7 +21,8 @@
 
 use tenta_execution_artifact::NanoMtpHead;
 use tenta_pool_runtime::head_drafts::{
-    DraftsWithHead, HeadAsk, HeadDraft, HeadPart, HeadSeat, HeadTokens, READ_ROWS, drafted_beside,
+    DraftsWithHead, HeadAsk, HeadDraft, HeadPart, HeadSeat, HeadTokens, READ_ROWS, RideBehind,
+    drafted_beside, rides_behind,
 };
 
 use crate::device::{MetalBuffer, MetalDevice};
@@ -31,9 +32,7 @@ use crate::nano_price::{
 };
 use crate::refusal::{AppleRefusal, AppleResult};
 
-use super::on_device::{
-    AheadDraft, Drafted, HeadRows, HeadTarget, KEPT_ROWS, NanoHead, in_rows, placed,
-};
+use super::on_device::{AheadDraft, HeadRows, HeadTarget, KEPT_ROWS, NanoHead, in_rows, placed};
 use super::ring::Covered;
 use super::{
     Answers, Call, Laid, NanoEngine, Part, Passes, Seat, Standing, floats, is_short, take_record,
@@ -53,9 +52,7 @@ pub(super) struct Drafting {
     /// What the rows of its last pass lie over there, until the seat keeps them.
     covered: Covered,
     pub(super) head: HeadSeat<Vec<f32>>,
-    /// The draft the device made behind the seat's last verify, until the seat asks or runs another pass.
-    pub(super) behind: Option<Drafted>,
-    /// Tests: how often such a draft answered.
+    /// Tests: how often a draft made behind the seat's verify answered.
     #[cfg(test)]
     answered_behind: usize,
 }
@@ -73,8 +70,10 @@ impl Drafting {
         if !picked || !(1..=WAITING_ROWS).contains(&tokens.len()) || self.ring.len() != 1 {
             return None;
         }
-        let (taken, wants) = self.head.goes_on_behind(call.first, *tokens.first()?)?;
-        let wants = wants.min(DRAFT_PASSES);
+        let head_seats = std::slice::from_mut(&mut self.head);
+        let runs = [(0, call.first, tokens)];
+        let rides = rides_behind(head_seats, &runs, WAITING_ROWS, DRAFT_PASSES);
+        let &RideBehind { taken, wants, .. } = rides.first()?;
         self.goes_on(taken, tokens.len(), wants);
         Some(AheadDraft {
             head,
@@ -97,25 +96,6 @@ impl Drafting {
             let rows = rows + wants.saturating_sub(1);
             self.covered.goes_on(ring.as_bytes_mut(), taken, rows);
         }
-    }
-
-    /// What the device drafted behind the rows of `part`, where it drafted behind those and no others, and as far as `part` asks or
-    /// the head was sure.
-    fn drafted_behind(&mut self, part: &HeadPart<Vec<f32>>) -> Option<HeadTokens> {
-        let own = self.behind.take()?;
-        let rows = part.rows.iter().map(|row| row.token);
-        let same = own.taken == self.head.written() && rows.eq(own.rows);
-        let mut told = own.tokens;
-        let whole = part.wants <= own.wants || told.tokens.len() < own.wants;
-        if !same || !whole || told.no_number {
-            return None;
-        }
-        #[cfg(test)]
-        {
-            self.answered_behind += 1;
-        }
-        told.tokens.truncate(part.wants);
-        Some(told)
     }
 }
 
@@ -412,12 +392,17 @@ impl NanoEngine {
             (!own.waiting.room.is_empty() && own.can_draft(held)).then_some(held)
         });
         let able = able.collect::<Vec<_>>();
-        // a draft made behind the seat's verify answers without a pass, so none runs for the others either
-        if self.seats[seat].drafting.behind.is_none() {
-            asks.extend(drafted_beside(&mut self.seats, seat, &able, STEP_ROWS));
-        }
+        asks.extend(drafted_beside(&mut self.seats, seat, &able, STEP_ROWS));
         let begun = HeadDraft::begin(&mut self.seats, asks);
         let (mut draft, parts) = begun.ok_or(AppleRefusal::OutOfRange)?;
+        let parts = draft.answered_behind(&mut self.seats, parts);
+        if parts.is_empty() {
+            #[cfg(test)]
+            {
+                self.seats[seat].drafting.answered_behind += 1;
+            }
+            return Ok(draft.end(&mut self.seats));
+        }
         match self.pass(device, arena, &parts) {
             Ok(answers) => {
                 draft.told(&mut self.seats, answers);
@@ -435,7 +420,9 @@ impl NanoEngine {
     #[cfg(test)]
     pub(crate) fn drafts_behind(&mut self, seat: usize, keep: bool) -> usize {
         let own = &mut self.seats[seat].drafting;
-        own.behind = own.behind.take().filter(|_| keep);
+        if !keep {
+            own.head.forget_behind();
+        }
         own.answered_behind
     }
 
@@ -507,11 +494,6 @@ impl NanoEngine {
         arena: &MetalBuffer,
         parts: &[HeadPart<Vec<f32>>],
     ) -> AppleResult<Vec<HeadTokens>> {
-        if let [part] = parts
-            && let Some(told) = self.seats[part.seat].drafting.drafted_behind(part)
-        {
-            return Ok(vec![told]);
-        }
         let (Some(head), Passes::OnDevice(passes)) = (&mut self.head, &mut self.passes) else {
             return Err(AppleRefusal::OutOfRange);
         };

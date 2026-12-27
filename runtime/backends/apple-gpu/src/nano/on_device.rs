@@ -35,6 +35,7 @@ use std::collections::VecDeque;
 use std::ops::Range;
 use std::time::Instant;
 
+use tenta_pool_runtime::head_drafts::DraftedBehind;
 use tenta_schedule::nemochonk::{BlockTimes, Clock, WalkRows};
 
 use crate::device::{
@@ -89,7 +90,7 @@ where
     Box::new(dispatch)
 }
 
-pub(super) use ahead::{AheadDraft, Drafted};
+pub(super) use ahead::AheadDraft;
 pub(super) use drafts::{HeadRows, NanoHead, placed};
 pub(super) use picks::HeadTarget;
 
@@ -407,7 +408,7 @@ pub(super) struct StretchRan {
     /// For each seat its rows of [`NanoOnDevice::readouts`]: those before the ones whose logits are asked for, and theirs.
     pub(super) readouts: Vec<[Range<usize>; 2]>,
     /// The draft made behind it, where one was asked for.
-    pub(super) drafted: Option<Drafted>,
+    pub(super) drafted: Option<DraftedBehind>,
 }
 
 /// **Where a seat's rows left the finite numbers**: the first of them that did, whose earlier ones have theirs, and the

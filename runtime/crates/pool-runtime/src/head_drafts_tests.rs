@@ -133,7 +133,8 @@ impl Script {
             depth,
         }];
         asks.extend(drafted_beside(&mut self.seats, seat, &held, PASS_ROWS));
-        let (mut draft, mut parts) = HeadDraft::begin(&mut self.seats, asks).unwrap();
+        let (mut draft, parts) = HeadDraft::begin(&mut self.seats, asks).unwrap();
+        let mut parts = draft.answered_behind(&mut self.seats, parts);
         while !parts.is_empty() {
             let answers = self.pass(&parts).into_iter();
             if self.whole {
@@ -173,6 +174,54 @@ impl Script {
         self.seats[seat].commit(first, kept);
         self.held[seat] += kept;
         kept
+    }
+
+    /// A check of every seat's next token and drafts, behind which the device makes the next drafts. Of seat `stops` the host
+    /// keeps one row alone, as behind a stop token the device knows nothing of. Answers how many drafts rode.
+    fn check(&mut self, drafts: &[Vec<u32>], stops: Option<usize>) -> usize {
+        let runs = drafts.iter().enumerate().map(|(seat, drafts)| {
+            let own = std::iter::once(told(seat, self.held[seat]));
+            own.chain(drafts.iter().copied()).collect::<Vec<_>>()
+        });
+        let runs = runs.collect::<Vec<_>>();
+        let named = runs.iter().enumerate();
+        let named = named.map(|(seat, run)| (seat, self.held[seat], &run[..]));
+        let named = named.collect::<Vec<_>>();
+        let rides = rides_behind(&mut self.seats, &named, PASS_ROWS, DEPTH);
+        let mut drafted = Vec::new();
+        for ride in &rides {
+            let (seat, first) = (ride.seat, self.held[ride.seat]);
+            let own = |own: &(usize, &u32)| *own.1 == told(seat, first + 1 + own.0);
+            let kept = 1 + runs[seat][1..].iter().enumerate().take_while(own).count();
+            let row = |at: usize| HeadRow {
+                token: told(seat, at),
+                before: Some(at - 1),
+            };
+            let ring = &mut self.ring[seat];
+            // the run's first row was the last draft's first one, and is the seat's now
+            assert!(ring.len() >= ride.taken, "no row is skipped");
+            ring.truncate(ride.taken);
+            assert_eq!(ring.last(), Some(&row(first)));
+            ring.extend((first + 1..=first + kept).map(row));
+            let next = |at: usize| told(seat, at + 1) + u32::from((at + 1).is_multiple_of(5));
+            let last = first + kept;
+            let tokens = (last..last + ride.wants).map(next).collect::<Vec<_>>();
+            let rows = (first + 1..=last).map(|at| told(seat, at)).collect();
+            drafted.push(DraftedBehind {
+                taken: ride.taken,
+                rows,
+                wants: ride.wants,
+                tokens: HeadTokens::to_the_length(tokens, ride.wants),
+            });
+        }
+        for (seat, drafts) in drafts.iter().enumerate() {
+            let cut = if stops == Some(seat) { &[][..] } else { drafts };
+            self.verify(seat, cut);
+        }
+        for (ride, own) in rides.iter().zip(drafted) {
+            self.seats[ride.seat].drafted_behind(own);
+        }
+        rides.len()
     }
 
     /// What the head has read of `seat` for good, against the seat's own rows from `first` on.
@@ -404,6 +453,81 @@ fn many_seats_share_a_draft_every_round() {
             own.step(seat, 1);
         }
     }
+}
+
+/// **A draft made behind its check is the draft its seat would have asked for**, beside any number of others, whatever the target
+/// keeps, and where the host keeps less than the device (a stop) it is dropped and the seat's next draft is made as ever.
+///
+/// **Mutation:** answer without comparing the rows: the seat that stopped is told the drafts behind the text it does not have.
+#[test]
+fn a_draft_behind_a_check_is_the_one_that_is_asked_for() {
+    for seats in [1, 8, 32] {
+        let (mut rides, mut waits) = (Script::new(seats), Script::new(seats));
+        for own in [&mut rides, &mut waits] {
+            own.whole = true;
+            (0..seats).for_each(|seat| own.step(seat, 3 + seat % 5));
+        }
+        let mut rode = 0;
+        let (rounds, stopped) = (24, 11);
+        for round in 0..rounds {
+            let asks = |own: &mut Script| {
+                let drafts = (0..seats).map(|seat| own.draft(seat, DEPTH));
+                drafts.collect::<Vec<_>>()
+            };
+            let before = rides.passes;
+            let drafts = asks(&mut rides);
+            assert_eq!(drafts, asks(&mut waits), "round {round} of {seats} seats");
+            // one seat alone, or as many as a pass holds the rows of: behind the first round nobody waits for the head
+            if seats <= PASS_ROWS / (DEPTH + 1) && round > 0 && round != stopped + 1 {
+                assert_eq!(rides.passes, before, "round {round} of {seats} seats");
+            }
+            let stops = (round == stopped).then_some(0);
+            rode += rides.check(&drafts, stops);
+            for (seat, drafts) in drafts.iter().enumerate() {
+                let cut = if stops == Some(seat) { &[][..] } else { drafts };
+                waits.verify(seat, cut);
+            }
+            for seat in 0..seats {
+                rides.is_read(seat, 0);
+            }
+        }
+        assert!(
+            rode >= (rounds - 2) * seats.min(PASS_ROWS / (DEPTH + 1)),
+            "{rode} rode"
+        );
+        assert!(rides.passes < waits.passes);
+        // the next turn of a chat goes on where its last answer ended, and a request that begins the seat anew finds nothing
+        for own in [&mut rides, &mut waits] {
+            own.step(0, 6);
+        }
+        assert_eq!(rides.draft(0, DEPTH), waits.draft(0, DEPTH));
+        rides.seats[0].begin();
+        assert!(rides.seats[0].behind.is_none());
+    }
+}
+
+/// A seat nobody asks any more has no draft made behind its checks after a few, a run too long for the ring has none, and so has a
+/// seat that wants more than the pass makes.
+#[test]
+fn a_seat_that_stops_asking_rides_no_more() {
+    let mut own = Script::new(1);
+    own.whole = true;
+    own.step(0, 4);
+    let drafts = own.draft(0, DEPTH);
+    let first = own.held[0];
+    let run = [told(0, first); AHEAD_ROWS + 1];
+    let ride = |own: &mut Script, rows: usize, most: usize| {
+        rides_behind(&mut own.seats, &[(0, first, &run[..rows])], PASS_ROWS, most).len()
+    };
+    assert_eq!(ride(&mut own, AHEAD_ROWS + 1, DEPTH), 0);
+    // a pass that makes fewer tokens than the seat asks for makes none, and that is no draft left unused
+    for _ in 0..=QUIET_DRAFTS {
+        assert_eq!(ride(&mut own, drafts.len() + 1, DEPTH - 1), 0);
+    }
+    for _ in 0..QUIET_DRAFTS {
+        assert_eq!(ride(&mut own, drafts.len() + 1, DEPTH), 1);
+    }
+    assert_eq!(ride(&mut own, drafts.len() + 1, DEPTH), 0);
 }
 
 /// A seat that no longer asks is drafted for no more, and one the gate let go leaves no readouts until its next request.

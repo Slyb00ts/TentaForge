@@ -13,9 +13,9 @@
 //! last row kept asks, and lies first. The rows behind it are no rows of the text, and join no ring.
 //!
 //! **What the host commits may be another text**, and then this draft is none: the engine compares the rows before it answers
-//! one ([`Drafted`]).
+//! one ([`DraftedBehind`]).
 
-use tenta_pool_runtime::head_drafts::HeadTokens;
+use tenta_pool_runtime::head_drafts::DraftedBehind;
 
 use crate::device::{MetalBatch, MetalBuffer};
 use crate::error::MetalError;
@@ -71,16 +71,6 @@ pub(in crate::nano) struct AheadDraft<'a> {
     pub(in crate::nano) taken: usize,
     pub(in crate::nano) tokens: &'a [u32],
     pub(in crate::nano) wants: usize,
-}
-
-/// **What such a draft came to**: the tokens of the rows the head read behind `taken` others, which are those of the verify the
-/// target kept but for the first and then its own last pick, and of the `wants` tokens asked for those proposed behind them.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(in crate::nano) struct Drafted {
-    pub(in crate::nano) taken: usize,
-    pub(in crate::nano) rows: Vec<u32>,
-    pub(in crate::nano) wants: usize,
-    pub(in crate::nano) tokens: HeadTokens,
 }
 
 /// The draft as its dispatches see it, its buffers in the pass's set.
@@ -151,7 +141,7 @@ impl AheadDraft<'_> {
         riding: &Riding,
         ended: bool,
         own: &mut Vec<Option<u32>>,
-    ) -> AppleResult<Option<Drafted>> {
+    ) -> AppleResult<Option<DraftedBehind>> {
         self.head.room = room.split_off(riding.ring + 1);
         self.ring.extend(room.pop());
         if !ended {
@@ -173,7 +163,7 @@ impl AheadDraft<'_> {
         let clean = order.clone().all(|row| of_the_head.get(row) == Some(&None));
         let chosen = laid[CHOSEN..].as_chunks::<8>().0;
         let rows = order.filter_map(|row| Some(!(u64::from_le_bytes(*chosen.get(row)?) as u32)));
-        Ok(Some(Drafted {
+        Ok(Some(DraftedBehind {
             taken: riding.taken,
             rows: rows.collect(),
             wants: riding.wants,
