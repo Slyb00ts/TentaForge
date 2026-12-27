@@ -16,7 +16,7 @@
 //! record's token tiles name the rows, sixteen a tile, and a lane loads the codes of the row its slot names. A slot without a row
 //! loads nothing: an expert has two or three rows of a step in the middle, and the activation takes no value of the others.
 
-use super::nano_int8::{WIDE_STEP_BYTES, dot_step, store_tiles, sums};
+use super::nano_int8::{TileOrder, WIDE_STEP_BYTES, dot_step, store_tiles, sums};
 use super::nano_int8_codes::NanoStored;
 use super::nano_product::ops;
 use crate::asm::{LoadQueue, Source};
@@ -331,7 +331,70 @@ v_lshl_add_u32 v{v}, v{v}, 4, v7"
     }
 }
 
-/// **The product.** Its arguments and its records are those of [`super::nano_int8`]'s activated ones, with two more meanings:
+/// The scales are in lanes 0 to 7 and 16 to 23. Only a group of four with no down record can be omitted. `s14`
+/// is the row count with a list, or 32 for unlisted records, which still write complete tiles.
+pub(super) fn scale_lanes(out: &mut Source, tile: u32) {
+    let first = 16 * tile;
+    ops(
+        out,
+        &format!(
+            "s_cmp_gt_u32 s14, {}
+s_cselect_b32 s40, 0xff, 15
+s_cmp_gt_u32 s14, {}
+s_cselect_b32 s40, 0xf00ff, s40
+s_cmp_gt_u32 s14, {}
+s_cselect_b32 exec_lo, 0x00ff00ff, s40",
+            first + 4,
+            first + 8,
+            first + 12
+        ),
+    );
+}
+
+/// Behind [`super::nano_int8`]'s permutation of neurons, each half wave has eight tokens. Store their codes in
+/// groups of four, including the padding through the last group the down product reads.
+pub(super) fn store_codes(out: &mut Source) {
+    for tile in 0..2 {
+        if tile == 1 {
+            ops(
+                out,
+                "s_cmp_le_u32 s49, 16
+s_cbranch_scc1 .Lnext
+s_add_u32 s32, s32, s17
+s_addc_u32 s33, s33, 0",
+            );
+        }
+        for half in 0..2 {
+            let first = 16 * tile + 4 * half;
+            if half == 1 {
+                out.line(&format!("s_cmp_le_u32 s14, {first}"));
+                out.line(&format!("s_cbranch_scc1 .Lshort{tile}"));
+            }
+            out.line(&format!("s_cmp_gt_u32 s14, {}", first + 8));
+            out.line("s_cselect_b32 s46, -1, 0xffff");
+            out.line("s_mov_b32 exec_lo, s46");
+            for (rt, place) in (0..2).zip([5, 13]) {
+                for e in 4 * half..4 * half + 4 {
+                    let v = sums(rt, tile) + e;
+                    let at = 64 + 16 * e;
+                    out.line(&format!("v_lshrrev_b32 v92, 8, v{v}"));
+                    out.line(&format!(
+                        "global_store_byte v{place}, v92, s[32:33] offset:{at}"
+                    ));
+                    out.line(&format!(
+                        "global_store_byte v{place}, v{v}, s[32:33] offset:{}",
+                        at + 512
+                    ));
+                }
+            }
+            out.line("s_mov_b32 exec_lo, -1");
+        }
+        out.label(&format!(".Lshort{tile}"));
+    }
+}
+
+/// **The product.** Its arguments and its records are those of [`super::nano_int8`]'s activated ones, with these changes.
+/// `0x20` holds the record stride of the grid and the number of records including empty ones.
 /// `0x08` are the token tiles of the step's rows, each once, and `0x40` the slots of the token tiles that the records count, four
 /// bytes each: the number of a row, or one that is not looked at. A matrix row has 24 blocks and lies right behind the one
 /// before it.
@@ -340,27 +403,19 @@ fn product() -> String {
         "nano_int16_mxfp4_picked_gfx1201_v1.s",
         "MXFP4 rows, a wave's in one piece, by the Q16B32 token rows of a step that the slots of a record name, activated and stored as Q16B32 token tiles.",
     );
+    out.comment("s26 the record, s27 its group of 32 matrix rows. Empty records form a suffix.");
+    out.line("s_lshr_b32 s26, ttmp9, 7");
+    out.line("s_and_b32 s27, ttmp9, 127");
+    out.label(".Lmore");
     ops(
         &mut out,
-        "s_load_dwordx8 s[4:11], s[0:1], 0x0
+        &format!(
+            "s_load_dwordx8 s[4:11], s[0:1], 0x0
 s_load_dwordx8 s[12:19], s[0:1], 0x20
 s_load_dwordx2 s[20:21], s[0:1], 0x40
 s_mov_b32 s60, 0x4b400000
 v_and_b32 v0, 31, v0
 s_waitcnt lgkmcnt(0)
-s_mul_hi_u32 s24, ttmp9, s13
-s_cmp_eq_u32 s12, 1
-s_cselect_b32 s24, ttmp9, s24
-s_mul_i32 s25, s24, s12
-s_sub_u32 s25, ttmp9, s25",
-    );
-    out.comment("s26 the record, s27 the group of rows");
-    ops(
-        &mut out,
-        &format!(
-            "s_cmp_eq_u32 s14, 0
-s_cselect_b32 s26, s24, s25
-s_cselect_b32 s27, s25, s24
 s_lshl_b32 s28, s26, 5
 s_add_u32 s10, s10, s28
 s_addc_u32 s11, s11, 0
@@ -447,7 +502,13 @@ s_cbranch_scc1 .Lone"
     out.comment("the last turn's words land in registers the stores use");
     out.line("s_wait_dscnt 0");
     out.line("s_waitcnt vmcnt(0)");
-    store_tiles(&mut out, 2, true, None, true);
+    out.line("s_cmp_eq_u64 s[18:19], 0");
+    out.line("s_cselect_b32 s14, 32, s49");
+    store_tiles(&mut out, 2, true, None, TileOrder::Picked);
+    out.label(".Lnext");
+    out.line("s_add_u32 s26, s26, s12");
+    out.line("s_cmp_lt_u32 s26, s13");
+    out.line("s_cbranch_scc1 .Lmore");
     out.label(".Ldone");
     out.line("s_endpgm");
     out.finish()

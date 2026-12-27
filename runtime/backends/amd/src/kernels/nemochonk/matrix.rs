@@ -620,9 +620,14 @@ pub(super) const fn picks(matrix: &ProductMatrix) -> bool {
         && matrix.stride() * WAVE_ROWS == NANO_PICKED_SEGMENT as usize
 }
 
+/// Records of the picked up product to start together. A record occupies 128 waves. The gather places all empty
+/// records at the end, so each wave can stop at the first one it meets. At 21 records the grid holds 2,688 waves.
+const PICKED_RECORDS: usize = 21;
+
 /// **The up products of a step's experts**, with the bits of [`recorded_products`] over codes of two bytes that leave
 /// activations. `tiles` hold each row of the step once, at its own number, and the record's token tiles are those of `slots`:
-/// sixteen numbers of rows each, or [`NO_ROW`]. With an address, `lists` is what [`listing`] would name.
+/// sixteen numbers of rows each, or [`NO_ROW`]. With an address, `lists` is what [`listing`] would name and a tile only has
+/// to be written through the last four-row group that [`turned_products`] reads.
 pub(super) fn picked_ups(
     matrix: ProductMatrix,
     tiles: TokenTiles,
@@ -630,14 +635,15 @@ pub(super) fn picked_ups(
     records: Records,
     (slots, lists): (u64, Option<u64>),
 ) -> io::Result<Dispatch> {
-    let groups = matrix.rows / WAVE_ROWS;
-    let workgroups = records.count * groups;
+    const GROUPS: usize = super::PAIR_WORDS / WAVE_ROWS;
+    const _: () = assert!(GROUPS == 128);
+    let stride = records.count.min(PICKED_RECORDS);
     if !picks(&matrix)
         || tiles.width != CodeWidth::Int16
         || tiles.columns != matrix.columns
         || records.by_part
-        || workgroups == 0
-        || workgroups as u64 * groups as u64 > u64::from(u32::MAX)
+        || records.count == 0
+        || records.count > u32::MAX as usize / (PART_WORDS * 4)
     {
         return Err(refused("a launch of no up products by picked rows"));
     }
@@ -645,13 +651,13 @@ pub(super) fn picked_ups(
     Ok(Dispatch {
         program: Program::NanoInt16Mxfp4Picked,
         barrier: true,
-        workgroups: u32::try_from(workgroups).map_err(super::other)?,
+        workgroups: (stride * GROUPS) as u32,
         arguments: vec![
             (0x00, matrix.weights),
             (0x08, tiles.address),
             (0x10, output),
             (0x18, records.address),
-            (0x20, groups as u64 | (tile_magic(groups) << 32)),
+            (0x20, low_high(stride, records.count)?),
             (0x28, low_high(0, matrix.columns / BLOCK_COLUMNS)?),
             (0x30, low_high(matrix.stride(), pitch)?),
             (0x38, lists.unwrap_or(0)),

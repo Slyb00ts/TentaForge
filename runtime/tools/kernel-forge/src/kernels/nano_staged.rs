@@ -36,7 +36,7 @@
 //! shares its token codes the same way (`libr4d/r4d_gemm_8a8_prefill.h` at 45bdf760b); its layout, its scales and its order
 //! of sums are others.
 
-use super::nano_int8::{STEP_BYTES, store_rows, store_tiles, sums};
+use super::nano_int8::{STEP_BYTES, TileOrder, store_rows, store_tiles, sums};
 use super::nano_int8_codes::{NanoStored, nibbles, shifted_books};
 use super::nano_live::{BLOCK, COLUMN, NANO_LIVE_SCALES, ROWS};
 use super::nano_product::ops;
@@ -770,7 +770,13 @@ s_cbranch_scc0 .Lturn",
     out.comment("the last turn's loads land in registers the stores use");
     out.line("s_wait_loadcnt 0");
     if activated {
-        store_tiles(&mut out, TOKEN_TILES as u32, false, Some(0), false);
+        store_tiles(
+            &mut out,
+            TOKEN_TILES as u32,
+            false,
+            Some(0),
+            TileOrder::Plain,
+        );
     } else {
         store_rows(&mut out, TOKEN_TILES as u32);
     }

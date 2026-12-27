@@ -301,13 +301,9 @@ mod step {
     pub const TOKENS: usize = 8;
     pub const EXPONENTS: usize = 10;
     pub const LIST: usize = RING + SLOT * SLOTS;
-    /// Loads of a slot, and how many of the slots behind it may be under way when it is read: with its own next ones they
-    /// are no more than the card counts.
-    pub const LOADS: usize = 11;
-    pub const BEHIND: usize = {
-        let (rest, room) = (LOADS * (SLOTS - 1), 63 - LOADS);
-        if rest < room { rest } else { room }
-    };
+    /// Keep a second slot's requests in flight. Filling the entire six-slot ring with outstanding loads
+    /// stalls the live-column reads when many waves walk different experts at once.
+    pub const BEHIND: usize = 11;
     /// The scalars that say what a slot is.
     pub const KINDS: usize = 52;
 }

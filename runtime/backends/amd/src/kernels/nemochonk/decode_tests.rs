@@ -47,7 +47,7 @@ const SIGNALS: u64 = 1 << 60;
 struct Walk<'a> {
     script: &'a Script,
     packet: usize,
-    turn: usize,
+    turns: std::vec::IntoIter<(usize, u64, u64)>,
     /// The signal the next packet waits for, or zero.
     waits: u64,
 }
@@ -60,7 +60,7 @@ impl Walk<'_> {
         if self.packet == plan.len() || self.waits != 0 && !lowered.contains(&self.waits) {
             return false;
         }
-        let turn = self.script.turns.get(self.turn).copied();
+        let turn = self.turns.next();
         let (after, posted, waits) = turn.unwrap_or((plan.len() - 1, 0, 0));
         if self.packet <= after {
             assert!(plan[self.packet].barrier, "a turn within a stage");
@@ -74,7 +74,6 @@ impl Walk<'_> {
             lowered.push(posted);
         }
         self.waits = waits;
-        self.turn += 1;
         true
     }
 }
@@ -87,7 +86,7 @@ fn walked(scripts: &[Script], ahead: usize, mut memory: Option<&mut Memory>) {
     let walks = scripts.iter().map(|script| Walk {
         script,
         packet: 0,
-        turn: 0,
+        turns: script.step_turns().into_iter(),
         waits: script.gate.unwrap_or(0),
     });
     let mut walks = walks.collect::<Vec<_>>();
@@ -698,6 +697,32 @@ fn a_choice_off_a_pair_is_refused() {
     assert!(world.scripts(0, exact(false)).is_ok());
     let error = world.scripts(0, exact(true)).err().unwrap().to_string();
     assert!(error.contains("a choice of positions"), "{error}");
+}
+
+/// A step's single packet may signal its answer even when its queue waits for another at
+/// the same place. Neighbouring packets that run beside each other need a common barrier.
+#[test]
+fn the_signals_of_single_packets_and_of_a_whole_stage() {
+    let packet = || copied_quads(0, 0, 1).unwrap();
+    let mut script = Script::default();
+    assert!(script.step_post(8).is_err());
+    script.stage([packet()]);
+    script.step_post(8).unwrap();
+    script.wait(16).unwrap();
+    script.stage([packet(), packet()]);
+    script.step_post(24).unwrap();
+    script.stage([packet()]);
+    script.wait(32).unwrap();
+    script.step_post(40).unwrap();
+    script.stage([packet()]);
+    assert_eq!(
+        script.turns,
+        [(0, 0, 16), (2, 24, 0), (3, 0, 32), (3, 40, 0)]
+    );
+    assert_eq!(
+        script.step_turns(),
+        [(0, 8, 16), (2, 24, 0), (3, 0, 32), (3, 40, 0)]
+    );
 }
 
 /// Over the whole target every signal of a step is lowered once and awaited, no queue waits for ever, and the packets end

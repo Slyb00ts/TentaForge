@@ -5,22 +5,19 @@
 // =============================================================================
 
         .text
+        // s26 the record, s27 its group of 32 matrix rows. Empty records form a suffix.
+        s_lshr_b32 s26, ttmp9, 7
+        s_and_b32 s27, ttmp9, 127
+.Lmore:
         s_load_dwordx8 s[4:11], s[0:1], 0x0
         s_load_dwordx8 s[12:19], s[0:1], 0x20
         s_load_dwordx2 s[20:21], s[0:1], 0x40
         s_mov_b32 s60, 0x4b400000
         v_and_b32 v0, 31, v0
+        s_wait_dscnt 0x0
         s_wait_kmcnt 0x0
-        s_mul_hi_u32 s24, ttmp9, s13
-        s_cmp_eq_u32 s12, 1
-        s_cselect_b32 s24, ttmp9, s24
-        s_mul_i32 s25, s24, s12
-        s_sub_u32 s25, ttmp9, s25
-        // s26 the record, s27 the group of rows
-        s_cmp_eq_u32 s14, 0
-        s_cselect_b32 s26, s24, s25
-        s_cselect_b32 s27, s25, s24
         s_lshl_b32 s28, s26, 5
+        s_wait_alu 0xfffe
         s_add_u32 s10, s10, s28
         s_addc_u32 s11, s11, 0
         s_load_dwordx8 s[44:51], s[10:11], 0x0
@@ -30,11 +27,13 @@
         s_cbranch_scc1 .Ldone
         s_add_u32 s4, s4, s44
         s_addc_u32 s5, s5, s45
+        s_wait_alu 0xfffe
         s_add_u32 s4, s4, s28
         s_addc_u32 s5, s5, 0
         s_add_u32 s8, s8, s46
         s_addc_u32 s9, s9, s47
         s_lshl_b32 s28, s48, 6
+        s_wait_alu 0xfffe
         s_add_u32 s20, s20, s28
         s_addc_u32 s21, s21, 0
         s_mov_b32 s58, 0x43800000
@@ -263,6 +262,7 @@
         s_mov_b32 s40, 6
 .Lturn2x8:
         // the last turn asks for no tokens of a next one
+        s_wait_alu 0xfffe
         s_cmp_eq_u32 s40, 1
         s_cselect_b32 s74, 0, s70
         s_cselect_b32 s75, 0, s71
@@ -1003,6 +1003,7 @@
         global_load_dword v131, v6, s[6:7] offset:3264
         s_mov_b32 exec_lo, -1
         s_sub_u32 s40, s40, 1
+        s_wait_alu 0xfffe
         s_cmp_eq_u32 s40, 0
         s_cbranch_scc0 .Lturn2x8
         s_branch .Lstore
@@ -1022,6 +1023,7 @@
         s_mov_b32 s40, 6
 .Lturn1x8:
         // the last turn asks for no tokens of a next one
+        s_wait_alu 0xfffe
         s_cmp_eq_u32 s40, 1
         s_cselect_b32 s74, 0, s70
         s_cselect_b32 s75, 0, s71
@@ -1506,6 +1508,7 @@
         global_load_dword v235, v4, s[6:7] offset:3264
         s_mov_b32 exec_lo, -1
         s_sub_u32 s40, s40, 1
+        s_wait_alu 0xfffe
         s_cmp_eq_u32 s40, 0
         s_cbranch_scc0 .Lturn1x8
         s_branch .Lstore
@@ -1519,6 +1522,7 @@
         s_mov_b32 s40, 6
 .Lturn1x2:
         // the last turn asks for no tokens of a next one
+        s_wait_alu 0xfffe
         s_cmp_eq_u32 s40, 1
         s_cselect_b32 s74, 0, s70
         s_cselect_b32 s75, 0, s71
@@ -1859,6 +1863,7 @@
         global_load_dword v235, v4, s[6:7] offset:3264
         s_mov_b32 exec_lo, -1
         s_sub_u32 s40, s40, 1
+        s_wait_alu 0xfffe
         s_cmp_eq_u32 s40, 0
         s_cbranch_scc0 .Lturn1x2
 .Lstore:
@@ -1866,7 +1871,10 @@
         s_wait_dscnt 0
         s_wait_loadcnt 0x0
         s_wait_storecnt 0x0
+        s_cmp_eq_u64 s[18:19], 0
+        s_cselect_b32 s14, 32, s49
         s_mul_i32 s28, s27, 1088
+        s_wait_alu 0xfffe
         s_add_u32 s8, s8, s28
         s_addc_u32 s9, s9, 0
         v_mov_b32 v95, 0x46fefe00
@@ -2046,6 +2054,7 @@
         v_dual_mul_f32 v156, v156, v172 :: v_dual_mul_f32 v157, v157, v173
         v_dual_mul_f32 v158, v158, v174 :: v_dual_mul_f32 v159, v159, v175
         v_cmp_gt_f32 vcc_lo, 0x3e800000, v16
+        s_wait_alu 0xfffd
         v_cndmask_b32 v16, v144, v128, vcc_lo
         v_cmp_gt_f32 vcc_lo, 0x3e800000, v17
         s_wait_alu 0xfffd
@@ -2201,11 +2210,19 @@
         v_cmp_class_f32 s21, v88, 0x203
         v_cmp_gt_f32 s22, 0x0d800000, v88
         s_or_b32 vcc_lo, s21, s22
+        s_wait_alu 0xf1ff
         v_cndmask_b32_e64 v90, v90, 0, s22
         v_cndmask_b32_e64 v90, v90, 0x7fc00000, s21
         s_wait_alu 0xfffe
         v_cndmask_b32 v91, v91, v94, vcc_lo
-        s_mov_b32 exec_lo, 0x00ff00ff
+        s_cmp_gt_u32 s14, 4
+        s_cselect_b32 s40, 0xff, 15
+        s_cmp_gt_u32 s14, 8
+        s_wait_alu 0xfffe
+        s_cselect_b32 s40, 0xf00ff, s40
+        s_cmp_gt_u32 s14, 12
+        s_wait_alu 0xfffe
+        s_cselect_b32 exec_lo, 0x00ff00ff, s40
         global_store_dword v6, v90, s[8:9]
         s_mov_b32 exec_lo, -1
         s_or_b32 s42, s42, s21
@@ -2599,7 +2616,14 @@
         v_cndmask_b32_e64 v90, v90, 0x7fc00000, s21
         s_wait_alu 0xfffe
         v_cndmask_b32 v91, v91, v94, vcc_lo
-        s_mov_b32 exec_lo, 0x00ff00ff
+        s_cmp_gt_u32 s14, 20
+        s_cselect_b32 s40, 0xff, 15
+        s_cmp_gt_u32 s14, 24
+        s_wait_alu 0xfffe
+        s_cselect_b32 s40, 0xf00ff, s40
+        s_cmp_gt_u32 s14, 28
+        s_wait_alu 0xfffe
+        s_cselect_b32 exec_lo, 0x00ff00ff, s40
         global_store_dword v6, v90, s[8:9]
         s_mov_b32 exec_lo, -1
         s_or_b32 s42, s42, s21
@@ -2673,23 +2697,32 @@
         v_cmp_ne_u32 s36, 0, v11
         v_cmp_ne_u32 s37, 0, v12
         s_lshr_b32 s38, s36, 16
+        s_wait_alu 0xfffe
         s_or_b32 s36, s36, s38
         s_lshr_b32 s38, s37, 16
+        s_wait_alu 0xfffe
         s_or_b32 s37, s37, s38
+        s_wait_alu 0xfffe
         s_pack_ll_b32_b16 s38, s36, s37
         s_cmp_eq_u64 s[18:19], 0
+        s_wait_alu 0xfffe
         s_cselect_b32 s38, -1, s38
         s_cselect_b32 s41, 0, -1
+        s_wait_alu 0xfffe
         s_pack_ll_b32_b16 s36, s38, s38
         s_pack_hh_b32_b16 s37, s38, s38
         s_bcnt1_i32_b32 s39, s38
         s_ctz_i32_b32 s40, s38
+        s_wait_alu 0xfffe
         s_max_i32 s40, s40, 0
+        s_wait_alu 0xfffe
         s_lshl_b32 s40, s40, 3
         s_mul_i32 s28, s48, 4224
+        s_wait_alu 0xfffe
         s_add_u32 s34, s18, s28
         s_addc_u32 s35, s19, 0
         s_lshl_b32 s28, s27, 3
+        s_wait_alu 0xfffe
         s_add_u32 s34, s34, s28
         s_addc_u32 s35, s35, 0
         // v15 the neuron's place, v14 what the list says of it
@@ -2743,112 +2776,140 @@
         s_wait_alu 0xfffe
         s_max_u32 s39, s39, s28
         s_mul_i32 s28, s27, 7
+        s_wait_alu 0xfffe
         s_sub_u32 s28, 4096, s28
+        s_wait_alu 0xfffe
         v_mov_b32 v8, s28
         s_wait_alu 0xfffe
         v_mov_b32 v9, s39
         s_and_b32 exec_lo, s41, 1
         global_store_byte v8, v9, s[34:35]
         s_mov_b32 exec_lo, -1
+        s_cmp_gt_u32 s14, 8
+        s_cselect_b32 s46, -1, 0xffff
+        s_mov_b32 exec_lo, s46
         v_lshrrev_b32 v92, 8, v16
         global_store_byte v5, v92, s[32:33] offset:64
         global_store_byte v5, v16, s[32:33] offset:576
-        v_lshrrev_b32 v92, 8, v48
-        global_store_byte v13, v92, s[32:33] offset:64
-        global_store_byte v13, v48, s[32:33] offset:576
         v_lshrrev_b32 v92, 8, v17
         global_store_byte v5, v92, s[32:33] offset:80
         global_store_byte v5, v17, s[32:33] offset:592
-        v_lshrrev_b32 v92, 8, v49
-        global_store_byte v13, v92, s[32:33] offset:80
-        global_store_byte v13, v49, s[32:33] offset:592
         v_lshrrev_b32 v92, 8, v18
         global_store_byte v5, v92, s[32:33] offset:96
         global_store_byte v5, v18, s[32:33] offset:608
-        v_lshrrev_b32 v92, 8, v50
-        global_store_byte v13, v92, s[32:33] offset:96
-        global_store_byte v13, v50, s[32:33] offset:608
         v_lshrrev_b32 v92, 8, v19
         global_store_byte v5, v92, s[32:33] offset:112
         global_store_byte v5, v19, s[32:33] offset:624
+        v_lshrrev_b32 v92, 8, v48
+        global_store_byte v13, v92, s[32:33] offset:64
+        global_store_byte v13, v48, s[32:33] offset:576
+        v_lshrrev_b32 v92, 8, v49
+        global_store_byte v13, v92, s[32:33] offset:80
+        global_store_byte v13, v49, s[32:33] offset:592
+        v_lshrrev_b32 v92, 8, v50
+        global_store_byte v13, v92, s[32:33] offset:96
+        global_store_byte v13, v50, s[32:33] offset:608
         v_lshrrev_b32 v92, 8, v51
         global_store_byte v13, v92, s[32:33] offset:112
         global_store_byte v13, v51, s[32:33] offset:624
+        s_mov_b32 exec_lo, -1
+        s_cmp_le_u32 s14, 4
+        s_cbranch_scc1 .Lshort0
+        s_cmp_gt_u32 s14, 12
+        s_cselect_b32 s46, -1, 0xffff
+        s_mov_b32 exec_lo, s46
         v_lshrrev_b32 v92, 8, v20
         global_store_byte v5, v92, s[32:33] offset:128
         global_store_byte v5, v20, s[32:33] offset:640
-        v_lshrrev_b32 v92, 8, v52
-        global_store_byte v13, v92, s[32:33] offset:128
-        global_store_byte v13, v52, s[32:33] offset:640
         v_lshrrev_b32 v92, 8, v21
         global_store_byte v5, v92, s[32:33] offset:144
         global_store_byte v5, v21, s[32:33] offset:656
-        v_lshrrev_b32 v92, 8, v53
-        global_store_byte v13, v92, s[32:33] offset:144
-        global_store_byte v13, v53, s[32:33] offset:656
         v_lshrrev_b32 v92, 8, v22
         global_store_byte v5, v92, s[32:33] offset:160
         global_store_byte v5, v22, s[32:33] offset:672
-        v_lshrrev_b32 v92, 8, v54
-        global_store_byte v13, v92, s[32:33] offset:160
-        global_store_byte v13, v54, s[32:33] offset:672
         v_lshrrev_b32 v92, 8, v23
         global_store_byte v5, v92, s[32:33] offset:176
         global_store_byte v5, v23, s[32:33] offset:688
+        v_lshrrev_b32 v92, 8, v52
+        global_store_byte v13, v92, s[32:33] offset:128
+        global_store_byte v13, v52, s[32:33] offset:640
+        v_lshrrev_b32 v92, 8, v53
+        global_store_byte v13, v92, s[32:33] offset:144
+        global_store_byte v13, v53, s[32:33] offset:656
+        v_lshrrev_b32 v92, 8, v54
+        global_store_byte v13, v92, s[32:33] offset:160
+        global_store_byte v13, v54, s[32:33] offset:672
         v_lshrrev_b32 v92, 8, v55
         global_store_byte v13, v92, s[32:33] offset:176
         global_store_byte v13, v55, s[32:33] offset:688
+        s_mov_b32 exec_lo, -1
+.Lshort0:
         s_cmp_le_u32 s49, 16
-        s_cbranch_scc1 .Ldone
+        s_cbranch_scc1 .Lnext
         s_add_u32 s32, s32, s17
         s_addc_u32 s33, s33, 0
+        s_cmp_gt_u32 s14, 24
+        s_cselect_b32 s46, -1, 0xffff
+        s_mov_b32 exec_lo, s46
         v_lshrrev_b32 v92, 8, v24
         global_store_byte v5, v92, s[32:33] offset:64
         global_store_byte v5, v24, s[32:33] offset:576
-        v_lshrrev_b32 v92, 8, v56
-        global_store_byte v13, v92, s[32:33] offset:64
-        global_store_byte v13, v56, s[32:33] offset:576
         v_lshrrev_b32 v92, 8, v25
         global_store_byte v5, v92, s[32:33] offset:80
         global_store_byte v5, v25, s[32:33] offset:592
-        v_lshrrev_b32 v92, 8, v57
-        global_store_byte v13, v92, s[32:33] offset:80
-        global_store_byte v13, v57, s[32:33] offset:592
         v_lshrrev_b32 v92, 8, v26
         global_store_byte v5, v92, s[32:33] offset:96
         global_store_byte v5, v26, s[32:33] offset:608
-        v_lshrrev_b32 v92, 8, v58
-        global_store_byte v13, v92, s[32:33] offset:96
-        global_store_byte v13, v58, s[32:33] offset:608
         v_lshrrev_b32 v92, 8, v27
         global_store_byte v5, v92, s[32:33] offset:112
         global_store_byte v5, v27, s[32:33] offset:624
+        v_lshrrev_b32 v92, 8, v56
+        global_store_byte v13, v92, s[32:33] offset:64
+        global_store_byte v13, v56, s[32:33] offset:576
+        v_lshrrev_b32 v92, 8, v57
+        global_store_byte v13, v92, s[32:33] offset:80
+        global_store_byte v13, v57, s[32:33] offset:592
+        v_lshrrev_b32 v92, 8, v58
+        global_store_byte v13, v92, s[32:33] offset:96
+        global_store_byte v13, v58, s[32:33] offset:608
         v_lshrrev_b32 v92, 8, v59
         global_store_byte v13, v92, s[32:33] offset:112
         global_store_byte v13, v59, s[32:33] offset:624
+        s_mov_b32 exec_lo, -1
+        s_cmp_le_u32 s14, 20
+        s_cbranch_scc1 .Lshort1
+        s_cmp_gt_u32 s14, 28
+        s_cselect_b32 s46, -1, 0xffff
+        s_mov_b32 exec_lo, s46
         v_lshrrev_b32 v92, 8, v28
         global_store_byte v5, v92, s[32:33] offset:128
         global_store_byte v5, v28, s[32:33] offset:640
-        v_lshrrev_b32 v92, 8, v60
-        global_store_byte v13, v92, s[32:33] offset:128
-        global_store_byte v13, v60, s[32:33] offset:640
         v_lshrrev_b32 v92, 8, v29
         global_store_byte v5, v92, s[32:33] offset:144
         global_store_byte v5, v29, s[32:33] offset:656
-        v_lshrrev_b32 v92, 8, v61
-        global_store_byte v13, v92, s[32:33] offset:144
-        global_store_byte v13, v61, s[32:33] offset:656
         v_lshrrev_b32 v92, 8, v30
         global_store_byte v5, v92, s[32:33] offset:160
         global_store_byte v5, v30, s[32:33] offset:672
-        v_lshrrev_b32 v92, 8, v62
-        global_store_byte v13, v92, s[32:33] offset:160
-        global_store_byte v13, v62, s[32:33] offset:672
         v_lshrrev_b32 v92, 8, v31
         global_store_byte v5, v92, s[32:33] offset:176
         global_store_byte v5, v31, s[32:33] offset:688
+        v_lshrrev_b32 v92, 8, v60
+        global_store_byte v13, v92, s[32:33] offset:128
+        global_store_byte v13, v60, s[32:33] offset:640
+        v_lshrrev_b32 v92, 8, v61
+        global_store_byte v13, v92, s[32:33] offset:144
+        global_store_byte v13, v61, s[32:33] offset:656
+        v_lshrrev_b32 v92, 8, v62
+        global_store_byte v13, v92, s[32:33] offset:160
+        global_store_byte v13, v62, s[32:33] offset:672
         v_lshrrev_b32 v92, 8, v63
         global_store_byte v13, v92, s[32:33] offset:176
         global_store_byte v13, v63, s[32:33] offset:688
+        s_mov_b32 exec_lo, -1
+.Lshort1:
+.Lnext:
+        s_add_u32 s26, s26, s12
+        s_cmp_lt_u32 s26, s13
+        s_cbranch_scc1 .Lmore
 .Ldone:
         s_endpgm

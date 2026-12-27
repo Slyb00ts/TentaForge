@@ -850,12 +850,12 @@ impl StepBench<'_> {
                 TokenMixer::Sparse(_) => false,
             };
             if far {
-                desk.script.post(self.signal(id, StepEvent::Read))?;
+                desk.script.step_post(self.signal(id, StepEvent::Read))?;
             }
             if let Some(layer) = routed {
                 let choosing = self.choosing(&mut desk, layer)?;
                 desk.script.stage(choosing);
-                desk.script.post(self.signal(id, StepEvent::Scored))?;
+                desk.script.step_post(self.signal(id, StepEvent::Scored))?;
                 self.first_experts(&mut desk, id, layer)?;
             }
             match &layer.attention {
@@ -886,7 +886,7 @@ impl StepBench<'_> {
         let shared = self.readout.len() > 1;
         if shared {
             desk.script
-                .post(self.signal(NANO.layers, StepEvent::Read))?;
+                .step_post(self.signal(NANO.layers, StepEvent::Read))?;
         }
         let logits = self.read_out(&mut desk, 0)?;
         desk.script.stage(logits);
@@ -1327,7 +1327,7 @@ impl StepBench<'_> {
         }
         desk.script.stage(stage);
         if self.paired() {
-            desk.script.post(self.signal(id, StepEvent::Queried))?;
+            desk.script.step_post(self.signal(id, StepEvent::Queried))?;
         }
         if choice.is_some() {
             desk.script.wait(self.signal(id, StepEvent::Chosen))?;
@@ -1404,7 +1404,7 @@ impl StepBench<'_> {
     /// A dense pair on the first card, and what the next visit adds to its answer.
     fn dense(&self, desk: &mut Desk, id: usize, pairs: &[ProductPair]) -> io::Result<Beside> {
         if self.parted() {
-            desk.script.post(self.signal(id, StepEvent::Shared))?;
+            desk.script.step_post(self.signal(id, StepEvent::Shared))?;
         }
         for packet in self.pair(desk, 0, pairs)? {
             desk.script.stage(packet);
@@ -1426,7 +1426,7 @@ impl StepBench<'_> {
         desk.aside.wait(self.signal(id, StepEvent::Scored))?;
         desk.aside.stage([self.route(id)?]);
         if self.paired() {
-            desk.aside.post(self.signal(id, StepEvent::Routed))?;
+            desk.aside.step_post(self.signal(id, StepEvent::Routed))?;
         }
         for packet in self.experts(id, 0, layer)? {
             desk.aside.stage([packet]);
@@ -1460,7 +1460,7 @@ impl StepBench<'_> {
         let to = close(near.wide, STREAM_WORDS);
         let widened = self.product(desk, &[layer.widen], reduced, to)?;
         desk.aside.stage(widened);
-        desk.aside.post(self.signal(id, StepEvent::Widened))
+        desk.aside.step_post(self.signal(id, StepEvent::Widened))
     }
 
     /// The shared pair of a routed layer, of which the first card has its part in a coded step or alone. The answer is what the
@@ -1468,7 +1468,7 @@ impl StepBench<'_> {
     fn routed(&self, desk: &mut Desk, id: usize, layer: &ExpertLayer) -> io::Result<Beside> {
         let near = self.near();
         if self.paired() {
-            desk.script.post(self.signal(id, StepEvent::Shared))?;
+            desk.script.step_post(self.signal(id, StepEvent::Shared))?;
         }
         if self.parted() || !self.paired() {
             for packet in self.pair(desk, 0, &layer.shared)? {
@@ -1519,13 +1519,13 @@ impl StepBench<'_> {
                             let own = self.parted_output(&mut desk, 1, layer)?;
                             desk.script.stage(own);
                         }
-                        desk.script.post(self.signal(id, StepEvent::Headed))?;
+                        desk.script.step_post(self.signal(id, StepEvent::Headed))?;
                     }
                 }
                 TokenMixer::Sparse(layer) => {
                     desk.script.wait(self.signal(id, StepEvent::Queried))?;
                     self.second_sparse(&mut desk, id, layer)?;
-                    desk.script.post(self.signal(id, StepEvent::Headed))?;
+                    desk.script.step_post(self.signal(id, StepEvent::Headed))?;
                 }
             }
             let pairs = match &layer.forward {
@@ -1541,7 +1541,7 @@ impl StepBench<'_> {
             for packet in self.pair(&mut desk, 1, pairs)? {
                 desk.script.stage(packet);
             }
-            desk.script.post(self.signal(id, StepEvent::Reduced))?;
+            desk.script.step_post(self.signal(id, StepEvent::Reduced))?;
         }
         if self.readout.len() > 1 {
             desk.script
@@ -1550,7 +1550,7 @@ impl StepBench<'_> {
             let logits = self.read_out(&mut desk, 1)?;
             desk.script.stage(logits);
             desk.script
-                .post(self.signal(NANO.layers, StepEvent::Headed))?;
+                .step_post(self.signal(NANO.layers, StepEvent::Headed))?;
         }
         self.rested(&mut desk.script, 1)?;
         self.rested(&mut desk.aside, 1)?;
@@ -1573,7 +1573,7 @@ impl StepBench<'_> {
         for packet in experts {
             desk.aside.stage([packet]);
         }
-        desk.aside.post(self.signal(id, StepEvent::Picked))
+        desk.aside.step_post(self.signal(id, StepEvent::Picked))
     }
 
     /// The second card's part of a sparse layer: the positions' codes, the choice for both cards, and its own positions.
@@ -1607,7 +1607,7 @@ impl StepBench<'_> {
                 };
                 desk.script.choose(&choice, first)?;
             }
-            desk.script.post(self.signal(id, StepEvent::Chosen))?;
+            desk.script.step_post(self.signal(id, StepEvent::Chosen))?;
         }
         for packet in self.attention(1, layer)? {
             desk.script.stage([packet]);

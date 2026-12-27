@@ -1167,7 +1167,12 @@ s_cbranch_scc0 .Ltiles0",
             0
         };
         let lists = wide && weights == NanoStored::Mxfp4;
-        store_tiles(&mut out, loops[0], wide, together.then_some(local), lists);
+        let order = if lists {
+            TileOrder::Listed
+        } else {
+            TileOrder::Plain
+        };
+        store_tiles(&mut out, loops[0], wide, together.then_some(local), order);
     } else {
         store_rows(&mut out, loops[0]);
     }
@@ -1303,16 +1308,25 @@ fn activate(out: &mut Source, tt: u32) {
     pairs(out, &|_, v| format!("v_dual_mul_f32 v{v}, v{v}, v{v}"));
 }
 
+/// How an activated product leaves its rows for the down product.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum TileOrder {
+    Plain,
+    Listed,
+    Picked,
+}
+
 /// The activated sums as one block of the output's token tiles. The 32 rows of the wave are the block's columns. A token's
 /// scale is one for the blocks of all waves of a workgroup, which tell each other their largest values at `shared` in local
-/// memory: `s50` is the wave's number. Of a program that `lists`, the codes of a block may lie as [`live_places`] says.
+/// memory. `s50` is the wave's number. A program with lists can store the codes of a block as [`live_places`] says.
 pub(super) fn store_tiles(
     out: &mut Source,
     tiles: u32,
     wide: bool,
     shared: Option<usize>,
-    lists: bool,
+    order: TileOrder,
 ) {
+    let lists = order != TileOrder::Plain;
     // v5 the byte of the lane's column behind its token's lane in the first row tile, v6 its token's scale
     ops(
         out,
@@ -1419,11 +1433,15 @@ v_cmp_gt_f32 s22, 0x0d800000, v88
 s_or_b32 vcc_lo, s21, s22
 v_cndmask_b32_e64 v90, v90, 0, s22
 v_cndmask_b32_e64 v90, v90, 0x7fc00000, s21
-v_cndmask_b32 v91, v91, v94, vcc_lo
-s_mov_b32 exec_lo, 0x00ff00ff
-global_store_dword v6, v90, s[8:9]
-s_mov_b32 exec_lo, -1",
+v_cndmask_b32 v91, v91, v94, vcc_lo",
         );
+        if order == TileOrder::Picked {
+            super::nano_picked::scale_lanes(out, tt);
+        } else {
+            out.line("s_mov_b32 exec_lo, 0x00ff00ff");
+        }
+        out.line("global_store_dword v6, v90, s[8:9]");
+        out.line("s_mov_b32 exec_lo, -1");
         if lists {
             out.line("s_or_b32 s42, s42, s21");
         }
@@ -1482,6 +1500,10 @@ s_mov_b32 exec_lo, -1",
     }
     out.label(".Lcoded");
     live_places(out, wide);
+    if order == TileOrder::Picked {
+        super::nano_picked::store_codes(out);
+        return;
+    }
     for tt in 0..tiles {
         for e in 0..8 {
             for (rt, place) in (0..2).zip([5, 13]) {

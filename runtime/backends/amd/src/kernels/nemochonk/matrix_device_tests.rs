@@ -886,6 +886,10 @@ fn turned_products_hold_the_definition() {
 #[test]
 #[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
 fn an_up_product_lists_its_live_neurons() {
+    // Cross the grid stride, with a second record behind both the short and full stores.
+    const COUNTS: [usize; 20] = [
+        1, 2, 3, 4, 5, 7, 8, 9, 10, 12, 13, 16, 17, 18, 21, 25, 29, 38, 64, 71,
+    ];
     let mut runner = runner();
     let mut noise = Noise(29);
     let shape = ProductMatrix {
@@ -898,7 +902,7 @@ fn an_up_product_lists_its_live_neurons() {
         skipped: 0,
     };
     let bytes = shape.bytes();
-    let mut made = made_matrix(&mut noise, 39, LIVE_COUNTS.len() * bytes);
+    let mut made = made_matrix(&mut noise, 39, COUNTS.len() * bytes);
     // Blocks of neurons of which none, few or all have a sum.
     for block in made.chunks_mut(32 * shape.stride()) {
         let share = [0, 1, 6, 12, 1][noise.next() as usize % 5];
@@ -912,7 +916,7 @@ fn an_up_product_lists_its_live_neurons() {
     let mut weights = runner.allocate_device(made.len() as u64).unwrap();
     weights.write(0, &made).unwrap();
     let width = CodeWidth::Int16;
-    let latents = LIVE_COUNTS.map(|rows| {
+    let latents = COUNTS.map(|rows| {
         let mut made = made_rows(&mut noise, rows, LATENT_WORDS, false);
         if rows == 17 {
             made[5 * LATENT_WORDS + 9] = f32::NAN;
@@ -926,13 +930,15 @@ fn an_up_product_lists_its_live_neurons() {
     held.write(0, &tiles).unwrap();
     let tile_bytes = width.tile_bytes(PAIR_WORDS);
     let (mut words, mut tile) = (Vec::new(), 0);
-    for (index, rows) in LIVE_COUNTS.into_iter().enumerate() {
+    for (index, rows) in COUNTS.into_iter().enumerate() {
         let places = ((index * bytes) as u64, (tile * tile_bytes) as u64);
         let leaves = (Leaves::Activated, width);
         let most = (PAIR_WORDS, width.record_rows());
         part_records(&mut words, places, (tile, rows), leaves, most).unwrap();
         tile += rows.div_ceil(TILE_ROWS);
     }
+    // Empty records behind the last live one must not touch their zero output offset.
+    words.resize(words.len() + 5 * PART_WORDS, 0);
     let table = words.iter().flat_map(|v| v.to_le_bytes());
     let table = table.collect::<Vec<_>>();
     let mut records = runner.allocate_device(table.len() as u64).unwrap();
@@ -948,7 +954,7 @@ fn an_up_product_lists_its_live_neurons() {
     let mut steps = runner.allocate_device(tiles.len() as u64).unwrap();
     steps.write(0, &tiles).unwrap();
     let (mut named, mut at) = (Vec::new(), 0);
-    for rows in LIVE_COUNTS {
+    for rows in COUNTS {
         named.extend((at..at + rows).map(|at| stepped(at) as u32));
         named.resize(named.len().next_multiple_of(TILE_ROWS), NO_ROW);
         at += rows;
@@ -978,7 +984,39 @@ fn an_up_product_lists_its_live_neurons() {
     });
     let parts = parts.collect::<Vec<_>>();
     let (want, want_lists) = listed(&parts, width);
-    for picked in [false, true] {
+    let plain = parts
+        .iter()
+        .flat_map(|rows| tiled(rows, width))
+        .collect::<Vec<_>>();
+    let mut picked_tiles = want.clone();
+    // A listed, picked product writes even the padding of the last four-row group, then stops.
+    // Hold every other byte of the tile to its initial value, including both halves of each code.
+    let mut remaining = picked_tiles.as_mut_slice();
+    for count in COUNTS {
+        let (part, rest) = remaining.split_at_mut(count.div_ceil(TILE_ROWS) * tile_bytes);
+        remaining = rest;
+        let written = (count - 1) % TILE_ROWS + 1;
+        for block in part
+            .rchunks_exact_mut(tile_bytes)
+            .next()
+            .unwrap()
+            .chunks_exact_mut(width.step_bytes())
+        {
+            for row in written.next_multiple_of(width.turned_rows())..TILE_ROWS {
+                block[4 * row..4 * row + 4].fill(0xa5);
+                for half in block[64..].as_chunks_mut::<{ TILE_ROWS * 16 }>().0 {
+                    half[16 * row..16 * row + 16].fill(0xa5);
+                }
+            }
+        }
+    }
+    assert!(remaining.is_empty());
+    let untouched = vec![0xee; want_lists.len()];
+    for (picked, turn, want, want_lists) in [
+        (false, true, &want, &want_lists),
+        (true, true, &picked_tiles, &want_lists),
+        (true, false, &plain, &untouched),
+    ] {
         let mut out = runner.allocate_device((tile * tile_bytes) as u64).unwrap();
         out.write(0, &vec![0xa5; tile * tile_bytes]).unwrap();
         let mut lists = runner.allocate_device(list_bytes(tile) as u64).unwrap();
@@ -990,7 +1028,7 @@ fn an_up_product_lists_its_live_neurons() {
                 from,
                 out.va(),
                 records,
-                (slots.va(), Some(lists.va())),
+                (slots.va(), turn.then(|| lists.va())),
             )
         } else {
             let from = matrix.tiles(held.va(), width);
@@ -999,7 +1037,7 @@ fn an_up_product_lists_its_live_neurons() {
         };
         runner.submit(&[packet.unwrap()]).unwrap();
         let got_lists = read(&mut runner, &lists, want_lists.len());
-        let astray = got_lists.iter().zip(&want_lists);
+        let astray = got_lists.iter().zip(want_lists);
         let astray = astray.clone().position(|(a, b)| a != b);
         assert_eq!(
             astray.map(|at| (
@@ -1009,7 +1047,7 @@ fn an_up_product_lists_its_live_neurons() {
                 want_lists[at]
             )),
             None,
-            "{width:?}, picked {picked}: a list"
+            "{width:?}, picked {picked}, turned {turn}: a list"
         );
         let got = read(&mut runner, &out, want.len());
         for (at, (got, want)) in got.chunks(4).zip(want.chunks(4)).enumerate() {
@@ -1017,12 +1055,12 @@ fn an_up_product_lists_its_live_neurons() {
             let [a, b] = [got, want].map(|word| f32::from_le_bytes(word.try_into().unwrap()));
             assert!(
                 got == want || scale && a.is_nan() && b.is_nan(),
-                "{width:?}, picked {picked}, tile {}, word {at}: {got:?}, not {want:?}",
+                "{width:?}, picked {picked}, turned {turn}, tile {}, word {at}: {got:?}, not {want:?}",
                 at * 4 / tile_bytes
             );
         }
     }
-    println!("{width:?}, {LIVE_COUNTS:?} token rows with their live neurons in front: exact");
+    println!("{width:?}, {COUNTS:?} token rows with their live neurons in front: exact");
 }
 
 /// The activation of sums by `NanoProduct`, whose bits the activated products take: a unit matrix row over each sum.

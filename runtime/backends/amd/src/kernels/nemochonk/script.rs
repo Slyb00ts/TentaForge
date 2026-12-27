@@ -259,6 +259,44 @@ impl Script {
         self.turns.push((after, signal, 0));
         Ok(())
     }
+    /// A step can give the signal to the dispatch itself when it is alone in the last stage. Its barrier
+    /// waits for everything ahead of it and its completion releases at system scope. A stage of several
+    /// packets, or a turn already behind the packet, still needs a barrier to speak for them all.
+    pub(super) fn step_post(&mut self, signal: u64) -> io::Result<()> {
+        let Some((at, packet)) = self.plan.iter().enumerate().next_back() else {
+            return Err(refused("a card that has nothing to tell yet"));
+        };
+        if packet.barrier
+            && self.turns.last().is_none_or(|turn| turn.0 < at)
+            && self.lowering.last().is_none_or(|named| named.0 < at)
+        {
+            self.lowering.push((at, signal));
+            Ok(())
+        } else {
+            self.post(signal)
+        }
+    }
+
+    /// The order seen by the host test's queue walk, including the signals of single dispatches.
+    #[cfg(test)]
+    pub(super) fn step_turns(&self) -> Vec<(usize, u64, u64)> {
+        let mut turns = self.turns.clone();
+        let mut next = 0;
+        for &(packet, signal) in &self.lowering {
+            assert!(next <= packet && packet + 1 < self.plan.len());
+            assert!(self.plan[packet].barrier && self.plan[packet + 1].barrier);
+            next = packet + 1;
+            let position = turns.partition_point(|turn| turn.0 < packet);
+            if let Some((_, post, _)) = turns.get_mut(position).filter(|turn| turn.0 == packet) {
+                assert_eq!(*post, 0);
+                *post = signal;
+            } else {
+                turns.insert(position, (packet, signal, 0));
+            }
+        }
+        turns
+    }
+
     /// Packets that may run beside each other, as [`Self::stage`]. Each of `outward` lowers `signal` by itself once what it
     /// wrote is where the other card reads it, and nothing beside or behind it waits for that. So the signal stands at their
     /// number first ([`Self::lowered_often`]).

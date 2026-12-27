@@ -180,7 +180,7 @@
         s_cbranch_scc1 .Lstore
         s_bitcmp1_b32 s52, 3
         s_cbranch_scc1 .Lask0
-        s_wait_loadcnt 0x34
+        s_wait_loadcnt 0xb
         v_and_b32 v72, s61, v92
         v_and_b32 v73, s61, v93
         v_and_b32 v74, s61, v94
@@ -455,7 +455,7 @@
         s_cbranch_scc1 .Lstore
         s_bitcmp1_b32 s53, 3
         s_cbranch_scc1 .Lask1
-        s_wait_loadcnt 0x34
+        s_wait_loadcnt 0xb
         v_and_b32 v72, s61, v104
         v_and_b32 v73, s61, v105
         v_and_b32 v74, s61, v106
@@ -730,7 +730,7 @@
         s_cbranch_scc1 .Lstore
         s_bitcmp1_b32 s54, 3
         s_cbranch_scc1 .Lask2
-        s_wait_loadcnt 0x34
+        s_wait_loadcnt 0xb
         v_and_b32 v72, s61, v116
         v_and_b32 v73, s61, v117
         v_and_b32 v74, s61, v118
@@ -1005,7 +1005,7 @@
         s_cbranch_scc1 .Lstore
         s_bitcmp1_b32 s55, 3
         s_cbranch_scc1 .Lask3
-        s_wait_loadcnt 0x34
+        s_wait_loadcnt 0xb
         v_and_b32 v72, s61, v128
         v_and_b32 v73, s61, v129
         v_and_b32 v74, s61, v130
@@ -1280,7 +1280,7 @@
         s_cbranch_scc1 .Lstore
         s_bitcmp1_b32 s56, 3
         s_cbranch_scc1 .Lask4
-        s_wait_loadcnt 0x34
+        s_wait_loadcnt 0xb
         v_and_b32 v72, s61, v140
         v_and_b32 v73, s61, v141
         v_and_b32 v74, s61, v142
@@ -1555,7 +1555,7 @@
         s_cbranch_scc1 .Lstore
         s_bitcmp1_b32 s57, 3
         s_cbranch_scc1 .Lask5
-        s_wait_loadcnt 0x34
+        s_wait_loadcnt 0xb
         v_and_b32 v72, s61, v152
         v_and_b32 v73, s61, v153
         v_and_b32 v74, s61, v154
