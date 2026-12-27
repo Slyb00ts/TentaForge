@@ -174,6 +174,32 @@ fn finish_refuses_a_raw_line_that_breaks_the_rule() {
 }
 
 #[test]
+fn a_vote_or_shuffle_without_its_lane_mask_is_refused() {
+    let finished = |line: &str| {
+        let mut k = KernelBuilder::new(Target::Sm121a, "lanes").unwrap();
+        k.line(line);
+        k.line("ret;");
+        k.finish()
+    };
+    for bad in [
+        "vote.any.pred %p1, %p0;",
+        "@%p2 shfl.bfly.b32 %r1, %r0, 1, 31;",
+    ] {
+        let refused = finished(bad);
+        assert!(
+            matches!(refused, Err(EmitError::UnsupportedOnTarget { .. })),
+            "{bad}"
+        );
+    }
+    for good in [
+        "vote.sync.any.pred %p1, %p0, 0xffffffff;",
+        "shfl.sync.bfly.b32 %r1, %r0, 1, 31, 0xffffffff;",
+    ] {
+        assert!(finished(good).is_ok(), "{good}");
+    }
+}
+
+#[test]
 fn names_and_parameters_are_checked() {
     assert!(matches!(
         KernelBuilder::new(Target::Sm86, "1bad"),

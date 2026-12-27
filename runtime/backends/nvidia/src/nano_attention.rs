@@ -23,6 +23,7 @@ use crate::kernel::Target;
 use crate::row_staging::Uploads;
 use std::ops::Range;
 use std::sync::Arc;
+use tenta_pool_runtime::head_drafts::{READ_ROWS, first_seen};
 
 /// Bytes of a row's queries, sixteen heads of 256 FP32 values.
 const QUERY: usize = 4096 * 4;
@@ -328,11 +329,19 @@ pub(crate) struct AttentionShape {
     pub(crate) slices: usize,
     /// The rows of a widest prefix whose answers fit together.
     pub(crate) lanes: usize,
-    /// Whether the rows of a seat begin again from its first position behind the last one. Then a row sees every position,
-    /// those behind its own with what stood there before.
+    /// Whether the rows of a seat begin again from its first position behind the last one, in a window of [`READ_ROWS`]. Then a
+    /// row sees those before it from [`first_seen`] on, round the ring.
     pub(crate) ring: bool,
     /// Whether a pass may ask for [`RowOrder::Units`].
     pub(crate) units: bool,
+}
+
+impl AttentionShape {
+    /// Bytes of the list of a seat's first positions. A ring's lies there twice in a row, so that the positions of a row which
+    /// go round it lie behind each other too.
+    const fn list(self) -> usize {
+        if self.ring { 2 * LIST } else { LIST }
+    }
 }
 
 /// Where each part of the work starts. A list names cache rows, and every list lies in the work: the first positions of
@@ -366,7 +375,7 @@ impl Places {
         let faults = slices * sent;
         let slices = (faults + FAULT * rows * slices).next_multiple_of(16);
         let heads = slices + SLICES * SIDE_BY_SIDE;
-        let tables = heads + seats * LIST;
+        let tables = heads + seats * shape.list();
         let table = 4 * window.div_ceil(POSITIONS);
         let answers = (tables + seats * table).next_multiple_of(256);
         Self {
@@ -441,6 +450,7 @@ impl SeatAttention {
             shape.lanes,
         ]
         .contains(&0)
+            || shape.ring && (shape.window, READ_ROWS) != (READ_ROWS, PICKS)
         {
             return Err(invalid());
         }
@@ -503,8 +513,11 @@ impl SeatAttention {
                 .flat_map(|block| (0..CACHE_BLOCK).map(move |slot| block * CACHE_BLOCK + slot));
             let rows = words(&rows.collect::<Vec<_>>());
             if !rows.is_empty() {
-                let at = self.at.heads + seat * LIST + 4 * same * POSITIONS;
-                uploads.put(&self.work.view(at, rows.len())?, &rows)?;
+                let list = self.shape.list();
+                let at = self.at.heads + seat * list + 4 * same * POSITIONS;
+                for lap in (0..list).step_by(LIST) {
+                    uploads.put(&self.work.view(at + lap, rows.len())?, &rows)?;
+                }
             }
         }
         let table = &mut self.tables[seat];
@@ -578,6 +591,7 @@ impl SeatAttention {
         uploads: &mut Uploads,
     ) -> Result<Slice, EngineError> {
         let mut rows = Vec::new();
+        let mut from = Vec::new();
         let mut cached = Vec::new();
         for run in runs {
             let AttentionShape { window, ring, .. } = self.shape;
@@ -591,7 +605,9 @@ impl SeatAttention {
                 return Err(invalid());
             }
             for position in run.first..end {
-                rows.push((run.seat, window.min(position + 1)));
+                let first = if ring { first_seen(position) } else { 0 };
+                rows.push((run.seat, position + 1 - first));
+                from.push(first % window);
                 let position = position % window;
                 let slot = (position % POSITIONS) as u32;
                 cached.push(held[position / POSITIONS] * CACHE_BLOCK + slot);
@@ -611,13 +627,14 @@ impl SeatAttention {
             let (count, laid) = group.ok_or_else(invalid)?;
             let mut lanes = Vec::with_capacity(count);
             let [mut records, mut picks] = [0; 2];
-            for (&(seat, visible), start) in rows[done..done + count].iter().zip(laid.starts) {
+            let own = rows[done..done + count].iter().zip(&from[done..]);
+            for ((&(seat, visible), first), start) in own.zip(laid.starts) {
                 let selected = visible.min(PICKS);
                 let list = if visible > PICKS {
                     picks += 1;
                     self.at.answers + (picks - 1) * LIST
                 } else {
-                    self.at.heads + seat * LIST
+                    self.at.heads + seat * self.shape.list() + 4 * first
                 };
                 lanes.push([selected, cap as usize, list / 4, records].map(|n| n as u32));
                 records += HEADS * selected.div_ceil(32);
@@ -1053,6 +1070,103 @@ mod tests {
             ..room(at.room)
         };
         assert!(round.takes(window - 1, 2));
+    }
+
+    /// Hardware run. A row of a ring attends to itself and to the rows before it from [`first_seen`] on, in their order: its bits are
+    /// those of a seat that holds just these from its first position on, on both sides of a full ring. What stands in the places
+    /// behind it, where a refused draft was written, does not move it.
+    #[test]
+    #[ignore = "opens card 0"]
+    fn a_row_of_a_ring_sees_no_row_of_a_refused_draft() {
+        use tenta_pool_runtime::head_drafts::AHEAD_ROWS;
+        const SEEN: usize = READ_ROWS - AHEAD_ROWS;
+        /// Rows that a draft may leave behind the seat's own.
+        const REFUSED: usize = 8;
+        const BLOCKS: usize = PICKS / POSITIONS;
+        let card = crate::driver::Driver::load().unwrap().open(0).unwrap();
+        let mut seed = 31_u32;
+        let mut noise = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed >> 8
+        };
+        let mut codes = |count: usize| -> Vec<u8> {
+            let code = |v: u32| (v % 0x40) as u8 | ((v >> 8) as u8 & 0x80);
+            (0..count).map(|_| code(noise())).collect()
+        };
+        let row_bytes = WIDTHS.iter().sum::<usize>();
+        let mut written: Vec<Vec<u8>> = Vec::new();
+        // a cache row's bytes in the planes of its block
+        let lay = |pool: &mut [u8], place: usize, own: &[u8]| {
+            let (block, slot) = (place / POSITIONS * LAYER_BLOCK, place % POSITIONS);
+            let (mut plane, mut own) = (block, own);
+            for width in WIDTHS {
+                let (part, rest) = own.split_at(width);
+                pool[plane + slot * width..][..width].copy_from_slice(part);
+                (plane, own) = (plane + width * POSITIONS, rest);
+            }
+        };
+        let query: Vec<u8> = codes(QUERY / 4)
+            .iter()
+            .flat_map(|&v| (f32::from(v as i8) / 128.).to_le_bytes())
+            .collect();
+        let [queries, out] = [(); 2].map(|()| card.alloc(QUERY).unwrap());
+        queries.write(&query).unwrap();
+        let memory = card.alloc(BLOCKS * LAYER_BLOCK).unwrap();
+        let cache = CachePlanes::of(&memory, [0, 1]).unwrap();
+        let mut uploads = Uploads::new(&card, 1 << 16).unwrap();
+        let mut attend = |ring: bool, position: usize, pool: &[u8]| {
+            memory.write(pool).unwrap();
+            let own = AttentionShape {
+                ring,
+                units: false,
+                ..shape(1, PICKS, 1)
+            };
+            let mut attention = SeatAttention::bind(&card, own).unwrap();
+            uploads.begin().unwrap();
+            let blocks = (0..BLOCKS as u32).collect::<Vec<_>>();
+            attention.place_seat(0, &blocks, &mut uploads).unwrap();
+            let runs = vec![SeatRun {
+                seat: 0,
+                first: position,
+                rows: 1,
+            }];
+            let tiles = RowOrder::Tiles;
+            attention
+                .stage(&[runs], tiles, BLOCKS, &mut uploads)
+                .unwrap();
+            let views = [&queries, &out].map(|own| own.view(0, QUERY).unwrap());
+            attention.run(views.each_ref(), None, &cache).unwrap();
+            let mut bytes = vec![0; QUERY];
+            out.read(&mut bytes).unwrap();
+            bytes
+        };
+        let last = 3 * PICKS + 5;
+        written.extend((0..=last + REFUSED).map(|_| codes(row_bytes)));
+        for position in [3, SEEN - 1, SEEN, PICKS - 1, PICKS, PICKS + 77, last] {
+            let mut pool = vec![0; BLOCKS * LAYER_BLOCK];
+            for (at, own) in written[..=position].iter().enumerate() {
+                lay(&mut pool, at % PICKS, own);
+            }
+            let kept = attend(true, position, &pool);
+            for ahead in 1..=REFUSED {
+                let at = position + ahead;
+                lay(&mut pool, at % PICKS, &written[at]);
+            }
+            assert!(
+                attend(true, position, &pool) == kept,
+                "a draft moves row {position}"
+            );
+            let first = (position + 1).saturating_sub(SEEN);
+            let mut straight = vec![0; BLOCKS * LAYER_BLOCK];
+            for (at, own) in written[first..=position].iter().enumerate() {
+                lay(&mut straight, at, own);
+            }
+            let alone = attend(false, position - first, &straight);
+            assert!(
+                alone.iter().any(|&v| v != 0) && alone == kept,
+                "row {position}"
+            );
+        }
     }
 
     /// The parts of the work follow each other, and what a seat costs is its table and its first positions.

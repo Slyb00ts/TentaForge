@@ -337,7 +337,8 @@ impl KernelBuilder {
     /// Writes the text, checks it and returns the kernel with its descriptor.
     ///
     /// # Errors
-    /// [`EmitError::MissingRounding`] for the first float instruction without a rounding modifier, and
+    /// [`EmitError::MissingRounding`] for the first float instruction without a rounding modifier,
+    /// [`EmitError::UnsupportedOnTarget`] for a `vote` or `shfl` without `.sync`, and
     /// [`EmitError::TooMuchShared`] for a block that the target's cards do not hold.
     pub fn finish(mut self) -> Result<PtxKernel, EmitError> {
         let target = self.target;
@@ -414,6 +415,17 @@ impl KernelBuilder {
             return Err(EmitError::BadText(i));
         }
         check_rounding(&t).map_err(EmitError::MissingRounding)?;
+        // the forms without `.sync` went with sm_70, and only the driver says so
+        let unmasked = |op: &str| {
+            let form = op.strip_prefix("vote.").or(op.strip_prefix("shfl."));
+            form.is_some_and(|form| !form.is_empty() && !form.starts_with("sync."))
+        };
+        if t.split_whitespace().any(unmasked) {
+            return Err(EmitError::UnsupportedOnTarget {
+                target,
+                what: "a vote or shfl without .sync",
+            });
+        }
         let image = ModuleImage::new(t);
         let descriptor = PtxKernelDescriptor::new(
             self.name,
