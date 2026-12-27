@@ -2918,6 +2918,11 @@ impl Function {
 /// card of a span while the default stream there runs the layers of other seats. Its launch reads weights that no pass
 /// writes and writes memory of its own. The card of the head waits for its event. The owner drops the stream first here too.
 ///
+/// **The stream of Nano's kept rows** (`nano_side.rs`, `SideRoad::apart`) takes the rows that a check kept into the recurrent
+/// states while the default stream runs the prediction head, which reads no state. Whoever reads or writes a state lets the
+/// default stream wait for the road's event first (`join_kept`). The stage's own wait and its drop wait for this stream too
+/// (`settle_kept`), for the card's wait leaves it out.
+///
 /// **The compiler holds the rule past this crate**: the non-blocking kind is made only by
 /// [`StreamKind::non_blocking`], which is `pub(crate)`, so no example, integration test or other crate can ask for
 /// one; inside the crate the census is the second line.
@@ -5119,8 +5124,13 @@ mod stream_kind_tests {
         let kind = ["StreamKind::", "non_blocking"].concat();
         let creator = ["stream", "_create_with_priority)("].concat();
         let driver = root.join("driver").join("ffi.rs");
-        let named =
-            ["engine/copy_queue.rs", "nano_handoff.rs", "nano_head.rs"].map(|file| root.join(file));
+        let named = [
+            "engine/copy_queue.rs",
+            "nano_handoff.rs",
+            "nano_head.rs",
+            "nano_side.rs",
+        ]
+        .map(|file| root.join(file));
         // Every file that breaks the rule is named at once.
         let mut broken = Vec::new();
         for (path, text) in &files {

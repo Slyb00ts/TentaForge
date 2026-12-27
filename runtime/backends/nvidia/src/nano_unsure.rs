@@ -159,6 +159,13 @@ impl NanoOperators {
         Ok(())
     }
 
+    /// Wait on the host for the states that [`Self::keep_rows`] goes on with, also behind a failed launch. A wait for the card
+    /// leaves them out.
+    pub(in super::super) fn settle_kept(&self) -> Result<(), EngineError> {
+        let unsure = self.recurrence.unsure.as_ref();
+        unsure.map_or(Ok(()), |unsure| unsure.beside.settle())
+    }
+
     /// Take the kept rows of a pass of `rows` rows, whose inputs lie from row `at` of the room on, into the states. A run names
     /// the record of its seat, its first row in the pass and how many of its rows are kept, one at least. They run behind what is
     /// queued and beside what comes next, up to [`Self::join_kept`].

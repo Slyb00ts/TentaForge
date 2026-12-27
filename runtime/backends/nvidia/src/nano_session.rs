@@ -285,10 +285,11 @@ impl NanoSession {
 
     /// Wait for everything that the card has of this stage.
     pub(super) fn settle(&mut self) -> Result<(), EngineError> {
-        // the card is waited for whatever the first answers: memory is freed behind this
+        // the card is waited for whatever the first two answer: memory is freed behind this
+        let kept = self.ops.settle_kept();
         let joined = self.ops.join_kept();
         self.card().synchronize()?;
-        joined
+        kept.and(joined)
     }
 
     /// The first position of the seat that no pass has run.

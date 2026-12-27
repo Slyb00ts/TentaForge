@@ -45,7 +45,7 @@ impl SideRoad {
     }
 
     /// A road whose launches run beside those of the default stream one by one too, which waits for every blocking stream by
-    /// itself. A wait for the card misses this stream before [`Self::join`].
+    /// itself. A wait for the card misses this stream before [`Self::join`], so its owner also calls [`Self::settle`].
     pub(super) fn apart(card: &Arc<Card>) -> Result<Self, EngineError> {
         let mut own = Self::new(card)?;
         if let Some(road) = &mut own.0 {
@@ -89,6 +89,13 @@ impl SideRoad {
     pub(super) fn join(&self) -> Result<(), EngineError> {
         let Some(road) = &self.0 else { return Ok(()) };
         Ok(road.done.hold_default()?)
+    }
+
+    /// Wait for everything that the road's stream has, also where a launch failed between [`Self::fork`] and [`Self::end`] and
+    /// no event says so.
+    pub(super) fn settle(&self) -> Result<(), EngineError> {
+        let Some(road) = &self.0 else { return Ok(()) };
+        Ok(road.stream()?.synchronize()?)
     }
 }
 
@@ -176,5 +183,29 @@ pub(in crate::nano_arena) mod late {
             let stream = (self.side == Side::Beside).then_some(beside);
             program.launch(&one, &[], stream).map_err(error)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SideRoad, late};
+    use crate::driver::Driver;
+    use std::time::Duration;
+
+    /// **A road apart that never came to its end is waited for by its own wait alone.** The card's wait leaves its stream out.
+    ///
+    /// **Mutation.** Let [`SideRoad::settle`] wait for the card instead: the last line fails.
+    #[test]
+    #[ignore = "opens card 0"]
+    fn a_road_that_did_not_end_is_waited_for() {
+        let card = Driver::load().unwrap().open(0).unwrap();
+        let road = late::with(late::Side::Beside, || SideRoad::apart(&card)).unwrap();
+        let over = card.create_event().unwrap();
+        road.fork().unwrap();
+        over.record(road.stream().unwrap().as_deref()).unwrap();
+        card.synchronize().unwrap();
+        assert!(!over.wait_within(Duration::ZERO).unwrap());
+        road.settle().unwrap();
+        assert!(over.wait_within(Duration::ZERO).unwrap());
     }
 }

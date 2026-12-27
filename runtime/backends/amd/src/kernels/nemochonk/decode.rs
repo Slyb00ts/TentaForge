@@ -935,13 +935,14 @@ impl StepBench<'_> {
         Ok(())
     }
 
-    /// The token tiles a pair or the readout reads, made on the second card from the first one's rows where the visit has not left
-    /// them.
+    /// The token tiles a pair or the readout reads, brought to the second card from the first one's, where the visit has not left
+    /// them. They are the tiles of the same rows, and half the bytes.
     fn sourced(&self) -> io::Result<Option<Dispatch>> {
-        if self.sent() {
+        if self.sent() || !self.kind.coded {
             return Ok(None);
         }
-        self.coded(self.own(0).row, STREAM_WORDS, self.own(1).tiles)
+        let bytes = self.rows().div_ceil(TILE_ROWS) * WIDTH.tile_bytes(STREAM_WORDS);
+        copied_quads(self.own(1).tiles, self.own(0).tiles, bytes / 16).map(Some)
     }
 
     /// The router's scores, and the experts' input rows on the first card.

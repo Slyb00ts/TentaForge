@@ -572,7 +572,8 @@ impl NanoOperators {
 }
 impl Drop for NanoOperators {
     fn drop(&mut self) {
-        // Scores may be queued and unread.
+        // Scores may be queued and unread, and kept rows beside them.
+        let _ = self.settle_kept();
         let _ = self.weights.buffers[0].card().synchronize();
     }
 }
