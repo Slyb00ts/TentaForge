@@ -4762,9 +4762,11 @@ impl<E: StepEngine> ServedModel<E> {
         let grows = self.engine.streamed_device_bytes() > 0
             && !self.engine.rings_carry(longest)
             && (make || self.seats.rows_in_the_store());
-        // a batch the admission found streaming is made its rings even where the promises' blocks fit the card's budget:
-        // the bytes held for the price are what keep its blocks from the card
-        if wanted <= card && !(make && self.rings_priced > 0) && !grows {
+        // **a batch the admission found streaming is made its rings even where the promises' blocks fit the card's budget**:
+        // a row of it names a store block, or the bytes held for the rings' price keep its blocks from the card. Room that
+        // came back since the spill leaves the row where it is: asked for its rings by the promises alone, it was refused
+        // `need=ring` for good beside a gigabyte of free budget (two models on one 3090, 2026-12-27)
+        if wanted <= card && !make && !grows {
             return Ok(Ok(false));
         }
         let past = wanted.saturating_sub(card).max(1);
@@ -11007,6 +11009,53 @@ mod tests {
             (2 * block, 0),
             "the rings made at the retry"
         );
+    }
+
+    /// **A seat whose blocks lie in the store is made its rings, however much room has come back since** (two models on one
+    /// 3090, 2026-12-27: another seat's prompt spilled its blocks and ended, the promises then fitted the card, and the
+    /// seat's next chunk was refused `records-short need=ring` for good): two seats of 8 blocks over a card of 12, `P` of 13
+    /// blocks, rings of 2 blocks; seat 0 holds 6 blocks, seat 1's chunk of 6 spills some of them, the card refuses the rings
+    /// and seat 1 gives its promise back; seat 0 goes on. **Mutation caught:** the rings asked of the promises alone (seat 0's
+    /// chunk is refused with every other block free).
+    #[test]
+    fn a_seat_left_in_the_store_is_made_its_rings_once_the_room_is_back() {
+        let ledger = tenta_cache::device_ledger::DeviceLedger::new();
+        let block = served_with_blocks(2, 12, 16, 8).seats().block_bytes();
+        let rule = crate::plugin::seats::SpillRule {
+            keep: 2,
+            quantum: 1,
+        };
+        let mut served =
+            served_with_store_on_one_budget(&ledger, (2, 12, 8), 13 * block, (12, rule));
+        served.engine.ring_bytes = 2 * block;
+        let row = served.row_bytes();
+        assert_eq!(served.reserve_seat(0, 8 * 16).expect("asked").granted, 1);
+        served
+            .execute_payload(true, &payload(0, 0, &tokens(96)), row)
+            .expect("seat 0's first blocks");
+        assert_eq!(served.reserve_seat(1, 8 * 16).expect("asked").granted, 1);
+        served.engine.rings_refused = true;
+        let refused = served.execute_payload(true, &payload(1, 0, &tokens(96)), row);
+        assert!(
+            matches!(
+                refused,
+                Err(NvidiaRefusal::RecordsShort { need: "ring", .. })
+            ),
+            "the card refuses the rings: {refused:?}"
+        );
+        served.engine.rings_refused = false;
+        assert!(
+            served.seats().rows_in_the_store(),
+            "seat 1's prompt spilled seat 0"
+        );
+        assert_eq!(served.reserve_seat(1, 0).expect("given back").granted, 1);
+        // (a spill the promises never priced: they fit the card, and the blocks stay where the prompt left them)
+        served.rings_priced = 0;
+        assert_eq!(served.engine.rings_made, 0);
+        served
+            .execute_payload(true, &payload(0, 96, &tokens(16)), row)
+            .expect("seat 0 goes on");
+        assert!(served.engine.rings_made > 0, "its rings were made");
     }
 
     /// Two seats of 8 blocks over a card of 12 on a store of 12 slots (keep 2, quantum 1) under a budget of 15 blocks: seat
