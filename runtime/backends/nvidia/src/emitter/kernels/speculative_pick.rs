@@ -28,8 +28,8 @@
 //! `SpeculativePickRepr` at `out + 16 b`. A soft-cap is the pass before it, as for the sampled pick.
 
 use super::sampled_pick::{
-    BLOCK_THREADS, Gen, NONE, PARAMS_BYTES, PeakRegs, SAMPLED_RECORD_BYTES, WeightRegs, emit_peak,
-    emit_target, split_mix,
+    BLOCK_THREADS, Elements, Gen, NONE, PARAMS_BYTES, PeakRegs, SAMPLED_RECORD_BYTES, WeightRegs,
+    emit_peak, emit_target, split_mix,
 };
 use crate::emitter::{EmitError, KernelBuilder, PtxKernel, Reg};
 use crate::kernel::{ArgKind, Target};
@@ -205,8 +205,7 @@ struct Row {
     /// Thread 0, and lane 31 of each warp.
     first: Reg,
     last: Reg,
-    row: Reg,
-    width: Reg,
+    elements: Elements,
     /// The boundary value's key and the last index inside among its ties.
     boundary: Reg,
     boundary_index: Reg,
@@ -219,27 +218,6 @@ impl Row {
         emit!(g, "mul.wide.u32 {offset}, {thread}, {size};");
         emit!(g, "add.u64 {at}, {}, {offset};", self.smem);
         at
-    }
-
-    /// Runs `body(index, value)` over the thread's own elements `thread, thread + 256, ...`.
-    fn strided(
-        &self,
-        g: &mut Gen,
-        stem: &str,
-        mut body: impl FnMut(&mut Gen, Reg, Reg) -> Result<(), EmitError>,
-    ) -> Result<(), EmitError> {
-        let (index, value, at, past) = (g.b32(), g.f32(), g.b64(), g.pred());
-        let (turn, done) = (g.label_name(stem), g.label_name(stem));
-        emit!(g, "mov.u32 {index}, {};", self.tid);
-        g.place(&turn)?;
-        emit!(g, "setp.ge.u32 {past}, {index}, {};", self.width);
-        emit!(g, "@{past} bra {done};");
-        emit!(g, "mad.wide.u32 {at}, {index}, 4, {};", self.row);
-        emit!(g, "ld.global.f32 {value}, [{at}];");
-        body(g, index, value)?;
-        emit!(g, "add.u32 {index}, {index}, {BLOCK_THREADS};");
-        emit!(g, "bra {turn};");
-        g.place(&done)
     }
 
     /// The key that orders `value` as the ranking does: a larger value a larger key, `-0` the key of `+0`.
@@ -434,7 +412,7 @@ impl Select {
         emit!(g, "setp.eq.u32 {one}, {}, {};", self.least, self.most);
         emit!(g, "@{one} bra {done};");
         let shift = self.shift(g);
-        row.strided(g, "level", |g, index, value| {
+        g.strided("level", &row.elements, |g, index, value| {
             let key = row.key(g, value);
             let ordered = if ties.is_some() { index } else { key };
             let (inside, below) = (g.pred(), g.pred());
@@ -541,15 +519,18 @@ pub fn speculative_pick_f32(target: Target) -> Result<PtxKernel, EmitError> {
         warp,
         first,
         last,
-        row: row_at,
-        width,
+        elements: Elements {
+            thread: tid,
+            at: row_at,
+            width,
+        },
         boundary: g.b32(),
         boundary_index: g.b32(),
     };
     let row = &row;
 
     // ---- 1. The peak, and the record of a row with no token.
-    let PeakRegs { peak, none, .. } = emit_peak(g, smem, tid, lane, warp, row_at, width)?;
+    let PeakRegs { peak, none, .. } = emit_peak(g, smem, lane, warp, &row.elements)?;
     let (write, no_token, zero) = (g.pred(), g.b32(), g.b32());
     emit!(g, "and.pred {write}, {none}, {first};");
     emit!(g, "mov.u32 {no_token}, {NONE};");
@@ -586,7 +567,7 @@ pub fn speculative_pick_f32(target: Target) -> Result<PtxKernel, EmitError> {
     let (sum, count, term, positive) = (g.b64(), g.b32(), g.b64(), g.pred());
     emit!(g, "mov.u64 {sum}, 0;");
     emit!(g, "mov.u32 {count}, 0;");
-    row.strided(g, "weigh", |g, _, value| {
+    g.strided("weigh", &row.elements, |g, _, value| {
         weight.emit(g, value);
         let skip = g.label_name("weightless");
         emit!(g, "setp.gt.u32 {positive}, {}, 0;", weight.w);
@@ -758,7 +739,7 @@ pub fn speculative_pick_f32(target: Target) -> Result<PtxKernel, EmitError> {
         .collect();
     let correction = Wide::new(g);
     emit!(g, "mov.u64 {sum}, 0;");
-    row.strided(g, "member", |g, index, value| {
+    g.strided("member", &row.elements, |g, index, value| {
         row.weight_inside(g, &weight, value, index);
         emit!(g, "cvt.u64.u32 {term}, {};", weight.w);
         emit!(g, "add.u64 {sum}, {sum}, {term};");

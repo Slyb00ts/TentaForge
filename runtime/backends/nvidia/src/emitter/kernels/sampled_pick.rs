@@ -147,6 +147,55 @@ impl Gen {
         self.k.label(name)?;
         Ok(())
     }
+
+    /// Runs `body(index, value)` over a thread's own elements `thread, thread + 256, ...` of the row, in their order. The
+    /// loads of [`AHEAD`] elements go out together, so a thread waits for memory once for all of them; the elements past the
+    /// last whole group go one at a time.
+    pub(super) fn strided(
+        &mut self,
+        stem: &str,
+        row: &Elements,
+        mut body: impl FnMut(&mut Self, Reg, Reg) -> Result<(), EmitError>,
+    ) -> Result<(), EmitError> {
+        let (index, last, past) = (self.b32(), self.b32(), self.pred());
+        let (at, own) = (self.b64(), self.b32());
+        let values: [Reg; AHEAD as usize] = std::array::from_fn(|_| self.f32());
+        self.line(format!("mov.u32 {index}, {};", row.thread));
+        for ahead in [AHEAD, 1] {
+            let (turn, done) = (self.label_name(stem), self.label_name(stem));
+            self.place(&turn)?;
+            let reach = (ahead - 1) * BLOCK_THREADS;
+            self.line(format!("add.u32 {last}, {index}, {reach};"));
+            self.line(format!("setp.ge.u32 {past}, {last}, {};", row.width));
+            self.line(format!("@{past} bra {done};"));
+            self.line(format!("mad.wide.u32 {at}, {index}, 4, {};", row.at));
+            for (step, value) in (0..ahead).zip(values) {
+                let bytes = 4 * BLOCK_THREADS * step;
+                self.line(format!("ld.global.f32 {value}, [{at}+{bytes}];"));
+            }
+            for (step, value) in (0..ahead).zip(values) {
+                self.line(format!("add.u32 {own}, {index}, {};", BLOCK_THREADS * step));
+                body(self, own, value)?;
+            }
+            self.line(format!(
+                "add.u32 {index}, {index}, {};",
+                BLOCK_THREADS * ahead
+            ));
+            self.line(format!("bra {turn};"));
+            self.place(&done)?;
+        }
+        Ok(())
+    }
+}
+
+/// The elements of a row a thread reads before it computes over them.
+const AHEAD: u32 = 16;
+
+/// A row of logits at an address, and the thread that reads its share of it.
+pub(super) struct Elements {
+    pub(super) thread: Reg,
+    pub(super) at: Reg,
+    pub(super) width: Reg,
 }
 
 /// The scratch registers one inlined weight computation uses, reused by every inlining.
@@ -429,41 +478,32 @@ pub(super) struct PeakRegs {
     pub(super) none: Reg,
 }
 
-/// Emits the peak of the row at `row`, its first index, and a `NaN` or positive infinity anywhere (or nothing above negative
+/// Emits the peak of `row`, its first index, and a `NaN` or positive infinity anywhere (or nothing above negative
 /// infinity: `none`), every thread ending with the block's. Takes the first 128 bytes of shared memory.
 pub(super) fn emit_peak(
     g: &mut Gen,
     smem: Reg,
-    tid: Reg,
     lane: Reg,
     wid: Reg,
-    row: Reg,
-    width: Reg,
+    row: &Elements,
 ) -> Result<PeakRegs, EmitError> {
-    let (a, i, more, v) = (g.b64(), g.b32(), g.pred(), g.f32());
+    let a = g.b64();
     let lanes = SAMPLED_DRAW_LANES;
     let (best, best_i, bad) = (g.f32(), g.b32(), g.b32());
     g.line(format!("mov.b32 {best}, 0fFF800000;"));
     g.line(format!("mov.b32 {best_i}, {NONE};"));
     g.line(format!("mov.u32 {bad}, 0;"));
-    g.line(format!("mov.u32 {i}, {tid};"));
-    let (scan, scanned) = (g.label_name("peak"), g.label_name("peaked"));
-    g.place(&scan)?;
-    g.line(format!("setp.ge.u32 {more}, {i}, {width};"));
-    g.line(format!("@{more} bra {scanned};"));
     let (isnan, isinf, gt) = (g.pred(), g.pred(), g.pred());
-    g.line(format!("mad.wide.u32 {a}, {i}, 4, {row};"));
-    g.line(format!("ld.global.f32 {v}, [{a}];"));
-    g.line(format!("setp.nan.f32 {isnan}, {v}, {v};"));
-    g.line(format!("setp.eq.f32 {isinf}, {v}, 0f7F800000;"));
-    g.line(format!("or.pred {isnan}, {isnan}, {isinf};"));
-    g.line(format!("@{isnan} mov.u32 {bad}, 1;"));
-    g.line(format!("setp.gt.f32 {gt}, {v}, {best};"));
-    g.line(format!("@{gt} mov.b32 {best}, {v};"));
-    g.line(format!("@{gt} mov.u32 {best_i}, {i};"));
-    g.line(format!("add.u32 {i}, {i}, {lanes};"));
-    g.line(format!("bra {scan};"));
-    g.place(&scanned)?;
+    g.strided("peak", row, |g, i, v| {
+        g.line(format!("setp.nan.f32 {isnan}, {v}, {v};"));
+        g.line(format!("setp.eq.f32 {isinf}, {v}, 0f7F800000;"));
+        g.line(format!("or.pred {isnan}, {isnan}, {isinf};"));
+        g.line(format!("@{isnan} mov.u32 {bad}, 1;"));
+        g.line(format!("setp.gt.f32 {gt}, {v}, {best};"));
+        g.line(format!("@{gt} mov.b32 {best}, {v};"));
+        g.line(format!("@{gt} mov.u32 {best_i}, {i};"));
+        Ok(())
+    })?;
     // Butterfly with the total order (larger value, then lower index); the bad flags fold by or.
     let (ob, oi, obad, other, take, eq, lower) = (
         g.b32(),
@@ -598,11 +638,15 @@ pub fn sampled_pick_f32(target: Target) -> Result<PtxKernel, EmitError> {
     g.line(format!("shl.b64 {row}, {row}, 2;"));
     g.line(format!("add.u64 {row}, {row}, {logits};"));
 
-    let (i, more, v) = (g.b32(), g.pred(), g.f32());
     let lanes = SAMPLED_DRAW_LANES;
+    let elements = Elements {
+        thread: tid,
+        at: row,
+        width,
+    };
 
     // ---- 1. Peak, its first index, and a NaN or positive infinity anywhere.
-    let PeakRegs { peak, first, none } = emit_peak(&mut g, smem, tid, lane, wid, row, width)?;
+    let PeakRegs { peak, first, none } = emit_peak(&mut g, smem, lane, wid, &elements)?;
     let (write, z0, none_token) = (g.pred(), g.b32(), g.b32());
     g.line(format!("and.pred {write}, {none}, {t0};"));
     g.line(format!("mov.u32 {z0}, 0;"));
@@ -617,21 +661,14 @@ pub fn sampled_pick_f32(target: Target) -> Result<PtxKernel, EmitError> {
     let (sum, count, w64, positive) = (g.b64(), g.b32(), g.b64(), g.pred());
     g.line(format!("mov.u64 {sum}, 0;"));
     g.line(format!("mov.u32 {count}, 0;"));
-    g.line(format!("mov.u32 {i}, {tid};"));
-    let (scan, scanned) = (g.label_name("total"), g.label_name("totaled"));
-    g.place(&scan)?;
-    g.line(format!("setp.ge.u32 {more}, {i}, {width};"));
-    g.line(format!("@{more} bra {scanned};"));
-    g.line(format!("mad.wide.u32 {a}, {i}, 4, {row};"));
-    g.line(format!("ld.global.f32 {v}, [{a}];"));
-    weight.emit(&mut g, v);
-    g.line(format!("cvt.u64.u32 {w64}, {};", weight.w));
-    g.line(format!("add.u64 {sum}, {sum}, {w64};"));
-    g.line(format!("setp.gt.u32 {positive}, {}, 0;", weight.w));
-    g.line(format!("@{positive} add.u32 {count}, {count}, 1;"));
-    g.line(format!("add.u32 {i}, {i}, {lanes};"));
-    g.line(format!("bra {scan};"));
-    g.place(&scanned)?;
+    g.strided("total", &elements, |g, _, v| {
+        weight.emit(g, v);
+        g.line(format!("cvt.u64.u32 {w64}, {};", weight.w));
+        g.line(format!("add.u64 {sum}, {sum}, {w64};"));
+        g.line(format!("setp.gt.u32 {positive}, {}, 0;", weight.w));
+        g.line(format!("@{positive} add.u32 {count}, {count}, 1;"));
+        Ok(())
+    })?;
 
     // A block sum of a u64 and a u32, every thread ending with the totals.
     let (lo, hi, lo2, hi2, o64, o32, t64, t32) = (
@@ -735,21 +772,14 @@ pub fn sampled_pick_f32(target: Target) -> Result<PtxKernel, EmitError> {
     // pass A: each lane's eligible weight
     let lane_sum = g.b64();
     g.line(format!("mov.u64 {lane_sum}, 0;"));
-    g.line(format!("mov.u32 {i}, {tid};"));
-    let (scan, scanned) = (g.label_name("lane"), g.label_name("laned"));
-    g.place(&scan)?;
-    g.line(format!("setp.ge.u32 {more}, {i}, {width};"));
-    g.line(format!("@{more} bra {scanned};"));
-    g.line(format!("mad.wide.u32 {a}, {i}, 4, {row};"));
-    g.line(format!("ld.global.f32 {v}, [{a}];"));
-    eligible_of(&mut g, v, i);
-    weight.emit(&mut g, v);
-    g.line(format!("selp.b32 {}, {}, 0, {elig};", weight.w, weight.w));
-    g.line(format!("cvt.u64.u32 {w64}, {};", weight.w));
-    g.line(format!("add.u64 {lane_sum}, {lane_sum}, {w64};"));
-    g.line(format!("add.u32 {i}, {i}, {lanes};"));
-    g.line(format!("bra {scan};"));
-    g.place(&scanned)?;
+    g.strided("lane", &elements, |g, i, v| {
+        eligible_of(g, v, i);
+        weight.emit(g, v);
+        g.line(format!("selp.b32 {}, {}, 0, {elig};", weight.w, weight.w));
+        g.line(format!("cvt.u64.u32 {w64}, {};", weight.w));
+        g.line(format!("add.u64 {lane_sum}, {lane_sum}, {w64};"));
+        Ok(())
+    })?;
 
     // the lanes' inclusive scan: within the warp by shuffles, across the warps by their totals
     let (inclusive, up_lo, up_hi, up) = (g.b64(), g.b32(), g.b32(), g.b64());
@@ -800,24 +830,19 @@ pub fn sampled_pick_f32(target: Target) -> Result<PtxKernel, EmitError> {
     let walked = g.label_name("walked");
     g.line(format!("@!{hit} bra {walked};"));
     let running = g.b64();
-    let (past, walk, walk_end) = (g.pred(), g.label_name("walk"), g.label_name("walk_end"));
+    let (past, walk_end) = (g.pred(), g.label_name("walk_end"));
     g.line(format!("mov.u64 {running}, {prefix};"));
-    g.line(format!("mov.u32 {i}, {tid};"));
-    g.place(&walk)?;
-    g.line(format!("setp.ge.u32 {more}, {i}, {width};"));
-    g.line(format!("@{more} bra {walk_end};"));
-    g.line(format!("mad.wide.u32 {a}, {i}, 4, {row};"));
-    g.line(format!("ld.global.f32 {v}, [{a}];"));
-    eligible_of(&mut g, v, i);
-    weight.emit(&mut g, v);
-    g.line(format!("selp.b32 {}, {}, 0, {elig};", weight.w, weight.w));
-    g.line(format!("cvt.u64.u32 {w64}, {};", weight.w));
-    g.line(format!("add.u64 {running}, {running}, {w64};"));
-    g.line(format!("setp.gt.u64 {past}, {running}, {point};"));
-    g.line(format!("@{past} st.shared.u32 [{smem}+{SMEM_DRAWN}], {i};"));
-    g.line(format!("@{past} bra {walk_end};"));
-    g.line(format!("add.u32 {i}, {i}, {lanes};"));
-    g.line(format!("bra {walk};"));
+    g.strided("walk", &elements, |g, i, v| {
+        eligible_of(g, v, i);
+        weight.emit(g, v);
+        g.line(format!("selp.b32 {}, {}, 0, {elig};", weight.w, weight.w));
+        g.line(format!("cvt.u64.u32 {w64}, {};", weight.w));
+        g.line(format!("add.u64 {running}, {running}, {w64};"));
+        g.line(format!("setp.gt.u64 {past}, {running}, {point};"));
+        g.line(format!("@{past} st.shared.u32 [{smem}+{SMEM_DRAWN}], {i};"));
+        g.line(format!("@{past} bra {walk_end};"));
+        Ok(())
+    })?;
     g.place(&walk_end)?;
     g.place(&walked)?;
     g.line("bar.sync 0;");
@@ -832,29 +857,22 @@ pub fn sampled_pick_f32(target: Target) -> Result<PtxKernel, EmitError> {
     g.line(format!("ld.global.f32 {xd}, [{a}];"));
     g.line(format!("mov.u64 {before}, 0;"));
     g.line(format!("mov.u32 {before_count}, 0;"));
-    g.line(format!("mov.u32 {i}, {tid};"));
-    let (scan, scanned) = (g.label_name("before"), g.label_name("befored"));
     let (ranked, r1, r2) = (g.pred(), g.pred(), g.pred());
-    g.place(&scan)?;
-    g.line(format!("setp.ge.u32 {more}, {i}, {width};"));
-    g.line(format!("@{more} bra {scanned};"));
-    g.line(format!("mad.wide.u32 {a}, {i}, 4, {row};"));
-    g.line(format!("ld.global.f32 {v}, [{a}];"));
-    g.line(format!("setp.gt.f32 {ranked}, {v}, {xd};"));
-    g.line(format!("setp.eq.f32 {r1}, {v}, {xd};"));
-    g.line(format!("setp.lt.u32 {r2}, {i}, {drawn};"));
-    g.line(format!("and.pred {r1}, {r1}, {r2};"));
-    g.line(format!("or.pred {ranked}, {ranked}, {r1};"));
-    weight.emit(&mut g, v);
-    g.line(format!("selp.b32 {}, {}, 0, {ranked};", weight.w, weight.w));
-    g.line(format!("cvt.u64.u32 {w64}, {};", weight.w));
-    g.line(format!("add.u64 {before}, {before}, {w64};"));
-    g.line(format!(
-        "@{ranked} add.u32 {before_count}, {before_count}, 1;"
-    ));
-    g.line(format!("add.u32 {i}, {i}, {lanes};"));
-    g.line(format!("bra {scan};"));
-    g.place(&scanned)?;
+    g.strided("before", &elements, |g, i, v| {
+        g.line(format!("setp.gt.f32 {ranked}, {v}, {xd};"));
+        g.line(format!("setp.eq.f32 {r1}, {v}, {xd};"));
+        g.line(format!("setp.lt.u32 {r2}, {i}, {drawn};"));
+        g.line(format!("and.pred {r1}, {r1}, {r2};"));
+        g.line(format!("or.pred {ranked}, {ranked}, {r1};"));
+        weight.emit(g, v);
+        g.line(format!("selp.b32 {}, {}, 0, {ranked};", weight.w, weight.w));
+        g.line(format!("cvt.u64.u32 {w64}, {};", weight.w));
+        g.line(format!("add.u64 {before}, {before}, {w64};"));
+        g.line(format!(
+            "@{ranked} add.u32 {before_count}, {before_count}, 1;"
+        ));
+        Ok(())
+    })?;
     block_sums(&mut g, before, before_count, SMEM_BEFORE, SMEM_BEFORE_COUNT);
 
     // the nucleus test: in the weight before `target`, and in the top-k bound
@@ -916,12 +934,13 @@ mod tests {
     }
 
     /// The soft-cap's constants are `tenta-tanh-f32`'s, and none of its steps is fused; the pick reads the row as it
-    /// finds it (its only `fma`s are the sampled weight's five, four times over); the cap's launch spreads a row over
+    /// finds it (its only `fma`s are the sampled weight's five, in each copy of four scans); the cap's launch spreads a row over
     /// at most [`SOFT_CAP_BLOCKS_A_ROW`] blocks and none past the row.
     #[test]
     fn the_soft_cap_in_the_text_is_the_definitions_and_never_fused() {
         let pick = sampled_pick_f32(Target::Sm86).unwrap();
-        assert_eq!(pick.image.text().matches("fma.").count(), 5 * 4);
+        let copies = AHEAD as usize + 1;
+        assert_eq!(pick.image.text().matches("fma.").count(), 5 * 4 * copies);
         assert!(!pick.image.text().contains("div.rn.f32"));
         let kernel = sampled_soft_cap_f32(Target::Sm86).unwrap();
         let text = kernel.image.text();
