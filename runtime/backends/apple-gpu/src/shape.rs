@@ -594,6 +594,10 @@ impl PickShape {
 /// scale, the nucleus mass, the top-k bound, a zero word, the seed and the generator counter).
 pub const SAMPLE_PARAMS_BYTES: usize = 32;
 
+/// The bytes of one `JudgedDraft` as `judge_rows_f32` reads it: sixteen candidates, their weights, the weights' sum, the
+/// proposed token's lane and the count of candidates.
+pub const JUDGED_DRAFT_BYTES: usize = 144;
+
 /// **The sampled pick of `picks` rows of a buffer of `f32` rows `width` wide**
 /// (`SampledPickRepr::of_row` of each under its own parameters). One list buffer carries the row
 /// index of pick `p` at word `index_base + p` and, from byte `params_offset`, the
@@ -661,6 +665,11 @@ impl SampleShape {
         let indices = (self.index_base as usize + self.picks as usize) * ELEMENT_BYTES;
         let params = self.params_offset as usize + self.picks as usize * SAMPLE_PARAMS_BYTES;
         if indices > params { indices } else { params }
+    }
+
+    /// The byte `judge_rows_f32` reads the picks' drafts from: behind their parameters.
+    pub const fn judged_offset(self) -> usize {
+        self.params_offset as usize + self.picks as usize * SAMPLE_PARAMS_BYTES
     }
 
     /// The bytes the records end at (the base included).

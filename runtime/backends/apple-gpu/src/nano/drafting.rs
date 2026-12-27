@@ -335,7 +335,8 @@ impl NanoEngine {
                 let pick = call.heads().contains(&position).then(|| {
                     let own = &answers.rows[answers.row(part.call, position)].1;
                     let greedy = own.picks.first().map(|own| own.token);
-                    greedy.or(own.samples.first().map(|own| own.token))
+                    let drawn = greedy.or(own.samples.first().map(|own| own.token));
+                    drawn.or(own.judged.first().map(|own| own.token))
                 });
                 // a row with no number picks no token
                 let pick = pick.flatten().filter(|&own| (own as usize) < VOCABULARY);

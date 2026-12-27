@@ -35,14 +35,14 @@ use std::collections::VecDeque;
 use std::ops::Range;
 use std::time::Instant;
 
-use tenta_device::plugin::repr::{GreedyPickRepr, SampledPickRepr};
 use tenta_schedule::nemochonk::{BlockTimes, Clock, WalkRows};
 
 use crate::device::{
     BatchSet, MetalBatch, MetalBuffer, MetalDevice, MetalDispatch, MetalView, MetalViewMut,
 };
 use crate::engine::picks::{
-    PickBuffers, StagedPicks, SuppressedList, encode_picks, greedy_steps, stage_picks,
+    PickBuffers, StagedPicks, SuppressedList, encode_picks, greedy_steps, record_places,
+    stage_picks, take_record,
 };
 use crate::error::MetalError;
 use crate::kernels::{NanoDeltaWaits, PickKernels};
@@ -324,16 +324,11 @@ impl RowPicks {
     /// Notes the `picks` of a pass's rows and lists them, where the device makes any.
     fn stage(&mut self, device: &MetalDevice, picks: &[Pick]) -> AppleResult<Option<StagedPicks>> {
         let staged = stage_picks(picks)?;
-        let (mut greedy, mut sampled) = (0.., staged.greedy.len()..);
-        let rows = picks.iter().map(|&pick| {
-            let at = match pick {
-                Pick::Greedy => greedy.next(),
-                Pick::Sampled(_) => sampled.next(),
-                Pick::Logits | Pick::Nothing => None,
-            };
-            (pick, at.unwrap_or(usize::MAX))
-        });
-        self.rows = rows.collect();
+        let places = record_places(picks.iter().copied());
+        let rows = picks.iter().zip(places);
+        self.rows = rows
+            .map(|(pick, at)| (*pick, at.unwrap_or(usize::MAX)))
+            .collect();
         if staged.len() == 0 {
             return Ok(None);
         }
@@ -351,30 +346,13 @@ impl RowPicks {
         let &(pick, at) = self.rows.get(row)?;
         let records = self.held.as_ref()?.records().as_bytes();
         let record = records.as_chunks::<PICK_RECORD_BYTES>().0.get(at)?;
-        let mut words = record.as_chunks::<4>().0.iter();
-        let mut word = || words.next().map_or(0, |word| u32::from_le_bytes(*word));
-        let [token, candidates, value, reserved] = [word(), word(), word(), word()];
         let mut own = PassAnswers {
             picked: vec![pick],
             vocabulary: VOCABULARY,
             read_bytes: PICK_RECORD_BYTES,
             ..PassAnswers::default()
         };
-        if pick.is_greedy() {
-            own.picks.push(GreedyPickRepr {
-                token,
-                candidates,
-                value,
-                reserved,
-            });
-        } else {
-            own.samples.push(SampledPickRepr {
-                token,
-                candidates,
-                draws: value,
-                reserved,
-            });
-        }
+        take_record(&mut own, pick, record);
         Some(own)
     }
 }

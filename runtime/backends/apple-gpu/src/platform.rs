@@ -64,6 +64,12 @@ pub(crate) enum Pick {
     Logits,
     Greedy,
     Sampled(tenta_device::plugin::repr::SamplingParamsRepr),
+    /// (ABI 46) the judged pick (`SpeculativePickRepr::of_row` under the row's parameters) of the draft token behind the
+    /// row; a run's last row has none and answers its plain draw.
+    Judged(
+        tenta_device::plugin::repr::SamplingParamsRepr,
+        Option<tenta_device::plugin::repr::DraftProposalRepr>,
+    ),
     /// **The row answers nothing** (ABI 65: a prompt chunk without `PREFILL_CHUNK_DECIDES`, and every
     /// pass of a prompt before its last): a pass whose every answered row is so runs no output norm,
     /// no head and no pick, and answers no row. Every other row's bits are the same (no kernel of the
@@ -93,6 +99,11 @@ impl Pick {
     /// Whether the row's token is drawn.
     pub(crate) const fn is_sampled(self) -> bool {
         matches!(self, Self::Sampled(_))
+    }
+
+    /// Whether the row judges a draft token.
+    pub(crate) const fn is_judged(self) -> bool {
+        matches!(self, Self::Judged(..))
     }
 
     /// **Whether a pass that answers `picked` (one entry an answered row) runs no head**: it answers
@@ -156,6 +167,8 @@ pub(crate) struct PassAnswers {
     /// The sampled rows' picks (ABI 45), one after another. A row answered so is in neither of the
     /// lists above.
     pub(crate) samples: Vec<tenta_device::plugin::repr::SampledPickRepr>,
+    /// The judged rows' picks (ABI 46), one after another, in none of the lists above.
+    pub(crate) judged: Vec<tenta_device::plugin::repr::SpeculativePickRepr>,
     pub(crate) vocabulary: usize,
     /// The bytes the host copied out of the device's buffers for these answers (read by the tests).
     #[cfg_attr(not(test), allow(dead_code))]
@@ -195,6 +208,15 @@ impl PassAnswers {
                             values, &params,
                         ))
                 }
+                Pick::Judged(params, draft) => {
+                    answers
+                        .judged
+                        .push(tenta_device::plugin::repr::SpeculativePickRepr::of_row(
+                            values,
+                            &params,
+                            draft.as_ref(),
+                        ))
+                }
                 Pick::Logits => answers.rows.extend_from_slice(values),
                 Pick::Nothing => {}
             }
@@ -212,6 +234,7 @@ impl PassAnswers {
         self.rows.extend(next.rows);
         self.picks.extend(next.picks);
         self.samples.extend(next.samples);
+        self.judged.extend(next.judged);
         self.vocabulary = next.vocabulary;
         self.read_bytes += next.read_bytes;
     }
@@ -220,18 +243,20 @@ impl PassAnswers {
     pub(crate) fn answered(&self) -> usize {
         self.picks.len()
             + self.samples.len()
+            + self.judged.len()
             + self.rows.len().checked_div(self.vocabulary).unwrap_or(0)
     }
 
-    /// The unflagged rows' logits, then the greedy picks, then the sampled ones.
+    /// The unflagged rows' logits, then the greedy picks, then the sampled ones, then the judged ones.
     pub(crate) fn into_parts(
         self,
     ) -> (
         Vec<f32>,
         Vec<tenta_device::plugin::repr::GreedyPickRepr>,
         Vec<tenta_device::plugin::repr::SampledPickRepr>,
+        Vec<tenta_device::plugin::repr::SpeculativePickRepr>,
     ) {
-        (self.rows, self.picks, self.samples)
+        (self.rows, self.picks, self.samples, self.judged)
     }
 
     /// The logits of a pass that picked nothing.
@@ -251,6 +276,11 @@ impl PassAnswers {
                 let draw = self.samples.get(before(Pick::is_sampled))?;
                 (draw.token != tenta_device::plugin::repr::SampledPickRepr::NONE_TOKEN)
                     .then_some(draw.token)
+            }
+            Pick::Judged(..) => {
+                let kept = self.judged.get(before(Pick::is_judged))?;
+                (kept.token != tenta_device::plugin::repr::SampledPickRepr::NONE_TOKEN)
+                    .then_some(kept.token)
             }
             Pick::Logits => {
                 let at = before(Pick::answers_logits) * self.vocabulary;
@@ -299,6 +329,7 @@ mod pass_answers_tests {
             rows,
             picks,
             samples: Vec::new(),
+            judged: Vec::new(),
             vocabulary,
             read_bytes: 0,
         };
@@ -337,6 +368,7 @@ mod pass_answers_tests {
             rows: [[0.0, 5.0, 1.0], [0.0, 1.0, 5.0]].concat(),
             picks: vec![GreedyPickRepr::of_row(&[9.0, 0.0, 0.0])],
             samples: vec![drawn(2), drawn(1), drawn(SampledPickRepr::NONE_TOKEN)],
+            judged: Vec::new(),
             vocabulary: 3,
             read_bytes: 0,
         };
@@ -363,7 +395,7 @@ mod pass_answers_tests {
         let rows = [[nan, nan], [3.0, 3.0], [nan, -1.0]].concat();
         let answers =
             PassAnswers::picked_on_the_host(&rows, 2, &[Pick::Greedy, Pick::Logits, Pick::Greedy]);
-        let (kept, picks, _) = answers.into_parts();
+        let (kept, picks, ..) = answers.into_parts();
         assert_eq!(
             kept.iter().map(|value| value.to_bits()).collect::<Vec<_>>(),
             [3.0_f32.to_bits(), 3.0_f32.to_bits()]
@@ -4008,6 +4040,42 @@ mod imp {
             }
         }
 
+        /// **The draw `seat` drafts under from now on** (ABI 46), `params` its next draft's first proposal's, `None` greedily:
+        /// a DFlash drafter that selects its paths; any other proposes its greedy tokens whatever the draw.
+        pub(crate) fn draft_under(
+            &mut self,
+            seat: usize,
+            params: Option<tenta_device::plugin::repr::SamplingParamsRepr>,
+        ) {
+            match self {
+                Self::Hybrid(engine) => engine.dflash_draft_under(seat, params),
+                Self::Dense(engine) => engine.dflash_draft_under(seat, params),
+                _ => {}
+            }
+        }
+
+        /// **`tokens`, `seat`'s draft after `anchor`, as the records `draft_sampled` answers**, the count written: each what it
+        /// was drawn from, or the point mass on its token.
+        pub(crate) fn drawn_drafts(
+            &self,
+            seat: usize,
+            anchor: u32,
+            tokens: &[u32],
+            out: &mut [tenta_device::plugin::repr::DraftProposalRepr],
+        ) -> usize {
+            match self {
+                Self::Hybrid(engine) if engine.dflash_block() > 0 => {
+                    engine.dflash_drawn(seat, anchor, tokens, out)
+                }
+                Self::Dense(engine) => engine.dflash_drawn(seat, anchor, tokens, out),
+                _ => tenta_pool_runtime::selector::DrawnDrafts::default().answer(
+                    (seat, 0, anchor),
+                    tokens,
+                    out,
+                ),
+            }
+        }
+
         /// **Up to `depth` tokens the head drafts for `seat`** after `last_token`.
         pub(crate) fn draft_tokens(
             &mut self,
@@ -5304,6 +5372,24 @@ mod imp {
         }
 
         pub(crate) fn draft_limit(&self) -> usize {
+            match *self {}
+        }
+
+        pub(crate) fn draft_under(
+            &mut self,
+            _seat: usize,
+            _params: Option<tenta_device::plugin::repr::SamplingParamsRepr>,
+        ) {
+            match *self {}
+        }
+
+        pub(crate) fn drawn_drafts(
+            &self,
+            _seat: usize,
+            _anchor: u32,
+            _tokens: &[u32],
+            _out: &mut [tenta_device::plugin::repr::DraftProposalRepr],
+        ) -> usize {
             match *self {}
         }
 

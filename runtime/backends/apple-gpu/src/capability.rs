@@ -446,6 +446,9 @@ pub fn apple_capabilities(facts: Option<&DeviceFacts>) -> DeviceCapabilities {
     // engine, so the row never reaches the host (the Whisper decoder draws its rows on the host by
     // the same definition).
     capabilities.sampled_rows = facts.unified_memory;
+    // ABI 46: a verify run of kind `3` judges its drafted tokens by rejection sampling (`SpeculativePickRepr::of_row`) on
+    // the device by `judge_rows_f32` in the pass's command buffer, and a selecting drafter answers drawn drafts.
+    capabilities.speculative_sampling = facts.unified_memory;
     // ABI 71 (ADR-0013 amendment of 2026-12-04): a record's soft-cap (Gemma 4's 30) is applied to its row before the
     // draw, on the device by `soft_cap_rows_f32` ahead of `sample_rows_f32` (`tenta-soft-cap` v2, bit for bit, the
     // subnormals rounded in integers where the GPU flushes them), and on the host by `SampledPickRepr::of_row` where a

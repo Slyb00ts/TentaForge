@@ -11,7 +11,7 @@ use super::{
     at_least, fixed_threads, words,
 };
 use crate::dspine::{TOP_SLICE, top_candidate_bytes};
-use crate::shape::{PickShape, SampleShape};
+use crate::shape::{JUDGED_DRAFT_BYTES, PickShape, SampleShape};
 use tenta_pool_runtime::selector::SELECTOR_TOP_K;
 
 /// The source of the picks, which [`super::KERNEL_SOURCE`] begins with.
@@ -65,6 +65,7 @@ pub(crate) struct PickKernels {
     mask: MetalPipeline,
     pick: MetalPipeline,
     sample: MetalPipeline,
+    judge: MetalPipeline,
     soft_cap: MetalPipeline,
     top_candidates: MetalPipeline,
 }
@@ -78,6 +79,7 @@ impl PickKernels {
             mask: pipeline("dflash_mask_words_f32")?,
             pick: pipeline("pick_rows_f32")?,
             sample: pipeline("sample_rows_f32")?,
+            judge: pipeline("judge_rows_f32")?,
             soft_cap: pipeline("soft_cap_rows_f32")?,
             top_candidates: pipeline("top_candidates_f32")?,
         })
@@ -329,6 +331,77 @@ impl PickKernels {
             ],
             [(width as usize).div_ceil(TOP_SLICE), rows as usize, 1],
             [PICK_THREADS, 1, 1],
+        ))
+    }
+
+    /// **The judged pick of each row `list` names** (`SpeculativePickRepr::of_row` of the row under its own parameters
+    /// and draft, ABI 46): `sample_rows_f32`'s launch, its list holding one `JudgedDraft` a pick behind the parameters
+    /// ([`SampleShape::judged_offset`]). One threadgroup a pick, so a row's record has the same bits alone and among any
+    /// others.
+    pub(crate) fn judge_rows_f32<'a>(
+        &'a self,
+        shape: SampleShape,
+        values: impl KernelInput<'a>,
+        list: impl KernelInput<'a>,
+        output: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let judged = shape.judged_offset();
+        let ends = judged + shape.picks() as usize * JUDGED_DRAFT_BYTES;
+        at_least("list", list.byte_len(), ends)?;
+        at_least("output", output.byte_len(), shape.output_bytes())?;
+        let rows = values.byte_len() / shape.row_bytes();
+        at_least("values", values.byte_len(), shape.row_bytes())?;
+        let refused = |reason| MetalError::InvalidShape {
+            kernel: "judge_rows_f32",
+            reason,
+        };
+        let word = |bytes: &[u8; 4]| u32::from_le_bytes(*bytes);
+        let first = shape.index_base() as usize * 4;
+        let bytes = list.host_bytes();
+        let named = bytes[first..first + shape.picks() as usize * 4]
+            .as_chunks()
+            .0;
+        if let Some(index) = named.iter().map(word).find(|index| *index as usize >= rows) {
+            return Err(refused(format!(
+                "row {index} is outside {rows} rows of values"
+            )));
+        }
+        // the kernel reads the row at the proposed token, so its lane and the token are held before the launch
+        for draft in bytes[judged..ends].as_chunks::<JUDGED_DRAFT_BYTES>().0 {
+            let (words_of, _) = draft.as_chunks::<4>();
+            let lane = word(&words_of[34]) as usize;
+            if word(&words_of[35]) > 16 || lane >= word(&words_of[35]) as usize {
+                return Err(refused(format!(
+                    "lane {lane} of a draft of fewer candidates"
+                )));
+            }
+            if word(&words_of[lane]) >= shape.width() {
+                return Err(refused("a draft token past the row".to_owned()));
+            }
+        }
+        if self.judge.max_threads_per_threadgroup() < SAMPLE_THREADS {
+            return Err(refused(format!(
+                "the pipeline allows {} threads and the draw order needs {SAMPLE_THREADS}",
+                self.judge.max_threads_per_threadgroup()
+            )));
+        }
+        Ok(MetalDispatch::checked(
+            &self.judge,
+            vec![
+                values.bind(),
+                list.bind(),
+                output.bind(),
+                MetalBinding::Inline(words(&[
+                    shape.picks(),
+                    shape.width(),
+                    shape.record_base(),
+                    shape.index_base(),
+                    shape.params_offset(),
+                    judged as u32,
+                ])),
+            ],
+            [shape.picks() as usize, 1, 1],
+            [SAMPLE_THREADS, 1, 1],
         ))
     }
 

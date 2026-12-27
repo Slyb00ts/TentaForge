@@ -14,7 +14,10 @@
 //! copies the unflagged rows' logits and the flagged rows' records only. A pass with no flagged row
 //! dispatches no pick and reads back exactly what it read before.
 
-use tenta_device::plugin::repr::{GreedyPickRepr, SampledPickRepr, SamplingParamsRepr};
+use tenta_device::plugin::repr::{
+    DraftProposalRepr, GreedyPickRepr, SPECULATIVE_DRAWN, SampledPickRepr, SamplingParamsRepr,
+    SpeculativePickRepr,
+};
 
 use super::narrow;
 use crate::device::{BatchSet, MetalBatch, MetalBuffer, MetalDevice, MetalDispatch};
@@ -22,33 +25,105 @@ use crate::error::MetalError;
 use crate::kernels::PickKernels;
 use crate::platform::{PassAnswers, Pick};
 use crate::refusal::{AppleRefusal, AppleResult};
-use crate::shape::{PICK_RECORD_BYTES, PickRecord, PickShape, SAMPLE_PARAMS_BYTES, SampleShape};
+use crate::shape::{
+    JUDGED_DRAFT_BYTES, PICK_RECORD_BYTES, PickRecord, PickShape, SAMPLE_PARAMS_BYTES, SampleShape,
+};
 
 /// **The rows these picks name, as one list the pass stages**: the greedy rows (answered-row
-/// indices, ascending), then the sampled ones with their parameters.
+/// indices, ascending), then the sampled ones with their parameters, then the judged ones with their drafts.
 pub(crate) fn stage_picks(picked: &[Pick]) -> AppleResult<StagedPicks> {
     let mut greedy = Vec::new();
     let mut sampled = Vec::new();
+    let mut judged = Vec::new();
     for (row, pick) in picked.iter().enumerate() {
         match pick {
             Pick::Logits | Pick::Nothing => {}
             Pick::Greedy => greedy.push(narrow(row, "picked row")?),
             Pick::Sampled(params) => sampled.push((narrow(row, "picked row")?, *params)),
+            Pick::Judged(params, draft) => match JudgedDraft::of(params, draft.as_ref()) {
+                Some(draft) => judged.push((narrow(row, "picked row")?, *params, draft)),
+                None => sampled.push((narrow(row, "picked row")?, *params)),
+            },
         }
     }
-    Ok(StagedPicks { greedy, sampled })
+    Ok(StagedPicks {
+        greedy,
+        sampled,
+        judged,
+    })
 }
 
-/// The rows a pass picks: the greedy ones, then the sampled ones with their parameters.
+/// **A draft as `judge_rows_f32` reads it**: the candidates, their weights `V` inside the drafter's nucleus, the weights'
+/// sum `M_d` and the lane of the proposed token.
+pub(crate) struct JudgedDraft {
+    ids: [u32; 16],
+    weights: [u32; 16],
+    sum: u64,
+    lane: u32,
+    count: u32,
+}
+
+impl JudgedDraft {
+    /// The draft of `proposal` under `params`; `None` where `SpeculativePickRepr::of_row` judges it as no proposal (none
+    /// given, a token that is no candidate, scores it refuses, a token of no weight), so the row answers the plain draw. A
+    /// token past the row is refused where the word is admitted.
+    pub(crate) fn of(
+        params: &SamplingParamsRepr,
+        proposal: Option<&DraftProposalRepr>,
+    ) -> Option<Self> {
+        let proposal = proposal?;
+        let count = (proposal.count as usize).min(proposal.ids.len());
+        let lane = proposal
+            .ids
+            .iter()
+            .take(count)
+            .position(|id| *id == proposal.token)?;
+        let (own, sum) = proposal.weights(params)?;
+        if own.get(lane).is_none_or(|weight| *weight == 0) {
+            return None;
+        }
+        let mut weights = [0; 16];
+        for (into, weight) in weights.iter_mut().zip(own) {
+            *into = weight;
+        }
+        Some(Self {
+            ids: proposal.ids,
+            weights,
+            sum,
+            lane: lane as u32,
+            count: count as u32,
+        })
+    }
+
+    /// The bytes of the kernel's record.
+    pub(crate) fn write(&self, record: &mut [u8; JUDGED_DRAFT_BYTES]) {
+        let sum = [self.sum as u32, (self.sum >> 32) as u32];
+        let words = self.ids.iter().chain(&self.weights).chain(&sum);
+        let words = words.chain([&self.lane, &self.count]);
+        for (into, word) in record.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+            *into = word.to_le_bytes();
+        }
+    }
+}
+
+/// The rows a pass picks: the greedy ones, then the sampled ones with their parameters, then the judged ones with theirs
+/// and their drafts.
 pub(crate) struct StagedPicks {
     pub(crate) greedy: Vec<u32>,
     pub(crate) sampled: Vec<(u32, SamplingParamsRepr)>,
+    pub(crate) judged: Vec<(u32, SamplingParamsRepr, JudgedDraft)>,
 }
 
 impl StagedPicks {
     /// How many rows are picked.
     pub(crate) fn len(&self) -> usize {
-        self.greedy.len() + self.sampled.len()
+        self.greedy.len() + self.sampled.len() + self.judged.len()
+    }
+
+    /// The parameters of the drawn rows: the sampled ones', then the judged ones'.
+    fn params(&self) -> impl Iterator<Item = &SamplingParamsRepr> {
+        let judged = self.judged.iter().map(|(_, params, _)| params);
+        self.sampled.iter().map(|(_, params)| params).chain(judged)
     }
 }
 
@@ -57,9 +132,9 @@ pub(crate) const fn params_offset(capacity: usize) -> usize {
     (capacity * 4).next_multiple_of(8)
 }
 
-/// The bytes of the list buffer of `capacity` picks: their indices, then their parameters.
+/// The bytes of the list buffer of `capacity` picks: their indices, then their parameters and drafts.
 pub(crate) const fn list_bytes(capacity: usize) -> usize {
-    params_offset(capacity) + capacity * SAMPLE_PARAMS_BYTES
+    params_offset(capacity) + capacity * (SAMPLE_PARAMS_BYTES + JUDGED_DRAFT_BYTES)
 }
 
 /// **The engine's persistent pick buffers**, allocated at the cut and charged by the placement
@@ -124,18 +199,25 @@ impl PickBuffers {
             .greedy
             .iter()
             .copied()
-            .chain(rows.sampled.iter().map(|(row, _)| *row));
+            .chain(rows.sampled.iter().map(|(row, _)| *row))
+            .chain(rows.judged.iter().map(|(row, _, _)| *row));
         for (word, row) in list.as_chunks_mut::<4>().0.iter_mut().zip(indices) {
             *word = row.to_le_bytes();
         }
-        let params = bytes
-            .get_mut(offset..offset + rows.sampled.len() * SAMPLE_PARAMS_BYTES)
+        let drafts_at = (rows.sampled.len() + rows.judged.len()) * SAMPLE_PARAMS_BYTES;
+        let (params, drafts) = bytes
+            .get_mut(offset..)
+            .and_then(|own| own.split_at_mut_checked(drafts_at))
             .ok_or(AppleRefusal::OutOfRange)?;
-        for (record, (_, wanted)) in params
+        let drafts = drafts.as_chunks_mut::<JUDGED_DRAFT_BYTES>().0;
+        for (record, (_, _, draft)) in drafts.iter_mut().zip(&rows.judged) {
+            draft.write(record);
+        }
+        for (record, wanted) in params
             .as_chunks_mut::<SAMPLE_PARAMS_BYTES>()
             .0
             .iter_mut()
-            .zip(&rows.sampled)
+            .zip(rows.params())
         {
             record[0..4].copy_from_slice(&wanted.scale().to_le_bytes());
             record[4..8].copy_from_slice(&wanted.mass().to_le_bytes());
@@ -178,8 +260,8 @@ impl PickBuffers {
 }
 
 /// **Encodes the picks of a pass's rows of `logits`** (rows `vocabulary` wide) after the head
-/// product: the greedy rows' `pick_rows_f32` and the sampled rows' `sample_rows_f32`, each one
-/// dispatch ordered behind the product (the sampled records after the greedy ones). Where a sampled
+/// product: the greedy rows' `pick_rows_f32`, the sampled rows' `sample_rows_f32` and the judged rows' `judge_rows_f32`,
+/// each one dispatch ordered behind the product (their records in that order). Where a sampled
 /// record carries a soft-cap (ABI 71, `sampled-soft-cap`), `soft_cap_rows_f32` caps the sampled rows
 /// in place between the two: a greedy row keeps the head's values, and a sampled row's values are
 /// read by its draw alone. Nothing is encoded for a pass with no picked row. `params_offset` is
@@ -267,32 +349,41 @@ pub(crate) fn encode_picks<'s>(
     (logits, indices, records): (usize, usize, usize),
     (rows, suppressed): (usize, Option<&'s SuppressedList>),
 ) -> AppleResult<()> {
-    let (greedy, sampled) = (picks.greedy.len(), picks.sampled.len());
-    let capped = picks
-        .sampled
-        .iter()
-        .any(|(_, params)| params.soft_cap.to_bits() != 0);
+    let (greedy, sampled, judged) = (picks.greedy.len(), picks.sampled.len(), picks.judged.len());
+    let capped = picks.params().any(|params| params.soft_cap.to_bits() != 0);
     let slots = (logits, indices, records);
     for step in greedy_steps(kernels, greedy, vocabulary, slots, (rows, suppressed))? {
         batch.encode(step)?;
     }
-    if sampled > 0 {
-        let shape = SampleShape::new(
-            narrow(sampled, "sampled picks")?,
+    // the launch of `count` drawn rows, `before` drawn ones listed ahead of them
+    let shape_of = |count: usize, before: usize| -> AppleResult<SampleShape> {
+        Ok(SampleShape::new(
+            narrow(count, "drawn picks")?,
             narrow(vocabulary, "vocabulary")?,
-            narrow(greedy, "records")?,
-            narrow(greedy, "indices")?,
-            narrow(params_offset, "parameters")?,
-        )?;
-        if capped {
-            batch.encode(move |set| {
-                let ([indices], [logits]) = set.slots([indices], [logits])?;
-                kernels.soft_cap_rows_f32(shape, logits, indices)
-            })?;
-        }
+            narrow(greedy + before, "records")?,
+            narrow(greedy + before, "indices")?,
+            narrow(params_offset + before * SAMPLE_PARAMS_BYTES, "parameters")?,
+        )?)
+    };
+    if capped {
+        let shape = shape_of(sampled + judged, 0)?;
+        batch.encode(move |set| {
+            let ([indices], [logits]) = set.slots([indices], [logits])?;
+            kernels.soft_cap_rows_f32(shape, logits, indices)
+        })?;
+    }
+    if sampled > 0 {
+        let shape = shape_of(sampled, 0)?;
         batch.encode(move |set| {
             let ([logits, indices], [records]) = set.slots([logits, indices], [records])?;
             kernels.sample_rows_f32(shape, logits, indices, records)
+        })?;
+    }
+    if judged > 0 {
+        let shape = shape_of(judged, sampled)?;
+        batch.encode(move |set| {
+            let ([logits, indices], [records]) = set.slots([logits, indices], [records])?;
+            kernels.judge_rows_f32(shape, logits, indices, records)
         })?;
     }
     Ok(())
@@ -309,16 +400,14 @@ pub(crate) fn read_answers(
     picked: &[Pick],
 ) -> AppleResult<PassAnswers> {
     let kind = |row: usize| picked.get(row).copied().unwrap_or_default();
-    let greedy = (0..answered).filter(|row| kind(*row).is_greedy()).count();
-    let sampled = (0..answered)
-        .filter(|row| matches!(kind(*row), Pick::Sampled(_)))
-        .count();
+    let places = record_places((0..answered).map(kind));
+    let listed = places.iter().flatten().count();
     let row_bytes = vocabulary * 4;
     let logits = logits
         .as_bytes()
         .get(..answered * row_bytes)
         .ok_or(AppleRefusal::OutOfRange)?;
-    let mut rows = Vec::with_capacity((answered - greedy - sampled) * vocabulary);
+    let mut rows = Vec::with_capacity((answered - listed) * vocabulary);
     for (row, bytes) in logits.chunks_exact(row_bytes).enumerate() {
         if kind(row).answers_logits() {
             rows.extend(
@@ -330,51 +419,81 @@ pub(crate) fn read_answers(
             );
         }
     }
-    let records = records
-        .as_bytes()
-        .get(..(greedy + sampled) * PICK_RECORD_BYTES)
-        .ok_or(AppleRefusal::OutOfRange)?;
-    let words = |record: &[u8; PICK_RECORD_BYTES]| {
-        let (words, _) = record.as_chunks::<4>();
-        let word = |at: usize| words.get(at).map_or(0, |word| u32::from_le_bytes(*word));
-        [word(0), word(1), word(2), word(3)]
-    };
-    let (greedy_records, sampled_records) =
-        records.as_chunks::<PICK_RECORD_BYTES>().0.split_at(greedy);
-    let answers: Vec<GreedyPickRepr> = greedy_records
-        .iter()
-        .map(|record| {
-            let [token, candidates, value, reserved] = words(record);
-            GreedyPickRepr {
-                token,
-                candidates,
-                value,
-                reserved,
-            }
-        })
-        .collect();
-    let samples: Vec<SampledPickRepr> = sampled_records
-        .iter()
-        .map(|record| {
-            let [token, candidates, draws, reserved] = words(record);
-            SampledPickRepr {
-                token,
-                candidates,
-                draws,
-                reserved,
-            }
-        })
-        .collect();
-    let read_bytes = rows.len() * 4 + (answers.len() + samples.len()) * PICK_RECORD_BYTES;
-    Ok(PassAnswers {
+    let records = records.as_bytes().as_chunks::<PICK_RECORD_BYTES>().0;
+    let mut answers = PassAnswers {
         picked: picked
             .get(..answered.min(picked.len()))
             .unwrap_or(&[])
             .to_vec(),
+        read_bytes: rows.len() * 4 + listed * PICK_RECORD_BYTES,
         rows,
-        picks: answers,
-        samples,
         vocabulary,
-        read_bytes,
-    })
+        ..PassAnswers::default()
+    };
+    for (row, place) in places.iter().enumerate() {
+        if let Some(place) = place {
+            let record = records.get(*place).ok_or(AppleRefusal::OutOfRange)?;
+            take_record(&mut answers, kind(row), record);
+        }
+    }
+    Ok(answers)
+}
+
+/// **Where each row's record lies among a pass's records**, `None` for a row the device does not pick: the greedy rows',
+/// then the sampled ones', then the judged ones', each in row order, as [`stage_picks`] lists them.
+pub(crate) fn record_places(kinds: impl Iterator<Item = Pick>) -> Vec<Option<usize>> {
+    let group = |pick: Pick| match pick {
+        Pick::Logits | Pick::Nothing => None,
+        Pick::Greedy => Some(0),
+        Pick::Sampled(_) => Some(1),
+        Pick::Judged(params, draft) => {
+            Some(1 + usize::from(JudgedDraft::of(&params, draft.as_ref()).is_some()))
+        }
+    };
+    let groups: Vec<Option<usize>> = kinds.map(group).collect();
+    let size = |wanted: usize| groups.iter().filter(|own| **own == Some(wanted)).count();
+    let mut next = [0, size(0), size(0) + size(1)];
+    let places = groups.iter().map(|own| {
+        let next = next.get_mut((*own)?)?;
+        *next += 1;
+        Some(*next - 1)
+    });
+    places.collect()
+}
+
+/// Adds the pick of a row answered as `pick`, whose `record` the device wrote, to `answers`. A judged row with no draft to
+/// judge was drawn by `sample_rows_f32`: its record is the plain draw's, answered as the definition answers it.
+pub(crate) fn take_record(answers: &mut PassAnswers, pick: Pick, record: &[u8; PICK_RECORD_BYTES]) {
+    let (words, _) = record.as_chunks::<4>();
+    let word = |at: usize| words.get(at).map_or(0, |word| u32::from_le_bytes(*word));
+    let [token, second, third, reserved] = [word(0), word(1), word(2), word(3)];
+    match pick {
+        Pick::Logits | Pick::Nothing => {}
+        Pick::Greedy => answers.picks.push(GreedyPickRepr {
+            token,
+            candidates: second,
+            value: third,
+            reserved,
+        }),
+        Pick::Sampled(_) => answers.samples.push(SampledPickRepr {
+            token,
+            candidates: second,
+            draws: third,
+            reserved,
+        }),
+        Pick::Judged(params, draft) => {
+            let drawn = JudgedDraft::of(&params, draft.as_ref()).is_none();
+            let (verdict, candidates) = match (drawn, token == SampledPickRepr::NONE_TOKEN) {
+                (false, _) => (second, third),
+                (true, false) => (SPECULATIVE_DRAWN, second),
+                (true, true) => (u32::MAX, 0),
+            };
+            answers.judged.push(SpeculativePickRepr {
+                token,
+                verdict,
+                candidates,
+                reserved,
+            });
+        }
+    }
 }

@@ -486,6 +486,13 @@ mod encoder_device_tests;
     target_arch = "aarch64"
 ))]
 mod dspine_device_tests;
+#[cfg(all(
+    test,
+    feature = "apple-gpu",
+    any(target_os = "macos", target_os = "ios"),
+    target_arch = "aarch64"
+))]
+mod judged_pick_tests;
 
 #[cfg(all(
     test,

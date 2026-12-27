@@ -403,6 +403,353 @@ kernel void sample_rows_f32(device const float *values [[buffer(0)]],
 }
 
 // ---------------------------------------------------------------------------------------------
+// judge_rows_f32: the judged pick of each named row (`SpeculativePickRepr::of_row`, the one definition of rejection
+// sampling, ABI 46 group 42), one threadgroup of SAMPLE_THREADS threads a row whatever the number of rows. The list
+// holds what `sample_rows_f32` reads and, from byte `judged_offset`, one JudgedDraft a pick: the drafter's candidates
+// with their weights V inside its nucleus and their sum M_d, which the host computes by the definition's own
+// `DraftProposalRepr::weights`, and the lane of the proposed token, whose weight is above zero.
+//
+// The nucleus is cut where the definition's ranking cuts it. An element's place in the ranking is one 64-bit word
+// (`judged_rank`: the larger value, then the lower index, is the larger word), and the last element inside is found by a
+// histogram of weights and counts over 256 equal parts of the words still in question, eight bits a pass, until its part
+// holds one element. The sums and the products are integers (128 bits where the definition's are), so the order the
+// threads add in moves nothing. The record: the token, the verdict (0 kept, 1 the residual's draw), the count of weights
+// above zero and a zero word; a row with no number answers PICK_NONE, PICK_NONE, 0, 0.
+// ---------------------------------------------------------------------------------------------
+
+constant uint JUDGED_LANES = 16;
+constant uint JUDGED_PARTS = 256;
+constant ulong JUDGED_ACCEPT = 2ul << 32;
+constant ulong JUDGED_RESIDUAL = 3ul << 32;
+
+struct JudgedDraft {
+    uint ids[JUDGED_LANES];
+    uint weights[JUDGED_LANES];
+    ulong sum;
+    uint lane;
+    uint count;
+};
+
+struct JudgeLaunch {
+    uint picks;
+    uint width;
+    uint record_base;
+    uint index_base;
+    uint params_offset;
+    uint judged_offset;
+};
+
+// An unsigned integer of 128 bits.
+struct Wide {
+    ulong high;
+    ulong low;
+};
+
+inline Wide wide_product(ulong a, ulong b) {
+    return Wide{mulhi(a, b), a * b};
+}
+
+inline Wide wide_sum(Wide a, Wide b) {
+    const ulong low = a.low + b.low;
+    return Wide{a.high + b.high + (low < a.low ? 1ul : 0ul), low};
+}
+
+inline bool wide_less(Wide a, Wide b) {
+    return a.high < b.high || (a.high == b.high && a.low < b.low);
+}
+
+// a - b, zero where b is larger.
+inline Wide wide_excess(Wide a, Wide b) {
+    if (!wide_less(b, a)) {
+        return Wide{0ul, 0ul};
+    }
+    return Wide{a.high - b.high - (a.low < b.low ? 1ul : 0ul), a.low - b.low};
+}
+
+// The place of element `i` of value `x` in the row's ranking: the larger word is ranked first.
+inline ulong judged_rank(float x, uint i) {
+    return (ulong(as_type<uint>(pick_rows_key(as_type<uint>(x))) ^ 0x80000000u) << 32) | ulong(0xffffffffu - i);
+}
+
+kernel void judge_rows_f32(device const float *values [[buffer(0)]],
+                           device const uint *list [[buffer(1)]],
+                           device uint *records [[buffer(2)]],
+                           constant JudgeLaunch &launch [[buffer(3)]],
+                           uint pick [[threadgroup_position_in_grid]],
+                           uint local [[thread_index_in_threadgroup]]) {
+    threadgroup ulong sums[SAMPLE_THREADS];
+    threadgroup ulong counts[SAMPLE_THREADS];
+    threadgroup int staged_key[SAMPLE_THREADS];
+    threadgroup uint staged_at[SAMPLE_THREADS];
+    threadgroup atomic_uint parts[JUDGED_PARTS][4];
+    threadgroup atomic_uint bad;
+    threadgroup atomic_uint lowest;
+    threadgroup ulong shared_first;
+    threadgroup ulong shared_last;
+    threadgroup ulong shared_held;
+    threadgroup ulong shared_before;
+    threadgroup uint shared_count;
+    threadgroup uint shared_done;
+    threadgroup Wide shared_offset;
+    threadgroup uint shared_owner;
+    if (pick >= launch.picks) {
+        return;
+    }
+    const uint width = launch.width;
+    device const float *row = values + ulong(list[launch.index_base + pick]) * width;
+    const SampleParams params = ((device const SampleParams *)((device const uchar *)list + launch.params_offset))[pick];
+    device const JudgedDraft &draft = ((device const JudgedDraft *)((device const uchar *)list + launch.judged_offset))[pick];
+    device uint *record = records + ulong(launch.record_base + pick) * 4;
+
+    // The peak and whether the row holds a NaN or a positive infinity, as `sample_rows_f32` finds them.
+    if (local == 0) {
+        atomic_store_explicit(&bad, 0u, memory_order_relaxed);
+        atomic_store_explicit(&lowest, 0xffffffffu, memory_order_relaxed);
+    }
+    int key = 0;
+    uint at = PICK_NONE;
+    bool wrong = false;
+    for (uint i = local; i < width; i += SAMPLE_THREADS) {
+        const uint element = as_type<uint>(row[i]);
+        if ((element & 0x7fffffffu) > 0x7f800000u || element == 0x7f800000u) {
+            wrong = true;
+            continue;
+        }
+        if (element == PICK_NEGATIVE_INFINITY) {
+            continue;
+        }
+        const int element_key = pick_rows_key(element);
+        if (at == PICK_NONE || element_key > key) {
+            key = element_key;
+            at = i;
+        }
+    }
+    staged_key[local] = key;
+    staged_at[local] = at;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (wrong) {
+        atomic_store_explicit(&bad, 1u, memory_order_relaxed);
+    }
+    for (uint step = SAMPLE_THREADS / 2; step > 0; step >>= 1) {
+        if (local < step && pick_rows_beats(staged_key[local + step], staged_at[local + step], staged_key[local], staged_at[local])) {
+            staged_key[local] = staged_key[local + step];
+            staged_at[local] = staged_at[local + step];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const uint first = staged_at[0];
+    if (atomic_load_explicit(&bad, memory_order_relaxed) != 0u || first == PICK_NONE) {
+        if (local == 0) {
+            record[0] = PICK_NONE;
+            record[1] = PICK_NONE;
+            record[2] = 0u;
+            record[3] = 0u;
+        }
+        return;
+    }
+    const float peak = row[first];
+    const float scale = params.scale;
+
+    // Every weight: the total, the count of weights above zero and the lowest value that has one.
+    ulong mine = 0;
+    ulong above = 0;
+    uint low_key = 0xffffffffu;
+    for (uint i = local; i < width; i += SAMPLE_THREADS) {
+        const uint weight = sample_weight(row[i], peak, scale);
+        if (weight > 0u) {
+            mine += weight;
+            above += 1u;
+            low_key = min(low_key, uint(judged_rank(row[i], i) >> 32));
+        }
+    }
+    sums[local] = mine;
+    counts[local] = above;
+    atomic_fetch_min_explicit(&lowest, low_key, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    sample_reduce(sums, counts, local);
+    const ulong total = sums[0];
+    const uint candidates = uint(counts[0]);
+    const ulong target = (total >> 24) * ulong(params.mass) + (((total & 0xfffffful) * ulong(params.mass) + 0xfffffful) >> 24);
+    const uint most = params.top_k == 0u ? 0xffffffffu : params.top_k;
+
+    // **The nucleus's last element**: every element whose word is at least `last` is inside, and their weights are `held`.
+    ulong last = ulong(atomic_load_explicit(&lowest, memory_order_relaxed)) << 32;
+    ulong held = total;
+    if (!(target >= total && candidates <= most)) {
+        ulong high = judged_rank(peak, first);
+        ulong before = 0;
+        uint count = 0;
+        // eight bits of the word a pass: eight passes at most
+        for (uint pass = 0; pass < 9; ++pass) {
+            const ulong span = high - last;
+            const uint shift = span < JUDGED_PARTS ? 0u : 56u - uint(clz(span));
+            for (uint part = local; part < JUDGED_PARTS; part += SAMPLE_THREADS) {
+                for (uint word = 0; word < 4; ++word) {
+                    atomic_store_explicit(&parts[part][word], 0u, memory_order_relaxed);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint i = local; i < width; i += SAMPLE_THREADS) {
+                const ulong rank = judged_rank(row[i], i);
+                if (rank > high || rank < last) {
+                    continue;
+                }
+                const uint weight = sample_weight(row[i], peak, scale);
+                if (weight == 0u) {
+                    continue;
+                }
+                const uint part = uint((high - rank) >> shift);
+                // a weight's bits in three words, so that a part's sums hold a row of 2^21 elements
+                atomic_fetch_add_explicit(&parts[part][0], weight & 0x7ffu, memory_order_relaxed);
+                atomic_fetch_add_explicit(&parts[part][1], (weight >> 11) & 0x7ffu, memory_order_relaxed);
+                atomic_fetch_add_explicit(&parts[part][2], weight >> 22, memory_order_relaxed);
+                atomic_fetch_add_explicit(&parts[part][3], 1u, memory_order_relaxed);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (local == 0) {
+                uint chosen = 0;
+                uint chosen_count = 0;
+                ulong chosen_weight = 0;
+                ulong chosen_before = before;
+                uint chosen_from = count;
+                ulong running = before;
+                uint elements = count;
+                for (uint part = 0; part < JUDGED_PARTS; ++part) {
+                    const uint own = atomic_load_explicit(&parts[part][3], memory_order_relaxed);
+                    if (own == 0u) {
+                        continue;
+                    }
+                    if (running >= target || elements >= most) {
+                        break;
+                    }
+                    const ulong weight = ulong(atomic_load_explicit(&parts[part][0], memory_order_relaxed))
+                        + (ulong(atomic_load_explicit(&parts[part][1], memory_order_relaxed)) << 11)
+                        + (ulong(atomic_load_explicit(&parts[part][2], memory_order_relaxed)) << 22);
+                    chosen = part;
+                    chosen_count = own;
+                    chosen_weight = weight;
+                    chosen_before = running;
+                    chosen_from = elements;
+                    running += weight;
+                    elements += own;
+                }
+                const ulong top = high - (ulong(chosen) << shift);
+                const ulong reach = (1ul << shift) - 1ul;
+                shared_first = top;
+                shared_last = top - last > reach ? top - reach : last;
+                shared_before = chosen_before;
+                shared_count = chosen_from;
+                shared_held = chosen_before + chosen_weight;
+                shared_done = chosen_count <= 1u ? 1u : 0u;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            high = shared_first;
+            last = shared_last;
+            before = shared_before;
+            count = shared_count;
+            held = shared_held;
+            const bool done = shared_done != 0u;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (done) {
+                break;
+            }
+        }
+    }
+
+    // **Acceptance**: the proposal is kept when `u * V(x) * M_t < W_t(x) * M_d * 2^64`.
+    const uint proposed = draft.ids[draft.lane];
+    const uint proposed_weight = draft.weights[draft.lane];
+    const uint own_weight = judged_rank(row[proposed], proposed) >= last ? sample_weight(row[proposed], peak, scale) : 0u;
+    {
+        const Wide drawn = wide_product(sample_counter_draw(params.seed, JUDGED_ACCEPT, params.position), ulong(proposed_weight));
+        const Wide left = wide_sum(wide_product(drawn.high, held), Wide{0ul, mulhi(drawn.low, held)});
+        if (wide_less(left, wide_product(ulong(own_weight), draft.sum))) {
+            if (local == 0) {
+                record[0] = proposed;
+                record[1] = 0u;
+                record[2] = candidates;
+                record[3] = 0u;
+            }
+            return;
+        }
+    }
+
+    // **The residual** `max(0, W_t M_d - V M_t)`: this thread's elements, a drafter's candidate apart.
+    ulong inside = 0;
+    for (uint i = local; i < width; i += SAMPLE_THREADS) {
+        if (judged_rank(row[i], i) >= last) {
+            inside += sample_weight(row[i], peak, scale);
+        }
+    }
+    Wide rest = Wide{0ul, 0ul};
+    for (uint lane = 0; lane < draft.count; ++lane) {
+        const uint id = draft.ids[lane];
+        if (id >= width || (id & (SAMPLE_THREADS - 1)) != local || judged_rank(row[id], id) < last) {
+            continue;
+        }
+        const uint weight = sample_weight(row[id], peak, scale);
+        inside -= weight;
+        rest = wide_sum(rest, wide_excess(wide_product(ulong(weight), draft.sum), wide_product(ulong(draft.weights[lane]), held)));
+    }
+    rest = wide_sum(rest, wide_product(inside, draft.sum));
+    sums[local] = rest.high;
+    counts[local] = rest.low;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (local == 0) {
+        Wide all = Wide{0ul, 0ul};
+        for (uint thread_at = 0; thread_at < SAMPLE_THREADS; ++thread_at) {
+            all = wide_sum(all, Wide{sums[thread_at], counts[thread_at]});
+        }
+        const ulong bits = sample_counter_draw(params.seed, JUDGED_RESIDUAL, params.position);
+        const Wide point = wide_sum(wide_product(bits, all.high), Wide{0ul, mulhi(bits, all.low)});
+        Wide running = Wide{0ul, 0ul};
+        shared_owner = PICK_NONE;
+        for (uint lane = 0; lane < SAMPLE_LANES; ++lane) {
+            Wide next = running;
+            for (uint thread_at = lane; thread_at < SAMPLE_THREADS; thread_at += SAMPLE_LANES) {
+                next = wide_sum(next, Wide{sums[thread_at], counts[thread_at]});
+            }
+            if (wide_less(point, next)) {
+                shared_owner = lane;
+                shared_offset = wide_excess(point, running);
+                break;
+            }
+            running = next;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (local != shared_owner) {
+        return;
+    }
+    const Wide offset = shared_offset;
+    Wide running = Wide{0ul, 0ul};
+    for (uint i = local; i < width; i += SAMPLE_LANES) {
+        if (judged_rank(row[i], i) < last) {
+            continue;
+        }
+        const uint weight = sample_weight(row[i], peak, scale);
+        if (weight == 0u) {
+            continue;
+        }
+        Wide own = wide_product(ulong(weight), draft.sum);
+        for (uint lane = 0; lane < draft.count; ++lane) {
+            if (draft.ids[lane] == i) {
+                own = wide_excess(own, wide_product(ulong(draft.weights[lane]), held));
+                break;
+            }
+        }
+        running = wide_sum(running, own);
+        if (wide_less(offset, running)) {
+            record[0] = i;
+            record[1] = 1u;
+            record[2] = candidates;
+            record[3] = 0u;
+            return;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // soft_cap_rows_f32: a model's final logit soft-cap (`tenta-soft-cap` v2, ABI 71) on the sampled rows of a pass, in
 // place, ahead of `sample_rows_f32`. Every step is one IEEE binary32 addition, subtraction, product or quotient rounded
 // to nearest, never fused (each function turns contraction off), in the definition's order

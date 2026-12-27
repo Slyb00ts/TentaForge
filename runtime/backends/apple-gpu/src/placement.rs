@@ -1114,15 +1114,17 @@ pub(crate) fn pick_rows_capacity(seats: u64) -> u64 {
     seats.max(tenta_device::plugin::repr::SPECULATIVE_VERIFY_DEFAULT_ROWS)
 }
 
-/// **The engine's two persistent pick buffers** (`pick_rows_f32`, `sample_rows_f32`), allocated at
+/// **The engine's two persistent pick buffers** (`pick_rows_f32`, `sample_rows_f32`, `judge_rows_f32`), allocated at
 /// the cut: the list of the rows a pass picks (a word a row, then, from an eight-byte boundary, a
-/// `SAMPLE_PARAMS_BYTES` record a row for the sampled ones) and their records
+/// `SAMPLE_PARAMS_BYTES` record a row for the drawn ones and a `JUDGED_DRAFT_BYTES` one for the judged) and their records
 /// (`PICK_RECORD_BYTES` a row).
 pub(crate) fn pick_buffers(seats: u64) -> Option<[u64; 2]> {
     let rows = pick_rows_capacity(seats);
     let words = rows.checked_mul(4)?.checked_next_multiple_of(8)?;
     Some([
-        words.checked_add(rows.checked_mul(crate::shape::SAMPLE_PARAMS_BYTES as u64)?)?,
+        words.checked_add(rows.checked_mul(
+            (crate::shape::SAMPLE_PARAMS_BYTES + crate::shape::JUDGED_DRAFT_BYTES) as u64,
+        )?)?,
         rows.checked_mul(crate::shape::PICK_RECORD_BYTES as u64)?,
     ])
 }

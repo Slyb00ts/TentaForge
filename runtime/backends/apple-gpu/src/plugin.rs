@@ -2508,9 +2508,9 @@ type SamplingParams = tenta_device::plugin::repr::SamplingParamsRepr;
 
 /// The sampled records a sampled word writes, lent as [`ffi::with_out_values`] lends them, and none
 /// for a call that samples nothing.
-fn with_out_sampled<R>(
-    answers: MutSliceRepr<SampledPick>,
-    body: impl FnOnce(&mut [SampledPick]) -> R,
+fn with_out_list<T: Copy, R>(
+    answers: MutSliceRepr<T>,
+    body: impl FnOnce(&mut [T]) -> R,
 ) -> Option<R> {
     if answers.len == 0 {
         return Some(body(&mut []));
@@ -2568,7 +2568,7 @@ extern "C" fn step_sampled(
         }
         let answered = with_rows_or_none(&destinations, |words| {
             with_out_picks(greedy, |records| {
-                with_out_sampled(sampled, |drawn| {
+                with_out_list(sampled, |drawn| {
                     ffi::with_out_slice(presence, |marks| {
                         // `sampled-soft-cap` is declared wherever these words are (`capability.rs`): a capped
                         // record's row is capped on the device before its draw
@@ -2666,7 +2666,7 @@ extern "C" fn verify_sampled(
             .collect();
         let answered = with_rows_or_none(&destinations, |words| {
             with_out_picks(greedy, |records| {
-                with_out_sampled(sampled, |drawn| {
+                with_out_list(sampled, |drawn| {
                     // `sampled-soft-cap` is declared wherever this word is (`capability.rs`)
                     if tenta_device::plugin::hosting::admit_verify_sampled_request(
                         &inputs,
@@ -2699,14 +2699,164 @@ extern "C" fn verify_sampled(
     })
 }
 
+/// **ABI 46 group 42 `verify_speculative`**: `verify_sampled` with speculative runs, each row of a run of kind `3`
+/// answering `SpeculativePickRepr::of_row` judging the run's next proposal record.
+#[allow(clippy::too_many_arguments)]
+extern "C" fn verify_speculative(
+    executable: ExecutableHandle,
+    seat: *const SeatContextRepr,
+    runs: SliceRepr<VerifyRunRepr>,
+    kinds: SliceRepr<u8>,
+    params: SliceRepr<SamplingParams>,
+    proposals: SliceRepr<tenta_device::plugin::repr::DraftProposalRepr>,
+    rows: SliceRepr<MutSliceRepr<f32>>,
+    greedy: MutSliceRepr<GreedyPick>,
+    sampled: MutSliceRepr<SampledPick>,
+    speculative: MutSliceRepr<tenta_device::plugin::repr::SpeculativePickRepr>,
+    out: *mut u64,
+) -> Status {
+    guard(|| {
+        let function = GroupFunction::VerifySpeculative;
+        let Ok(seat) = read(seat) else {
+            return Status::INVALID;
+        };
+        let Ok(runs) = core_ffi::read_slice(function, runs) else {
+            return Status::INVALID;
+        };
+        let Ok(kinds) = core_ffi::read_slice(function, kinds) else {
+            return Status::INVALID;
+        };
+        let Ok(params) = core_ffi::read_slice(function, params) else {
+            return Status::INVALID;
+        };
+        let proposals = if proposals.len == 0 {
+            Vec::new()
+        } else {
+            let Ok(proposals) = core_ffi::read_slice(function, proposals) else {
+                return Status::INVALID;
+            };
+            proposals
+        };
+        let Some(destinations) = read_destinations(function, rows) else {
+            return Status::INVALID;
+        };
+        let widths: Vec<usize> = destinations.iter().map(|row| row.len).collect();
+        let mut planned = Vec::with_capacity(runs.len());
+        for run in &runs {
+            if run.admit().is_err() {
+                return Status::INVALID;
+            }
+            let Ok(tokens) = core_ffi::read_slice(function, run.tokens) else {
+                return Status::INVALID;
+            };
+            planned.push((run.slot, run.first_position, tokens));
+        }
+        let tokens: Vec<&[u32]> = planned
+            .iter()
+            .map(|(_, _, tokens)| tokens.as_slice())
+            .collect();
+        if tenta_device::plugin::repr::admit_speculative_kinds(
+            &kinds,
+            &params,
+            &tokens,
+            &proposals,
+            &widths,
+            greedy.len,
+            sampled.len,
+            speculative.len,
+            None,
+            function,
+        )
+        .is_err()
+            || !ffi::can_write(out)
+        {
+            return Status::INVALID;
+        }
+        let inputs: Vec<tenta_device::plugin::repr::VerifyRunInput<'_>> = planned
+            .iter()
+            .map(
+                |(slot, first, tokens)| tenta_device::plugin::repr::VerifyRunInput {
+                    slot: *slot,
+                    first_position: *first,
+                    tokens,
+                },
+            )
+            .collect();
+        let answered = with_rows_or_none(&destinations, |words| {
+            with_out_picks(greedy, |records| {
+                with_out_list(sampled, |drawn| {
+                    with_out_list(speculative, |judged| {
+                        // `sampled-soft-cap` is declared wherever this word is (`capability.rs`)
+                        if tenta_device::plugin::hosting::admit_verify_speculative_request(
+                            &inputs,
+                            &kinds,
+                            &params,
+                            &proposals,
+                            words,
+                            records,
+                            drawn,
+                            judged,
+                            true,
+                            tenta_device::plugin::repr::SPECULATIVE_VERIFY_DEFAULT_ROWS,
+                            function,
+                        )
+                        .is_err()
+                        {
+                            return Status::INVALID;
+                        }
+                        finish(
+                            out,
+                            executor::backend().verify_speculative(
+                                executable, &seat, &planned, &kinds, &params, &proposals, words,
+                                records, drawn, judged,
+                            ),
+                        )
+                    })
+                })
+            })
+        });
+        match answered {
+            Some(Some(Some(Some(status)))) => status,
+            _ => Status::INVALID,
+        }
+    })
+}
+
+/// **ABI 46 group 42 `draft_sampled`**: `draft` under a draw, each proposal record holding the drafter's candidates and the
+/// token drawn from them.
+extern "C" fn draft_sampled(
+    executable: ExecutableHandle,
+    seat: *const SeatContextRepr,
+    last_token: u32,
+    params: *const SamplingParams,
+    proposals: MutSliceRepr<tenta_device::plugin::repr::DraftProposalRepr>,
+    out: *mut u64,
+) -> Status {
+    guard(|| {
+        let (Ok(seat), Ok(params)) = (read(seat), read(params)) else {
+            return Status::INVALID;
+        };
+        if tenta_device::plugin::repr::admit_draft_sampled(&params, proposals.len).is_err()
+            || !ffi::can_write(out)
+        {
+            return Status::INVALID;
+        }
+        match ffi::with_out_values(proposals, |into| {
+            executor::backend().draft_sampled(executable, &seat, last_token, &params, into)
+        }) {
+            Some(result) => finish(out, result),
+            None => Status::INVALID,
+        }
+    })
+}
+
 fn sampled_rows_table() -> tenta_device::plugin::api::SampledRowsApi {
     tenta_device::plugin::api::SampledRowsApi {
         struct_size: std::mem::size_of::<tenta_device::plugin::api::SampledRowsApi>(),
         step_sampled: Some(step_sampled),
         verify_sampled: Some(verify_sampled),
-        // ABI 46's speculative words: null while `speculative-sampling` is undeclared.
-        verify_speculative: None,
-        draft_sampled: None,
+        verify_speculative: Some(verify_speculative),
+        draft_sampled: Some(draft_sampled),
     }
 }
 

@@ -40,13 +40,19 @@ pub(crate) enum SeatAnswer<'a> {
         &'a mut tenta_device::plugin::repr::SampledPickRepr,
         tenta_device::plugin::repr::SamplingParamsRepr,
     ),
+    /// (ABI 46) the judged pick of the row under these parameters, and the proposal it judges.
+    Judged(
+        &'a mut tenta_device::plugin::repr::SpeculativePickRepr,
+        tenta_device::plugin::repr::SamplingParamsRepr,
+        Option<tenta_device::plugin::repr::DraftProposalRepr>,
+    ),
 }
 
 impl SeatAnswer<'_> {
     fn fits(&self, vocabulary: usize) -> bool {
         match self {
             Self::Row(row) => row.len() == vocabulary,
-            Self::Pick(_) | Self::Sampled(..) => true,
+            Self::Pick(_) | Self::Sampled(..) | Self::Judged(..) => true,
         }
     }
 
@@ -56,6 +62,7 @@ impl SeatAnswer<'_> {
             Self::Row(_) => crate::platform::Pick::Logits,
             Self::Pick(_) => crate::platform::Pick::Greedy,
             Self::Sampled(_, params) => crate::platform::Pick::Sampled(*params),
+            Self::Judged(_, params, draft) => crate::platform::Pick::Judged(*params, *draft),
         }
     }
 }
@@ -88,20 +95,21 @@ fn deliver_to(
     let width = AppleRefusal::MalformedStepPayload("output row width");
     #[cfg(test)]
     crate::platform::note_read_bytes(pass.read_bytes);
-    let (rows, picks, samples) = pass.into_parts();
+    let (rows, picks, samples, judged) = pass.into_parts();
     let wanted_rows = answers
         .iter()
         .filter(|answer| matches!(answer, SeatAnswer::Row(_)))
         .count();
     if vocabulary == 0
         || rows.len() != wanted_rows * vocabulary
-        || picks.len() + samples.len() + wanted_rows != answers.len()
+        || picks.len() + samples.len() + judged.len() + wanted_rows != answers.len()
     {
         return Err(width);
     }
     let mut rows = rows.chunks_exact(vocabulary);
     let mut picks = picks.into_iter();
     let mut samples = samples.into_iter();
+    let mut judged = judged.into_iter();
     for answer in answers.iter_mut() {
         match &mut **answer {
             SeatAnswer::Row(row) => {
@@ -110,6 +118,9 @@ fn deliver_to(
             SeatAnswer::Pick(pick) => **pick = picks.next().ok_or(AppleRefusal::OutOfRange)?,
             SeatAnswer::Sampled(pick, _) => {
                 **pick = samples.next().ok_or(AppleRefusal::OutOfRange)?;
+            }
+            SeatAnswer::Judged(pick, ..) => {
+                **pick = judged.next().ok_or(AppleRefusal::OutOfRange)?;
             }
         }
     }
@@ -1099,6 +1110,64 @@ impl AppleBackend {
         self.verify_answers(executable, seat, runs, &mut answers)
     }
 
+    /// **`verify_sampled` with judged runs** (ABI 46 group 42): every row of a run of kind `3` answers the judged pick of
+    /// the run's next proposal, its last row the plain draw, computed on the device in the pass's command buffer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_speculative(
+        &mut self,
+        executable: ExecutableHandle,
+        seat: &SeatContextRepr,
+        runs: &[(u32, u64, Vec<u32>)],
+        kinds: &[u8],
+        params: &[tenta_device::plugin::repr::SamplingParamsRepr],
+        proposals: &[tenta_device::plugin::repr::DraftProposalRepr],
+        rows: &mut [&mut [f32]],
+        greedy: &mut [tenta_device::plugin::repr::GreedyPickRepr],
+        sampled: &mut [tenta_device::plugin::repr::SampledPickRepr],
+        speculative: &mut [tenta_device::plugin::repr::SpeculativePickRepr],
+    ) -> AppleResult<u64> {
+        let mismatch = || {
+            AppleRefusal::MalformedStepPayload(
+                "a judged verify's runs, kinds, proposals and records do not agree",
+            )
+        };
+        if kinds.len() != runs.len() || params.len() != runs.len() {
+            return Err(mismatch());
+        }
+        let (mut rows, mut greedy) = (rows.iter_mut(), greedy.iter_mut());
+        let (mut sampled, mut speculative) = (sampled.iter_mut(), speculative.iter_mut());
+        let mut proposals = proposals.iter();
+        let mut answers = Vec::new();
+        for ((run, kind), own) in runs.iter().zip(kinds).zip(params) {
+            for row in 0..run.2.len() {
+                let at = own.at_row(row as u64);
+                answers.push(match kind {
+                    0 => SeatAnswer::Row(&mut rows.next().ok_or_else(mismatch)?[..]),
+                    1 => SeatAnswer::Pick(greedy.next().ok_or_else(mismatch)?),
+                    2 => SeatAnswer::Sampled(sampled.next().ok_or_else(mismatch)?, at),
+                    3 => {
+                        let draft = if row + 1 == run.2.len() {
+                            None
+                        } else {
+                            Some(*proposals.next().ok_or_else(mismatch)?)
+                        };
+                        SeatAnswer::Judged(speculative.next().ok_or_else(mismatch)?, at, draft)
+                    }
+                    _ => return Err(mismatch()),
+                });
+            }
+        }
+        if rows.next().is_some()
+            || greedy.next().is_some()
+            || sampled.next().is_some()
+            || speculative.next().is_some()
+            || proposals.next().is_some()
+        {
+            return Err(mismatch());
+        }
+        self.verify_answers(executable, seat, runs, &mut answers)
+    }
+
     fn step_answers(
         &mut self,
         executable: ExecutableHandle,
@@ -1974,7 +2043,46 @@ impl AppleBackend {
         last_token: u32,
         out: &mut [u32],
     ) -> AppleResult<u64> {
-        let model = self.admit_seat(seat, GroupFunction::Draft)?;
+        let most = out.len();
+        let word = GroupFunction::Draft;
+        let (_, drafted) = self.drafted(executable, seat, last_token, (word, most, None))?;
+        for (destination, token) in out.iter_mut().zip(&drafted) {
+            *destination = *token;
+        }
+        Ok(drafted.len().min(most) as u64)
+    }
+
+    /// **`draft_sampled`** (ABI 46, group 42): [`Self::draft`] under a draw, `params` its first proposal's; each proposal
+    /// answered with what it was drawn from, one of a drafter that draws none as the point mass on its token.
+    pub fn draft_sampled(
+        &mut self,
+        executable: ExecutableHandle,
+        seat: &SeatContextRepr,
+        last_token: u32,
+        params: &tenta_device::plugin::repr::SamplingParamsRepr,
+        out: &mut [tenta_device::plugin::repr::DraftProposalRepr],
+    ) -> AppleResult<u64> {
+        let asked = (GroupFunction::DraftSampled, out.len(), Some(*params));
+        let (model, drafted) = self.drafted(executable, seat, last_token, asked)?;
+        let written =
+            self.engine_of(model)?
+                .drawn_drafts(slot(seat.slot)?, last_token, &drafted, out);
+        Ok(written as u64)
+    }
+
+    /// Up to `most` proposals for a seat after its last token, under the draw of the first, and the model that made them.
+    fn drafted(
+        &mut self,
+        executable: ExecutableHandle,
+        seat: &SeatContextRepr,
+        last_token: u32,
+        (word, most, draw): (
+            GroupFunction,
+            usize,
+            Option<tenta_device::plugin::repr::SamplingParamsRepr>,
+        ),
+    ) -> AppleResult<(u64, Vec<u32>)> {
+        let model = self.admit_seat(seat, word)?;
         let raw = self.executable_raw(executable)?;
         let device = {
             let record = self
@@ -2003,7 +2111,7 @@ impl AppleBackend {
             // a seat the gate let go answers no proposal, its context gone or not (ABI 86, the review of `8bdb5ba7b`):
             // never a refusal, which reads as a drafter that lost the seat
             if engine.drafting_let_go(index) {
-                return Ok(0);
+                return Ok((model, Vec::new()));
             }
             if !engine.can_draft(index) {
                 // by design, and said so: the other sentence is a drafter that lost a seat it should have kept
@@ -2039,17 +2147,15 @@ impl AppleBackend {
         let record = self.engines.get_mut(&model).ok_or(AppleRefusal::NoEngine(
             "the engine was released inside this call",
         ))?;
+        record.engine.draft_under(index, draw);
         let drafted = record.engine.draft_tokens(
             &device_record.device,
             arena,
             index,
             last_token,
-            out.len().min(record.engine.draft_limit()),
+            most.min(record.engine.draft_limit()),
         )?;
-        for (destination, token) in out.iter_mut().zip(&drafted) {
-            *destination = *token;
-        }
-        Ok(drafted.len() as u64)
+        Ok((model, drafted))
     }
 
     /// **ABI 84's `verify_call_rows`**: the workspace and its model admitted as every group 22 word's (the context's

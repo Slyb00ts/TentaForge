@@ -4653,6 +4653,7 @@ const GLIMMER_DRAFTED_FLOOR: f64 = 2.0;
 #[ignore = "opens the Metal device"]
 fn muse_glimmer_q4k_drafter_proposes_the_greedy_continuation() {
     use crate::hybrid::DflashDrive as _;
+    use tenta_device::plugin::repr::{DraftProposalRepr, SamplingParamsRepr};
     const STEPS: usize = 64;
     const EVERY: usize = 4;
     let Some(image) = Image::glimmer() else {
@@ -4686,7 +4687,7 @@ fn muse_glimmer_q4k_drafter_proposes_the_greedy_continuation() {
             drafter.layout.projections(),
         )
         .expect("the drafter attached");
-    let (mut drafts, mut proposed) = (0_usize, 0_usize);
+    let (mut drafts, mut proposed, mut strayed) = (0_usize, 0_usize, 0_usize);
     for (prompt, turn) in ORACLE_TURNS.iter().enumerate() {
         let tokens: Vec<u32> = ORACLE_SYSTEM.iter().chain(turn.iter()).copied().collect();
         engine.set_prompt_rows(true);
@@ -4716,6 +4717,43 @@ fn muse_glimmer_q4k_drafter_proposes_the_greedy_continuation() {
                     !proposals.is_empty(),
                     "prompt {prompt} step {step}: no proposal"
                 );
+                // (ABI 46) under a draw each proposal is its record's own, drawn at its own position; a cold draw and a seat
+                // that drafts greedily again propose the greedy tokens
+                for (temperature, greedy) in [(0.7, false), (1.0e-3, true)] {
+                    let draw = SamplingParamsRepr {
+                        temperature,
+                        top_p: 0.95,
+                        seed: 11 + step as u64,
+                        position: (tokens.len() + step) as u64,
+                        ..SamplingParamsRepr::default()
+                    };
+                    engine.dflash_draft_under(0, Some(draw));
+                    let drawn = engine
+                        .dflash_draft_one(device, &arena, 0, token, 15)
+                        .expect("a drawn draft");
+                    let mut records = vec![DraftProposalRepr::default(); drawn.len()];
+                    let written = engine.dflash_drawn(0, token, &drawn, &mut records);
+                    assert_eq!(written, drawn.len());
+                    for (at, (record, token)) in records.iter().zip(&drawn).enumerate() {
+                        assert_eq!(record.token, *token, "prompt {prompt} step {step} row {at}");
+                        record
+                            .admit(u32::MAX, &draw.at_row(at as u64), true)
+                            .expect("a record drawn under its own row's draw");
+                    }
+                    assert!(
+                        !greedy || drawn == proposals,
+                        "a cold draw is the greedy walk"
+                    );
+                    strayed += usize::from(drawn != proposals);
+                }
+                engine.dflash_draft_under(0, None);
+                let again = engine
+                    .dflash_draft_one(device, &arena, 0, token, 15)
+                    .expect("a draft");
+                assert_eq!(
+                    again, proposals,
+                    "prompt {prompt} step {step}: greedy again"
+                );
                 asked.push((step, proposals));
             }
             row = engine
@@ -4739,6 +4777,10 @@ fn muse_glimmer_q4k_drafter_proposes_the_greedy_continuation() {
         drafts += asked.len();
         proposed += prompt_proposed;
     }
+    assert!(
+        strayed * 2 > drafts,
+        "the draws hardly left the greedy path: {strayed} of {drafts}"
+    );
     let mean = proposed as f64 / drafts as f64;
     println!(
         "Muse Glimmer's drafter: {mean:.3} tokens of the continuation a draft over {drafts} drafts"

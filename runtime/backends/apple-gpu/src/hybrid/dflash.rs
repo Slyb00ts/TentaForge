@@ -94,7 +94,7 @@ pub(crate) enum DflashImage<'a> {
 
 /// The candidates a selector rescores for each proposal row, and the selector's greedy walk over them: the shared
 /// definition every backend reads (a NaN or a negative infinity never wins, and a row with no candidate stops its path).
-use tenta_pool_runtime::selector::{SELECTOR_TOP_K, walk_paths};
+use tenta_pool_runtime::selector::{DrawnDrafts, SELECTOR_TOP_K, walk_paths_drawn};
 
 impl DflashWeights {
     /// **Builds the drafter's weights from its image's bytes**: the part the card computes with is
@@ -300,6 +300,8 @@ pub(crate) struct DflashState {
     selected: Vec<Vec<(usize, u32)>>,
     /// A draft made ahead for a seat: where it stands, its anchor and the proposals.
     prefetched: Vec<Option<(usize, u32, Vec<u32>)>>,
+    /// **The draw each seat drafts under** and its last walk's records (ABI 46), of a drafter that selects its paths.
+    drawn: DrawnDrafts,
     /// Whether a seat has asked for a draft lately, and the drafts made since it last asked.
     drafting: Vec<bool>,
     quiet: Vec<usize>,
@@ -1163,6 +1165,7 @@ pub(crate) trait DflashDrive: DrafterHost {
             base: vec![0; seats],
             selected: vec![Vec::new(); seats],
             prefetched: vec![None; seats],
+            drawn: DrawnDrafts::default(),
             drafting: vec![false; seats],
             quiet: vec![0; seats],
             pending: DflashPending::for_seats(seats),
@@ -1386,6 +1389,7 @@ pub(crate) trait DflashDrive: DrafterHost {
                 && at == position
                 && token == anchor
                 && tokens.len() >= want
+                && state.drawn.stands(seat, position, anchor)
             {
                 return Ok(tokens);
             }
@@ -1417,7 +1421,11 @@ pub(crate) trait DflashDrive: DrafterHost {
                 .map(|(_, token)| *token);
             let already = state.prefetched[other]
                 .as_ref()
-                .is_some_and(|(at, token, _)| Some(*token) == predicted && *at == held);
+                .is_some_and(|(at, token, _)| {
+                    Some(*token) == predicted
+                        && *at == held
+                        && state.drawn.stands(other, held, *token)
+                });
             if let (Some(token), false) = (predicted, already)
                 && (token as usize) < self.drafter_widths().vocabulary
             {
@@ -1439,6 +1447,38 @@ pub(crate) trait DflashDrive: DrafterHost {
             }
         }
         Ok(mine)
+    }
+
+    /// **The draw `seat` drafts under from now on** (ABI 46): its next draft's first proposal under `params`, `None` greedily. A
+    /// drafter without a selector proposes its greedy tokens whatever the draw.
+    fn dflash_draft_under(
+        &mut self,
+        seat: usize,
+        params: Option<tenta_device::plugin::repr::SamplingParamsRepr>,
+    ) {
+        let position = self.drafter_held(seat);
+        if let Some(state) = self.dflash_slot_mut().as_mut()
+            && state.weights.shape.selector.is_some()
+        {
+            state
+                .drawn
+                .set(seat, params.map(|params| (position, params)));
+        }
+    }
+
+    /// **`tokens`, `seat`'s draft after `anchor`, as the records of `draft_sampled`** ([`DrawnDrafts::answer`]); the count
+    /// written.
+    fn dflash_drawn(
+        &self,
+        seat: usize,
+        anchor: u32,
+        tokens: &[u32],
+        out: &mut [tenta_device::plugin::repr::DraftProposalRepr],
+    ) -> usize {
+        let walk = (seat, self.drafter_held(seat), anchor);
+        self.dflash_slot()
+            .as_ref()
+            .map_or(0, |state| state.drawn.answer(walk, tokens, out))
     }
 
     /// A seat whose verify kept `kept` of the rows it ran from `first`: the context holds
@@ -2434,6 +2474,25 @@ pub(crate) trait DflashDrive: DrafterHost {
                 ));
             }
         }
+        // each seat's walk is made under its own draw, and what it was drawn from is kept beside it
+        let walks: Vec<(usize, usize, u32)> = requests
+            .iter()
+            .map(|request| {
+                (
+                    request.seat,
+                    self.drafter_held(request.seat),
+                    request.anchor,
+                )
+            })
+            .collect();
+        let draws: Vec<_> = walks
+            .iter()
+            .map(|&(seat, position, _)| {
+                let state = self.dflash_slot().as_ref()?;
+                state.drawn.at(seat, position)
+            })
+            .collect();
+        let mut records = Vec::new();
         let widths = self.drafter_widths();
         let d = shape.model_dim;
         let kv = shape.kv_width();
@@ -3017,14 +3076,17 @@ pub(crate) trait DflashDrive: DrafterHost {
                     }
                 }
                 let anchors: Vec<u32> = requests.iter().map(|request| request.anchor).collect();
-                return Ok(walk_paths(
+                let (paths, drawn) = walk_paths_drawn(
                     &anchors,
+                    &draws,
                     want,
                     selector.rank,
                     (&indices, &values),
                     &hidden,
                     (predecessor, successor),
-                ));
+                );
+                records = drawn;
+                return Ok(paths);
             }
             Ok(proposals_of(
                 set[slot(TOKENS)].as_bytes(),
@@ -3045,10 +3107,15 @@ pub(crate) trait DflashDrive: DrafterHost {
             }
             drafts
         });
-        if outcome.is_err() {
-            for request in requests {
-                if let Some(state) = self.dflash_slot_mut().as_mut() {
+        if let Some(state) = self.dflash_slot_mut().as_mut() {
+            if outcome.is_err() {
+                for request in requests {
                     state.held[request.seat] = None;
+                }
+            } else {
+                let mut records = records.into_iter();
+                for walk in walks {
+                    state.drawn.walked(walk, records.next().flatten());
                 }
             }
         }
@@ -3745,7 +3812,7 @@ mod selector_tests {
         let predecessor = table(&mut uniform);
         let successor = table(&mut uniform);
         let hidden: Vec<f32> = (0..want * rank).map(|_| uniform()).collect();
-        let paths = walk_paths(
+        let paths = tenta_pool_runtime::selector::walk_paths(
             &[5],
             want,
             rank,

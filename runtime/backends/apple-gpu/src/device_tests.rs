@@ -212,7 +212,7 @@ pub(crate) fn unchecked<'a>(
     }
 }
 
-fn f32_bytes(values: &[f32]) -> Vec<u8> {
+pub(crate) fn f32_bytes(values: &[f32]) -> Vec<u8> {
     values
         .iter()
         .flat_map(|value| value.to_le_bytes())
@@ -1687,7 +1687,9 @@ fn top_candidates_are_the_sixteen_best_of_the_rule_bit_for_bit() {
 }
 
 /// The 32 bytes of one `SampleParams` record of `params`, as `sample_rows_f32` reads it.
-fn sample_params_bytes(params: &tenta_device::plugin::repr::SamplingParamsRepr) -> Vec<u8> {
+pub(crate) fn sample_params_bytes(
+    params: &tenta_device::plugin::repr::SamplingParamsRepr,
+) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(32);
     bytes.extend(params.scale().to_le_bytes());
     bytes.extend(params.mass().to_le_bytes());
