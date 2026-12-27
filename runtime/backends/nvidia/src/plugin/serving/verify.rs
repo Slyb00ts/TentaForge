@@ -259,7 +259,7 @@ impl<E: StepEngine> ServedModel<E> {
                 tokens: run.tokens.clone(),
             });
         }
-        // a run of more than one row takes its seat's verify shadow inside the pass
+        // a run of more than one row takes its seat's verify shadow
         let shadows: Vec<usize> = engine_runs
             .iter()
             .filter(|run| run.tokens.len() > 1)
@@ -323,6 +323,26 @@ impl<E: StepEngine> ServedModel<E> {
             .map(|(run, &(seat, reach))| (seat, run.first as usize, reach))
             .collect();
         self.admit_rings(&ring_runs)?;
+        // **the shadows are taken here, last, and not counted alone**: a shortage met inside the pass ends the requests it
+        // carried, and met here it is the ordinary `BUSY` the host answers with a shorter round or a plain one. A seat alone
+        // is mapped before them (a batch is by its admission), so no room of its blocks is asked behind them either
+        if let ([(seat, reach)], true) = (reaches.as_slice(), self.seats.card_spills()) {
+            self.seats.map_and_rows(*seat, *reach)?;
+        }
+        if !self
+            .engine
+            .take_verify_shadows(&shadows)
+            .map_err(engine_failed("engine-verify-shadows"))?
+        {
+            let maps = self.engine.state_takes_map_bytes(shadows.len());
+            self.name_state_short(maps);
+            return Err(NvidiaRefusal::RecordsShort {
+                bytes: self
+                    .bytes_still_short(maps)
+                    .max(self.engine.one_budget_shadow_record()),
+                need: "state",
+            });
+        }
         let seats: Vec<usize> = reaches.iter().map(|&(seat, _)| seat).collect();
         let started = Instant::now();
         let answer = self.run(&seats, |served| {
@@ -502,6 +522,7 @@ impl<E: StepEngine> ServedModel<E> {
                 for run in &engine_runs {
                     self.engine.cancel_verify(run.slot);
                 }
+                self.engine.give_verify_shadows(&shadows);
                 return Err(error);
             }
         };

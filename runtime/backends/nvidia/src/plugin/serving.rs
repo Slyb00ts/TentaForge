@@ -1324,6 +1324,18 @@ pub(crate) trait StepEngine {
     fn verify_shadows_missing(&self, _seats: &[usize]) -> usize {
         0
     }
+    /// **Takes the verify shadows of `seats`' runs while their word is admitted**, all of them or none: `false`, nothing
+    /// taken, where the budget or the card has no room for one. The pass finds them held. `true` for an engine whose verify
+    /// takes no record of the one budget.
+    ///
+    /// # Errors
+    /// Every shadow held, or a driver refusal; nothing taken.
+    fn take_verify_shadows(&self, _seats: &[usize]) -> Result<bool, EngineError> {
+        Ok(true)
+    }
+    /// **Gives back the shadows of `seats` that no run waits on** (a word refused or failed behind
+    /// [`Self::take_verify_shadows`]).
+    fn give_verify_shadows(&self, _seats: &[usize]) {}
     /// **The bytes that a prompt call of `seats` which may stop maps for its cut before its pass** (the one budget's
     /// records: the pages its seats' recurrent state is walked in, a drafter's second capture), beside the seats' own
     /// pages; zero where it maps none, for a call that runs whole, and for an engine whose cut takes no record of `P`.
@@ -5840,6 +5852,9 @@ impl<E: StepEngine> ServedModel<E> {
             .map(|&(seat, first, ..)| (seat, first))
             .collect();
         for &(seat, first, reach, _) in runs {
+            // the stored lanes take free room here and never inside the step: there the free bytes are what the admission
+            // behind this road made for the step's own records
+            self.hold_store_lanes()?;
             self.card_room(seat, first, reach, &writes)?;
             // each of the seat's regions through its own reach (a seat of ring lanes: every lane from its own first
             // position, `SeatLanes::lane_regions`; one lane: the seat itself)
@@ -6003,7 +6018,6 @@ impl<E: StepEngine> ServedModel<E> {
             members.push(seat);
         }
         self.rise_for_pass(&members)?;
-        self.hold_store_lanes()?;
         let bases: Vec<(usize, usize)> = std::iter::once((seat, first))
             .chain(writes.iter().copied().filter(|&(member, _)| member != seat))
             .collect();
@@ -6794,11 +6808,18 @@ impl<E: StepEngine> ServedModel<E> {
             return Err(NvidiaRefusal::StatePagesDry);
         }
         let takes = missing + self.engine.verify_shadows_missing(shadows);
-        let maps = self.engine.state_takes_map_bytes(takes);
-        let held_back = self.make_state_room(maps)?;
-        if let Some(why) = held_back {
-            return Err(NvidiaRefusal::StepInFlight(why));
+        // the room is read again behind each give: bytes given back beside the blocks' end (a drafter's spare ring at its home)
+        // are free, and may still leave no run of neighbours for a record
+        for _ in 0..2 {
+            let maps = self.engine.state_takes_map_bytes(takes);
+            if let Some(why) = self.make_state_room(maps)? {
+                return Err(NvidiaRefusal::StepInFlight(why));
+            }
+            if self.engine.state_takes_map_bytes(takes) <= maps {
+                break;
+            }
         }
+        let maps = self.engine.state_takes_map_bytes(takes);
         if self.budget.is_some()
             && self.seats.in_extents()
             && tenta_pool_runtime::budget_free(self.account()) < maps
@@ -7186,6 +7207,18 @@ mod tests {
         left_out: std::collections::BTreeSet<usize>,
         /// Seats promised undrafted (`state_draft`).
         undrafted: RefCell<std::collections::BTreeSet<usize>>,
+        /// Whether the card answers a verify word no room for its shadows, and the seats that took one.
+        shadows_refused: std::cell::Cell<bool>,
+        shadows_taken: RefCell<Vec<usize>>,
+        /// The bytes a stored block's lane keeps on the card (zero: none).
+        lane_bytes: u64,
+        /// How often the stored blocks' lanes asked for room, and how often they had when a verify word's records were counted.
+        lanes_asked: usize,
+        lanes_at_the_count: std::cell::Cell<usize>,
+        /// What the verify pass found the lanes to have asked since that count.
+        lanes_inside_a_step: usize,
+        /// The answers of `state_takes_map_bytes`, first to last, the last one kept; empty: the pages' own.
+        takes_room: RefCell<Vec<u64>>,
         /// The bytes a promised, drafting seat's verify shadow wants of the one budget (zero: a verify takes no record).
         shadow_bytes: u64,
         /// A speech model: the seats that hold a cross region, which a step needs (ABI 31 group 32).
@@ -8383,7 +8416,53 @@ mod tests {
             Ok(())
         }
 
+        fn stored_lane_hold(&self) -> Option<(u64, usize, usize)> {
+            (self.lane_bytes > 0).then_some((self.lane_bytes, 1, 0))
+        }
+
+        fn hold_store_lanes(
+            &mut self,
+            _slots: usize,
+            _quiet: bool,
+            _extent: usize,
+            _next_id: &mut dyn FnMut() -> u64,
+        ) -> Result<u64, EngineError> {
+            self.lanes_asked += 1;
+            Ok(0)
+        }
+
+        fn verify_shadows_missing(&self, _seats: &[usize]) -> usize {
+            self.lanes_at_the_count.set(self.lanes_asked);
+            0
+        }
+
+        fn state_takes_map_bytes(&self, takes: usize) -> u64 {
+            let mut room = self.takes_room.borrow_mut();
+            match room.len() {
+                0 => self
+                    .next_state_page_map_bytes()
+                    .saturating_mul(takes as u64),
+                1 => room[0],
+                _ => room.remove(0),
+            }
+        }
+
+        fn take_verify_shadows(&self, seats: &[usize]) -> Result<bool, EngineError> {
+            if self.shadows_refused.get() {
+                return Ok(false);
+            }
+            self.shadows_taken.borrow_mut().extend(seats);
+            Ok(true)
+        }
+
+        fn give_verify_shadows(&self, seats: &[usize]) {
+            self.shadows_taken
+                .borrow_mut()
+                .retain(|seat| !seats.contains(seat));
+        }
+
         fn verify_step(&mut self, runs: &[SpeculativeRun]) -> Result<(), EngineError> {
+            self.lanes_inside_a_step = self.lanes_asked - self.lanes_at_the_count.get();
             if std::mem::take(&mut self.short_next) {
                 return Err(crate::engine::NO_STATE_PAGE_ROOM.into());
             }
@@ -8725,7 +8804,7 @@ mod tests {
         fn pool_block_bytes(&self) -> Option<u64> {
             // a fake of ring lanes states no block of its own, as the dense engine it stands for: its seat pool is laid out
             // by its lanes over the shape's block (a fake of a sliced pair's table block too, as the dense group it stands for)
-            (self.pooled || self.table_block != 0).then_some(16 * 5120 * 2)
+            (self.pooled || self.table_block != 0 || self.lane_bytes > 0).then_some(16 * 5120 * 2)
         }
 
         fn table_block_positions(&self) -> usize {
@@ -10000,6 +10079,109 @@ mod tests {
     /// `positions` tokens of a prompt.
     fn tokens(positions: usize) -> Vec<u32> {
         (0..positions).map(|token| (token % 8) as u32).collect()
+    }
+
+    /// **A step takes no room for the stored blocks' lanes once its records are counted**: over a host store the lanes ask
+    /// while the word is admitted, so what they take is off the budget before a verify run's shadow is held to it, and never
+    /// between that count and the pass. The lanes asked inside the step once more, took the bytes made for the shadows of seats
+    /// promised undrafted, and the pass of eight ended all its requests with 429 (one RTX 3090, 2026-12-27). **Mutation
+    /// caught:** the lanes held in `card_room`, which the step's own mapping walks too.
+    #[test]
+    fn a_verify_step_leaves_the_room_of_its_shadows_to_them() {
+        let ledger = tenta_cache::device_ledger::DeviceLedger::new();
+        let block = served_with_blocks(2, 12, 16, 8).seats().block_bytes();
+        let rule = crate::plugin::seats::SpillRule {
+            keep: 2,
+            quantum: 2,
+        };
+        let mut served =
+            served_with_store_on_one_budget(&ledger, (2, 12, 8), 10 * block, (12, rule));
+        served.engine.lane_bytes = 1;
+        served.engine.enable_verify(2).expect("lanes");
+        served.verify_lanes = Some(2);
+        let row = served.row_bytes();
+        for slot in 0..2 {
+            served
+                .execute_payload(true, &payload(slot, 0, &[5, 6]), row)
+                .expect("a prompt");
+        }
+        let asked = served.engine.lanes_asked;
+        served
+            .verify_rows(&[run_in(0, 2, &[5, 6]), run_in(1, 2, &[5, 6])], 4 * row)
+            .expect("verified");
+        assert!(served.engine.lanes_asked > asked, "asked while admitted");
+        assert_eq!(served.engine.lanes_inside_a_step, 0);
+    }
+
+    /// **A verify word whose shadows find no room is refused before it begins**, whatever took the room since it was counted:
+    /// the ordinary `BUSY` with the records' own words, every seat where it stood, and the next plain steps run. Met inside
+    /// the pass it was `PARTIAL`, which ends every request the pass carried with 429 (eight at once on one RTX 3090,
+    /// 2026-12-27). **Mutation caught:** the shadows taken in the pass (`PARTIAL`, the seats at zero), or those a word took
+    /// kept after its pass failed.
+    #[test]
+    fn a_verify_word_short_of_its_shadows_leaves_its_seats_to_step_plain() {
+        let mut served = served_lanes(2, 2);
+        let row = served.row_bytes();
+        for slot in 0..2 {
+            served
+                .execute_payload(true, &payload(slot, 0, &[5, 6]), row)
+                .expect("a prompt");
+        }
+        let runs = [run_in(0, 2, &[5, 6]), run_in(1, 2, &[5, 6])];
+        served.engine.shadows_refused.set(true);
+        let refused = served.verify_rows(&runs, 4 * row).expect_err("no room");
+        assert!(matches!(
+            refused,
+            NvidiaRefusal::RecordsShort { need: "state", .. }
+        ));
+        assert_eq!(refused.status(), Status::BUSY, "ordinary");
+        for seat in 0..2 {
+            assert_eq!(served.seats().held(seat), 2, "nothing moved");
+        }
+        assert!(served.pending.is_empty() && served.engine.runs.is_empty());
+        for slot in 0..2 {
+            served
+                .execute_payload(true, &payload(slot, 2, &[5]), row)
+                .expect("a plain step");
+        }
+        served.engine.shadows_refused.set(false);
+        served.engine.short_next = true;
+        let runs = [run_in(0, 3, &[5, 6]), run_in(1, 3, &[5, 6])];
+        assert!(served.verify_rows(&runs, 4 * row).is_err());
+        assert!(
+            served.engine.shadows_taken.borrow().is_empty(),
+            "given back"
+        );
+    }
+
+    /// **The room of a word's records is read again behind what was given back for them**: bytes that came back beside the
+    /// blocks' end leave no run for a record, so the count then asks for more than is free, and the word is refused before
+    /// anything moves. **Mutation caught:** the first count held against the bytes given back (the pass runs and its shadow
+    /// finds no place).
+    #[test]
+    fn a_verify_word_counts_its_records_again_behind_a_give() {
+        let ledger = tenta_cache::device_ledger::DeviceLedger::new();
+        let (mut served, ..) = served_with_one_shadow(&ledger);
+        let row = served.row_bytes();
+        assert_eq!(served.reserve_seat(0, 5 * 16).expect("asked").granted, 1);
+        served
+            .execute_payload(true, &payload(0, 0, &[5, 6]), row)
+            .expect("a prompt");
+        *served.engine.takes_room.borrow_mut() = vec![1, u64::MAX / 2];
+        let refused = served.verify_rows(&[run_in(0, 2, &[5, 6])], 2 * row);
+        assert!(
+            matches!(
+                refused,
+                Err(NvidiaRefusal::RecordsShort { need: "state", .. })
+            ),
+            "{refused:?}"
+        );
+        assert!(!served.engine.runs.contains_key(&0), "no pass ran");
+        assert_eq!(served.seats().held(0), 2, "nothing moved");
+        served.engine.takes_room.borrow_mut().clear();
+        served
+            .verify_rows(&[run_in(0, 2, &[5, 6])], 2 * row)
+            .expect("with the run there");
     }
 
     /// **A step past the card backs `P` first, then spills in the one spill order with the shared road's amounts** (ADR-0069

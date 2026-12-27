@@ -344,6 +344,14 @@ impl StepEngine for NvidiaStreamEngine {
             .count()
     }
 
+    fn take_verify_shadows(&self, seats: &[usize]) -> Result<bool, EngineError> {
+        self.take_shadows(seats)
+    }
+
+    fn give_verify_shadows(&self, seats: &[usize]) {
+        self.give_unwaited_shadows(seats);
+    }
+
     fn cut_map_bytes(&self, seats: &[usize]) -> u64 {
         match StepEngine::verify_shadows_missing(self, seats) {
             pages if pages > 0 && self.cuts_prompt_passes() => {

@@ -266,6 +266,52 @@ impl NvidiaStreamEngine {
         }
     }
 
+    /// **Takes a shadow for each of `seats` that holds none, all or none of them**: `false`, those taken given back, where the
+    /// card or the budget has no room for one. The figures of a refusal go to standard error: the word counted this room.
+    ///
+    /// # Errors
+    /// Every shadow held, or a driver refusal; those taken given back.
+    pub(crate) fn take_shadows(&self, seats: &[usize]) -> R<bool> {
+        let mut taken = Vec::with_capacity(seats.len());
+        for &seat in seats {
+            if self.shadow_held(seat).is_some() {
+                continue;
+            }
+            let Err(error) = self.shadow_for(seat) else {
+                taken.push(seat);
+                continue;
+            };
+            for &seat in &taken {
+                self.give_shadow_back(seat);
+            }
+            if error.0 != NO_STATE_PAGE_ROOM {
+                return Err(error);
+            }
+            eprintln!(
+                "tenta-backend-nvidia verify_shadow=refused seat={seat} taken={} of={} {}",
+                taken.len(),
+                seats.len(),
+                self.record_room_words()
+            );
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// Gives back the shadows of `seats` that no pending run holds.
+    pub(crate) fn give_unwaited_shadows(&self, seats: &[usize]) {
+        let waits = |seat: usize| {
+            self.verify
+                .as_ref()
+                .is_some_and(|state| state.pending.contains_key(&(seat as u32)))
+        };
+        for &seat in seats {
+            if !waits(seat) {
+                self.give_shadow_back(seat);
+            }
+        }
+    }
+
     /// The verify shadows held now.
     pub(crate) fn shadows_held(&self) -> usize {
         self.state_pages

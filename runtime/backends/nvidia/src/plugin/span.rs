@@ -4599,6 +4599,22 @@ impl StepEngine for NvidiaResidentEngine {
         }
     }
 
+    fn take_verify_shadows(&self, seats: &[usize]) -> Result<bool, EngineError> {
+        match self {
+            Self::Stream(engine) => StepEngine::take_verify_shadows(&**engine, seats),
+            Self::StreamGroup(engine) => StepEngine::take_verify_shadows(&engine.engine, seats),
+            _ => Ok(true),
+        }
+    }
+
+    fn give_verify_shadows(&self, seats: &[usize]) {
+        match self {
+            Self::Stream(engine) => StepEngine::give_verify_shadows(&**engine, seats),
+            Self::StreamGroup(engine) => StepEngine::give_verify_shadows(&engine.engine, seats),
+            _ => {}
+        }
+    }
+
     fn cut_map_bytes(&self, seats: &[usize]) -> u64 {
         match self {
             Self::Card(engine) => StepEngine::cut_map_bytes(&**engine, seats),

@@ -381,6 +381,15 @@ impl NvidiaStreamEngine {
             .verify_records_of(|other| other == seat || promised.contains(&other), seat)
     }
 
+    /// The room of a page as a refusal names it: the budget's free bytes and the card's.
+    pub(crate) fn record_room_words(&self) -> String {
+        format!(
+            "budget_free={} card_free={}",
+            tenta_pool_runtime::budget_free(self.ledger.as_deref()),
+            self._card.free_memory().unwrap_or(0)
+        )
+    }
+
     /// **Notes whether seat `seat`'s request drafts**: an undrafted seat wants no verify shadow of `P`.
     pub(crate) fn draft_state(&self, seat: usize, drafts: bool) {
         self.state_pages
