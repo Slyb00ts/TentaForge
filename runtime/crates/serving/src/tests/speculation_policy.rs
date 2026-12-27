@@ -693,6 +693,69 @@ fn a_nan_only_pick_is_never_accepted_nor_emitted() {
     );
 }
 
+/// **A row with no number behind accepted drafts leaves the seat where its request stands** (2026-12-27): on a device that
+/// folds each step the request ends by that row's own refusal, wherever in a run the row lies, and never as a seat asked to
+/// rewind; its neighbour's answer is whole.
+///
+/// **Mutation.** Keep the row on the seat: the next step stands one behind it and the device refuses it.
+#[test]
+fn a_row_with_no_number_behind_accepted_drafts_ends_its_request_by_its_own_name() {
+    let mut behind_drafts = 0;
+    // (a run may reach past its answer's end, so each script goes on behind it)
+    let [spoilt, neighbour] = [0, 1].map(|seat| [script(seat, 24), script(seat, 24)].concat());
+    for read in 1..16 {
+        let steps = ScriptedSteps::new(Vec::new())
+            .holding(vec![spoilt.clone(), neighbour.clone()])
+            .not_rewinding()
+            .folding()
+            .verifying()
+            .drafting_per_seat(vec![usize::MAX; 2])
+            .pricing_rows(0.015)
+            .pricing_rounds(0.47)
+            .verify_picking()
+            .nan_row_at(0, read);
+        let mut world = speculating_world(steps, 2, 32, true);
+        for _ in 0..2 {
+            let turns = vec![PromptTurn::of("user", "Witaj")];
+            let request = ServingRequest::generation(credential(), MODEL, turns);
+            world.seat(&request).expect("a request is seated");
+        }
+        while world.advance().expect("a round") != Turn::Idle && world.serving.in_flight() > 0 {}
+        let answers = world.serving.take_answers();
+        let failures = world.serving.take_failures();
+        let (seated, refused) = (world.serving.in_flight(), &failures);
+        let folds = world.steps.borrow().fold_refusals.clone();
+        assert_eq!(
+            (answers.len(), refused.len()),
+            (1, 1),
+            "read {read}: {seated} still seated, {refused:?}, {folds:?}"
+        );
+        assert_eq!(
+            answers[0].committed_tokens(),
+            &neighbour[..24],
+            "read {read}"
+        );
+        let named = format!("{:?}", failures[0].1);
+        assert!(
+            named.contains("OutputTransformAnswerRefused"),
+            "read {read}: {named}"
+        );
+        let steps = world.steps.borrow();
+        assert!(
+            steps.fold_refusals.is_empty(),
+            "read {read}: {:?}",
+            steps.fold_refusals
+        );
+        behind_drafts += u32::from(
+            steps
+                .commits
+                .iter()
+                .any(|(slot, kept)| *slot == 0 && *kept > 1),
+        );
+    }
+    assert!(behind_drafts > 0, "no such row lay behind accepted drafts");
+}
+
 /// **A mixed round: greedy and sampled seats in the same verify calls.** Seats one and three ask for a temperature, so their
 /// requests carry no mark and their runs cross as rows while the greedy seats' cross as picks; the answers, the pass
 /// shapes and the tally are the rows road's.

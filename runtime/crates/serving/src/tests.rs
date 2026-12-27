@@ -16389,6 +16389,30 @@ fn a_client_that_leaves_mid_answer_frees_its_seat_and_the_other_request_is_unaff
     assert_eq!(world.serving.in_flight(), 2);
 }
 
+/// **A client that left behind its last fragment is a departed client, not a fault of this server**: only the three
+/// kinds a closed connection answers a write with, every other failure stays `500`.
+#[test]
+fn an_answer_a_departed_client_did_not_take_is_no_server_error() {
+    use std::io::ErrorKind;
+    let status = |kind| {
+        ServingRefusal::Transport {
+            at: "the closing event of a streamed answer",
+            kind,
+        }
+        .of_an_unwritten_answer()
+        .http_status()
+    };
+    for left in [
+        ErrorKind::BrokenPipe,
+        ErrorKind::ConnectionReset,
+        ErrorKind::ConnectionAborted,
+    ] {
+        assert_eq!(status(left), 499, "{left:?}");
+    }
+    assert_eq!(status(ErrorKind::TimedOut), 500);
+    assert_eq!(status(ErrorKind::Other), 500);
+}
+
 /// **A request that fits the pool only without what its own seat holds is refused as never fitting.**
 ///
 /// A seat's promise is net of what it holds, so what a request needs of the pool is its shortfall
@@ -25631,6 +25655,38 @@ fn first_turns_are_copied_beside_a_live_request_within_the_gap() {
         "a copy gave its card blocks back"
     );
     assert_eq!(boundary(Some(std::time::Duration::from_secs(1))), 2);
+}
+
+/// **One dear ask for a copy does not end the copies** (ADR-0052 amendment of 2026-12-26, its note of 2026-12-27; one RTX 3090, 40 people in chats:
+/// an ask that met a compaction took 280 ms, more than any round leaves of the gap, and no copy was asked for 17 s): the
+/// ask after a dear one goes by the lesser of the two, two dear ones in a row wait for a hundred times their cost, and
+/// with nothing left of the gap none is asked however old they are.
+///
+/// **Mutation.** Price by the last ask, or by the dearer: nothing is copied after the dear one. Leave the age out: two dear
+/// ones end the copies for good.
+#[test]
+fn one_dear_ask_for_a_copy_does_not_end_the_copies() {
+    let millis = std::time::Duration::from_millis;
+    let copies = |asks: [u64; 2], ago: u64, left: u64| {
+        let (world, _) = first_turns_beside_a_live_request(12);
+        (world.runtime).price_the_copy_asks_for_test(asks.map(millis), millis(ago));
+        crate::ports::FlowRuntime::note_gap_left(&world.runtime, Some(millis(left)));
+        crate::ports::FlowRuntime::move_tiers(&world.runtime).expect("tiers moved");
+        share_words(&world, "enqueue-export").len()
+    };
+    assert_eq!(
+        copies([280, 2], 100, 30),
+        1,
+        "one dear ask ended the copies"
+    );
+    assert_eq!(copies([2, 280], 100, 30), 1);
+    assert_eq!(copies([280, 280], 100, 30), 0, "two dear asks, and a third");
+    assert_eq!(copies([280, 280], 28_100, 30), 1, "never asked again");
+    assert_eq!(
+        copies([280, 280], 28_100, 0),
+        0,
+        "nothing was left of the gap"
+    );
 }
 
 /// **A request that needs a first turn's blocks before its copy landed gives the copy up** (the same amendment): it is told

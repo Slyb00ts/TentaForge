@@ -2588,8 +2588,9 @@ pub trait ModelStepExecutor: fmt::Debug {
     /// **How many seats may have a verify run of more than one token pending at once**
     /// (ADR-0050 amendment of 2026-10-28, the `verify-lanes` role): the count the backend
     /// answered in its effective plan, not the count the host asked for. `Some(0)` is a backend
-    /// that holds no lane, where the host never verifies; `None`, the default, is a backend that
-    /// sizes no lanes (AMD, Apple GPU, CPU), so the speculation shaper is not limited by it.
+    /// that holds no lane, where the host never verifies; `None`, the default, is a plan with no such
+    /// entry (the CPU, most of AMD's models), so the speculation shaper is not limited by it. NVIDIA answers
+    /// its lanes, AMD's NemoChonk Nano pair and the Apple GPU's Qwen4-35B-A3B and Nano their seats.
     /// A run of one token needs no lane.
     fn verify_lanes(&self) -> Option<usize> {
         None
@@ -22554,6 +22555,8 @@ impl FlowBackend for ExecutorBackend {
             }
             let mut computed = computed.into_iter();
             let mut input = previous;
+            // whether the last row read is the pass's own, not an ordinary step behind it
+            let mut of_the_pass = true;
             let decided = loop {
                 // **A pass may answer fewer rows than the run** — the executor's first row came from
                 // a batched step it had already committed, and it does not verify a single draft
@@ -22562,6 +22565,7 @@ impl FlowBackend for ExecutorBackend {
                 let row = match computed.next() {
                     Some(row) => row,
                     None => {
+                        of_the_pass = false;
                         let fed_at = at.saturating_add(rows.len() as u64);
                         let stepped = if self.sampled.is_some() {
                             self.with_executor_step(
@@ -22631,6 +22635,13 @@ impl FlowBackend for ExecutorBackend {
                         best
                     }
                 };
+                // **a row with no number behind accepted drafts is not kept**: the walk ends on the rows before it, so the
+                // seat stands where its request does, and the row is the next step's first, refused there by its own name.
+                // Kept, a seat that cannot rewind stood one past its request and the next step was refused as a rewind
+                // (Qwen4-35B-A3B on one M5 Max, rows spoilt on purpose, 2026-12-27)
+                if best.is_none() && of_the_pass && rows.len() > 1 {
+                    rows.pop();
+                }
                 match walk.observe(best) {
                     // **the answer ends inside the draft: the walk ends with it**, and the seat keeps what a run without
                     // the draft fed. The device had committed the rows behind the end too, so a seat that cannot rewind
@@ -22999,9 +23010,9 @@ pub struct ExecutorFlowRuntime {
     priced_images: RefCell<std::collections::BTreeMap<u64, (Option<u64>, std::time::Instant)>>,
     /// What the decode gap leaves beside a round ([`FlowRuntime::note_gap_left`]).
     gap_left: Cell<Option<std::time::Duration>>,
-    /// **What asking for a first turn's copy costs the serve loop**, the last ask's time or three quarters of the figure
-    /// before it, whichever is more.
-    copy_ask_cost: Cell<std::time::Duration>,
+    /// **What asking for a first turn's copy cost the serve loop the last two times**, and when it was asked last: an ask is
+    /// priced by the lesser ([`Self::copy_within_the_gap`]).
+    copy_asks: Cell<([std::time::Duration; 2], Option<std::time::Instant>)>,
     /// **A test's word that every cached prefix was come back for** ([`Self::treat_prefixes_as_come_back_for_test`]): the
     /// tests of decision 9's ladder run it over prefixes it still governs.
     #[cfg(test)]
@@ -23974,7 +23985,7 @@ impl ExecutorFlowRuntime {
             beside_a_prompt: COPIED_BESIDE_A_PROMPT,
             priced_images: RefCell::new(std::collections::BTreeMap::new()),
             gap_left: Cell::new(None),
-            copy_ask_cost: Cell::new(std::time::Duration::ZERO),
+            copy_asks: Cell::new(([std::time::Duration::ZERO; 2], None)),
             #[cfg(test)]
             prefixes_come_back: Cell::new(false),
             cache_reclaims: RefCell::new(std::collections::BTreeMap::new()),
@@ -28491,11 +28502,18 @@ impl ExecutorFlowRuntime {
     /// **An ask waits for the round in flight to end, taken or not**, so a prefix whose place is known to be missing is not
     /// asked for (`Some(false)`: the next one may be), and one declined is asked again only once a hundred times its cost
     /// has passed: 1 % of the time at most. `None`: nothing is asked now.
+    ///
+    /// **One dear ask does not end the copies.** An ask meets what the device does beside it (a compaction, a fill), and only
+    /// an ask tells what the next costs: one that took 280 ms stood above every round's rest of the 125 ms gap, nothing was
+    /// copied for 17 s and three beginnings were dropped (40 people in chats, one RTX 3090, 2026-12-27). So the lesser of the
+    /// last two asks prices the next, and where both were dear one is asked again after a hundred times that.
     fn copy_within_the_gap(&self, handle: u64, freed: usize) -> ServingResult<Option<bool>> {
-        let cost = self.copy_ask_cost.get();
+        let ([last, before], asked_last) = self.copy_asks.get();
+        let cost = last.min(before);
+        let stale = asked_last.is_some_and(|at| at.elapsed() >= cost * 100);
         if self.tier_moves_in_flight()
             || self.tier_disk_busy()
-            || self.gap_left.get().is_some_and(|left| cost > left)
+            || (self.gap_left.get()).is_some_and(|left| left.is_zero() || (cost >= left && !stale))
         {
             return Ok(None);
         }
@@ -28525,11 +28543,31 @@ impl ExecutorFlowRuntime {
         };
         let asked_at = std::time::Instant::now();
         let (moving, asked) = self.ask_a_copy_below(handle, freed, copying)?;
-        self.copy_ask_cost.set(asked_at.elapsed().max(cost * 3 / 4));
+        let took = asked_at.elapsed();
+        self.copy_asks.set(([took, last], Some(asked_at)));
+        if let Some(left) = self.gap_left.get().filter(|left| took > *left) {
+            // (what a client's longest wait is made of: an ask that lands is a move of its own line, its wait stood nowhere)
+            eprintln!(
+                "tenta serve copy_ask_dear took_ms={:.1} left_ms={:.1} moving={moving}",
+                took.as_secs_f64() * 1e3,
+                left.as_secs_f64() * 1e3
+            );
+        }
         if !moving && let Ok(mut images) = self.priced_images.try_borrow_mut() {
             images.insert(handle, (asked, asked_at));
         }
         Ok(moving.then_some(true))
+    }
+
+    /// Prices the last two asks for a copy at `cost` each, the last made `ago`, for a test of their price.
+    #[cfg(test)]
+    pub(crate) fn price_the_copy_asks_for_test(
+        &self,
+        cost: [std::time::Duration; 2],
+        ago: std::time::Duration,
+    ) {
+        self.copy_asks
+            .set((cost, std::time::Instant::now().checked_sub(ago)));
     }
 
     /// **The copies in flight of prompts nobody came back for**, each with the card blocks its prefix frees.

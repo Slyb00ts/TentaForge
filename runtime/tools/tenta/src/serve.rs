@@ -5475,10 +5475,13 @@ fn answer_seated(seated: &mut Seated, answer: ServingAnswer, keep: bool) -> (Ans
             seated.include_usage,
         ) {
             return (
-                Answered::Refused(ServingRefusal::Transport {
-                    at: "the closing event of a streamed answer",
-                    kind: error.kind(),
-                }),
+                Answered::Refused(
+                    ServingRefusal::Transport {
+                        at: "the closing event of a streamed answer",
+                        kind: error.kind(),
+                    }
+                    .of_an_unwritten_answer(),
+                ),
                 false,
             );
         }
@@ -5499,7 +5502,7 @@ fn answer_seated(seated: &mut Seated, answer: ServingAnswer, keep: bool) -> (Ans
         false,
         keep,
     ) {
-        return (Answered::Refused(refusal), false);
+        return (Answered::Refused(refusal.of_an_unwritten_answer()), false);
     }
     (
         Answered::Served {

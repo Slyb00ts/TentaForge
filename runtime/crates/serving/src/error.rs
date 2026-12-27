@@ -1245,6 +1245,23 @@ impl From<tenta_tokenizer::TokenizerError> for ServingRefusal {
 pub type ServingResult<T> = Result<T, ServingRefusal>;
 
 impl ServingRefusal {
+    /// **What an answer the socket did not take is counted as**: a client that closed its connection chose so
+    /// ([`Self::ClientDeparted`], `499`), any other failure of the socket stays one of this server's. A stream whose client
+    /// left behind its last fragment was counted `500` at the closing event (32 clients on two R9700s, 2026-12-27).
+    #[must_use]
+    pub fn of_an_unwritten_answer(self) -> Self {
+        use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset};
+        match self {
+            Self::Transport {
+                kind: BrokenPipe | ConnectionReset | ConnectionAborted,
+                ..
+            } => Self::ClientDeparted {
+                during: "before the end of its answer was written",
+            },
+            refusal => refusal,
+        }
+    }
+
     /// The HTTP status this refusal is answered with.
     ///
     /// Exhaustive over the enum, with no wildcard: a variant added later has to be given a status
