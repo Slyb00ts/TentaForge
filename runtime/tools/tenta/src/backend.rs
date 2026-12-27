@@ -3141,6 +3141,8 @@ pub(crate) fn compose_pass_rules(
         verify_run_rows: verify_run_rows(backend, facts.shape, compute_capability),
         verify_pass_rows: verify_pass_rows(backend, facts.shape, compute_capability),
         drafts_end_at_gap: drafts_end_at_gap(backend, &facts, compute_capability),
+        first_texts_lead: first_texts_lead(backend, &facts),
+        late_rounds_keep_price: late_rounds_keep_price(backend, &facts, compute_capability),
         draft_pass_a_token: facts.drafter_table == DrafterTable::PassAToken,
         drafter_ends_drafts: drafter_ends_drafts(backend, &facts, compute_capability),
         draft_verify_share: draft_verify_share(backend, &facts),
@@ -3174,6 +3176,26 @@ fn drafts_end_at_gap(
             && row.1.is_none_or(|own| Some(own) == compute_capability)
     })
     .map_or(0, |row| row.3)
+}
+
+/// **Where NemoChonk Nano's rounds behind a prompt are led by its first texts**
+/// ([`tenta_serving::concurrent::BackendRules::first_texts_lead`]), by backend and cards. Elsewhere not measured
+/// (`evidence/TF-P02-142/the-rounds-behind-a-prompt-20261227.md`).
+const NANO_FIRST_TEXTS_LEAD: &[(&str, u32)] = &[("amd", 2)];
+
+fn first_texts_lead(backend: Backend, facts: &PassFacts<'_>) -> bool {
+    facts.shape.gdp != [0; 4] && NANO_FIRST_TEXTS_LEAD.contains(&(backend.as_str(), facts.cards))
+}
+
+/// **Where rounds of NemoChonk Nano the driver came late to keep their price**
+/// ([`tenta_serving::concurrent::BackendRules::late_rounds_keep_price`]): the RTX 3090s (sm_86), whose rounds are queued ahead
+/// while the driver seats prompts. Elsewhere not measured (the same note).
+fn late_rounds_keep_price(
+    backend: Backend,
+    facts: &PassFacts<'_>,
+    compute_capability: Option<(u32, u32)>,
+) -> bool {
+    facts.shape.gdp != [0; 4] && backend.as_str() == "nvidia" && compute_capability == Some((8, 6))
 }
 
 /// **The rows one pass of a verify holds** ([`tenta_serving::concurrent::BackendRules::verify_pass_rows`]): one GB10 (sm_121a) checks
@@ -10525,6 +10547,44 @@ mod pass_rules_tests {
         assert_eq!(served_gap(Backend::Amd, &other), decode_gap(Backend::Amd));
     }
 
+    /// **Nano's three rows of the shared driver's rounds stand only where they were measured** (TF-P02-142): the first texts lead
+    /// on two R9700s, late rounds keep their price on the RTX 3090s, and drafts end at the gap on two R9700s and, up to eight
+    /// requests, on one GB10. No other model has one.
+    ///
+    /// **Mutation caught.** A row read without the shape's own words, the cards or the compute capability.
+    #[test]
+    fn nanos_rounds_have_rows_where_they_were_measured() {
+        let mut nano = qwen38_27b();
+        nano.gdp = [1; 4];
+        let other = qwen38_27b();
+        let cases = [
+            (&nano, Backend::Amd, 2, None, (true, false, usize::MAX)),
+            (&nano, Backend::Amd, 1, None, (false, false, 0)),
+            (&nano, Backend::Cpu, 1, None, (false, false, 0)),
+            (&other, Backend::Amd, 2, None, (false, false, 0)),
+            #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+            (&nano, Backend::Nvidia, 4, Some((8, 6)), (false, true, 0)),
+            #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+            (&nano, Backend::Nvidia, 1, Some((12, 1)), (false, false, 8)),
+            #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+            (&nano, Backend::Nvidia, 2, Some((12, 1)), (false, false, 0)),
+            #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+            (&other, Backend::Nvidia, 4, Some((8, 6)), (false, false, 0)),
+        ];
+        for (shape, backend, cards, capability, rows) in cases {
+            let facts = PassFacts {
+                cards,
+                ..hybrid(shape, DrafterTable::PassAToken)
+            };
+            let own = (
+                first_texts_lead(backend, &facts),
+                late_rounds_keep_price(backend, &facts, capability),
+                drafts_end_at_gap(backend, &facts, capability),
+            );
+            assert_eq!(own, rows, "{} on {cards} cards", backend.as_str());
+        }
+    }
+
     /// **Every backend's rules carry its row of the decode gap table, a gap shorter than a slice's hold** (ADR-0062
     /// amendment of 2026-12-05): a gap at or past the hold would never pause a slice.
     ///
@@ -11498,6 +11558,8 @@ mod pass_rules_tests {
                 drafter_ends_drafts: false,
                 verify_pass_rows: 0,
                 drafts_end_at_gap: 0,
+                first_texts_lead: false,
+                late_rounds_keep_price: false,
                 draft_verify_share: 0.0,
                 draft_rounds: None,
                 late_probes: false,

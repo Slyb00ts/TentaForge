@@ -358,7 +358,7 @@ struct OfferRefused {
     left_out: Vec<RequestSlotId>,
 }
 
-/// **How many committed tokens a request's first text is waited for** ([`FlowRuntime::note_first_text_waits`]): a model
+/// **How many committed tokens a request's first text is waited for** ([`FlowRuntime::note_first_texts`]): a model
 /// that reasons opens with a marker that is no text (one token, or a marker and a line's end), and its text starts right
 /// behind it. A request that gives none past them (a tool call read whole) holds no other request's drafts any longer.
 const FIRST_TEXT_TOKENS: usize = 4;
@@ -950,6 +950,8 @@ pub struct ConcurrentServing<R: FlowRuntime> {
     /// **What a round costs in which nobody's drafts are checked**, by the same clock and rule: what the rounds beside a
     /// prompt cost where all of them are plain ([`Self::cost_beside_a_prompt`]).
     plain_cost: Option<std::time::Duration>,
+    /// What those rounds cost by their rows.
+    plain_prices: tenta_schedule::planner::RowPrices,
     /// Whether the open round checks drafts ([`Self::offer_batched_decode`]).
     round_checks: std::cell::Cell<bool>,
     /// What a round costs by its rows, by the same clock ([`Self::room_for_rows`]).
@@ -961,8 +963,17 @@ pub struct ConcurrentServing<R: FlowRuntime> {
     /// Whether the round of all follows the open one in the same gap: it steps one client ahead of others' first tokens
     /// ([`Self::steps_before_first_tokens`]), or left seats out for want of room ([`Self::offer_within_blocks`]).
     round_leads: bool,
-    /// Whether the last round was over when it was asked for, and its time no price ([`Self::note_round_turn`]).
-    round_was_over: bool,
+    /// Whether the round now claimed is of first tokens alone and the round of all follows it, before any prompt's call of its
+    /// own ([`Self::firsts_go_first`]).
+    firsts_lead: bool,
+    /// Whether the device took several steps in one round yet.
+    rounds_batch: bool,
+    /// When the last round that stepped a decoder was claimed whole: its texts are out.
+    last_texts: Option<Instant>,
+    /// When the last round ended, if it was over when it was asked for and its time no price ([`Self::note_round_turn`]).
+    round_was_over: Option<Instant>,
+    /// Whether a prompt's call ran since the last round.
+    a_prompt_ran: bool,
     /// The time the open round's own turns have taken so far ([`Self::round_cost`]); `None` outside a round.
     round_spent: Option<std::time::Duration>,
     /// **The runtime's device passes when the open round began** ([`crate::ports::FlowRuntime::device_passes`]): a
@@ -1119,12 +1130,17 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             cut_start_overrun: std::time::Duration::ZERO,
             round_cost: None,
             plain_cost: None,
+            plain_prices: tenta_schedule::planner::RowPrices::default(),
             round_checks: std::cell::Cell::new(false),
             row_prices: tenta_schedule::planner::RowPrices::default(),
             piece_cost: tenta_schedule::planner::PieceCost::default(),
             round_rows: [0; 2],
             round_leads: false,
-            round_was_over: false,
+            firsts_lead: false,
+            rounds_batch: false,
+            last_texts: None,
+            round_was_over: None,
+            a_prompt_ran: false,
             round_spent: None,
             round_passes: 0,
             rounds_stepped: 0,
@@ -2061,6 +2077,8 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
         // Whether this boundary's prefill call carried the decode rows (TF-P02-128): their seats'
         // promises were kept before it, and nothing may be swapped until they claim their rows.
         let mut rode = false;
+        // (the round of first tokens is claimed: the one of all is next)
+        let firsts_led = boundary && std::mem::take(&mut self.firsts_lead);
         if boundary {
             self.round_stepped.clear();
             // **Another model of the device short of room takes this one's oldest idle context** (the memory plan's A12,
@@ -2092,14 +2110,22 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             // **A picture's window where one is due** (ABI 91): the first part of its seat's prompt, it takes the
             // boundary's slice. Else **a mixed round where the backend is declared for one** (TF-P02-128); declined, the
             // round is today's prefill slice.
-            let turn = if let Some(turn) = self.window_turn(runtime)? {
+            let window = if firsts_led {
+                None
+            } else {
+                self.window_turn(runtime)?
+            };
+            let turn = if let Some(turn) = window {
                 turn
             } else if let Some(turn) = self.mixed_turn(runtime)? {
                 rode = true;
                 turn
+            } else if firsts_led {
+                None
             } else {
                 self.prefill_turn(runtime)?
             };
+            self.a_prompt_ran |= turn.is_some();
             if turn.is_some() {
                 slice.stop(tenta_device::hot_trace::Point::DriverPrefill);
             }
@@ -2211,12 +2237,18 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             // takes the row held for its step, so nothing is gathered or dispatched again.
             let riding = std::mem::take(&mut self.mixed_riding);
             let whole = !self.leaves_seats_out(&[]);
-            let mut round = if riding.is_empty() {
-                self.offer_batched_decode(runtime)?.unwrap_or_default()
-            } else {
+            let mut round = if !riding.is_empty() {
                 riding
+            } else if !firsts_led && self.firsts_go_first(slice_now(runtime)) {
+                self.firsts_lead = true;
+                Vec::new()
+            } else {
+                self.offer_batched_decode(runtime)?.unwrap_or_default()
             };
-            if round.is_empty() {
+            self.rounds_batch |= round.len() > 1;
+            if self.firsts_lead {
+                // (the first tokens alone, below)
+            } else if round.is_empty() {
                 round.extend(self.steps_before_first_tokens());
                 self.round_leads = !round.is_empty();
             } else {
@@ -2311,10 +2343,14 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             step.stop(tenta_device::hot_trace::Point::DriverStep);
             (seat.flight.request(), seat.flight.slot(), progress)
         };
+        let ended = slice_now(runtime);
         self.note_round_turn(
-            slice_now(runtime).saturating_duration_since(turn_began),
+            ended.saturating_duration_since(turn_began),
             runtime.device_passes(),
         );
+        if self.round_waiting.is_empty() && !self.firsts_lead {
+            self.last_texts = Some(ended);
+        }
         // **A step that refused belongs to the seat that took it.** The refusal is recorded against
         // this request, the seat is abandoned rather than finished, and the turn names it — so a
         // caller holding this client's socket and three others writes the status on the right one.
@@ -3125,7 +3161,15 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
         // is theirs too.
         runtime.note_prompts_waiting(self.prompts_waiting());
         runtime.note_cut_prompt_waits(self.cut_prompt_waits(runtime));
-        runtime.note_first_text_waits(self.seated.iter().any(Seat::awaits_first_text));
+        // (without the row a request holds the others until its first text is out, with it only while its prompt is written)
+        let lead = self.rules.first_texts_lead;
+        let firsts = || self.seated.iter().filter(|seat| seat.awaits_first_text());
+        let led = firsts().filter(|_| lead).map(|seat| seat.flight.slot());
+        runtime.note_first_texts(
+            firsts().any(|seat| !lead || seat.flight.prefill_remaining() > 0),
+            &led.collect::<Vec<_>>(),
+            self.texts_waited(slice_now(runtime)),
+        );
         runtime.note_next_call(self.next_call(runtime, &round));
         // (what each seat's own text proposes is known before the round is decided: a copy is part of its price)
         for (seat, _) in &round {
@@ -3543,9 +3587,26 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
         (round < cost / 2).then(|| cost.saturating_sub(round))
     }
 
+    /// **Whether a round that was over when it was asked for, and `ended` now, says that rounds no longer cost `price`**: the
+    /// one before it was over as well. Not where that one ended about a round ago and no prompt's call ran since: the device
+    /// had the time that a round takes, and the driver came late to both. Four RTX 3090s with 29 writers of NemoChonk Nano,
+    /// whose rounds are queued ahead: the driver seated prompts for 27 ms between two rounds of 30, and the prompts behind
+    /// them had 73 ms where 51 were left, so the writers waited 129 to 133 (TF-P02-142). Two such rounds with a prompt's call
+    /// between them are still taken for a price that fell, and so are any two where the backend has no row for this
+    /// ([`BackendRules::late_rounds_keep_price`]).
+    fn price_fell(&self, ended: Option<Instant>, price: std::time::Duration) -> bool {
+        let Some(before) = self.round_was_over else {
+            return false;
+        };
+        let since = ended.map(|ended| ended.saturating_duration_since(before));
+        !self.rules.late_rounds_keep_price
+            || self.a_prompt_ran
+            || since.is_none_or(|since| since < price * 3 / 4)
+    }
+
     /// **Whether no round checks drafts now, for a prompt is being written**: its passes are cut for the decoders
     /// ([`Self::a_cut_prompt_is_written`]), or each token of a draft costs the drafter a pass
-    /// ([`FlowRuntime::note_first_text_waits`]).
+    /// ([`FlowRuntime::note_first_texts`]).
     fn rounds_are_plain(&self) -> bool {
         self.a_cut_prompt_is_written()
             || self.rules.draft_pass_a_token && self.seated.iter().any(Seat::awaits_first_text)
@@ -3578,6 +3639,38 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
         }
         self.row_prices
             .growth(self.round_rows[1], self.decoders().count())
+    }
+
+    /// How long the clients that read have waited since the last round's texts went out, where the backend's rounds behind a
+    /// prompt are led by its first texts ([`BackendRules::first_texts_lead`]).
+    fn texts_waited(&self, now: Instant) -> std::time::Duration {
+        let told = self.rules.first_texts_lead && self.a_decoder_waits();
+        let last = self.last_texts.filter(|_| told);
+        last.map_or(std::time::Duration::ZERO, |last| {
+            now.saturating_duration_since(last)
+        })
+    }
+
+    /// **Whether the first tokens of prompts just written go out before the round beside them is gathered.** They ask the device for
+    /// nothing. Claimed inside that round, their seats' own steps missed it and ran one round later: two plain rounds stood
+    /// behind every prompt where one does (NemoChonk Nano on two R9700s, 17 and 22 ms at 16 clients, TF-P02-142). Not where the
+    /// round of all of them would then end past the decode gap, nor on a device that takes one step at a time.
+    fn firsts_go_first(&self, now: Instant) -> bool {
+        let firsts = self.seated.iter().filter(|seat| seat.awaits_first_token());
+        let (firsts, decoders) = (firsts.count(), self.decoders().count());
+        let rows = firsts + decoders;
+        // (a plain one: whether checks fit too is the gate's to say)
+        let plain = self.plain_prices.of(rows);
+        let round = plain.or_else(|| self.row_prices.of(rows));
+        let round = round.or(self.round_cost).unwrap_or_default();
+        self.rules.first_texts_lead
+            && self.rounds_batch
+            && firsts > 0
+            && decoders > 0
+            && self
+                .rules
+                .decode_gap
+                .is_none_or(|gap| self.texts_waited(now) + round <= gap)
     }
 
     /// **The one client that decodes, where others get their first tokens and the round of all of them would end past the
@@ -3627,7 +3720,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             // offer before it, or from its own where no round came before (a runtime that counts no passes, zero, says
             // nothing of it), what prompts ran of it stands,
             // and its time is no round's price: next to nothing, it took a quarter off the price and off the prompts' share
-            if passes > 0 && passes == self.round_passes {
+            if self.firsts_lead || (passes > 0 && passes == self.round_passes) {
                 self.last_offer = self.offer_before.or(self.last_offer);
                 return;
             }
@@ -3642,14 +3735,17 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             // **A client counts from text to text, the gap from offer to offer.** The text of a round that was over when it was
             // asked for comes with the offer, so the gap to the next text began a round sooner, and the round's time is no price
             // (32 writers of Gemma 4 31B beside a 12.6K prompt on one R9700: 2 ms of a round of 48 left the prompts the whole
-            // gap, and the next text came 171 ms behind it, TF-P02-142). Two such rounds in a row are a price that fell.
+            // gap, and the next text came 171 ms behind it, TF-P02-142). Two such rounds in a row are a price that fell
+            // ([`Self::price_fell`]).
             // **Nor is a plain round half as long as they are**: the seats whose step had run on were answered with the offer, and
             // the pass was that of one that had just joined. NemoChonk Nano on one GB10: 25 ms of a round of 59 left the prompt
             // 99, and the other fourteen waited 150 (2026-12-27).
             let over = { self.row_prices.over_before(self.round_rows[0], round) }
-                .or_else(|| self.sooner_than_a_plain_round(round))
-                .filter(|_| !self.round_was_over);
-            self.round_was_over = over.is_some();
+                .or_else(|| self.sooner_than_a_plain_round(round));
+            let ended = self.last_offer.and_then(|offer| offer.checked_add(round));
+            let over = over.filter(|sooner| !self.price_fell(ended, *sooner + round));
+            self.round_was_over = ended.filter(|_| over.is_some());
+            self.a_prompt_ran = false;
             if let Some(sooner) = over {
                 self.last_offer = self.last_offer.and_then(|offer| offer.checked_sub(sooner));
             }
@@ -3675,6 +3771,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             self.round_cost = Some(told(self.round_cost));
             if !self.round_checks.get() {
                 self.plain_cost = Some(told(self.plain_cost));
+                self.plain_prices.told(self.round_rows[0], round);
             }
             self.row_prices.told(self.round_rows[0], round);
         }

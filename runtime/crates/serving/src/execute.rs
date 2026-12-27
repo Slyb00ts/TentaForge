@@ -16873,9 +16873,13 @@ pub(crate) struct SpeculationTally {
     /// **Whether a prompt whose passes are cut for the decoders waits for the round being gathered**
     /// ([`FlowRuntime::note_cut_prompt_waits`]).
     cut_prompt_waits: std::cell::Cell<bool>,
-    /// **Whether a request waits for its first text in the round being gathered**
-    /// ([`FlowRuntime::note_first_text_waits`]).
+    /// **Whether a request that waits for its first text holds every seat plain in the round being gathered**: one still writes
+    /// its prompt ([`FlowRuntime::note_first_texts`]), or no check ends within the gap ([`ExecutorFlowRuntime::check_fits`]).
     first_text_waits: std::cell::Cell<bool>,
+    /// The seats that wait for their first text ([`FlowRuntime::note_first_texts`]).
+    first_texts: std::cell::RefCell<Vec<RequestSlotId>>,
+    /// How long the clients that read have waited when the round is gathered, in seconds.
+    texts_waited: std::cell::Cell<f64>,
     /// **The drafting seats held plain beside a cut prompt** ([`Self::hold_beside_a_cut_prompt`]): they draft nothing,
     /// are priced as drafting nothing and ride the chain until no cut prompt waits.
     seats_cut_held: RefCell<std::collections::HashSet<RequestSlotId>>,
@@ -18215,7 +18219,8 @@ impl SpeculationTally {
     /// draft; once none waits every held seat drafts again. A 10.6K prompt beside two drafting clients on one R9700
     /// (Qwen4-35B-A3B with its DFlash 2 drafter) ran its 24 ms segments between 27 ms verify rounds where speculation
     /// off ran them between 9 ms chained steps: its first token 5.26 s against 4.51. **So is a round in which a request
-    /// waits for its first text** under a drafter that pays a pass a token ([`Self::holds_the_round_plain`]). Returns the
+    /// waits for its first text** under a drafter that pays a pass a token ([`Self::holds_the_round_plain`]), or that request's
+    /// seat alone where the others' check ends within the gap. Returns the
     /// seats held this round and the seats released. T = 0 texts cannot move (a draft never changes a greedy text).
     fn hold_beside_a_cut_prompt(
         &self,
@@ -18228,19 +18233,23 @@ impl SpeculationTally {
         ) else {
             return (held, released);
         };
-        if self.holds_the_round_plain() {
-            for &slot in seats {
-                if drafting.remove(&slot) {
-                    cut_held.insert(slot);
-                    held.push(slot);
-                }
+        let all = self.holds_the_round_plain();
+        let firsts = self.first_texts.borrow();
+        let plain =
+            |slot: &RequestSlotId| all || (self.pass_a_token.get() && firsts.contains(slot));
+        for &slot in seats.iter().filter(|slot| plain(slot)) {
+            if drafting.remove(&slot) {
+                cut_held.insert(slot);
+                held.push(slot);
             }
-        } else {
-            for slot in cut_held.drain() {
-                drafting.insert(slot);
-                released.push(slot);
-            }
+        }
+        if !all {
+            released.extend(cut_held.iter().filter(|slot| !plain(slot)));
             released.sort_unstable();
+            for slot in &released {
+                cut_held.remove(slot);
+                drafting.insert(*slot);
+            }
         }
         self.gate_cut_held
             .set(self.gate_cut_held.get().saturating_add(held.len() as u64));
@@ -18249,10 +18258,11 @@ impl SpeculationTally {
 
     /// **Whether every seat of the round being gathered steps plain**: a prompt whose passes are cut waits
     /// ([`Self::cut_prompt_waits`]), or a request waits for its first text and each token of a draft costs the drafter a
-    /// pass ([`Self::pass_a_token`]). Such a drafter reads what its head owes of the prompt before its first draft, so
+    /// pass ([`Self::pass_a_token`]), unless its prompt is written and a check still ends within the gap: then its own seat
+    /// alone steps plain ([`Self::hold_beside_a_cut_prompt`]). Such a drafter reads what its head owes of the prompt before its first draft, so
     /// NemoChonk Nano's first text on the Apple GPU came 8 to 24 ms later with one client and 50 ms later with eight; and
     /// eight seats that drafted between two segments of a 29K prompt, each sized for a plain round of 28 ms, waited 290 ms
-    /// for a verify of 66 where the gap is 250. Its drafts start one round behind the first text.
+    /// for a verify of 66 where the gap is 250. The new request's own drafts start behind its first text.
     fn holds_the_round_plain(&self) -> bool {
         self.cut_prompt_waits.get() || (self.pass_a_token.get() && self.first_text_waits.get())
     }
@@ -36336,9 +36346,16 @@ impl FlowRuntime for ExecutorFlowRuntime {
         }
     }
 
-    fn note_first_text_waits(&self, waits: bool) {
+    fn note_first_texts(
+        &self,
+        writing: bool,
+        firsts: &[RequestSlotId],
+        waited: std::time::Duration,
+    ) {
         if let Some(tally) = &self.speculation {
-            tally.first_text_waits.set(waits);
+            tally.first_text_waits.set(writing);
+            tally.first_texts.replace(firsts.to_vec());
+            tally.texts_waited.set(waited.as_secs_f64());
         }
     }
 
@@ -36375,6 +36392,9 @@ impl FlowRuntime for ExecutorFlowRuntime {
         // [`SpeculationTally::hold_past_break_even`]), decided before the lanes and the gate, which then price it as
         // drafting nothing; the executor is told, so a round of such seats rides the chain.
         if let Some(seats) = seats {
+            if !tally.first_text_waits.get() && !tally.first_texts.borrow().is_empty() {
+                tally.first_text_waits.set(!self.check_fits(tally, seats));
+            }
             let probe_before = tally.break_even_probe.get();
             let turn = if tally.pass_a_token.get() {
                 self.gate_load(tally, seats)
@@ -37016,7 +37036,9 @@ pub(crate) fn copy_lengths(
         })
         .filter(|(prices, ..)| gate.is_some() && prices.pass_rows > 0);
     if let Some((prices, gap, cold)) = prices {
-        let waited = prices.clone().off_the_chain(cold);
+        let waited = prices
+            .clone()
+            .off_the_chain(cold + tally.texts_waited.get());
         let served = |lengths: &[usize]| -> Option<f64> {
             let (mut rows, mut tokens) = (seats.len(), seats.len() as f64);
             for ((copied, holds), (_, likely)) in lengths.iter().zip(&holds).zip(&drafts) {
@@ -37097,6 +37119,26 @@ impl ExecutorFlowRuntime {
                 tally.lone_chained.set(None);
             }
         }
+    }
+
+    /// **Whether a round of `seats` that checks a draft still ends within the decode gap**, counted from the last texts of the
+    /// clients that read, with what the drafter does first. `false` where no gap is stated or no check of several seats was timed.
+    fn check_fits(&self, tally: &SpeculationTally, seats: &[RequestSlotId]) -> bool {
+        let Ok(executor) = self.executor.try_borrow() else {
+            return false;
+        };
+        let prices = executor.round_prices(seats.len());
+        let prices = prices.filter(|prices| !prices.verify.is_empty());
+        let (Some(prices), Some(gap)) = (prices, executor.decode_gap()) else {
+            return false;
+        };
+        let before = executor.cold_check_seconds() + tally.texts_waited.get();
+        let rows = (seats.len(), 0);
+        prices.plain <= gap.as_secs_f64()
+            && prices
+                .off_the_chain(before)
+                .rows_within(Some(gap.as_secs_f64()), rows, 1)
+                > 0
     }
 
     /// **The side the load of `seats` stands on in the round being gathered** ([`SpeculationTally::hold_by_load`]), its last round
@@ -37299,7 +37341,9 @@ impl ExecutorFlowRuntime {
         // **No round of as many requests as the backend's row names drafts past the gap** ([`RoundPrices::rows_within`]). Of a drafter that pays a pass a
         // token alone: the others' cells were measured without it.
         let gap = gap.filter(|_| tally.pass_a_token.get());
-        let waited = prices.clone().off_the_chain(cold);
+        let waited = prices
+            .clone()
+            .off_the_chain(cold + tally.texts_waited.get());
         let most_rows = widest.saturating_mul(calls);
         let room = most_rows.saturating_sub(seats.len());
         let room = waited.rows_within(gap, (seats.len(), 0), room);

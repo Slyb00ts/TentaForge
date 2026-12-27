@@ -925,7 +925,7 @@ fn drafting_seats_step_plain_beside_a_cut_prompt_and_draft_again_after_it() {
 }
 
 /// **Nobody drafts beside a prompt being written where each token of a draft costs the drafter a pass**, whether or not the
-/// backend cuts a lone prompt's passes ([`crate::ports::FlowRuntime::note_first_text_waits`]): eight clients that drafted
+/// backend cuts a lone prompt's passes ([`crate::ports::FlowRuntime::note_first_texts`]): eight clients that drafted
 /// between two calls of NemoChonk Nano's 29K prompt waited 290 ms, a verify's round behind a call sized for a plain one.
 /// Under a drafter that writes its block in one pass the decoders draft there as before.
 ///
@@ -1014,7 +1014,7 @@ fn a_first_text_beside_drafting_seats(
 }
 
 /// **No draft is made between a prompt's end and its request's first text where each token of a draft costs the drafter
-/// a pass** ([`crate::ports::FlowRuntime::note_first_text_waits`]): such a drafter reads what it owes of the prompt before
+/// a pass** ([`crate::ports::FlowRuntime::note_first_texts`]): such a drafter reads what it owes of the prompt before
 /// its first draft, so the executor is told that the decoders beside a prompt draft nothing in the round behind it and
 /// that they draft again behind that one. Under a drafter that writes its block in one pass no seat is
 /// held, and every answer is speculation off's.
@@ -1043,6 +1043,104 @@ fn a_round_behind_a_prompt_is_plain_where_a_draft_pays_a_pass_a_token() {
                 pass_a_token,
                 "seat {slot} was held and released, a pass a token {pass_a_token}: {told:?}"
             );
+        }
+    }
+}
+
+/// The scripted words, the first of which is no text by itself: an answer that begins with it gives its first text a step later, as
+/// one behind a hidden mark does.
+const HIDDEN_FIRST: &[&[u8]] = &[b"\xE2", b"aj", b" ", b"ubr", b"ze", b"!", b"<eos>"];
+
+/// Three answers over [`HIDDEN_FIRST`], the third of which begins with no text.
+fn hiding_the_thirds_first_word() -> ScriptedSteps {
+    use super::speculation_policy::script;
+    let third = [vec![0], script(2, 60)].concat();
+    ScriptedSteps::over(HIDDEN_FIRST, 6, Vec::new()).holding(vec![
+        script(0, 60),
+        script(1, 60),
+        third,
+    ])
+}
+
+/// **Behind a prompt the seats that read check their drafts at once, as far as the decode gap lets them, and the new request's own
+/// seat steps plain beside them** ([`crate::ports::FlowRuntime::note_first_texts`]), under a drafter that pays a pass a token. A prompt
+/// call of 20 ms and a check of 12 end within a gap of 125 and not within one of 25, where all of them step plain, as they do
+/// without the backend's row ([`BackendRules::first_texts_lead`]).
+///
+/// **Mutations caught.** Every seat held until the new request has its text (`check_fits` answering `false`); the wait since the
+/// last texts left out of `check_fits`; the new seat not held (`first_texts` left out of `hold_beside_a_cut_prompt`).
+#[test]
+fn the_seats_that_read_check_behind_a_prompt_where_the_gap_lets_them() {
+    use super::speculation_policy::speculating_world;
+    let round = |seats: usize| {
+        let check = tenta_schedule::planner::VerifyRoundPrice {
+            calls: 1,
+            extra_rows: seats as f64,
+            seconds: 0.012,
+            slope: Some(0.0001),
+        };
+        let prices = crate::execute::RoundPrices {
+            plain: 0.010,
+            verify: vec![check],
+            pass_rows: 128,
+        };
+        (seats, prices)
+    };
+    for (gap, lead, checks) in [(125, true, true), (25, true, false), (125, false, false)] {
+        let gap = Duration::from_millis(gap);
+        let mut steps = hiding_the_thirds_first_word()
+            .not_rewinding()
+            .verifying()
+            .drafting_per_seat(vec![99; 3])
+            .paying_a_pass_a_token()
+            .pricing_rows(0.015)
+            .pricing_rounds(0.2)
+            .cutting_rounds(1)
+            .pricing_whole_rounds((1..=3).map(round).collect())
+            .packing_prefill()
+            .pausing_prefill(Duration::from_millis(20))
+            .pausing_decode(Duration::from_millis(2))
+            .on_virtual_time();
+        steps.gap = Some(gap);
+        let mut world = speculating_world(steps, 3, 48, true);
+        world.serving.set_rules(&BackendRules {
+            decode_gap: Some(gap),
+            first_texts_lead: lead,
+            ..BackendRules::UNBATCHED
+        });
+        let request = generation().overriding(ConfigKey::MaxTokens, 48);
+        for _ in 0..2 {
+            world.seat(&request).expect("a decoding request");
+        }
+        // (their first check, and none of them is done)
+        for _ in 0..100 {
+            if !world.steps.borrow().verify_passes.is_empty() {
+                break;
+            }
+            world.advance().expect("the decoders step");
+        }
+        world.seat(&request).expect("the third request, seat 2");
+        for _ in 0..100_000 {
+            if world.advance().expect("a turn") == Turn::Idle || world.serving.in_flight() == 0 {
+                break;
+            }
+        }
+        let steps = world.steps.borrow();
+        let (_, written, prompt, _) = *(steps.prefill_calls.iter().flatten())
+            .rfind(|call| call.0 == 2)
+            .expect("the prompt's last call");
+        let first = written + prompt as u64;
+        let new = |pass: &&Vec<(u32, u64, Vec<u32>)>| pass.iter().any(|run| run.0 == 2);
+        let pass = steps.verify_passes.iter().find(new).expect("seat 2 drafts");
+        let own = pass.iter().find(|run| run.0 == 2).expect("its run");
+        assert_eq!(own.1 == first, checks, "{gap:?}: {pass:?}, first {first}");
+        // (where no check fits the seats that read are held too, so that their steps ride the device's chain)
+        let told = &steps.drafting_told;
+        assert_eq!(told.contains(&(1, false)), !checks, "{gap:?}: {told:?}");
+        if checks {
+            assert_eq!(own.2.len(), 1, "the new seat drafted: {pass:?}");
+            let old = pass.iter().filter(|run| run.0 != 2 && run.2.len() > 1);
+            assert_eq!(old.count(), 2, "the others did not: {pass:?}");
         }
     }
 }
@@ -1634,6 +1732,78 @@ fn a_round_in_the_middle_takes(took: Duration) {
         "{took:?}: {budgets:?}"
     );
     assert_eq!(world.serving.decode_gap_counts().2, Some(round));
+}
+
+/// **The driver may come late to two rounds in a row, and the prompts behind them still get what the gap leaves**
+/// (TF-P02-142): rounds take 48 ms and are queued ahead, the driver has 38 ms of other work before each of two, so it waits
+/// 10 ms for either. The call behind them is offered what it is offered behind two plain rounds. Two rounds of 10 ms with no
+/// other work before them are a price that fell, and the call gets more.
+///
+/// **Mutation caught.** Taking every second such round for a price that fell (`price_fell` without the time since the round
+/// before) offers the call 38 ms more, and the decoder waits past the gap; never taking one for it leaves the third case as
+/// the first. Without the backend's row ([`BackendRules::late_rounds_keep_price`]) the late driver's two rounds are such a
+/// price too: the last case.
+#[test]
+fn a_driver_late_to_two_rounds_leaves_the_prompts_no_more_of_the_gap() {
+    let ms = Duration::from_millis;
+    let cases = [
+        (0, 48, true),
+        (38, 10, true),
+        (0, 10, true),
+        (38, 10, false),
+    ];
+    let [plain, late, fell, unruled] = cases.map(|(work, took, late_rounds_keep_price)| {
+        let (work, took) = (ms(work), ms(took));
+        let steps = ScriptedSteps::new(Vec::new())
+            .holding(vec![vec![0; 600], vec![1, 0, 1, 0]])
+            .pausing_prefill_per_token(ms(1))
+            .pausing_decode(ms(48))
+            .on_virtual_time()
+            .packing_prefill()
+            .cutting_by_budget()
+            .counting_passes();
+        let mut world = ConcurrentWorld::over(steps).expect("a two-seat world");
+        world.serving.set_rules(&BackendRules {
+            decode_gap: Some(ms(125)),
+            prefill_call_rows: 128,
+            packed_cut: Some(tenta_schedule::planner::PackedCut {
+                runs: 1,
+                least: 1,
+                seats: 1,
+                burst_lead: 0,
+                led_whole: 0,
+            }),
+            late_rounds_keep_price,
+            ..BackendRules::UNBATCHED
+        });
+        world
+            .seat(&generation().overriding(ConfigKey::MaxTokens, 32))
+            .expect("the decoding request, seat 0");
+        for _ in 0..8 {
+            world.advance().expect("seat 0 steps");
+        }
+        for _ in 0..2 {
+            world.steps.borrow_mut().decode_pause = took;
+            world.steps.borrow().spend(work);
+            world.advance().expect("seat 0 steps");
+        }
+        world.steps.borrow_mut().decode_pause = ms(48);
+        world.seat(&prompt_of(100)).expect("the prompt, seat 1");
+        for _ in 0..100 {
+            if !world.steps.borrow().cut_offers.is_empty() {
+                break;
+            }
+            world.advance().expect("a turn");
+        }
+        let steps = world.steps.borrow();
+        steps.cut_offers.first().expect("an offer").0
+    });
+    assert_eq!(late, plain);
+    assert!(fell > plain, "{fell} behind rounds of 10 ms, {plain} of 48");
+    assert!(
+        unruled > plain,
+        "{unruled} without the row, {plain} with it"
+    );
 }
 
 /// **A slice beside decoders lasts as long as the gap's share, however short its hold**: a pass that spent the hold leaves

@@ -45,7 +45,11 @@ fn texts_beside_bursts(
     burst: usize,
     leaves_room_for_rows: bool,
 ) -> Vec<Vec<Duration>> {
-    texts_over(|steps| steps, |_| 1, decoders, burst, leaves_room_for_rows)
+    let rules = BackendRules {
+        leaves_room_for_rows,
+        ..BackendRules::UNBATCHED
+    };
+    texts_over(|steps| steps, |_| 1, decoders, burst, rules)
 }
 
 /// [`texts_beside_bursts`] over the device `made` makes of the scripted one, each decoder's prompt `words` long.
@@ -54,7 +58,7 @@ fn texts_over(
     words: impl Fn(usize) -> usize,
     decoders: usize,
     burst: usize,
-    leaves_room_for_rows: bool,
+    rules: BackendRules,
 ) -> Vec<Vec<Duration>> {
     let seats = decoders + 2 * burst;
     let scripts = (0..seats).map(|_| vec![0; 400]).collect();
@@ -70,7 +74,6 @@ fn texts_over(
     let mut world = ConcurrentWorld::wide(steps, true, seats as u32).expect("a batching world");
     world.serving.set_rules(&BackendRules {
         decode_gap: Some(GAP),
-        leaves_room_for_rows,
         prefill_call_rows: 128 * burst,
         packed_cut: Some(tenta_schedule::planner::PackedCut {
             runs: burst,
@@ -79,7 +82,7 @@ fn texts_over(
             burst_lead: 0,
             led_whole: 0,
         }),
-        ..BackendRules::UNBATCHED
+        ..rules
     });
     let log = Rc::new(RefCell::new(vec![Vec::new(); seats]));
     let seat = |world: &mut ConcurrentWorld, seat: usize, words: usize, tokens: u64| {
@@ -163,6 +166,40 @@ fn new_clients_have_their_second_token_before_the_next_prompt_call() {
     }
 }
 
+/// **A new client's first token waits for no round, and its own steps begin with the first round behind its prompt**: that token
+/// asks the device for nothing. Without the backend's row ([`BackendRules::first_texts_lead`]) it goes out at the end of the round of
+/// the others, and its own steps begin behind that one: both come a round of the others later.
+///
+/// **Mutation caught.** First tokens claimed inside the round of the others, or before it without the row.
+#[test]
+fn a_new_client_steps_in_the_first_round_behind_its_prompt() {
+    for decoders in [2, 4, 8] {
+        let [led, inside] = [true, false].map(|first_texts_lead| {
+            let rules = BackendRules {
+                leaves_room_for_rows: true,
+                first_texts_lead,
+                ..BackendRules::UNBATCHED
+            };
+            texts_over(|steps| steps, |_| 1, decoders, 1, rules)
+        });
+        let others = Duration::from_millis(17 + 3 * decoders as u64);
+        let turns = TURN * (4 + decoders as u32);
+        for (led, inside) in led[decoders..].iter().zip(&inside[decoders..]) {
+            for token in [0, 1] {
+                assert!(
+                    led[token] + others <= inside[token] + turns,
+                    "{decoders}: token {token} at {:?} and {:?}",
+                    led[token],
+                    inside[token]
+                );
+            }
+        }
+        for texts in [&led, &inside] {
+            assert!(longest(texts, decoders) <= GAP + turns, "{texts:?}");
+        }
+    }
+}
+
 /// **A backend that does not ask for the room gives its prompts the whole gap**: a client that decodes beside them waits past
 /// it. The room costs these prompts nothing, their last first token comes at the same time.
 #[test]
@@ -189,7 +226,11 @@ fn a_client_left_out_for_want_of_a_block_waits_no_second_gap() {
     for (decoders, burst, apart) in [(3, 4, 0), (4, 6, 0), (3, 4, 3)] {
         let words = |decoder: usize| 1 + apart * decoder;
         let short = ScriptedSteps::without_a_new_block;
-        let texts = texts_over(short, words, decoders, burst, true);
+        let rules = BackendRules {
+            leaves_room_for_rows: true,
+            ..BackendRules::UNBATCHED
+        };
+        let texts = texts_over(short, words, decoders, burst, rules);
         let wait = longest(&texts, decoders);
         // two rounds of the clients that decode, and the lone step of the one that begins a block
         let rounds = Duration::from_millis(2 * (17 + 3 * decoders as u64) + 20);

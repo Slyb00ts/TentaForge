@@ -1801,8 +1801,16 @@ pub struct BackendRules {
     pub verify_pass_rows: usize,
     /// **Up to how many requests a round has whose drafts end at the decode gap** ([`RoundPrices::rows_within`]), read where
     /// [`Self::draft_pass_a_token`] is set. A measured row of the backend: one GB10 won with 8 requests and lost with 12 and
-    /// more, where a check of its eight verify lanes serves few and holds up all. Zero ends no draft there.
+    /// more, for a cause not found. Zero ends no draft there.
     pub drafts_end_at_gap: usize,
+    /// **Whether the first tokens of prompts just written go out before the round beside them is gathered**, and the seats that
+    /// read check their drafts in that round where a check still ends within the gap. A measured row of the backend; `false`
+    /// claims those tokens inside the round and steps every seat plain until the first text is out.
+    pub first_texts_lead: bool,
+    /// **Whether two rounds in a row that were over when they were asked for are a late driver, not rounds that cost less**, where
+    /// about a round's time lies between their ends and no prompt's call ran there. A measured row of the backend; `false`
+    /// takes any two such rounds for a price that fell.
+    pub late_rounds_keep_price: bool,
     /// **Whether each token of a draft costs the attached drafter a pass of its own**, as a prediction head's does, which reads
     /// the token before it: a request then asks it for the tokens its round verifies and no more. `false` for a drafter that
     /// proposes a block in one pass: that is asked for every request's share, so a pass that drafts for others drafts what they
@@ -2029,6 +2037,8 @@ impl BackendRules {
         draft_pass_a_token: false,
         verify_pass_rows: 0,
         drafts_end_at_gap: 0,
+        first_texts_lead: false,
+        late_rounds_keep_price: false,
         draft_verify_share: 0.0,
         draft_rounds: None,
         drafter_ends_drafts: false,
