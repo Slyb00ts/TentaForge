@@ -419,6 +419,18 @@ impl<E: StepEngine> ServedModel<E> {
             let read_picked = (row_flags.contains(&1) && greedy_on_card.is_none())
                 || (!drawn_rows.is_empty() && sampled_on_card.is_none())
                 || (!judged_rows.is_empty() && judged_on_card.is_none());
+            served.name_host_draws(
+                if sampled_on_card.is_none() {
+                    drawn_rows.len()
+                } else {
+                    0
+                },
+                if judged_on_card.is_none() {
+                    judged_rows.len()
+                } else {
+                    0
+                },
+            );
             let mut scratch = Vec::new();
             if !read_picked {
                 if !wanted.is_empty() {

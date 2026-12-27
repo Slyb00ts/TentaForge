@@ -2784,6 +2784,37 @@ fn next_card_key() -> u64 {
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// **The rows whose scores crossed to the host to be drawn there**, because the engine answered no pick, by what was
+/// asked of them. The device declares `sampled-rows`, so such a row is a gap to be seen, never a silent road.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct HostDraws {
+    /// Rows drawn plainly (kind 2).
+    sampled: u64,
+    /// Drafted rows judged (kind 3).
+    judged: u64,
+    /// The sum the next line on stderr waits for.
+    named_at: u64,
+}
+
+impl HostDraws {
+    /// Counts one pass's rows and answers the line that names them: at the first row, then each time the sum has grown
+    /// tenfold, so a server that draws every round on the host says so without a line a round.
+    fn count(&mut self, sampled: usize, judged: usize) -> Option<String> {
+        self.sampled += sampled as u64;
+        self.judged += judged as u64;
+        let sum = self.sampled + self.judged;
+        if sum == 0 || sum < self.named_at {
+            return None;
+        }
+        self.named_at = sum.saturating_mul(10);
+        Some(format!(
+            "tenta-backend-nvidia draws=host sampled_rows={} judged_rows={}: the engine answered no pick, so the rows' \
+             scores were read and drawn on the host",
+            self.sampled, self.judged
+        ))
+    }
+}
+
 /// **One resident model's engine, its workspace's seats and its serving figures.**
 pub(crate) struct ServedModel<E: StepEngine> {
     engine: E,
@@ -2822,6 +2853,8 @@ pub(crate) struct ServedModel<E: StepEngine> {
     transfer: transfer::NvidiaTransferState,
     /// The seat image in flight (ABI 49 group 43): the last export query and the import being received.
     seat_image: seat_image::NvidiaSeatImageState,
+    /// The rows the host drew in the engine's place ([`HostDraws`]).
+    host_draws: HostDraws,
     /// Group 44's book and the imports it took seats for ([`transfer_async::NvidiaTransfers`]).
     transfers: transfer_async::NvidiaTransfers,
     /// **Why the last compaction a record asked for was held back**, named on stderr once a reason.
@@ -2960,6 +2993,7 @@ impl<E: StepEngine> ServedModel<E> {
             verify_lanes,
             transfer: transfer::NvidiaTransferState::default(),
             seat_image: seat_image::NvidiaSeatImageState::default(),
+            host_draws: HostDraws::default(),
             transfers: transfer_async::NvidiaTransfers::default(),
             compaction_held_back: None,
             state_short_named: None,
@@ -5528,7 +5562,8 @@ impl<E: StepEngine> ServedModel<E> {
         let vocabulary = self.vocabulary;
         // every row is greedy: the pick rides the step's own wait
         let all_greedy = kinds.iter().all(|kind| *kind == 1);
-        self.decode_then(steps, presence, all_greedy, |engine, stepped, range| {
+        let mut host_drawn = 0;
+        let answer = self.decode_then(steps, presence, all_greedy, |engine, stepped, range| {
             let pass_kinds = &kinds[range.clone()];
             let before = |kind: u8| kinds[..range.start].iter().filter(|k| **k == kind).count();
             let (rows_before, greedy_before, drawn_before) = (before(0), before(1), before(2));
@@ -5558,6 +5593,9 @@ impl<E: StepEngine> ServedModel<E> {
             };
             let read_greedy = !greedy_at.is_empty() && greedy_picks.is_none();
             let read_drawn = !drawn_at.is_empty() && drawn_picks.is_none();
+            if read_drawn {
+                host_drawn += drawn_at.len();
+            }
             // the rows read here: those of the picks the engine did not make
             let reads: Vec<usize> = (0..pass_kinds.len())
                 .filter(|at| {
@@ -5612,7 +5650,16 @@ impl<E: StepEngine> ServedModel<E> {
                 };
             }
             Ok(())
-        })
+        });
+        self.name_host_draws(host_drawn, 0);
+        answer
+    }
+
+    /// Counts the rows a pass left to the host to draw and names them on stderr ([`HostDraws::count`]).
+    fn name_host_draws(&mut self, sampled: usize, judged: usize) {
+        if let Some(line) = self.host_draws.count(sampled, judged) {
+            eprintln!("{line}");
+        }
     }
 
     /// The steps admitted, run as one engine step, `readback` taking what the batch answers; the seats moved as
@@ -17884,6 +17931,15 @@ mod tests {
                         "the engine drew exactly the rows of kind 2"
                     );
                 }
+                assert_eq!(
+                    served.host_draws.sampled,
+                    if draws {
+                        0
+                    } else {
+                        expected_drawn.len() as u64
+                    },
+                    "kinds {kinds:?} draws {draws}: the rows counted as the host's"
+                );
                 assert_eq!(served.seats().held(0), 9, "the seats are pending");
                 assert!(
                     served
@@ -18077,8 +18133,26 @@ mod tests {
                     drawn, expected_drawn,
                     "kinds {kinds:?} draws {draws}: the sampled picks"
                 );
+                assert_eq!(
+                    served.host_draws.sampled,
+                    if draws { 0 } else { count(2) as u64 },
+                    "kinds {kinds:?} draws {draws}: the rows counted as the host's"
+                );
             }
         }
+    }
+
+    /// **The rows the host draws are named at the first of them and at each tenfold sum, never where none was drawn.**
+    #[test]
+    fn rows_drawn_on_the_host_are_counted_and_named() {
+        let mut draws = HostDraws::default();
+        assert_eq!(draws.count(0, 0), None, "nothing drawn, nothing said");
+        let first = draws.count(2, 1).expect("the first rows are named");
+        assert!(first.contains("sampled_rows=2 judged_rows=1"), "{first}");
+        assert_eq!(draws.count(26, 0), None, "29 rows, under ten times three");
+        let next = draws.count(0, 1).expect("ten times three");
+        assert!(next.contains("sampled_rows=28 judged_rows=2"), "{next}");
+        assert_eq!(draws.count(0, 0), None, "no row, no line");
     }
 
     /// **Runs of different lengths verify in one pass, each row is the ordinary step's, the seats are pending and

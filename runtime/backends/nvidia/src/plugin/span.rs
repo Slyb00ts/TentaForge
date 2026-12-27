@@ -2803,6 +2803,8 @@ impl StepEngine for NvidiaResidentEngine {
         }
     }
 
+    // Every engine is named: a rest that is not named (`_`) sent Nano's draws to the host from 2026-12-23 to 27.
+    #[deny(clippy::wildcard_enum_match_arm)]
     fn sampled_picks(
         &mut self,
         picks: &[(u32, tenta_device::plugin::repr::SamplingParamsRepr)],
@@ -2815,10 +2817,16 @@ impl StepEngine for NvidiaResidentEngine {
             Self::StreamGroup(engine) => StepEngine::sampled_picks(&mut engine.engine, picks),
             Self::Group(group) => group.told(|engine| engine.sampled_picks(picks)),
             Self::DenseGroup(group) => group.engine.sampled_picks(picks).map(Some),
-            _ => Ok(None),
+            Self::Nano(engine) => StepEngine::sampled_picks(&mut **engine, picks),
+            Self::Encoder(_)
+            | Self::PostNorm(_)
+            | Self::Whisper(_)
+            | Self::VoxCpm2(_)
+            | Self::Vision(_) => Ok(None),
         }
     }
 
+    #[deny(clippy::wildcard_enum_match_arm)]
     fn speculative_picks(
         &mut self,
         picks: &[crate::sampled_picker::JudgedRow],
@@ -2826,7 +2834,17 @@ impl StepEngine for NvidiaResidentEngine {
         match self {
             Self::Dense(engine) => StepEngine::speculative_picks(&mut **engine, picks),
             Self::DenseGroup(group) => group.engine.speculative_picks(picks),
-            _ => Ok(None),
+            Self::Nano(engine) => StepEngine::speculative_picks(&mut **engine, picks),
+            Self::Card(_)
+            | Self::Encoder(_)
+            | Self::PostNorm(_)
+            | Self::Whisper(_)
+            | Self::VoxCpm2(_)
+            | Self::Stream(_)
+            | Self::StreamSpan(_)
+            | Self::StreamGroup(_)
+            | Self::Vision(_)
+            | Self::Group(_) => Ok(None),
         }
     }
 
