@@ -207,9 +207,10 @@ impl Directory<'_> {
         Ok(place)
     }
 
-    /// A matrix a product multiplies: of a type the kernels decode.
+    /// A matrix a product multiplies: of a type the kernels decode, in the order the load laid it.
     fn matrix(&self, name: &str, shape: [usize; 2]) -> AppleResult<NanoPlace> {
-        let place = self.place(name, shape)?;
+        let mut place = self.place(name, shape)?;
+        place.code = crate::nano_order::code_behind(name, place.code, shape);
         products::admit(place).map_err(|reason| refused(format!("{name}: {reason}")))?;
         Ok(place)
     }
@@ -337,9 +338,7 @@ impl Directory<'_> {
             let place = self.matrix(&name(part), [width, EXPERTS * rows])?;
             products::admit_experts(place)
                 .map_err(|reason| refused(format!("{}: {reason}", name(part))))?;
-            // where the seal laid the bank in an order of its own
-            let code = crate::nano_order::laid(place.code, width == WIDE);
-            AppleResult::Ok(NanoPlace { code, ..place })
+            AppleResult::Ok(place)
         };
         Ok(RoutedFeed {
             read: self.reading(

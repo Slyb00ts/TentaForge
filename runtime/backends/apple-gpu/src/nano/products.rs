@@ -15,7 +15,7 @@ use crate::device::{
     MetalBinding, MetalBuffer, MetalDevice, MetalDispatch, MetalPipeline, MetalView, MetalViewMut,
 };
 use crate::error::MetalError;
-use crate::nano_price::{BOOKED, EXPERTS, ROUTE_PICKS, SHARED_JOBS, TILE_WORDS, unit_types};
+use crate::nano_price::{BOOKED, EXPERTS, ROUTE_PICKS, SHARED_JOBS, TILE_WORDS, TILED, unit_types};
 
 use super::plan::NanoPlace;
 
@@ -141,7 +141,7 @@ impl Form {
     /// the wide tile where its last one is more than half full, or where it is one of eight or more.
     const fn of_rows(code: u32, rows: usize) -> Self {
         match (rows, code) {
-            (1, 8) => Self::shared(1),
+            (1, 8 | TILED) => Self::shared(1),
             (1..=3, 0 | 30) => Self::plain(3),
             (4, 30) => Self::plain(4),
             (1, _) => Self::ROW,

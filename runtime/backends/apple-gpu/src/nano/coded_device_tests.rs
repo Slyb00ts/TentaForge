@@ -9,7 +9,7 @@ use tenta_quant::block_int16::{INT16_BLOCK, Int16Block, quantize_block_int16};
 
 use crate::device::{MetalBuffer, MetalDevice, MetalView, MetalViewMut};
 use crate::device_tests::open;
-use crate::nano_price::{BANDED, COLUMNS, EXPERTS, ROUTE_PICKS, SHARED_JOBS, TILE_WORDS};
+use crate::nano_price::{BANDED, COLUMNS, EXPERTS, ROUTE_PICKS, SHARED_JOBS, TILE_WORDS, TILED};
 
 use super::coded::{CodedAnswer, CodedForm, CodedInputs, CodedRows, NanoCoded};
 use super::floats;
@@ -204,6 +204,9 @@ fn coded_rows_are_the_definitions() {
         (8, 768, 64),
         (8, 3072, 64),
         (8, 4096, 192),
+        (TILED, 768, 64),
+        (TILED, 3072, 64),
+        (TILED, 4096, 192),
         (BANDED, 768, 192),
         (BANDED, 4096, 64),
         (COLUMNS, 4096, 256),
@@ -216,7 +219,9 @@ fn coded_rows_are_the_definitions() {
             match form {
                 CodedForm::Few { .. } => code != COLUMNS,
                 CodedForm::Lines { .. } => code == COLUMNS && fits,
-                CodedForm::Wide { .. } | CodedForm::Many { .. } => code == 8 && fits,
+                CodedForm::Wide { .. } | CodedForm::Many { .. } => {
+                    matches!(code, 8 | TILED) && fits
+                }
                 CodedForm::Split { .. } => fits,
             }
         });

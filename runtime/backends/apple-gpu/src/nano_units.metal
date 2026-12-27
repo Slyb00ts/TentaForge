@@ -48,37 +48,58 @@ struct NanoTile {
 
 // Codes the units read where they lie: the columns of a run and its bytes, where its codes begin and its scale. Where
 // `near` holds a thread reads the scales of its own answers beside the codes, which spares a run two barriers. `next` is the
-// bytes from a row of the tile to the one behind it, `step` from a run of the row to its next, `size` the byte of the scale,
-// and `lines` says that a line holds a column's codes and not a row's.
+// bytes from a row of the tile to the one behind it, `run` where a run of the row begins and `at` its codes behind that, `size` the byte of the scale and
+// `apart` the bytes from one to the next row's, and `lines` says that a line holds a column's codes and not a row's.
 struct NanoQ8 {
     using code = int8_t;
     using held = uchar;
     static constant constexpr bool decoded = false;
     static constant constexpr uint columns = 32;
     static constant constexpr uint bytes = 34;
-    static constant constexpr uint at = 2;
+    static uint at(uint) { return 2; }
     static constant constexpr bool near = true;
     static constant constexpr bool lines = false;
     static constant constexpr uint size = 0;
     static uint next(uint row) { return row; }
-    static constant constexpr uint step = bytes;
+    static uint apart(uint next) { return next; }
+    static uint run(uint b) { return b * bytes; }
     static uint codes(uint bytes) { return bytes; }
     static float scale(device const uchar *run) { return float(*(device const half *)run); }
 };
 
-// An expert's up matrix of MXFP4 as nano/order.rs lays it: a tile's 64 rows are a band, whose blocks lie together.
+// The same in tiles, as nano_order.rs lays them: of every four blocks a band's 64 scales each, then its rows' codes, a row's four
+// blocks side by side.
+struct NanoTiled {
+    using code = int8_t;
+    using held = uchar;
+    static constant constexpr bool decoded = false;
+    static constant constexpr uint columns = 32;
+    static constant constexpr uint bytes = 34;
+    static uint at(uint b) { return 512 - 96 * (b % 4); }
+    static constant constexpr bool near = true;
+    static constant constexpr bool lines = false;
+    static constant constexpr uint size = 0;
+    static uint next(uint) { return 4 * columns; }
+    static uint apart(uint) { return 2; }
+    static uint run(uint b) { return b / 4 * (4 * 64 * bytes) + b % 4 * 128; }
+    static uint codes(uint bytes) { return bytes; }
+    static float scale(device const uchar *run) { return float(*(device const half *)run); }
+};
+
+// An expert's up matrix of MXFP4 as nano_order.rs lays it: a tile's 64 rows are a band, whose blocks lie together.
 struct NanoBanded {
     using code = metal_fp4_e2m1_format;
     using held = uchar;
     static constant constexpr bool decoded = false;
     static constant constexpr uint columns = 32;
     static constant constexpr uint bytes = 17;
-    static constant constexpr uint at = 1;
+    static uint at(uint) { return 1; }
     static constant constexpr bool near = false;
     static constant constexpr bool lines = false;
     static constant constexpr uint size = 0;
     static uint next(uint) { return bytes; }
-    static constant constexpr uint step = 64 * bytes;
+    static uint apart(uint next) { return next; }
+    static uint run(uint b) { return b * (64 * bytes); }
     static uint codes(uint bytes) { return 2 * bytes; }
     static float scale(device const uchar *run) {
         const uint e = run[0];
@@ -93,12 +114,13 @@ struct NanoColumns {
     static constant constexpr bool decoded = false;
     static constant constexpr uint columns = 32;
     static constant constexpr uint bytes = 17;
-    static constant constexpr uint at = 0;
+    static uint at(uint) { return 0; }
     static constant constexpr bool near = false;
     static constant constexpr bool lines = true;
     static constant constexpr uint size = 1024;
     static uint next(uint) { return 1; }
-    static constant constexpr uint step = 64 * bytes;
+    static uint apart(uint next) { return next; }
+    static uint run(uint b) { return b * (64 * bytes); }
     static uint codes(uint) { return 64; }
     static float scale(device const uchar *run) { return NanoBanded::scale(run); }
 };
@@ -109,12 +131,13 @@ struct NanoBf16 {
     static constant constexpr bool decoded = false;
     static constant constexpr uint columns = 128;
     static constant constexpr uint bytes = 256;
-    static constant constexpr uint at = 0;
+    static uint at(uint) { return 0; }
     static constant constexpr bool near = true;
     static constant constexpr bool lines = false;
     static constant constexpr uint size = 0;
     static uint next(uint row) { return row; }
-    static constant constexpr uint step = bytes;
+    static uint apart(uint next) { return next; }
+    static uint run(uint b) { return b * bytes; }
     static uint codes(uint bytes) { return bytes / 2; }
     static float scale(device const uchar *) { return 1.0f; }
 };
@@ -125,12 +148,13 @@ struct NanoF16 {
     static constant constexpr bool decoded = false;
     static constant constexpr uint columns = 128;
     static constant constexpr uint bytes = 256;
-    static constant constexpr uint at = 0;
+    static uint at(uint) { return 0; }
     static constant constexpr bool near = true;
     static constant constexpr bool lines = false;
     static constant constexpr uint size = 0;
     static uint next(uint row) { return row; }
-    static constant constexpr uint step = bytes;
+    static uint apart(uint next) { return next; }
+    static uint run(uint b) { return b * bytes; }
     static uint codes(uint bytes) { return bytes / 2; }
     static float scale(device const uchar *) { return 1.0f; }
 };
@@ -398,7 +422,7 @@ inline void nano_unit(device const uchar *base,
         const auto extent = W::lines ? dextents<int32_t, 2>(int(BN), int(W::columns))
                                      : dextents<int32_t, 2>(int(W::columns), int(BN));
         const auto steps = array<int32_t, 2>{1, int(W::codes(stride))};
-        Codes first((Handle)(base + W::at), extent, steps);
+        Codes first((Handle)(base + W::at(0)), extent, steps);
         auto head = inputs.slice(0, 0);
         auto sums = unit.template get_destination_cooperative_tensor<decltype(head), decltype(first), float>();
         NANO_EVERY for (uint e = 0; e < OWN; ++e) {
@@ -409,16 +433,16 @@ inline void nano_unit(device const uchar *base,
             token[e] = valid ? ushort(at[1]) : 0xffff;
         }
         for (uint b = 0; b < width / W::columns; ++b) {
-            device const uchar *run = base + b * W::step;
+            device const uchar *run = base + W::run(b);
             if (!W::near) {
-                for (uint i = tid; i < BN; i += THREADS) scales[i] = W::scale(run + W::size + i * stride);
+                for (uint i = tid; i < BN; i += THREADS) scales[i] = W::scale(run + W::size + i * W::apart(stride));
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
-            Codes codes((Handle)(run + W::at), extent, steps);
+            Codes codes((Handle)(run + W::at(b)), extent, steps);
             auto block = inputs.slice(int(W::columns * b), 0);
             unit.run(block, codes, sums);
             NANO_EVERY for (uint e = 0; e < OWN; ++e) {
-                acc[e] = fma(sums[e], W::near ? W::scale(run + row[e] * stride) : scales[row[e]], acc[e]);
+                acc[e] = fma(sums[e], W::near ? W::scale(run + row[e] * W::apart(stride)) : scales[row[e]], acc[e]);
             }
             if (!W::near) threadgroup_barrier(mem_flags::mem_threadgroup);
         }
@@ -562,11 +586,16 @@ kernel void nano_unit_jobs(device const uchar *matrices [[buffer(0)]],
 // Rows a slot has scales for: a block's lie side by side, a row's NANO_LAID apart.
 constant constexpr uint NANO_LAID = 2112;
 
+// Where a row's codes of its first block lie: 64 rows are a band, whose blocks lie one behind another, a block's 32 bytes of every row
+// side by side. A tile reads whole cache lines, in the order they lie.
+constant constexpr uint NANO_BYTE_BAND = 64 * 32;
+inline uint nano_byte_row(uint row, uint width) { return row / 64 * 64 * width + row % 64 * 32; }
+
 // Field for field the words of the quantizer.
 struct NanoByteCoder {
     uint width;
     uint first;  // the first row it codes
-    uint codes;  // the byte of the slot where the codes of its first row lie
+    uint codes;  // the byte of the slot where the codes of its rows begin
     uint sizes;  // and the scales
 };
 
@@ -579,7 +608,7 @@ kernel void nano_byte_codes(device uchar *room [[buffer(0)]],
     constexpr uint THREADS = 256;
     const uint row = args.first + group;
     device const half4 *x = (device const half4 *)((device const half *)room + row * args.width);
-    device char4 *codes = (device char4 *)(room + args.codes + row * args.width);
+    device char4 *codes = (device char4 *)(room + args.codes + nano_byte_row(row, args.width));
     device float *sizes = (device float *)(room + args.sizes);
     for (uint i = tid; i < args.width / 4; i += THREADS) {
         const float4 v = float4(x[i]);
@@ -587,11 +616,11 @@ kernel void nano_byte_codes(device uchar *room [[buffer(0)]],
         near = max(near, simd_shuffle_xor(near, 4));
         const NanoCodedBlock coded = nano_coded_block(near, 127.0f);
         if (i % 8 == 0) sizes[i / 8 * NANO_LAID + row] = coded.scale;
-        codes[i] = char4(int4(nano_coded_four(v, coded.back)));
+        codes[i / 8 * NANO_BYTE_BAND / 4 + i % 8] = char4(int4(nano_coded_four(v, coded.back)));
     }
 }
 
-// The same rows' answers: a block's products are whole numbers and so is their sum, which joins the answer in one fma with
+// The same rows' answers by a matrix in tiles (NanoTiled): a block's products are whole numbers and so is their sum, which joins the answer in one fma with
 // the matrix block's scale times the row's, blocks ascending.
 template <uint BM, uint BN, uint G>
 kernel void nano_unit_bytes(device const uchar *matrix [[buffer(0)]],
@@ -601,19 +630,21 @@ kernel void nano_unit_bytes(device const uchar *matrix [[buffer(0)]],
                             device const float *sizes [[buffer(4)]],
                             uint2 group [[threadgroup_position_in_grid]]) {
     constexpr uint OWN = nano_own<BM, BN, G>;
-    const uint t0 = args.first + group.y * BM;
+    // a tile stands inside a band, so the first may begin before the first row
+    const uint t0 = (args.first / BM + group.y) * BM;
     const uint r0 = group.x * BN;
-    const uint stride = args.width / 32 * 34;
-    device const uchar *base = matrix + r0 * stride;
+    device const uchar *base = matrix + r0 * (args.width / 32 * 34);
+    device int8_t *rows = (device int8_t *)x + nano_byte_row(t0, args.width);
     constexpr auto shape = matmul2d_descriptor(BM, BN, 32, false, true, false, matmul2d_descriptor::mode::multiply);
     matmul2d<shape, execution_simdgroups<G>> unit;
     using Codes = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>;
-    Codes inputs((device int8_t *)x + t0 * args.width, dextents<int32_t, 2>(int(args.width), int(BM)),
-                 array<int32_t, 2>{1, int(args.width)});
+    // 32 columns of a tile, the rows' codes a block a tile and the matrix's four
+    const auto steps = array<int32_t, 2>{1, 32};
+    const auto theirs = array<int32_t, 2>{1, int(NanoTiled::next(0))};
+    const auto asked = dextents<int32_t, 2>(32, int(BM));
     const auto extent = dextents<int32_t, 2>(32, int(BN));
-    const auto steps = array<int32_t, 2>{1, int(stride)};
-    Codes first((device int8_t *)(base + 2), extent, steps);
-    auto head = inputs.slice(0, 0);
+    Codes head(rows, asked, steps);
+    Codes first((device int8_t *)(base + NanoTiled::at(0)), extent, theirs);
     auto sums = unit.template get_destination_cooperative_tensor<decltype(head), decltype(first), int32_t>();
     float4 acc[OWN / 4];
     ushort token[OWN], row[OWN];
@@ -626,13 +657,13 @@ kernel void nano_unit_bytes(device const uchar *matrix [[buffer(0)]],
     // Of sixteen answers a thread holds eight matrix rows, two runs of four, of two tokens: a run of the one, the same of the
     // other, then the second run of both. The load's known question asks that of the device.
     for (uint b = 0; b < args.width / 32; ++b) {
-        device const uchar *run = base + b * 34;
-        Codes codes((device int8_t *)(run + 2), extent, steps);
-        auto block = inputs.slice(int(32 * b), 0);
+        device const uchar *run = base + NanoTiled::run(b);
+        Codes codes((device int8_t *)(run + NanoTiled::at(b)), extent, theirs);
+        Codes block(rows + b * NANO_BYTE_BAND, asked, steps);
         unit.run(block, codes, sums);
         float4 scale[2];
         NANO_EVERY for (uint l = 0; l < 8; ++l) {
-            scale[l / 4][l % 4] = float(*(device const half *)(run + row[(l & 3) + 8 * (l / 4)] * stride));
+            scale[l / 4][l % 4] = float(((device const half *)run)[row[(l & 3) + 8 * (l / 4)]]);
         }
         float mine[OWN / 8];
         NANO_EVERY for (uint l = 0; l < OWN / 8; ++l) {
@@ -646,7 +677,7 @@ kernel void nano_unit_bytes(device const uchar *matrix [[buffer(0)]],
     }
     NANO_EVERY for (uint e = 0; e < OWN; ++e) {
         const uint t = t0 + token[e];
-        if (t >= args.first + args.count) continue;
+        if (t < args.first || t >= args.first + args.count) continue;
         const float sum = acc[e / 4][e % 4];
         const uint at = t * args.rows + r0 + row[e];
         if (nano_square) {

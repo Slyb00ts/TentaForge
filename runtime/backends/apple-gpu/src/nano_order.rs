@@ -1,70 +1,97 @@
 // =============================================================================
 // File: nano_order.rs
-// Description: The order NemoChonk Nano's MXFP4 expert banks take in the arena as they are written: bands of 64 rows whose blocks
-//              lie together for the up matrix, and the same bands turned by columns for the down matrix.
+// Description: The order NemoChonk Nano's matrices take in the arena as they are written: bands of 64 rows whose blocks lie
+//              together, for the MXFP4 up banks and a block's Q8_0 matrices, and bands turned by columns for the down banks.
 // Example: nano_order::Laying::of("blk.4.ffn_down_exps.weight", geometry)?;
 // =============================================================================
 
 //! A tile of a matrix unit reads one block of 32 columns of 64 matrix rows at a time. In the file's order those are 64 pieces of
-//! 17 bytes a row apart, so nearly every piece is a cache line of its own. Here a **band**, 64 neighbouring rows of a matrix,
-//! keeps its place and its length and holds its blocks of 32 columns one behind another, 1,088 bytes each:
+//! 17 or 34 bytes a row apart, so nearly every piece is a cache line of its own. Here a **band**, 64 neighbouring rows of a matrix,
+//! keeps its place and its length and holds its blocks of 32 columns one behind another, or four of them side by side:
 //!
 //! ```text
 //! up,   BANDED    the block's 64 rows as the file has them: a scale byte, then the 16 bytes of its codes
 //! down, COLUMNS   32 lines of 32 bytes, a line the codes of a column, two rows a byte and the lower half first;
 //!                 columns 0, 16, 1, 17 and so on, as a block's bytes hold them; then the 64 scale bytes
+//! Q8_0, TILED     four blocks' 64 FP16 scales each, then the 64 rows' codes, the 128 bytes of a row's four blocks side by side
 //! ```
 //!
+//! Those 128 bytes are a cache line: a kernel of a few input rows walks along a matrix row, and one that finds 32 bytes of it
+//! in a line reads every line for several rows' lanes over again.
+//!
 //! An activation leaves most inputs of the down matrix zero, and a line whose input is zero for every job need not be read.
-//! No code and no scale changes. The two orders are types of their own beside GGUF's, so a product names the kernel that reads
+//! No code and no scale changes. The orders are types of their own beside GGUF's, so a product names the kernel that reads
 //! them as it does for any type.
 
 use tenta_execution_artifact::NanoRowGeometry;
 
-use crate::nano_price::{BANDED, COLUMNS, EXPERTS};
+use crate::nano_price::{BANDED, COLUMNS, EXPERTS, TILED};
 use crate::refusal::{AppleRefusal, AppleResult};
 
 /// Matrix rows of a band.
 pub(crate) const BAND: usize = 64;
-/// The bytes of a block in a row, its scale and two codes a byte, its columns, its bytes in a band, and those of a column's codes there.
+/// Of a block of MXFP4 its bytes in a row, a scale and two codes a byte, its columns, which are those of a `Q8_0` one too, its
+/// bytes in a band, and those of a column's codes there.
 const ROW_BYTES: usize = 17;
 const BLOCK: usize = 2 * (ROW_BYTES - 1);
 const BAND_BYTES: usize = BAND * ROW_BYTES;
 const LINE: usize = BAND / 2;
+/// Of a `Q8_0` one its bytes in a row, a scale and a code a byte, the blocks of a tile, its bytes, and those of its scales.
+const TILE_ROW: usize = SCALE + BLOCK;
+const TILE_BLOCKS: usize = 4;
+const TILE_BYTES: usize = BAND * TILE_ROW * TILE_BLOCKS;
+const TILE_SCALES: usize = BAND * SCALE * TILE_BLOCKS;
+const SCALE: usize = 2;
 
-/// **The type a bank of the file's type `code` has behind the load**, `down` the second of an expert's two matrices:
-/// the orders are for MXFP4, type 39.
-pub(crate) const fn laid(code: u32, down: bool) -> u32 {
-    match (code, down) {
-        (39, false) => BANDED,
-        (39, true) => COLUMNS,
-        _ => code,
-    }
-}
-
-/// Whether `code` is one of the two orders.
+/// Whether `code` is one of the orders.
 pub(crate) const fn is_laid(code: u32) -> bool {
-    matches!(code, BANDED | COLUMNS)
+    matches!(code, BANDED | COLUMNS | TILED)
 }
 
 /// The GGUF type the values of `code` are of.
 #[cfg(test)]
 pub(crate) const fn stored_as(code: u32) -> u32 {
-    if is_laid(code) { 39 } else { code }
+    match code {
+        BANDED | COLUMNS => 39,
+        TILED => 8,
+        _ => code,
+    }
 }
 
-/// The type of the tensor `name` of the file's type `code` behind the load, none where it keeps the file's.
+/// The bytes of a block in a row of the order `code`.
+const fn row_bytes(code: u32) -> usize {
+    if code == TILED { TILE_ROW } else { ROW_BYTES }
+}
+
+/// **The type the matrix `name` of the file's type `code` has behind the load**, `rows` of `width` columns: an order for an expert's
+/// two matrices of MXFP4, type 39, and one for the matrices of a block a prompt reads over INT8 rows, `Q8_0`, type 8, where its rows
+/// are whole bands. Every other matrix keeps the file's: the output matrix, which other readers walk, and those of too few rows.
 /// The model names its own `blk.<block>.<matrix>`, its prediction head by the matrix alone.
-fn order_of(name: &str, code: u32) -> Option<u32> {
+pub(crate) fn code_behind(name: &str, code: u32, [width, rows]: [usize; 2]) -> u32 {
     let block = name
         .strip_prefix("blk.")
         .and_then(|own| own.split_once('.'));
-    let own = match block.map_or(name, |(_, matrix)| matrix) {
-        "ffn_up_exps.weight" => laid(code, false),
-        "ffn_down_exps.weight" => laid(code, true),
-        _ => return None,
-    };
-    is_laid(own).then_some(own)
+    match (block.map_or(name, |(_, matrix)| matrix), code) {
+        ("ffn_up_exps.weight", 39) => BANDED,
+        ("ffn_down_exps.weight", 39) => COLUMNS,
+        (
+            "attn_q.weight"
+            | "attn_k.weight"
+            | "attn_v.weight"
+            | "attn_gate.weight"
+            | "attn_output.weight"
+            | "indexer.attn_k.weight"
+            | "indexer.attn_q_b.weight"
+            | "ffn_up.weight"
+            | "ffn_down.weight"
+            | "ffn_up_shexp.weight"
+            | "ffn_down_shexp.weight"
+            | "ffn_latent_down.weight"
+            | "ffn_latent_up.weight",
+            8,
+        ) if rows.is_multiple_of(BAND) && width.is_multiple_of(256) => TILED,
+        _ => code,
+    }
 }
 
 /// A tensor with an order of its own: the type it has behind the load, its columns, and the bytes of its bands.
@@ -82,23 +109,25 @@ pub(crate) struct Bands {
 impl Bands {
     /// Of the tensor `name`, none where it keeps the file's order.
     fn of(name: &str, geometry: NanoRowGeometry) -> AppleResult<Option<Self>> {
-        let Some(code) = order_of(name, geometry.ggml_type) else {
-            return Ok(None);
-        };
         let [width, rows] =
             [geometry.columns, geometry.rows].map(|own| usize::try_from(own).unwrap_or(0));
+        let code = code_behind(name, geometry.ggml_type, [width, rows]);
+        if !is_laid(code) {
+            return Ok(None);
+        }
         // whole bands of a matrix, and whole turns of the decode's products over a row
-        if width == 0
-            || !rows.is_multiple_of(EXPERTS * 2 * BAND)
-            || !width.is_multiple_of(if code == BANDED { 256 } else { 512 })
-        {
+        let (tall, wide) = match code {
+            TILED => (BAND, 256),
+            BANDED => (EXPERTS * 2 * BAND, 256),
+            _ => (EXPERTS * 2 * BAND, 512),
+        };
+        if width == 0 || !rows.is_multiple_of(tall) || !width.is_multiple_of(wide) {
             return Err(AppleRefusal::NotComputed(format!(
-                "NemoChonk Nano on the Apple GPU: {name} holds {rows} rows of {width} MXFP4 columns, no whole bands of its \
-                 experts"
+                "NemoChonk Nano on the Apple GPU: {name} holds {rows} rows of {width} columns, no whole bands"
             )));
         }
         let runs = width / BLOCK;
-        let row = runs * ROW_BYTES;
+        let row = runs * row_bytes(code);
         Ok(Some(Self {
             code,
             runs,
@@ -228,9 +257,9 @@ pub(crate) struct LaidLeaf {
     pub(crate) own: usize,
 }
 
-/// **Lays the expert banks of `tensors`** where they lie, each a name, its first byte in `arena`
+/// **Lays the matrices of `tensors` that have an order** where they lie, each a name, its first byte in `arena`
 /// and its geometry: a prediction head's, a few megabytes. Once, behind the seal's last check and before anything reads it.
-pub(crate) fn lay_banks<'a>(
+pub(crate) fn lay_matrices<'a>(
     arena: &mut [u8],
     tensors: impl IntoIterator<Item = (&'a str, usize, NanoRowGeometry)>,
 ) -> AppleResult<()> {
@@ -293,8 +322,57 @@ fn transposed(mut rows: [Bytes; 16]) -> [Bytes; 16] {
     rows
 }
 
+/// Where a tile holds the scale of row `row` of its block `block`, and where the codes.
+const fn in_tile(row: usize, block: usize) -> [usize; 2] {
+    [
+        SCALE * (BAND * block + row),
+        TILE_SCALES + BLOCK * (TILE_BLOCKS * row + block),
+    ]
+}
+
+/// [`lay_band`] of `Q8_0`.
+fn lay_tiles(runs: usize, from: &[u8], to: &mut [u8]) {
+    let (tiles, _) = to.as_chunks_mut::<TILE_BYTES>();
+    for (row, own) in from
+        .as_chunks::<TILE_ROW>()
+        .0
+        .chunks_exact(runs)
+        .enumerate()
+    {
+        for (tile, own) in tiles.iter_mut().zip(own.as_chunks::<TILE_BLOCKS>().0) {
+            for (block, own) in own.iter().enumerate() {
+                let [scale, codes] = in_tile(row, block);
+                tile[scale..][..SCALE].copy_from_slice(&own[..SCALE]);
+                tile[codes..][..BLOCK].copy_from_slice(&own[SCALE..]);
+            }
+        }
+    }
+}
+
+/// [`band_rows`] of `Q8_0`.
+fn tile_rows(runs: usize, from: &[u8], to: &mut [u8]) {
+    let (tiles, _) = from.as_chunks::<TILE_BYTES>();
+    for (row, own) in to
+        .as_chunks_mut::<TILE_ROW>()
+        .0
+        .chunks_exact_mut(runs)
+        .enumerate()
+    {
+        for (tile, own) in tiles.iter().zip(own.as_chunks_mut::<TILE_BLOCKS>().0) {
+            for (block, own) in own.iter_mut().enumerate() {
+                let [scale, codes] = in_tile(row, block);
+                own[..SCALE].copy_from_slice(&tile[scale..][..SCALE]);
+                own[SCALE..].copy_from_slice(&tile[codes..][..BLOCK]);
+            }
+        }
+    }
+}
+
 /// Lays `from`, one band of `runs` blocks a row in the file's order, over `to`.
 fn lay_band(code: u32, runs: usize, from: &[u8], to: &mut [u8]) {
+    if code == TILED {
+        return lay_tiles(runs, from, to);
+    }
     let (from, _) = from.as_chunks::<ROW_BYTES>();
     let (blocks, _) = to.as_chunks_mut::<BAND_BYTES>();
     if code == BANDED {
@@ -342,6 +420,9 @@ fn lay_band(code: u32, runs: usize, from: &[u8], to: &mut [u8]) {
 
 /// The rows of the file from one laid band, over `to`.
 fn band_rows(code: u32, runs: usize, from: &[u8], to: &mut [u8]) {
+    if code == TILED {
+        return tile_rows(runs, from, to);
+    }
     let (blocks, _) = from.as_chunks::<BAND_BYTES>();
     let (to, _) = to.as_chunks_mut::<ROW_BYTES>();
     if code == BANDED {
@@ -380,7 +461,7 @@ fn band_rows(code: u32, runs: usize, from: &[u8], to: &mut [u8]) {
 /// **Lays the matrices of `from`, rows of `runs` blocks in the file's order, over `to` as `code` has them**, on every
 /// processor there is. Both are whole bands.
 pub(crate) fn lay(code: u32, runs: usize, from: &[u8], to: &mut [u8]) {
-    let band = runs * BAND_BYTES;
+    let band = runs * BAND * row_bytes(code);
     if !is_laid(code) || band == 0 {
         return;
     }
@@ -403,8 +484,17 @@ pub(crate) fn rows_of(code: u32, width: usize, laid: &[u8]) -> Vec<u8> {
         return laid.to_vec();
     }
     let runs = width / BLOCK;
-    let count = laid.len() / (runs * ROW_BYTES);
+    let count = laid.len() / (runs * row_bytes(code));
     let mut rows = Vec::with_capacity(laid.len());
+    if code == TILED {
+        for (r, b) in (0..count).flat_map(|r| (0..runs).map(move |b| (r, b))) {
+            let tile = &laid[(r / BAND * runs + b) / TILE_BLOCKS * TILE_BYTES..][..TILE_BYTES];
+            let [scale, codes] = in_tile(r % BAND, b % TILE_BLOCKS);
+            rows.extend(&tile[scale..][..SCALE]);
+            rows.extend(&tile[codes..][..BLOCK]);
+        }
+        return rows;
+    }
     for (r, b) in (0..count).flat_map(|r| (0..runs).map(move |b| (r, b))) {
         let (band, r) = (r / BAND, r % BAND);
         let block = &laid[(band * runs + b) * BAND_BYTES..][..BAND_BYTES];
@@ -430,9 +520,16 @@ mod tests {
     /// scales lie before its lines.
     #[test]
     fn a_laid_bank_reads_back_as_the_files_rows() {
-        for (code, width, bands) in [(BANDED, 768, 1), (COLUMNS, 4096, 3), (COLUMNS, 256, 41)] {
+        let shapes = [
+            (BANDED, 768, 1),
+            (COLUMNS, 4096, 3),
+            (COLUMNS, 256, 41),
+            (TILED, 768, 1),
+            (TILED, 3072, 7),
+        ];
+        for (code, width, bands) in shapes {
             let mut state = 0x9e37_79b9_u32;
-            let rows = (0..bands * width / BLOCK * BAND_BYTES).map(|_| {
+            let rows = (0..bands * width / BLOCK * BAND * row_bytes(code)).map(|_| {
                 state = state.wrapping_mul(0x0019_660d).wrapping_add(0x3c6e_f35f);
                 (state >> 24) as u8
             });
@@ -442,10 +539,15 @@ mod tests {
             assert_ne!(own, rows, "{code} laid nothing");
             assert_eq!(rows_of(code, width, &own), rows, "{code}, {bands} bands");
         }
-        assert_eq!([laid(39, false), laid(39, true)], [BANDED, COLUMNS]);
-        for code in [8, 12, 16, 18] {
-            assert_eq!([laid(code, false), laid(code, true)], [code; 2]);
-        }
+        // the scales of a tile lie before its codes, block by block, and a row's codes side by side
+        let file = (0..256_usize).flat_map(|at| [at as u8; TILE_ROW]);
+        let mut own = vec![0; TILE_BYTES];
+        lay(TILED, 4, &file.collect::<Vec<_>>(), &mut own);
+        // row 5 has the values 20 to 23
+        let scales = [0, 1, 2, 3].map(|block| own[128 * block + 2 * 5]);
+        let codes = [0, 32, 64, 127].map(|column| own[512 + 128 * 5 + column]);
+        assert_eq!((scales, codes), ([20, 21, 22, 23], [20, 21, 22, 23]));
+        assert_eq!((own[511], own[512]), (255, 0));
         let mut other = vec![7; BAND_BYTES * 8];
         lay(18, 8, &other.clone(), &mut other);
         assert_eq!(other, vec![7; BAND_BYTES * 8]);
@@ -488,9 +590,9 @@ mod tests {
     /// **Mutation caught:** the bytes held of a band laid behind the next ones, a band's place counted from the write.
     #[test]
     fn a_tensor_laid_as_it_arrives_lies_as_one_laid_whole() {
-        for (code, runs) in [(BANDED, 24), (COLUMNS, 128)] {
+        for (code, runs) in [(BANDED, 24), (COLUMNS, 128), (TILED, 48)] {
             const LEAF: usize = 70_001;
-            let band = runs * BAND_BYTES;
+            let band = runs * BAND * row_bytes(code);
             let file = (0..5 * band).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8);
             let file = file.collect::<Vec<_>>();
             let mut whole = vec![0; file.len()];
@@ -540,25 +642,30 @@ mod tests {
     }
 
     /// The matrices with an order are named by their place in a block, the prediction head's by the matrix alone: a vision
-    /// tower's of the same last name keeps the file's, and so does every other matrix.
+    /// tower's of the same last name keeps the file's, and so does every other matrix. A `Q8_0` one of too few rows or of no whole
+    /// blocks keeps it too.
     #[test]
     fn a_matrix_is_laid_by_its_whole_name() {
-        let of = |name: &str| [8, 39, 12].map(|code| order_of(name, code));
-        assert_eq!(
-            of("blk.4.ffn_down_exps.weight"),
-            [None, Some(COLUMNS), None]
-        );
-        assert_eq!(of("blk.4.ffn_up_exps.weight"), [None, Some(BANDED), None]);
+        let of = |name: &str| [8, 39, 12].map(|code| code_behind(name, code, [3072, 128]));
+        assert_eq!(of("blk.4.ffn_down_exps.weight"), [8, COLUMNS, 12]);
+        assert_eq!(of("blk.4.ffn_up_exps.weight"), [8, BANDED, 12]);
+        assert_eq!(of("blk.4.attn_q.weight"), [TILED, 39, 12]);
+        assert_eq!(of("blk.4.ffn_latent_up.weight"), [TILED, 39, 12]);
         for (matrix, _) in tenta_execution_artifact::NANO_MTP_TENSORS {
             assert_eq!(of(matrix), of(&format!("blk.4.{matrix}")), "{matrix}");
         }
-        assert_eq!(of("ffn_up_exps.weight"), [None, Some(BANDED), None]);
+        assert_eq!(of("ffn_up_exps.weight"), [8, BANDED, 12]);
         for other in [
             "v.blk.1.ffn_down_exps.weight",
-            "blk.1.ffn_down.weight",
+            "v.blk.1.attn_q.weight",
+            "blk.1.ssm_beta.weight",
             "blk.ffn_up_exps.weight",
+            "output.weight",
         ] {
-            assert_eq!(of(other), [None; 3], "{other}");
+            assert_eq!(of(other), [8, 39, 12], "{other}");
+        }
+        for shape in [[3072, 72], [3104, 128]] {
+            assert_eq!(code_behind("blk.4.attn_q.weight", 8, shape), 8);
         }
     }
 }

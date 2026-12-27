@@ -9,9 +9,10 @@ use crate::device::{MetalBuffer, MetalDevice, MetalDispatch, MetalView, MetalVie
 use crate::device_tests::open;
 use crate::error::MetalError;
 use crate::nano_price::{
-    BANDED, COLUMNS, DECODED, EXPERTS, EXTENT_BYTES, INDEX, INDEX_SIDES, LATENT_CHANNELS, LIMIT,
-    LISTED, MODEL_WIDTH, ROUTE_PICKS, SHARED_JOBS, SIDE_WIDTH, SIDES, STEP_ROWS, STREAMS,
-    TILE_JOBS, TILE_WORDS, WAVE, WIDE, index_at, plane_at, unit_types,
+    BANDED, BYTE_ROWS, COLUMNS, DECODED, EXPERTS, EXTENT_BYTES, INDEX, INDEX_SIDES,
+    LATENT_CHANNELS, LIMIT, LISTED, MODEL_WIDTH, ROUTE_PICKS, SHARED_JOBS, SIDE_WIDTH, SIDES,
+    STEP_ROWS, STREAMS, TILE_JOBS, TILE_WORDS, TILED, WAVE, WIDE, byte_sizes, index_at, plane_at,
+    unit_types,
 };
 
 use super::coded::{CodedAnswer, CodedForm, CodedRows, NanoCoded};
@@ -24,8 +25,8 @@ use super::turns::{
     TURNED, coder_grid, listed, shared_grid, tallest,
 };
 use super::units::{
-    Draw, NanoUnits, UnitAnswer, UnitMatrix, UnitWeights, across, clipped, exponential, half_bytes,
-    held, nibble, stride, tiles_of,
+    Draw, NanoUnits, UnitAnswer, UnitMatrix, UnitWeights, across, byte_answers, clipped,
+    exponential, half_bytes, held, nibble, stride, tiles_of,
 };
 
 const CLEAN: [u8; 4] = u32::MAX.to_le_bytes();
@@ -307,7 +308,7 @@ fn an_exact_product_is_the_chain_over_every_types_weights() {
     let inputs = draw.halves(rows * width);
     let inputs = inputs.iter().map(|x| x * 1.1).collect::<Vec<_>>();
     let x = floats_of(device, &inputs);
-    let laid = [BANDED, COLUMNS].map(|code| (code, 64));
+    let laid = [BANDED, COLUMNS, TILED].map(|code| (code, 64));
     for (code, tall) in DECODED.map(|own| (own.0, 16)).into_iter().chain(laid) {
         let experts = matrix_of(code, EXPERTS * tall);
         let few = NanoPlace {
@@ -396,7 +397,7 @@ fn a_row_without_a_number_has_none_behind_the_exact_activation() {
         (list, runs, own.len() * ROUTE_PICKS)
     });
     let numbers = draw.halves(rows * width);
-    let laid = [BANDED, COLUMNS].map(|code| (code, 64));
+    let laid = [BANDED, COLUMNS, TILED].map(|code| (code, 64));
     for (code, tall) in DECODED.map(|own| (own.0, 16)).into_iter().chain(laid) {
         let experts = matrix_of(code, EXPERTS * tall);
         let few = NanoPlace {
@@ -491,7 +492,8 @@ fn an_activation_is_the_definitions_in_every_tile_and_beside_any_rows() {
                 .chain([BANDED, COLUMNS])
                 .map(|code| (matrix_of(code, EXPERTS * tall), true)),
         );
-    let bytes = [matrix_of(8, tall)];
+    let bytes = [matrix_of(TILED, tall)];
+    let forms = forms.chain([(bytes[0], false)]);
     let units =
         NanoUnits::compile(device, forms, &UnitAnswer::TEXT, &books, &bytes).expect("the units");
     // a picture's answers of every type a vision tower may store: its rows in two parts, a pair on one thread
@@ -509,7 +511,7 @@ fn an_activation_is_the_definitions_in_every_tile_and_beside_any_rows() {
         assert!(NanoUnits::compile(device, [part], &UnitAnswer::TEXT, &books, &[]).is_err());
     }
     let activation = |sum: &f32| tenta_quant::f32_to_fp16(clipped(*sum));
-    for code in [8, 14] {
+    for code in [8, 14, TILED] {
         let part = matrix_of(code, tall);
         let stored = draw.weights(part);
         let matrix = held(device, &stored).expect("a matrix");
@@ -542,6 +544,43 @@ fn an_activation_is_the_definitions_in_every_tile_and_beside_any_rows() {
                 }
             }
             assert_eq!(apart(&halves_of(&y), &wanted), 0, "type {code}, {cuts:?}");
+        }
+    }
+
+    // INT8 rows from any one on, in tiles that stand inside the bands of their codes: their answers and nothing else
+    let [part] = bytes;
+    let stored = draw.weights(part);
+    let matrix = held(device, &stored).expect("a matrix");
+    let wanted = bits(&byte_answers(&stored, &inputs[..rows * width], width));
+    let lie = [BYTE_ROWS * width * 2, BYTE_ROWS * width * 3];
+    for (first, count) in [(0, rows), (5, rows - 5), (17, 48), (rows - 1, 1)] {
+        for wide in [true, false] {
+            let mut room = empty(device, lie[1] + byte_sizes(width));
+            let own = half_bytes(&inputs[..rows * width]);
+            room.as_bytes_mut()[..own.len()].copy_from_slice(&own);
+            run(device, units.codes(&mut room, width, (first, count), lie));
+            let mut y = empty(device, rows * tall * 4);
+            y.as_bytes_mut().fill(0xa5);
+            let from = UnitMatrix {
+                part,
+                arena: &matrix,
+                book: None,
+            };
+            let tiles = (first, count, wide);
+            run(
+                device,
+                units.over(from, (&room, &mut y), lie, tiles, UnitAnswer::Sums),
+            );
+            let asked = first * tall..(first + count) * tall;
+            let own = words_of(&y);
+            for (at, (own, wanted)) in own.iter().zip(&wanted).enumerate() {
+                let wanted = if asked.contains(&at) {
+                    *wanted
+                } else {
+                    0xa5a5_a5a5
+                };
+                assert_eq!(*own, wanted, "{count} rows from {first} on, answer {at}");
+            }
         }
     }
 

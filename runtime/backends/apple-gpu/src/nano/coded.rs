@@ -16,7 +16,7 @@ use crate::device::{
 };
 use crate::error::MetalError;
 use crate::nano_price::{
-    BANDED, COLUMNS, EXPERTS, ROUTE_PICKS, SHARED_JOBS, STEP_ROWS, TILE_WORDS,
+    BANDED, COLUMNS, EXPERTS, ROUTE_PICKS, SHARED_JOBS, STEP_ROWS, TILE_WORDS, TILED,
 };
 
 use super::plan::NanoPlace;
@@ -193,7 +193,10 @@ impl CodedForm {
     /// The form of the first `rows` of `laid` consecutive rows whose codes the step that wrote them left ([`Self::leaves`]).
     pub(super) const fn behind(part: NanoPlace, rows: usize, laid: usize) -> Self {
         match laid {
-            1..=3 if part.code == 8 && Self::Wide { inputs: rows }.fills(part.width) => {
+            1..=3
+                if matches!(part.code, 8 | TILED)
+                    && Self::Wide { inputs: rows }.fills(part.width) =>
+            {
                 Self::Wide { inputs: rows }
             }
             _ => Self::of_rows(part, rows),
@@ -331,6 +334,7 @@ type Key = (u32, bool, CodedForm, Option<Code>);
 fn function((code, _, form, leaves): Key) -> (String, String) {
     let stored = match code {
         8 => "NanoCodedQ8".to_owned(),
+        TILED => "NanoCodedTiled".to_owned(),
         BANDED => "NanoCodedBanded".to_owned(),
         COLUMNS => "NanoCodedColumns".to_owned(),
         _ => format!("NanoCodedPacked<{code}>"),
@@ -344,8 +348,8 @@ fn function((code, _, form, leaves): Key) -> (String, String) {
             )
         }
         CodedForm::Wide { inputs } => (
-            format!("nano_wide_{inputs}"),
-            format!("NANO_WIDE({inputs})\n"),
+            format!("nano_wide_{code}_{inputs}"),
+            format!("NANO_WIDE({stored}, {code}, {inputs})\n"),
         ),
         CodedForm::Lines { inputs } => (
             format!("nano_lines_{inputs}"),
@@ -356,8 +360,11 @@ fn function((code, _, form, leaves): Key) -> (String, String) {
             tall,
             groups,
         } => (
-            format!("nano_many_{}_{tall}_{groups}", 2 * inputs),
-            format!("NANO_MANY({}, {tall}, {groups})\n", 2 * inputs),
+            format!("nano_many_{code}_{}_{tall}_{groups}", 2 * inputs),
+            format!(
+                "NANO_MANY({stored}, {code}, {}, {tall}, {groups})\n",
+                2 * inputs
+            ),
         ),
         CodedForm::Split {
             inputs,
@@ -754,7 +761,7 @@ impl NanoCoded {
         };
         if tiles == 0
             || !whole
-            || ready && (listed || part.code != 8 || count != form.inputs())
+            || ready && (listed || !matches!(part.code, 8 | TILED) || count != form.inputs())
             || !fits
             || !x.offset().is_multiple_of(16)
             || !y.offset().is_multiple_of(16)

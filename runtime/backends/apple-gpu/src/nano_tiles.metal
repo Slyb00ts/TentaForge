@@ -9,7 +9,7 @@ using namespace metal;
 // Every fused multiply-add below is written as fma. Nothing else may fuse.
 #pragma METAL fp contract(off)
 
-// The GGUF type: 0, 8, 12, 13, 14, 16, 17, 18, 19, 21, 22, 23, 30 or 39, or an order of nano/order.rs, 139 or 239.
+// The GGUF type: 0, 8, 12, 13, 14, 16, 17, 18, 19, 21, 22, 23, 30 or 39, or an order of nano_order.rs, 108, 139 or 239.
 constant uint nano_code [[function_constant(0)]];
 // Matrix rows a lane sums, or a threadgroup of nano_matrix.
 constant uint nano_lane_rows [[function_constant(1)]];
@@ -119,12 +119,12 @@ inline float4 nano_half_round(thread const NanoHalf &half_unit, uint i) {
     return fma(nano_codes(q, 1024.0h), float4(half_unit.s[i]), float4(half_unit.m[i]));
 }
 
-// The banks nano/order.rs lays: bands of 64 rows, a block of 32 columns of all of them behind the other.
-constant bool nano_laid = nano_code == 139 || nano_code == 239;
-constant constexpr uint NANO_BAND_BLOCK = 64 * 17;
+// The matrices nano_order.rs lays: bands of 64 rows, a block of 32 columns of all of them behind the other.
+constant bool nano_laid = nano_code == 108 || nano_code == 139 || nano_code == 239;
+constant uint NANO_BAND_BLOCK = 64 * (nano_code == 108 ? 34 : 17);
 
 // Where matrix row `row` begins behind a matrix's first byte, and how far its next 256 columns are. Of a bank turned by
-// columns every row of a band begins where the band does, and nano_round takes its place there.
+// columns and of a matrix in tiles every row of a band begins where the band does, and nano_round takes its place there.
 inline uint nano_begins(uint row, uint units, uint stride) {
     if (!nano_laid) return row * units * stride;
     return row / 64 * units * 8 * NANO_BAND_BLOCK + (nano_code == 139 ? row % 64 * 17 : 0);
@@ -144,6 +144,12 @@ inline float4 nano_round(device const uchar *p, uint b, uint k, uint place, devi
         device const uchar *block = p + 34 * b;
         const char4 q = char4(*(device const packed_char4 *)(block + 2 + 4 * k));
         return float(*(device const half *)block) * float4(q);
+    }
+    if (nano_code == 108) {
+        // the scales of the band's four blocks, then its rows' codes, a row's four blocks side by side
+        device const uchar *tile = p + 4 * NANO_BAND_BLOCK * (b / 4);
+        const char4 q = char4(*(device const packed_char4 *)(tile + 512 + 128 * place + 32 * (b % 4) + 4 * k));
+        return float(((device const half *)tile)[64 * (b % 4) + place]) * float4(q);
     }
     if (nano_code == 239) {
         // a line of 32 bytes a column, two rows a byte, columns c and 16 + c beside one another, then the scales

@@ -17,8 +17,8 @@ use crate::device::{
 };
 use crate::error::MetalError;
 use crate::nano_price::{
-    BANDED, BYTE_ROWS, COLUMNS, EXPERTS, LATENT_CHANNELS, LISTED, TILE_JOBS, WIDE, byte_sizes,
-    unit_types,
+    BANDED, BYTE_ROWS, COLUMNS, EXPERTS, LATENT_CHANNELS, LISTED, TILE_JOBS, TILED, WIDE,
+    byte_sizes, unit_types,
 };
 
 use super::plan::NanoPlace;
@@ -72,13 +72,13 @@ impl UnitForm {
             .find(|form| rows.is_multiple_of(form.tall) || (form.tall == 8 && rows < 8))
     }
 
-    /// The form that answers `part` over the INT8 codes of its rows, where there is one: a `Q8_0` matrix of whole threadgroups.
+    /// The form that answers `part` over the INT8 codes of its rows, where there is one: a `Q8_0` matrix in tiles.
     fn over_bytes(part: NanoPlace) -> Option<Self> {
         let form = Self {
             bytes: true,
             ..Self::of(part, false)?
         };
-        (form.code == 8 && form.tall == 64 && part.width.is_multiple_of(128)).then_some(form)
+        (form.code == TILED).then_some(form)
     }
 
     /// The kernels' name for how the form's weights are read, or none where there is no such form.
@@ -87,6 +87,7 @@ impl UnitForm {
             (0, 64 | 8, false) => "NanoF32",
             (1, 64 | 24, false) => "NanoF16",
             (8, 64, _) | (8, 24, false) => "NanoQ8",
+            (TILED, 64, false) => "NanoTiled",
             (30, 64 | 24, false) => "NanoBf16",
             (30, 8, false) => "NanoFewBf16",
             (BANDED, 64, true) => "NanoBanded",
@@ -228,7 +229,7 @@ impl UnitAnswer {
 
 /// Whether the units read `part`'s inputs in the order of [`nibble`].
 pub(super) const fn crossed(part: NanoPlace) -> bool {
-    crate::nano_order::is_laid(part.code)
+    matches!(part.code, BANDED | COLUMNS)
 }
 
 /// One form at its tile heights, the tallest first, by what it writes.
@@ -460,9 +461,10 @@ impl NanoUnits {
             .filter(|_| answer != UnitAnswer::Crossed && answer.parts() == 1)
             .ok_or_else(|| refused(format!("{answer:?} of {part:?} over INT8 rows")))?;
         let (kernel, _, (tall, threads)) = self.unit_of(form, usize::from(!wide), answer)?;
-        let ([codes, sizes], tiles) = (lie, count.div_ceil(tall));
-        // a tile reads its whole height
-        let read = first + tiles * tall;
+        let ([codes, sizes], begins) = (lie, first / tall * tall);
+        // a tile reads its whole height, and stands inside one band of the codes: the first may begin before the first row
+        let tiles = (first + count - begins).div_ceil(tall);
+        let read = begins + tiles * tall;
         if count == 0
             || read > BYTE_ROWS
             || codes + read * part.width > sizes
@@ -929,7 +931,7 @@ pub(super) fn run_sum(products: &[f32]) -> f32 {
     })
 }
 
-/// **Every row of `width` channels times every `Q8_0` row of `stored`, over INT8 codes**: of a block of 32 columns the greatest
+/// **Every row of `width` channels times every `Q8_0` row of `stored`, which lies in tiles, over INT8 codes**: of a block of 32 columns the greatest
 /// magnitude is 127, a code is the nearest, ties to even, and the block's whole sum joins the answer in one fused step with the
 /// matrix block's scale times the row's, blocks ascending. A block that holds no number has a scale that is none.
 pub(super) fn byte_answers(stored: &[u8], rows: &[f32], width: usize) -> Vec<f32> {
@@ -968,6 +970,7 @@ pub(super) fn byte_answers(stored: &[u8], rows: &[f32], width: usize) -> Vec<f32
         })
     };
     let rows = rows.chunks(width).map(coded).collect::<Vec<_>>();
+    let stored = crate::nano_order::rows_of(TILED, width, stored);
     let stored = stored.chunks(width / 32 * 34);
     rows.iter()
         .flat_map(|row| stored.clone().map(move |own| answer(row, own)))
@@ -983,7 +986,7 @@ pub(super) fn stride(code: u32, width: usize) -> usize {
 /// The columns of a stored unit of a type, and of a run.
 const fn unit_of(code: u32) -> (usize, usize) {
     match code {
-        8 | 39 | BANDED | COLUMNS => (32, 32),
+        8 | 39 | BANDED | COLUMNS | TILED => (32, 32),
         1 | 30 => (128, 128),
         _ => (256, 128),
     }
@@ -999,7 +1002,7 @@ pub(super) struct UnitWeights {
 impl UnitWeights {
     pub(super) fn of(code: u32) -> Result<Self, MetalError> {
         let lanes = match code {
-            0 | 1 | 8 | 30 | 39 | BANDED | COLUMNS => Vec::new(),
+            0 | 1 | 8 | 30 | 39 | BANDED | COLUMNS | TILED => Vec::new(),
             _ => {
                 let registry = tenta_quant::NumericRegistry::with_standard_formats()
                     .map_err(|error| refused(format!("the numeric registry: {error}")))?;
@@ -1054,7 +1057,7 @@ impl UnitWeights {
             }
             1 => (1., (0..unit.len()).step_by(2).map(half).collect()),
             30 => (1., super::embed::widened(unit)),
-            8 => {
+            8 | TILED => {
                 let codes = unit[2..].iter().map(|&code| f32::from(code as i8));
                 (half(0), codes.collect())
             }

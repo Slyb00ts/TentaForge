@@ -81,7 +81,7 @@ fn attach(stepping: &mut Stepping, image: &NanoMtpImage) -> crate::refusal::Appl
         let Sealed::Drafter(mut sealed) = writing.seal_any().expect("a seal") else {
             panic!("the head sealed as a model");
         };
-        sealed.lay_expert_banks().expect("whole bands");
+        sealed.lay_matrices().expect("whole bands");
         assert!(matches!(sealed.shape, DrafterShape::NanoMtp(head) if head == image.head));
         let at = sealed.image;
         let at = (at.0 as usize, at.1 as usize);

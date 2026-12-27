@@ -2082,7 +2082,7 @@ impl AppleBackend {
                 model
             }
             model_load::Sealed::Drafter(mut drafter) => {
-                drafter.lay_expert_banks()?;
+                drafter.lay_matrices()?;
                 // A drafter image has no engine: the target that is lent it reads its arena.
                 let (raw, generation) = self.raw();
                 if let Some(record) = self.workspaces.get_mut(&workspace_raw) {

@@ -1116,9 +1116,9 @@ impl SealedModel<crate::platform::PlatformBuffer> {
 }
 
 impl SealedDrafter<crate::platform::PlatformBuffer> {
-    /// **Puts the expert banks of NemoChonk Nano's prediction head in the order its products read them** (`crate::nano_order`),
+    /// **Puts the matrices of NemoChonk Nano's prediction head in the order its products read them** (`crate::nano_order`),
     /// before anything is lent the image. The model's own take it as they are written ([`ModelLoad::write_behind`]).
-    pub(crate) fn lay_expert_banks(&mut self) -> AppleResult<()> {
+    pub(crate) fn lay_matrices(&mut self) -> AppleResult<()> {
         let DrafterShape::NanoMtp(head) = &self.shape else {
             return Ok(());
         };
@@ -1127,7 +1127,7 @@ impl SealedDrafter<crate::platform::PlatformBuffer> {
         let tensors =
             tensors.map(|(name, offset, geometry)| (name, in_arena(start, offset), geometry));
         let arena = std::sync::Arc::get_mut(&mut self.arena).ok_or(AppleRefusal::OutOfRange)?;
-        crate::nano_order::lay_banks(arena.resident_mut().bytes_mut(), tensors)
+        crate::nano_order::lay_matrices(arena.resident_mut().bytes_mut(), tensors)
     }
 }
 

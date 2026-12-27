@@ -172,7 +172,7 @@ pub(crate) fn units_read(manifest: &tenta_execution_artifact::ExecutionManifest)
 /// rows, and decoding them to bytes costs more than the units give back.
 pub(crate) const fn coded_type(code: u32, expert: bool) -> bool {
     match code {
-        8 => true,
+        8 | TILED => true,
         16 | 17 | 18 | 19 | 21 | 22 | 39 | BANDED | COLUMNS => expert,
         _ => false,
     }
@@ -464,10 +464,11 @@ pub(crate) const DECODED: [(u32, usize, usize); 14] = [
 const UNIT_ALONE: [(u32, usize, usize); 1] = [(1, 512, 2)];
 
 /// **MXFP4 expert banks in the order the load lays them in** (`crate::nano::order`), types of their own: an up bank in bands,
-/// and a down bank whose bands are turned by columns. No file has them.
+/// and a down bank whose bands are turned by columns. **And the `Q8_0` matrices of a block in tiles**. No file has them.
 pub(crate) const BANDED: u32 = 139;
 pub(crate) const COLUMNS: u32 = 239;
-const LAID: [(u32, usize, usize); 2] = [(BANDED, 136, 1), (COLUMNS, 136, 1)];
+pub(crate) const TILED: u32 = 108;
+const LAID: [(u32, usize, usize); 3] = [(BANDED, 136, 1), (COLUMNS, 136, 1), (TILED, 272, 2)];
 
 /// The rows of [`DECODED`], [`UNIT_ALONE`] and [`LAID`]: every type a product reads.
 pub(crate) fn unit_types() -> impl Iterator<Item = &'static (u32, usize, usize)> {
