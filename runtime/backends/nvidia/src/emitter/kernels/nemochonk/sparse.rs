@@ -18,6 +18,7 @@ use crate::emitter::{EmitError, KernelBuilder, PtxKernel, Reg, RegClass};
 use crate::kernel::{ArgKind, LaunchConfig, Target};
 
 pub mod partial;
+pub mod tops;
 pub mod units;
 
 /// Most positions that a row attends to.
@@ -451,7 +452,7 @@ pub fn index_scan_grid(rows: u32, visible: u32) -> Option<LaunchConfig> {
 
 /// Score normalized, unit-scale E4M3 index rows for the rows of one seat. Bind the index plane, whose blocks of
 /// [`CACHE_BLOCK`] rows lie `block` bytes apart, the FP32 queries `[rows,4,128]`, the signed FP32 weights `[rows,4]` and the
-/// scores `[rows,stride]`. `table` is the address of the seat's blocks in the order of its positions, or zero where the
+/// scores `[rows,stride]`, behind which a scan over many positions leaves the tops of each row ([`tops::scored`]). `table` is the address of the seat's blocks in the order of its positions, or zero where the
 /// positions are the rows of the plane. A row may read only the scores of its own prefix. A dot that is not finite makes
 /// its score a NaN.
 ///
@@ -544,7 +545,16 @@ pub fn index_scan(target: Target) -> Result<PtxKernel, EmitError> {
     k.line(format!("mul.wide.u32 {wide}, {row}, {stride};"));
     k.line(format!("shl.b64 {wide}, {wide}, 2;"));
     k.line(format!("add.u64 {scores}, {scores}, {wide};"));
+    let (tiled, tops) = tops::tops_of(&mut k, visible, scores);
+    k.line(format!("and.pred {tiled}, {tiled}, {stores};"));
     k.line(format!("mad.wide.u32 {scores}, {position}, 4, {scores};"));
+    k.line(format!(
+        "shr.u32 {tmp}, {position}, {};",
+        CACHE_BLOCK.ilog2()
+    ));
+    k.line(format!("mad.wide.u32 {tops}, {tmp}, 4, {tops};"));
+    let top = k.reg(RegClass::F32);
+    k.line(format!("mov.f32 {top}, 0fff7fffff;"));
     k.line(format!("sub.u32 {left}, {visible}, {position};"));
     k.line(format!("min.u32 {left}, {left}, {WALKED};"));
     // The warp walks two blocks. The table has no entry for one behind the last position.
@@ -635,8 +645,18 @@ pub fn index_scan(target: Target) -> Result<PtxKernel, EmitError> {
         k.line(format!("fma.rn.f32 {score}, {value}, {w}, {score};"));
     }
     k.line(format!("@{stores} st.global.f32 [{scores}], {score};"));
+    let value = tops::topped(&mut k, score);
+    k.line(format!("max.NaN.f32 {top}, {top}, {value};"));
     k.line(format!("add.u64 {index}, {index}, 128;"));
     k.line(format!("add.u32 {walked}, {walked}, 1;"));
+    // The largest score of a whole tile, behind its last one.
+    let [ends, tops_now] = regs(&mut k, RegClass::Pred);
+    k.line(format!("and.b32 {tmp}, {walked}, {};", tops::TILE - 1));
+    k.line(format!("setp.eq.u32 {ends}, {tmp}, 0;"));
+    k.line(format!("and.pred {tops_now}, {ends}, {tiled};"));
+    k.line(format!("@{tops_now} st.global.f32 [{tops}], {top};"));
+    k.line(format!("@{ends} add.u64 {tops}, {tops}, 4;"));
+    k.line(format!("@{ends} mov.f32 {top}, 0fff7fffff;"));
     k.line(format!("setp.eq.u32 {turns}, {walked}, {CACHE_BLOCK};"));
     k.line(format!("@{turns} mov.u64 {index}, {behind};"));
     k.line(format!("add.u64 {scores}, {scores}, 4;"));
@@ -646,7 +666,114 @@ pub fn index_scan(target: Target) -> Result<PtxKernel, EmitError> {
     k.finish()
 }
 
-/// The launch of [`index_pick`], a block a row.
+/// `score` in the order of unsigned words. Adding the positive zero leaves one zero.
+fn ordered(k: &mut KernelBuilder, score: Reg, key: Reg) {
+    let [flip, sign] = regs(k, RegClass::B32);
+    k.line(format!("add.rn.f32 {score}, {score}, 0f00000000;"));
+    k.line(format!("mov.b32 {key}, {score};"));
+    k.line(format!("shr.s32 {sign}, {key}, 31;"));
+    k.line(format!("or.b32 {flip}, {sign}, 0x80000000;"));
+    k.line(format!("xor.b32 {key}, {key}, {flip};"));
+}
+
+/// The place of the digit that a pass counts, from the top.
+const fn digit_at(pass: u32) -> u32 {
+    24 - 8 * pass
+}
+
+/// Clear the counts of the 256 values of a digit, one a thread.
+fn clear_digits(k: &mut KernelBuilder, thread: Reg, smem: Reg) {
+    let [bin, zero] = regs(k, RegClass::B32);
+    k.line("bar.sync 0;");
+    k.line(format!("mad.lo.u32 {bin}, {thread}, 4, {smem};"));
+    k.line(format!("mov.u32 {zero}, 0;"));
+    k.line(format!("st.shared.u32 [{bin}], {zero};"));
+    k.line("bar.sync 0;");
+}
+
+/// Count the digit of `key` where the key agrees with the digits `held` so far.
+fn count_digit(
+    k: &mut KernelBuilder,
+    (key, held): (Reg, Reg),
+    pass: u32,
+    smem: Reg,
+    counts: Option<Reg>,
+) {
+    let [mask, digit, one, count] = regs(k, RegClass::B32);
+    let equal = k.reg(RegClass::Pred);
+    k.line(format!(
+        "and.b32 {mask}, {key}, 0x{:08x};",
+        !u32::MAX.unbounded_shr(8 * pass)
+    ));
+    k.line(match counts {
+        Some(counts) => format!("setp.eq.and.u32 {equal}, {mask}, {held}, {counts};"),
+        None => format!("setp.eq.u32 {equal}, {mask}, {held};"),
+    });
+    k.line(format!("bfe.u32 {digit}, {key}, {}, 8;", digit_at(pass)));
+    k.line(format!("mad.lo.u32 {digit}, {digit}, 4, {smem};"));
+    k.line(format!("mov.u32 {one}, 1;"));
+    k.line(format!(
+        "@{equal} atom.shared.add.u32 {count}, [{digit}], {one};"
+    ));
+}
+
+/// Hold one digit more of the last key that the row takes, once all are counted: the digit joins `held`, and the keys above it
+/// leave `need`.
+fn find_digit(k: &mut KernelBuilder, row: &tops::PickedRow, pass: u32, need: Reg, held: Reg) {
+    let tops::PickedRow {
+        thread,
+        lane,
+        warp,
+        smem,
+        ..
+    } = *row;
+    // The threads stand at the values of the digit from the largest down. What the values before a thread's count tells
+    // the one whose value has the last score that the row takes.
+    let [digit, tmp, own, above, other] = regs(k, RegClass::B32);
+    let [follows, found] = regs(k, RegClass::Pred);
+    k.line("bar.sync 0;");
+    k.line(format!("sub.u32 {digit}, 255, {thread};"));
+    k.line(format!("mad.lo.u32 {tmp}, {digit}, 4, {smem};"));
+    k.line(format!("ld.shared.u32 {own}, [{tmp}];"));
+    k.line(format!("mov.u32 {above}, {own};"));
+    for distance in [1, 2, 4, 8, 16] {
+        k.line(format!(
+            "shfl.sync.up.b32 {other}, {above}, {distance}, 0, 0xffffffff;"
+        ));
+        k.line(format!("setp.ge.u32 {follows}, {lane}, {distance};"));
+        k.line(format!("@{follows} add.u32 {above}, {above}, {other};"));
+    }
+    k.line(format!("mad.lo.u32 {tmp}, {warp}, 4, {smem};"));
+    k.line(format!("setp.eq.u32 {follows}, {lane}, 31;"));
+    k.line(format!("@{follows} st.shared.u32 [{tmp}+1024], {above};"));
+    k.line("bar.sync 0;");
+    for before in 0..7 {
+        k.line(format!(
+            "ld.shared.u32 {other}, [{smem}+{}];",
+            1024 + 4 * before
+        ));
+        k.line(format!("setp.gt.u32 {follows}, {warp}, {before};"));
+        k.line(format!("@{follows} add.u32 {above}, {above}, {other};"));
+    }
+    k.line(format!("sub.u32 {other}, {above}, {own};"));
+    k.line(format!("setp.lt.u32 {found}, {other}, {need};"));
+    k.line(format!(
+        "setp.ge.and.u32 {found}, {above}, {need}, {found};"
+    ));
+    k.line(format!(
+        "@{found} st.shared.v2.u32 [{smem}+1056], {{{digit}, {other}}};"
+    ));
+    k.line("bar.sync 0;");
+    k.line(format!(
+        "ld.shared.v2.u32 {{{digit}, {other}}}, [{smem}+1056];"
+    ));
+    k.line(format!("sub.u32 {need}, {need}, {other};"));
+    k.line(format!("shl.b32 {digit}, {digit}, {};", digit_at(pass)));
+    k.line(format!("or.b32 {held}, {held}, {digit};"));
+    k.line("bar.sync 0;");
+}
+
+/// The launch of [`index_pick`] and of [`long_index_pick`], a block a row.
 #[must_use]
 pub fn index_pick_grid(rows: u32) -> Option<LaunchConfig> {
     (rows > 0).then_some(LaunchConfig {
@@ -659,19 +786,37 @@ pub fn index_pick_grid(rows: u32) -> Option<LaunchConfig> {
 /// Pick the 2,048 best positions of every row that sees more, and leave their cache rows in the order of the positions. Bind
 /// the scores, the lanes of `nano_partial_grid`, whose lists start at their third word, the lists, and for each row four
 /// words: the positions it sees, the first word of its seat's blocks counted from the start of the lists, its first score,
-/// and one unread. A larger score comes first, then the earlier position, and both zeros are one score. A score of a row's
-/// prefix that is not finite raises the word of the row.
+/// and its first top, which only a row with [`tops::tiled`] has. A larger score comes first, then the earlier position, and
+/// both zeros are one score. A score of a row's prefix that is not finite raises the word of the row.
 ///
 /// Each row counts its scores by eight bits at a time, from the top, until it holds the last score that it takes. It then
-/// takes every larger one and the first of the equal ones.
+/// takes every larger one and the first of the equal ones. For rows that all see fewer positions than have tops;
+/// [`long_index_pick`] takes any.
 /// # Errors
 /// Invalid PTX program.
 pub fn index_pick(target: Target) -> Result<PtxKernel, EmitError> {
-    let mut k = KernelBuilder::new(target, "nano_index_pick")?;
+    index_pick_of(target, false)
+}
+
+/// [`index_pick`] where a row of the launch sees many positions: such a row finds the same ones over its tops ([`tops`]),
+/// any other walks as it does there. The shared memory of the tops makes every launch longer, by 25 us on a GB10.
+/// # Errors
+/// Invalid PTX program.
+pub fn long_index_pick(target: Target) -> Result<PtxKernel, EmitError> {
+    index_pick_of(target, true)
+}
+
+fn index_pick_of(target: Target, long: bool) -> Result<PtxKernel, EmitError> {
+    let name = if long {
+        "nano_long_index_pick"
+    } else {
+        "nano_index_pick"
+    };
+    let mut k = KernelBuilder::new(target, name)?;
     k.exact_block([256, 1, 1])?;
     // A count for each value of a digit, then the larger and the equal scores of each warp. While a digit is looked for,
     // the scores that each warp counted stand there, and behind them the digit and the scores above it.
-    k.shared(4 * 256 + 8 * 8, 0);
+    k.shared(if long { tops::SHARED } else { tops::DIGITS }, 0);
     for name in ["scores", "lanes", "lists", "reach", "raised"] {
         k.param(name, ArgKind::Ptr)?;
     }
@@ -681,10 +826,10 @@ pub fn index_pick(target: Target) -> Result<PtxKernel, EmitError> {
     let reach = k.ld_param("reach")?;
     let raised = k.ld_param("raised")?;
     let table = k.reg(RegClass::B64);
-    let [blocks, begin, unread] = regs(&mut k, RegClass::B32);
+    let [blocks, begin, top] = regs(&mut k, RegClass::B32);
     let [thread, lane, warp, row, tmp, visible, list] = regs(&mut k, RegClass::B32);
-    let [start, end, at, key, digit, mask, need, held, count] = regs(&mut k, RegClass::B32);
-    let [smem, bin] = regs(&mut k, RegClass::B32);
+    let [start, end, at, key, need, held, count] = regs(&mut k, RegClass::B32);
+    let smem = k.reg(RegClass::B32);
     let [skip, again, taken, equal, bad, finite] = regs(&mut k, RegClass::Pred);
     let from = k.reg(RegClass::B64);
     let score = k.reg(RegClass::F32);
@@ -696,14 +841,33 @@ pub fn index_pick(target: Target) -> Result<PtxKernel, EmitError> {
     k.line(format!("mad.wide.u32 {reach}, {row}, 16, {reach};"));
     k.line(format!("mad.wide.u32 {raised}, {row}, 4, {raised};"));
     k.line(format!(
-        "ld.global.v4.u32 {{{visible}, {blocks}, {begin}, {unread}}}, [{reach}];"
+        "ld.global.v4.u32 {{{visible}, {blocks}, {begin}, {top}}}, [{reach}];"
     ));
     k.line(format!("ld.global.u32 {list}, [{lanes}+8];"));
     k.line(format!("setp.le.u32 {skip}, {visible}, {PICKS};"));
     k.line(format!("@{skip} ret;"));
     k.line(format!("mad.wide.u32 {table}, {blocks}, 4, {lists};"));
     k.line(format!("mad.wide.u32 {lists}, {list}, 4, {lists};"));
+    let first_tops = k.reg(RegClass::B64);
+    k.line(format!("mad.wide.u32 {first_tops}, {top}, 4, {scores};"));
     k.line(format!("mad.wide.u32 {scores}, {begin}, 4, {scores};"));
+    k.line(format!("mov.u32 {smem}, smem;"));
+    let of_row = tops::PickedRow {
+        thread,
+        lane,
+        warp,
+        smem,
+        visible,
+        scores,
+        tops: first_tops,
+        table,
+        list: lists,
+        raised,
+    };
+    if long {
+        tops::pick(&mut k, &of_row, "whole")?;
+        k.label("whole")?;
+    }
     // Each warp owns a run of whole lines, and its lanes walk them side by side.
     k.line(format!("add.u32 {tmp}, {visible}, 255;"));
     k.line(format!("shr.u32 {tmp}, {tmp}, 8;"));
@@ -712,25 +876,12 @@ pub fn index_pick(target: Target) -> Result<PtxKernel, EmitError> {
     k.line(format!("add.u32 {end}, {start}, {tmp};"));
     k.line(format!("min.u32 {end}, {end}, {visible};"));
     k.line(format!("add.u32 {start}, {start}, {lane};"));
-    k.line(format!("mov.u32 {smem}, smem;"));
-    k.line(format!("mad.lo.u32 {bin}, {thread}, 4, {smem};"));
     k.line(format!("mov.u32 {need}, {PICKS};"));
     k.line(format!("mov.u32 {held}, 0;"));
     k.line(format!("setp.ne.u32 {bad}, {lane}, {lane};"));
-    // The scores in the order of unsigned words. Adding the positive zero leaves one zero.
-    let ordered = |k: &mut KernelBuilder| {
-        let [flip, sign] = regs(k, RegClass::B32);
-        k.line(format!("add.rn.f32 {score}, {score}, 0f00000000;"));
-        k.line(format!("mov.b32 {key}, {score};"));
-        k.line(format!("shr.s32 {sign}, {key}, 31;"));
-        k.line(format!("or.b32 {flip}, {sign}, 0x80000000;"));
-        k.line(format!("xor.b32 {key}, {key}, {flip};"));
-    };
-    for (pass, shift) in [24, 16, 8, 0].into_iter().enumerate() {
+    for pass in 0..4 {
         let k = &mut k;
-        k.line(format!("mov.u32 {tmp}, 0;"));
-        k.line(format!("st.shared.u32 [{bin}], {tmp};"));
-        k.line("bar.sync 0;");
+        clear_digits(k, thread, smem);
         k.line(format!("mov.u32 {at}, {start};"));
         k.line(format!("setp.ge.u32 {skip}, {at}, {end};"));
         k.line(format!("@{skip} bra counted_{pass};"));
@@ -742,68 +893,13 @@ pub fn index_pick(target: Target) -> Result<PtxKernel, EmitError> {
             k.line(format!("not.pred {finite}, {finite};"));
             k.line(format!("or.pred {bad}, {bad}, {finite};"));
         }
-        ordered(k);
-        // Only the scores that agree with the digits held so far.
-        k.line(format!(
-            "mov.u32 {mask}, 0x{:08x};",
-            !u32::MAX.unbounded_shr(8 * pass as u32)
-        ));
-        k.line(format!("and.b32 {mask}, {key}, {mask};"));
-        k.line(format!("setp.eq.u32 {equal}, {mask}, {held};"));
-        k.line(format!("bfe.u32 {digit}, {key}, {shift}, 8;"));
-        k.line(format!("mad.lo.u32 {digit}, {digit}, 4, {smem};"));
-        k.line(format!("mov.u32 {tmp}, 1;"));
-        k.line(format!(
-            "@{equal} atom.shared.add.u32 {count}, [{digit}], {tmp};"
-        ));
+        ordered(k, score, key);
+        count_digit(k, (key, held), pass, smem, None);
         k.line(format!("add.u32 {at}, {at}, 32;"));
         k.line(format!("setp.lt.u32 {again}, {at}, {end};"));
         k.line(format!("@{again} bra count_{pass};"));
         k.line(format!("counted_{pass}:"));
-        k.line("bar.sync 0;");
-        // The threads stand at the values of the digit from the largest down. What the values before a thread's count tells
-        // the one whose value has the last score that the row takes.
-        let [own, above, other] = regs(k, RegClass::B32);
-        let [follows, found] = regs(k, RegClass::Pred);
-        k.line(format!("sub.u32 {digit}, 255, {thread};"));
-        k.line(format!("mad.lo.u32 {tmp}, {digit}, 4, {smem};"));
-        k.line(format!("ld.shared.u32 {own}, [{tmp}];"));
-        k.line(format!("mov.u32 {above}, {own};"));
-        for distance in [1, 2, 4, 8, 16] {
-            k.line(format!(
-                "shfl.sync.up.b32 {other}, {above}, {distance}, 0, 0xffffffff;"
-            ));
-            k.line(format!("setp.ge.u32 {follows}, {lane}, {distance};"));
-            k.line(format!("@{follows} add.u32 {above}, {above}, {other};"));
-        }
-        k.line(format!("mad.lo.u32 {tmp}, {warp}, 4, {smem};"));
-        k.line(format!("setp.eq.u32 {follows}, {lane}, 31;"));
-        k.line(format!("@{follows} st.shared.u32 [{tmp}+1024], {above};"));
-        k.line("bar.sync 0;");
-        for before in 0..7 {
-            k.line(format!(
-                "ld.shared.u32 {other}, [{smem}+{}];",
-                1024 + 4 * before
-            ));
-            k.line(format!("setp.gt.u32 {follows}, {warp}, {before};"));
-            k.line(format!("@{follows} add.u32 {above}, {above}, {other};"));
-        }
-        k.line(format!("sub.u32 {other}, {above}, {own};"));
-        k.line(format!("setp.lt.u32 {found}, {other}, {need};"));
-        k.line(format!(
-            "setp.ge.and.u32 {found}, {above}, {need}, {found};"
-        ));
-        k.line(format!(
-            "@{found} st.shared.v2.u32 [{smem}+1056], {{{digit}, {other}}};"
-        ));
-        k.line("bar.sync 0;");
-        k.line(format!(
-            "ld.shared.v2.u32 {{{digit}, {other}}}, [{smem}+1056];"
-        ));
-        k.line(format!("sub.u32 {need}, {need}, {other};"));
-        k.line(format!("shl.b32 {digit}, {digit}, {shift};"));
-        k.line(format!("or.b32 {held}, {held}, {digit};"));
-        k.line("bar.sync 0;");
+        find_digit(k, &of_row, pass, need, held);
     }
     raise(&mut k, bad, raised);
     // `held` is the last score that the row takes, and `need` how many of its equals.
@@ -815,7 +911,7 @@ pub fn index_pick(target: Target) -> Result<PtxKernel, EmitError> {
         k.line(format!("mov.f32 {score}, 0f00000000;"));
         k.line(format!("mad.wide.u32 {from}, {at}, 4, {scores};"));
         k.line(format!("@{inside} ld.global.f32 {score}, [{from}];"));
-        ordered(k);
+        ordered(k, score, key);
         k.line(format!("setp.gt.and.u32 {taken}, {key}, {held}, {inside};"));
         k.line(format!("setp.eq.and.u32 {equal}, {key}, {held}, {inside};"));
         k.line(format!(

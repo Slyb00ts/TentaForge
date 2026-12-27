@@ -4,6 +4,7 @@
 // Example: cargo test -p tenta-backend-nvidia --features nvidia nemochonk::sparse
 // =============================================================================
 
+use super::tops::{first_top, scored, tiled};
 use super::units::{index_units, index_units_grid};
 use super::*;
 
@@ -17,6 +18,11 @@ fn every_program_builds_without_other_memory() {
             assert_eq!(bounds.max_local_bytes, 0);
             assert!(bounds.static_shared_bytes <= 1088);
         }
+        // The bits of a million positions' tiles and the kept ones.
+        let bounds = long_index_pick(target).unwrap().descriptor.bounds;
+        assert_eq!(bounds.max_local_bytes, 0);
+        assert_eq!(bounds.static_shared_bytes, 1_088 + 2 * 8_192 + 4_096);
+        assert!(bounds.static_shared_bytes <= target.most_shared()[0]);
         let bounds = index_units(target).unwrap().descriptor.bounds;
         assert_eq!(bounds.max_local_bytes, 0);
         let queries = match target {
@@ -55,6 +61,18 @@ fn a_launch_covers_every_row_and_position() {
     assert!(cache_rows_grid(1 << 16).is_none() && index_pick_grid(0).is_none());
     assert!(index_scan_grid(0, 1).is_none() && index_scan_grid(1, 0).is_none());
     assert!(index_scan_grid(1, (1 << 20) + 1).is_none());
+}
+
+/// A row has tops from the first whole tile past the kept ones on, a word for each whole tile, behind a whole number of them.
+#[test]
+fn a_long_row_has_a_top_for_every_whole_tile() {
+    for (visible, words) in [(1, 1), (32_783, 32_783), (32_784, 34_833), (32_785, 34_849)] {
+        assert_eq!(scored(visible), words, "{visible}");
+        assert_eq!(tiled(visible), words > visible);
+    }
+    assert_eq!(first_top(32_785), 32_800);
+    assert_eq!(scored(1 << 20), (1 << 20) + (1 << 16));
+    assert!((1..1 << 17).all(|n| scored(n) <= scored(n + 1)));
 }
 
 #[test]
@@ -386,10 +404,13 @@ mod card {
     fn the_best_positions_are_those_of_the_host() {
         const STRIDE: usize = 9000;
         let mut bench = Bench::open();
-        let pick = bench.load(index_pick);
+        let picks = [index_pick, long_index_pick].map(|build| bench.load(build));
         let seen = [2048, 2049, 2050, 2303, 2305, 4096, 5001, 8192, 8193, STRIDE];
         // Scores that are all different, that take few values, both zeros, one value, and falling ones.
-        for kind in 0..6 {
+        for (pick, kind) in picks
+            .iter()
+            .flat_map(|pick| (0..6).map(move |kind| (pick, kind)))
+        {
             let rows: Vec<Vec<f32>> = (0..seen.len())
                 .map(|_| {
                     let mut row = bench.row(STRIDE);
@@ -491,6 +512,272 @@ mod card {
         });
         let weighed = sizes.zip(weights).map(|(size, w)| size * w.abs());
         weighed.sum::<f32>() * 512f32.sqrt().recip() / 1024.
+    }
+
+    /// A long row has the picks of a walk over every score, whatever its scores are: also where every kept tile has only one
+    /// that counts, where all are equal or fall, where every score of it is on the floor, and where the tile that its
+    /// sight ends in has the best ones. The tops of tiles past its sight never count.
+    #[test]
+    #[ignore = "opens card 0"]
+    fn a_long_row_picks_what_the_host_does() {
+        let mut bench = Bench::open();
+        let pick = bench.load(long_index_pick);
+        let seen = [
+            32_783,
+            32_784,
+            32_785,
+            34_000,
+            65_535,
+            98_304,
+            131_077,
+            223_501,
+            1 << 20,
+        ];
+        const KINDS: usize = 10;
+        for (kind, n) in (0..KINDS).flat_map(|kind| seen.map(|n| (kind, n))) {
+            // The scan of the row's block saw some positions more, and they are the best of all.
+            let visible = (n + 37).min(1 << 20);
+            let mut row = bench.row(visible);
+            for (i, v) in row.iter_mut().enumerate() {
+                *v = match kind {
+                    0 => *v,
+                    1 => (*v * 4.).round(),
+                    2 if i % 3 == 0 => -0.,
+                    2 => 0.,
+                    3 => -1.5,
+                    4 => -(i as f32),
+                    5 => i as f32,
+                    // one position of every tile is far above the others, all of them equal
+                    6 => f32::from(i % 16 == i / 16 % 16) * 9. + v.min(1.),
+                    // whole runs are high, the rest is low
+                    7 => *v + f32::from(i / 512 % 9 == 0) * 20.,
+                    // the last tile is the best
+                    8 => v.min(4.) + f32::from(i >= n / 16 * 16) * 100.,
+                    _ => v.max(0.),
+                };
+                if i >= n {
+                    *v = 1e30;
+                }
+            }
+            let words = scanned(&row);
+            let scores = bench.floats(&words);
+            let lanes = bench.buffer(&bytes([2048, n as u32, 0, 0]));
+            let blocks = visible.div_ceil(16);
+            let table: Vec<u32> = (0..blocks).map(|i| (blocks - 1 - i) as u32).collect();
+            let lists = vec![u32::MAX; 2048].into_iter();
+            let lists = bench.buffer(&bytes(lists.chain(table.iter().copied())));
+            let reach = [n, 2048, 0, first_top(visible)].map(|n| n as u32);
+            let reach = bench.buffer(&bytes(reach));
+            let raised = bench.buffer(&[0; 4]);
+            let run = || {
+                let args = [&scores, &lanes, &lists, &reach, &raised].map(Arg::Ptr);
+                pick.launch(&index_pick_grid(1).unwrap(), &args, None)
+                    .unwrap();
+                bench.words(&raised)[0]
+            };
+            assert_eq!(run(), 0, "kind {kind}, {n} positions");
+            let found = bench.words(&lists);
+            let expected = selected_positions(&[&row[..n]], n).unwrap().into_iter();
+            let expected = expected.map(|p| table[p / 16] * 16 + (p % 16) as u32);
+            assert!(
+                expected.eq(found[..2048].iter().copied()),
+                "kind {kind}, {n} positions"
+            );
+            if tiled(n) {
+                // A scan leaves a top that is no number where a score is none, and the last tile is read itself.
+                let put = |at: usize| scores.view(4 * at, 4).unwrap();
+                let top = first_top(visible) + n / 32;
+                let before = words[top];
+                put(top).write(&f32::NAN.to_le_bytes()).unwrap();
+                assert_eq!(run(), 1, "kind {kind}, {n} positions");
+                put(top).write(&before.to_le_bytes()).unwrap();
+                raised.view(0, 4).unwrap().write(&[0; 4]).unwrap();
+                assert_eq!(run(), 0);
+                if n % 16 != 0 {
+                    put(n - 1).write(&f32::INFINITY.to_le_bytes()).unwrap();
+                    assert_eq!(run(), 1, "kind {kind}, {n} positions");
+                }
+            }
+        }
+    }
+
+    /// The words that a scan leaves of a row of scores: the scores, and its tops where it has any.
+    fn scanned(row: &[f32]) -> Vec<f32> {
+        let mut words = row.to_vec();
+        if tiled(row.len()) {
+            words.resize(first_top(row.len()), f32::NAN);
+            let whole = row.as_chunks::<16>().0.iter();
+            words.extend(whole.map(|tile| tile.iter().copied().fold(f32::MIN, f32::max)));
+        }
+        assert_eq!(words.len(), scored(row.len()));
+        words
+    }
+
+    /// The rows of scores that `a_long_texts_picks_are_those_of_every_score_in_mxfp4` keeps of the model: for each how many
+    /// positions it sees, then their scores.
+    fn real_rows() -> Vec<Vec<f32>> {
+        let bytes = std::fs::read(tenta_test_models::path(crate::nano_attention::REAL_ROWS));
+        let bytes = bytes.expect("the scores of a real text");
+        let (mut words, mut rows) = (bytes.as_chunks::<4>().0.iter(), Vec::new());
+        while let Some(count) = words.next() {
+            let row = words.by_ref().take(u32::from_le_bytes(*count) as usize);
+            rows.push(row.map(|word| f32::from_le_bytes(*word)).collect());
+        }
+        rows
+    }
+
+    /// The rows of a real text have the picks of a walk over every score. Their scores stand on or above the last kept top far
+    /// more often than made-up ones do.
+    #[test]
+    #[ignore = "opens card 0 and reads the kept scores of a real text"]
+    fn a_real_row_picks_what_the_host_does() {
+        let bench = Bench::open();
+        let pick = bench.load(long_index_pick);
+        let rows = real_rows();
+        assert!(rows.iter().filter(|row| tiled(row.len())).count() > 16);
+        for row in &rows {
+            let (n, scores) = (row.len(), bench.floats(&scanned(row)));
+            let lanes = bench.buffer(&bytes([2048, n as u32, 0, 0]));
+            let table = 0..n.div_ceil(16) as u32;
+            let lists = bench.buffer(&bytes(std::iter::repeat_n(u32::MAX, 2048).chain(table)));
+            let reach = [n, 2048, 0, first_top(n)].map(|n| n as u32);
+            let (reach, raised) = (bench.buffer(&bytes(reach)), bench.buffer(&[0; 4]));
+            let args = [&scores, &lanes, &lists, &reach, &raised].map(Arg::Ptr);
+            pick.launch(&index_pick_grid(1).unwrap(), &args, None)
+                .unwrap();
+            assert_eq!(bench.words(&raised), [0]);
+            let expected = selected_positions(&[row], n).unwrap().into_iter();
+            let found = &bench.words(&lists)[..2048];
+            assert!(expected.map(|p| p as u32).eq(found.iter().copied()), "{n}");
+        }
+    }
+
+    /// How long a launch of 2 and of 48 rows takes over the scores of a real text and over made-up ones, beside the walk over
+    /// every score.
+    #[test]
+    #[ignore = "opens card 0 and reads the kept scores of a real text; a measurement"]
+    fn a_long_rows_pick_is_timed() {
+        const ROWS: usize = 48;
+        let mut bench = Bench::open();
+        let programs = [
+            ("over the tops", bench.load(long_index_pick)),
+            ("every score", bench.load(index_pick)),
+        ];
+        let mut real = real_rows();
+        real.sort_by_key(Vec::len);
+        let made =
+            [10_000, 100_000, 200_000].map(|n| (0..4).map(|_| bench.row(n)).collect::<Vec<_>>());
+        let groups = real
+            .chunk_by(|a, b| b.len() - a.len() < 10_000)
+            .map(|rows| ("real", rows))
+            .chain(made.iter().map(|rows| ("made-up", rows.as_slice())));
+        for ((kind, own), many) in groups.flat_map(|group| [2, ROWS].map(|many| (group, many))) {
+            let (mut scores, mut reach) = (Vec::new(), Vec::new());
+            for row in own.iter().cycle().take(many) {
+                let at = scores.len();
+                scores.extend(scanned(row));
+                let top = if tiled(row.len()) {
+                    at + first_top(row.len())
+                } else {
+                    0
+                };
+                let words = [row.len(), 2048 * many, at, top];
+                reach.extend(words.map(|n| n as u32));
+            }
+            let lanes = (0..many as u32).flat_map(|row| [2048, 0, 2048 * row, 0]);
+            let table = 0..own.last().unwrap().len().div_ceil(16) as u32;
+            let lists = std::iter::repeat_n(u32::MAX, 2048 * many).chain(table);
+            let [lanes, lists] = [bytes(lanes), bytes(lists)].map(|b| bench.buffer(&b));
+            let (scores, reach) = (bench.floats(&scores), bench.buffer(&bytes(reach)));
+            let raised = bench.buffer(&vec![0; 4 * many]);
+            let args = [&scores, &lanes, &lists, &reach, &raised].map(Arg::Ptr);
+            for (name, program) in &programs {
+                let run = |times: usize| {
+                    let from = std::time::Instant::now();
+                    for _ in 0..times {
+                        program
+                            .launch(&index_pick_grid(many as u32).unwrap(), &args, None)
+                            .unwrap();
+                    }
+                    assert!(bench.words(&raised).iter().all(|word| *word == 0));
+                    from.elapsed().as_secs_f64() * 1e6 / times as f64
+                };
+                run(20);
+                println!(
+                    "{kind} rows of {} positions, {name}: {:.0} us for {many} rows",
+                    own.last().unwrap().len(),
+                    run(100)
+                );
+            }
+        }
+    }
+
+    /// Both scans leave the largest score of every whole tile behind each row of a long scan, and a NaN where one of them is
+    /// not finite.
+    #[test]
+    #[ignore = "opens card 0"]
+    fn a_long_scan_leaves_the_top_of_every_tile() {
+        let mut bench = Bench::open();
+        const VISIBLE: usize = 33_001;
+        const ROWS: usize = 21;
+        let codes: Vec<u8> = (0..128 * VISIBLE.next_multiple_of(16))
+            .map(|_| {
+                let bits = bench.next();
+                (bits % 0x48) as u8 | ((bits >> 9) as u8 & 0x80)
+            })
+            .collect();
+        let index = bench.buffer(&codes);
+        let queries = bench.row(512 * ROWS);
+        let mut weights = bench.row(4 * ROWS);
+        // The scores of one row leave what FP32 holds, and some of them are infinities of either sign.
+        weights[4 * 5..][..4].copy_from_slice(&[f32::MAX, -f32::MAX, f32::MAX, 1.]);
+        let [queries, weights] = [&queries, &weights].map(|v| bench.floats(v));
+        let stride = scored(VISIBLE);
+        for (build, units) in [(index_scan as fn(Target) -> _, false), (index_units, true)] {
+            let scores = bench.buffer(&vec![0xff; 4 * ROWS * stride + 64]);
+            let args = [
+                Arg::Ptr(&index),
+                Arg::Ptr(&queries),
+                Arg::Ptr(&weights),
+                Arg::Ptr(&scores),
+                Arg::U32(ROWS as u32),
+                Arg::U32(VISIBLE as u32),
+                Arg::U32(stride as u32),
+                Arg::U32(16 * 128),
+                Arg::U64(0),
+            ];
+            let grid = if units {
+                index_units_grid(bench.target, ROWS as u32, VISIBLE as u32)
+            } else {
+                index_scan_grid(ROWS as u32, VISIBLE as u32)
+            };
+            bench
+                .load(build)
+                .launch(&grid.unwrap(), &args, None)
+                .unwrap();
+            let found = bench.words(&scores);
+            assert!(found[ROWS * stride..].iter().all(|&w| w == u32::MAX));
+            let mut odd = 0;
+            for (i, row) in found[..ROWS * stride].chunks(stride).enumerate() {
+                let (scores, tops) = row.split_at(first_top(VISIBLE));
+                assert!(scores[VISIBLE..].iter().all(|&w| w == u32::MAX));
+                for (at, (tile, &top)) in scores.as_chunks::<16>().0.iter().zip(tops).enumerate() {
+                    let tile = tile.map(f32::from_bits);
+                    let top = f32::from_bits(top);
+                    if tile.iter().all(|v| v.is_finite()) {
+                        let most = tile.into_iter().fold(f32::MIN, f32::max);
+                        assert!(
+                            top == most,
+                            "units {units}, row {i}, tile {at}: {top}, {most}"
+                        );
+                    } else {
+                        odd += 1;
+                        assert!(top.is_nan(), "units {units}, row {i}, tile {at}: {top}");
+                    }
+                }
+            }
+            assert!(odd > 0);
+        }
     }
 
     /// The exact program has the bits of the warp's order. That of the units has the same ones for a row alone and in any

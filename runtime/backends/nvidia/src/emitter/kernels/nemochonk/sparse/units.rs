@@ -163,12 +163,22 @@ pub fn index_units(target: Target) -> Result<PtxKernel, EmitError> {
     k.line(format!("mul.wide.u32 {wide}, {own_row}, {stride};"));
     k.line(format!("shl.b64 {wide}, {wide}, 2;"));
     k.line(format!("add.u64 {scores}, {scores}, {wide};"));
+    let (tiled, tops) = tops::tops_of(&mut k, visible, scores);
+    k.line(format!(
+        "shr.u32 {tmp}, {position}, {};",
+        tops::TILE.ilog2()
+    ));
+    k.line(format!("mad.wide.u32 {tops}, {tmp}, 4, {tops};"));
+    // One lane of the sixteen that have the scores of a row's tile leaves its top.
+    let leads = k.reg(RegClass::Pred);
+    k.line(format!("and.b32 {tmp}, {lane}, 0x1d;"));
+    k.line(format!("setp.eq.u32 {leads}, {tmp}, 0;"));
     // The place of the lane among sixteen positions: the lower half of a row's lanes keeps the first eight.
     let place = k.reg(RegClass::B32);
     k.line(format!("mad.lo.u32 {place}, {odd}, 8, {line};"));
     k.line(format!("add.u32 {tmp}, {position}, {place};"));
     k.line(format!("mad.wide.u32 {scores}, {tmp}, 4, {scores};"));
-    let eights: Vec<([Reg; 2], Reg, Reg)> = (0..block_queries / 8)
+    let eights: Vec<([Reg; 2], Reg, Reg, Reg)> = (0..block_queries / 8)
         .map(|eight| {
             let weighed: [Reg; 2] = regs(&mut k, RegClass::F32);
             let (at, stored) = (k.reg(RegClass::B64), k.reg(RegClass::Pred));
@@ -187,7 +197,9 @@ pub fn index_units(target: Target) -> Result<PtxKernel, EmitError> {
             }
             k.line(format!("mul.wide.u32 {wide}, {stride}, {};", 8 * eight));
             k.line(format!("add.u64 {at}, {scores}, {wide};"));
-            (weighed, at, stored)
+            let top = k.reg(RegClass::B64);
+            k.line(format!("add.u64 {top}, {tops}, {wide};"));
+            (weighed, at, stored, top)
         })
         .collect();
 
@@ -273,7 +285,8 @@ pub fn index_units(target: Target) -> Result<PtxKernel, EmitError> {
             k.line(format!("add.u32 {tmp}, {position}, {place};"));
             k.line(format!("add.u32 {tmp}, {tmp}, {};", 16 * sixteen));
             k.line(format!("setp.lt.u32 {test}, {tmp}, {visible};"));
-            for ([a, b, c, d], (weighed, at, stored)) in sums.iter().zip(&eights) {
+            let mut finished = Vec::new();
+            for ([a, b, c, d], (weighed, at, stored, top)) in sums.iter().zip(&eights) {
                 let [low, high] = [[a, b], [c, d]].map(|dots| {
                     let part = k.reg(RegClass::F32);
                     for (i, (dot, w)) in dots.into_iter().zip(*weighed).enumerate() {
@@ -303,10 +316,39 @@ pub fn index_units(target: Target) -> Result<PtxKernel, EmitError> {
                     "@{ready} st.global.f32 [{at}+{}], {kept};",
                     4 * 16 * sixteen
                 ));
+                finished.push((kept, *stored, *top));
             }
+            // The largest score of each row's tile, where the scan sees the whole tile.
+            let (after, whole) = (format!("tops_{stage}_{sixteen}"), k.reg(RegClass::Pred));
+            k.line(format!("@!{tiled} bra {after};"));
+            k.line(format!(
+                "add.u32 {tmp}, {position}, {};",
+                16 * sixteen + tops::TILE - 1
+            ));
+            k.line(format!(
+                "setp.lt.and.u32 {whole}, {tmp}, {visible}, {leads};"
+            ));
+            for (score, stored, at) in finished {
+                let most = tops::topped(&mut k, score);
+                for step in [1, 4, 8, 16] {
+                    let other = k.reg(RegClass::F32);
+                    k.line(format!(
+                        "shfl.sync.bfly.b32 {other}, {most}, {step}, 0x1f, 0xffffffff;"
+                    ));
+                    k.line(format!("max.NaN.f32 {most}, {most}, {other};"));
+                }
+                let ready = k.reg(RegClass::Pred);
+                k.line(format!("and.pred {ready}, {whole}, {stored};"));
+                k.line(format!(
+                    "@{ready} st.global.f32 [{at}+{}], {most};",
+                    4 * sixteen
+                ));
+            }
+            k.label(&after)?;
         }
-        for (_, at, _) in &eights {
+        for (_, at, _, top) in &eights {
             k.line(format!("add.u64 {at}, {at}, {};", 4 * STAGE));
+            k.line(format!("add.u64 {top}, {top}, {};", 4 * STAGE / tops::TILE));
         }
         k.line(format!("add.u32 {position}, {position}, {STAGE};"));
         k.line(format!("add.u32 {turn}, {turn}, 1;"));

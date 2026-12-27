@@ -1908,4 +1908,69 @@ mod tests {
             }
         }
     }
+
+    /// The picks over the tops of a long row are those of a walk over every score, on what the model itself writes for a text
+    /// of this crate: the last rows of prompts of 30,000, 100,000 and 200,000 tokens, and the decode rows behind each.
+    #[test]
+    #[ignore = "opens card 0 and loads the whole model (53 GB)"]
+    fn a_long_texts_picks_are_those_of_every_score_in_mxfp4() {
+        use crate::nano_arena::{SpanRow, SpanToken};
+        use crate::nano_attention::checked;
+        use tenta_tokenizer::{AddedTokens, EncodeOptions, SpecialTokenParsing};
+        const LENGTHS: [usize; 3] = [30_000, 100_000, 200_000];
+        const LAST: usize = 600;
+        const STEPS: usize = 4;
+        let opened = session(MXFP4, Opens::Spanned, [1, LENGTHS[2] + 64], true);
+        let Some(mut span) = opened else {
+            return;
+        };
+        let text = {
+            let path = format!("whole/NemoChonk-Nano-95B-A7B-Preview-{MXFP4}.gguf");
+            let mut admission = ModelAdmissionBody::prepare();
+            let path = tenta_test_models::path(&path);
+            assert!(AdmittedModel::admit(&mut admission, path.as_ref()));
+            let options = EncodeOptions {
+                special_tokens: SpecialTokenParsing::AsText,
+                added: AddedTokens::None,
+            };
+            let tokenizer = admission.model().unwrap().tokenizer().unwrap();
+            tokenizer.encode(include_bytes!("plugin/serving.rs"), options)
+        };
+        let text = text.unwrap();
+        assert!(text.len() > LENGTHS[2] + STEPS * LENGTHS.len());
+        let forget = |stage: &mut NanoSession| {
+            // a recorded row launches nothing that could be compared
+            stage.parts.iter_mut().for_each(|part| part.graph = None);
+            Ok(())
+        };
+        span.ask(forget).unwrap();
+        let read = |span: &mut NanoSpan, end: usize| {
+            let tokens = ids(text[span.position(0)..end].iter().copied());
+            let tokens = &tokens;
+            assert!(
+                !span
+                    .prompt(&[SeatRows { seat: 0, tokens }], &[0], None)
+                    .unwrap()
+            );
+            span.settle().unwrap();
+        };
+        for length in LENGTHS {
+            read(&mut span, length - LAST);
+            let ((), prompt) = checked::with(|| read(&mut span, length));
+            let ((), decode) = checked::with(|| {
+                for (step, &id) in text[length..length + STEPS].iter().enumerate() {
+                    let row = SpanRow {
+                        seat: 0,
+                        position: length + step,
+                        token: SpanToken::Id(id),
+                    };
+                    span.step(&[row]).unwrap();
+                    span.settle().unwrap();
+                }
+            });
+            println!("{length} tokens: {prompt} prompt rows and {decode} decode rows compared");
+            assert!(prompt >= 3 * 8 && decode == 8 * STEPS);
+        }
+        checked::keep_real_rows();
+    }
 }

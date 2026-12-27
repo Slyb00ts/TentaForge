@@ -11,10 +11,11 @@ use crate::emitter::kernels::nemochonk::sparse::partial::units::{
 use crate::emitter::kernels::nemochonk::sparse::partial::whole::{
     TILE_PEAKS, TILE_SCORES, nano_row_grids, nano_row_scores, nano_row_sums,
 };
+use crate::emitter::kernels::nemochonk::sparse::tops::{first_top, scored, tiled};
 use crate::emitter::kernels::nemochonk::sparse::units::{index_units, index_units_grid};
 use crate::emitter::kernels::nemochonk::sparse::{
     cache_rows, cache_rows_grid, fold, fold_grid, index_pick, index_pick_grid, index_scan,
-    index_scan_grid,
+    index_scan_grid, long_index_pick,
 };
 use crate::emitter::kernels::nemochonk::{CACHE_BLOCK, nano_partial, nano_partial_grid};
 use crate::emitter::{EmitError, PtxKernel};
@@ -188,10 +189,10 @@ fn gathered(visible: &[usize], room: usize, blocks: usize, order: RowOrder) -> u
         let (before, rows) = if rows > 0 && n == last + 1 {
             (closed, rows + 1)
         } else {
-            (closed + rows * last, picks)
+            (closed + rows * scored(last), picks)
         };
-        let scored = lists + picks * LIST + 4 * (before + rows * n);
-        let needs = (used + work(n)).max(scored);
+        let words = before + rows * scored(n);
+        let needs = (used + work(n)).max(lists + picks * LIST + 4 * words);
         // A group stops at its share on a full launch, so that no rows of the share are cut off again.
         let shared = used > 0 && used >= share && (blocks == 0 || count % blocks == 0);
         if count > 0 && (shared || needs > room) {
@@ -211,7 +212,7 @@ fn gathered(visible: &[usize], room: usize, blocks: usize, order: RowOrder) -> u
 /// What the list, the index scores and the records of a row that sees `visible` positions take, where it is alone in its group.
 fn alone(visible: usize) -> usize {
     let [list, scores] = if visible > PICKS {
-        [LIST, 4 * visible]
+        [LIST, 4 * scored(visible)]
     } else {
         [0; 2]
     };
@@ -252,8 +253,8 @@ impl AnswerRoom {
 /// The scores of a group behind its lists.
 struct Laid {
     scans: Vec<Scan>,
-    /// Where the scores of each row begin.
-    starts: Vec<usize>,
+    /// Where the scores of each row begin, and where its tops do.
+    starts: Vec<[usize; 2]>,
     /// What the group takes of the room.
     bytes: usize,
 }
@@ -282,19 +283,26 @@ fn laid(group: &[(usize, usize)], order: RowOrder) -> Laid {
             }),
         }
     }
-    let mut starts = vec![0; group.len()];
-    let mut scored = 0;
+    let mut starts = vec![[0; 2]; group.len()];
+    let mut words = 0;
     for scan in &mut scans {
-        scan.at = scored;
-        scored += scan.rows.len() * scan.visible;
+        let stride = scored(scan.visible);
+        scan.at = words;
+        words += scan.rows.len() * stride;
         for (i, row) in scan.rows.clone().enumerate() {
-            starts[row] = scan.at + i * scan.visible;
+            let start = scan.at + i * stride;
+            let top = if tiled(scan.visible) {
+                start + first_top(scan.visible)
+            } else {
+                0
+            };
+            starts[row] = [start, top];
         }
     }
     Laid {
         scans,
         starts,
-        bytes: lists + used.max(4 * scored),
+        bytes: lists + used.max(4 * words),
     }
 }
 
@@ -386,7 +394,7 @@ impl Places {
             tables,
             table,
             answers,
-            room: lanes * (LIST + (4 * window).max(tiles(window) * RECORDS)),
+            room: lanes * (LIST + (4 * scored(window)).max(tiles(window) * RECORDS)),
         }
     }
 
@@ -403,7 +411,8 @@ pub(crate) fn work(shape: AttentionShape) -> usize {
 struct Programs {
     store: Arc<LoadedKernel>,
     scan: Arc<LoadedKernel>,
-    pick: Arc<LoadedKernel>,
+    /// The picks of rows that all see few positions, and of any rows, for the same bits.
+    picks: [Arc<LoadedKernel>; 2],
     /// A few rows: the records of their tiles, and their folds.
     few: [Arc<LoadedKernel>; 2],
     /// More rows, for the same bits: their scores, and their sums.
@@ -422,6 +431,84 @@ struct Slice {
     groups: Vec<Group>,
     /// The runs of its rows that pick.
     picking: Vec<Range<usize>>,
+}
+
+/// Where the scores of a real text's rows lie beside the test models.
+#[cfg(test)]
+pub(crate) const REAL_ROWS: &str = "nano-sparse-scores/mxfp4-30k-100k-200k.bin";
+
+/// Every pick of a card test is compared with a walk of the host over all scores of its row, while the test asks for it.
+#[cfg(test)]
+pub(crate) mod checked {
+    use super::{EngineError, Group, LIST, POSITIONS, SeatAttention, scored};
+    use crate::driver::DeviceView;
+    use std::sync::Mutex;
+    use tenta_tensor_parallel::nemochonk::selected_positions;
+
+    static COMPARED: Mutex<Option<usize>> = Mutex::new(None);
+    /// Rows of scores that were compared, one of every eleven scans: how many positions each sees, then their scores.
+    static REAL: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+
+    /// Leave the rows that were compared so far for the tests of the pick alone, unless the machine has some.
+    pub(crate) fn keep_real_rows() {
+        let path = tenta_test_models::path(super::REAL_ROWS);
+        let rows = std::mem::take(&mut *REAL.lock().unwrap());
+        if !std::path::Path::new(&path).exists() {
+            std::fs::create_dir_all(std::path::Path::new(&path).parent().unwrap()).unwrap();
+            std::fs::write(path, rows).unwrap();
+        }
+    }
+
+    /// Compare the picks that are launched while `work` runs. The rows that were compared are the second answer.
+    pub(crate) fn with<R>(work: impl FnOnce() -> R) -> (R, usize) {
+        *COMPARED.lock().unwrap() = Some(0);
+        let done = work();
+        (done, COMPARED.lock().unwrap().take().unwrap())
+    }
+
+    fn words(view: &DeviceView<'_>) -> Result<Vec<u32>, EngineError> {
+        let mut bytes = vec![0; view.len()];
+        view.read(&mut bytes)?;
+        let words = bytes.as_chunks::<4>().0.iter();
+        Ok(words.map(|word| u32::from_le_bytes(*word)).collect())
+    }
+
+    /// The first, the middle and the last row of every seat in the group.
+    pub(super) fn check(own: &SeatAttention, group: &Group) -> Result<(), EngineError> {
+        let mut compared = COMPARED.lock().unwrap();
+        let Some(compared) = compared.as_mut() else {
+            return Ok(());
+        };
+        let mut lists = own.at.answers;
+        for scan in &group.scans {
+            let rows = scan.rows.len();
+            let mut some = vec![0, rows / 2, rows - 1];
+            some.dedup();
+            for row in some {
+                let visible = scan.visible - (rows - 1 - row);
+                let at = own.listed(group) + 4 * (scan.at + row * scored(scan.visible));
+                let scores = words(&own.work.view(at, 4 * visible)?)?;
+                if row == rows / 2 && (*compared / 3).is_multiple_of(11) {
+                    let words = [visible as u32].into_iter().chain(scores.iter().copied());
+                    let mut real = REAL.lock().unwrap();
+                    real.extend(words.flat_map(u32::to_le_bytes));
+                }
+                let scores: Vec<_> = scores.into_iter().map(f32::from_bits).collect();
+                let expected = selected_positions(&[&scores], visible);
+                let expected = expected.map_err(super::error)?;
+                let table = &own.tables[scan.seat];
+                let slot =
+                    |p: usize| table[p / POSITIONS] * POSITIONS as u32 + (p % POSITIONS) as u32;
+                let found = words(&own.work.view(lists + row * LIST, LIST)?)?;
+                if !expected.into_iter().map(slot).eq(found) {
+                    return Err(format!("other picks, row {row} of {rows}, {visible} seen").into());
+                }
+                *compared += 1;
+            }
+            lists += rows * LIST;
+        }
+        Ok(())
+    }
 }
 
 /// The attention of a card that holds every position of its seats. No row crosses to the host.
@@ -468,7 +555,7 @@ impl SeatAttention {
             programs: Programs {
                 store: load(cache_rows)?,
                 scan: load(index_scan)?,
-                pick: load(index_pick)?,
+                picks: [load(index_pick)?, load(long_index_pick)?],
                 few: [load(|target| nano_partial(target, false))?, load(fold)?],
                 rows: [load(nano_row_scores)?, load(nano_row_sums)?],
                 units: if shape.units {
@@ -628,7 +715,7 @@ impl SeatAttention {
             let mut lanes = Vec::with_capacity(count);
             let [mut records, mut picks] = [0; 2];
             let own = rows[done..done + count].iter().zip(&from[done..]);
-            for ((&(seat, visible), first), start) in own.zip(laid.starts) {
+            for ((&(seat, visible), first), [start, top]) in own.zip(laid.starts) {
                 let selected = visible.min(PICKS);
                 let list = if visible > PICKS {
                     picks += 1;
@@ -639,7 +726,7 @@ impl SeatAttention {
                 lanes.push([selected, cap as usize, list / 4, records].map(|n| n as u32));
                 records += HEADS * selected.div_ceil(32);
                 let table = (self.at.tables + seat * self.at.table) / 4;
-                reach.push([visible, table, start, 0].map(|n| n as u32));
+                reach.push([visible, table, start, top].map(|n| n as u32));
             }
             groups.push(Group {
                 rows: done..done + count,
@@ -782,11 +869,12 @@ impl SeatAttention {
             let rows = scan.rows.len();
             let queries = queries.part(first * INDEX_QUERY, rows * INDEX_QUERY)?;
             let weights = weights.part(first * INDEX_WEIGHT, rows * INDEX_WEIGHT)?;
-            let scores = 4 * rows * scan.visible;
+            let stride = scored(scan.visible);
+            let scores = 4 * rows * stride;
             let scores = self.work.view(behind + 4 * scan.at, scores)?;
             let table = self.at.tables + scan.seat * self.at.table;
             let table = self.work.view(table, self.at.table)?.address();
-            let [rows, visible] = [rows, scan.visible].map(|n| n as u32);
+            let [rows, visible, stride] = [rows, scan.visible, stride].map(|n| n as u32);
             let (program, grid) = match (self.order, &self.programs.units) {
                 (RowOrder::Tiles, _) => (&self.programs.scan, index_scan_grid(rows, visible)),
                 (RowOrder::Units, Some([_, scores])) => {
@@ -803,7 +891,7 @@ impl SeatAttention {
                 Arg::View(&scores),
                 Arg::U32(rows),
                 Arg::U32(visible),
-                Arg::U32(visible),
+                Arg::U32(stride),
                 Arg::U32(cache.block as u32),
                 Arg::U64(table),
             ];
@@ -817,7 +905,12 @@ impl SeatAttention {
         let (lanes, faults) = (self.lanes(group)?, self.faults(group.rows.clone())?);
         let args = [&scores, &lanes, &lists, &reach, &faults].map(Arg::View);
         let grid = index_pick_grid(rows as u32).ok_or_else(invalid)?;
-        self.programs.pick.launch(&grid, &args, None).map_err(error)
+        let long = group.scans.iter().any(|scan| tiled(scan.visible));
+        let picked = self.programs.picks[usize::from(long)].launch(&grid, &args, None);
+        picked.map_err(error)?;
+        #[cfg(test)]
+        checked::check(self, group)?;
+        Ok(())
     }
 
     /// Queue the rows of a group in the order of the units.

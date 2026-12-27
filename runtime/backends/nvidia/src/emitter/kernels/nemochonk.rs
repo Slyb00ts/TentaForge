@@ -727,7 +727,7 @@ mod tests {
         use crate::emitter::kernels::{nano_prefill, nano_product};
         use sparse::partial::{units as attend, whole};
         const COLUMNS: u32 = 3072;
-        let plain: [fn(Target) -> Result<PtxKernel, EmitError>; 33] = [
+        let plain: [fn(Target) -> Result<PtxKernel, EmitError>; 34] = [
             nano_rates,
             nano_opening,
             nano_gate,
@@ -752,6 +752,7 @@ mod tests {
             sparse::cache_rows,
             sparse::index_scan,
             sparse::index_pick,
+            sparse::long_index_pick,
             sparse::fold,
             sparse::units::index_units,
             whole::nano_row_scores,

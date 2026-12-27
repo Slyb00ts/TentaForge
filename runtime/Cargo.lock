@@ -655,6 +655,7 @@ dependencies = [
  "tenta-tensor-parallel",
  "tenta-tensor-processors",
  "tenta-test-models",
+ "tenta-tokenizer",
  "tenta-tts",
  "tenta-vision-tower",
  "tenta-voxcpm2",

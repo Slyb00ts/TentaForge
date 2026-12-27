@@ -58,6 +58,8 @@ tenta-reference = { path = "../../crates/reference" }
 # The drafter's converter, for the example that checks the drafter against the target's own continuation.
 tenta-serving = { path = "../../crates/serving" }
 tenta-model-runtime = { path = "../../crates/model-runtime" }
+# A text of the crate as the model reads it, for the tests of long prompts.
+tenta-tokenizer = { path = "../../crates/tokenizer" }
 # The model edit that gives a detector its byte input and the stage it replaces, for the card test that compares the two.
 tenta-tensor-processors = { path = "../../crates/tensor-processors" }
 # The crate's own matrix profile, for the tests, without turning it on for the shipped library.
