@@ -272,6 +272,16 @@ impl Script {
         self.lowering.extend(packets.map(|packet| (packet, signal)));
         self.stage(outward.into_iter().chain(beside));
     }
+    /// Signals the queue owes, whether posted by a barrier or on dispatch completion.
+    pub(super) fn posts(&self) -> impl Iterator<Item = u64> + '_ {
+        let barriers = self
+            .turns
+            .iter()
+            .map(|turn| turn.1)
+            .filter(|post| *post != 0);
+        barriers.chain(self.lowering.iter().map(|named| named.1))
+    }
+
     /// The signals that several packets lower, and how many do.
     pub(super) fn lowered_often(&self) -> Vec<(u64, u64)> {
         let runs = self.lowering.chunk_by(|one, next| one.1 == next.1);
@@ -464,6 +474,18 @@ impl Signals {
             .buffer
             .write_u64_volatile(slot * SIGNAL_STRIDE + 8, 0)
     }
+    /// Release only the signals of a queue that cannot deliver its answers.
+    pub(super) fn release_posts(&mut self, script: &Script) -> io::Result<()> {
+        for signal in script.posts() {
+            let at = self.joint.offset(signal)?;
+            if !at.is_multiple_of(SIGNAL_STRIDE) || at / SIGNAL_STRIDE >= self.count {
+                return Err(refused("a post outside the round's signal bank"));
+            }
+            self.lower(at / SIGNAL_STRIDE)?;
+        }
+        Ok(())
+    }
+
     /// Waits until the card `rank` has lowered a signal. `what` names it in the refusal of a card that does not come.
     pub(super) fn await_lowered(
         &self,

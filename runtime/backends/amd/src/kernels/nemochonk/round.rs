@@ -377,6 +377,26 @@ struct Flight {
     took: Option<Duration>,
 }
 
+/// Keep the tickets of all queues which started. On a refusal their signals still belong to them,
+/// so only the scripts without a ticket need the host to release their readers.
+fn submit_step<T>(
+    scripts: &[Script],
+    mut submit: impl FnMut(&Script) -> io::Result<T>,
+    release: impl FnMut(&Script) -> io::Result<()>,
+) -> (Vec<T>, io::Result<()>) {
+    let mut tickets = Vec::with_capacity(scripts.len());
+    for (at, script) in scripts.iter().enumerate() {
+        match submit(script) {
+            Ok(ticket) => tickets.push(ticket),
+            Err(error) => {
+                let released = scripts[at..].iter().try_for_each(release);
+                return (tickets, released.and(Err(error)));
+            }
+        }
+    }
+    (tickets, Ok(()))
+}
+
 /// The steps of a loaded target, ready to run.
 pub(super) struct Rounds {
     room: StepRoom,
@@ -687,14 +707,19 @@ impl Rounds {
             }
         }
         let began = Instant::now();
-        let mut tickets = Vec::with_capacity(scripts.len());
-        let queues = cards
+        let mut queues = cards
             .iter_mut()
             .flat_map(|card| [&mut card.runner, &mut card.aside]);
-        let outcome = queues.zip(scripts.iter()).try_for_each(|(queue, script)| {
-            tickets.push(submitted(queue, &script.whole(), Some(bank))?);
-            Ok(())
-        });
+        let (tickets, outcome) = submit_step(
+            scripts,
+            |script| {
+                let queue = queues
+                    .next()
+                    .ok_or_else(|| refused("a step without its queue"))?;
+                submitted(queue, &script.whole(), Some(bank))
+            },
+            |script| self.room.signals[bank].release_posts(script),
+        );
         self.last = bank;
         self.flights.push_back(Flight {
             bank,
@@ -705,14 +730,6 @@ impl Rounds {
             began,
             took: None,
         });
-        // A card that does not run lowers no signal of the other one.
-        if self
-            .flights
-            .back()
-            .is_some_and(|flight| flight.outcome.is_err())
-        {
-            self.release(bank)?;
-        }
         Ok(())
     }
 
@@ -881,8 +898,8 @@ impl Rounds {
         let mut outcome = std::mem::replace(&mut flight.outcome, Ok(()));
         for (at, ticket) in tickets.iter().enumerate().rev() {
             let scripts = self.kept[slot].as_ref().map(|kept| kept.scripts.as_slice());
-            let plan = scripts.and_then(|scripts| scripts.get(at));
-            let plan = plan.map_or(&[][..], |script| &script.plan);
+            let script = scripts.and_then(|scripts| scripts.get(at));
+            let plan = script.map_or(&[][..], |script| &script.plan);
             let card = &mut cards[at / QUEUES];
             let queue = if at.is_multiple_of(QUEUES) {
                 &mut card.runner
@@ -890,9 +907,9 @@ impl Rounds {
                 &mut card.aside
             };
             let waited = finished(queue, ticket, plan, Some(bank));
-            if waited.is_err() {
-                // The other queues may wait for this one.
-                outcome = outcome.and(self.release(bank));
+            if let (Err(_), Some(script)) = (&waited, script) {
+                // Other queues may depend on this one, and still owe one another their own posts.
+                outcome = outcome.and(self.room.signals[bank].release_posts(script));
             }
             outcome = outcome.and(waited);
         }
@@ -1001,11 +1018,6 @@ impl Rounds {
         card.write_scratch(self.room.planes[0].near.update, embeddings)
     }
 
-    /// Lowers every signal of a bank, for a card that waits for one that will not come.
-    fn release(&mut self, bank: usize) -> io::Result<()> {
-        (0..=SIGNALS).try_for_each(|slot| self.room.signals[bank].lower(slot))
-    }
-
     /// What a round left in host memory for its rows.
     fn landed(&mut self, bank: usize, asks: &[StepAsk]) -> io::Result<Vec<StepAnswer>> {
         self.room.picks.set_page(bank)?;
@@ -1069,6 +1081,48 @@ const _: () = assert!(NANO.vocabulary <= SAMPLED_PICK_MOST_ELEMENTS);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_submission_leaves_the_started_queues_their_posts() {
+        let packet = || copied_quads(0, 0, 1).unwrap();
+        let scripts = [8, 24, 40, 56].map(|base| {
+            let mut script = Script::default();
+            script.stage_lowering(vec![packet()], [], base);
+            script.stage([packet(), packet()]);
+            script.post(base + 8).unwrap();
+            script.stage([packet()]);
+            script
+        });
+        // Refuse the second queue, then the second card after both queues of the first have started.
+        for at in [1, QUEUES] {
+            let mut next = 0;
+            let mut lowered = Vec::new();
+            let (tickets, outcome) = submit_step(
+                &scripts,
+                |_| {
+                    if next == at {
+                        return Err(refused("a refused submission"));
+                    }
+                    next += 1;
+                    Ok(next)
+                },
+                |script| {
+                    lowered.extend(script.posts());
+                    Ok(())
+                },
+            );
+            assert!(outcome.is_err());
+            assert_eq!(tickets.len(), at);
+            lowered.sort_unstable();
+            assert_eq!(lowered, [8, 16, 24, 32, 40, 48, 56, 64][2 * at..]);
+            // Draining the ticket holders then releases every remaining signal exactly once.
+            for script in &scripts[..at] {
+                lowered.extend(script.posts());
+            }
+            lowered.sort_unstable();
+            assert_eq!(lowered, [8, 16, 24, 32, 40, 48, 56, 64]);
+        }
+    }
 
     /// Rows whose places follow each other leave in one copy; a row that leaves nothing, or a place elsewhere, begins another.
     #[test]
