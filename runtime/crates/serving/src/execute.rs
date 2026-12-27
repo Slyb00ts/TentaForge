@@ -3551,6 +3551,18 @@ pub trait ModelStepExecutor: fmt::Debug {
         None
     }
 
+    /// **The gap that a check of `seats` requests ends its drafts at**, in seconds (`BackendRules::drafts_end_at_gap`): `None`
+    /// where they end as the gate chose.
+    fn drafts_gap(&self, _seats: usize) -> Option<f64> {
+        None
+    }
+
+    /// **What the coming check takes over its price** ([`Self::round_prices`]), in seconds: the first one behind plain rounds waits
+    /// for a drafter that has their rows to read. Zero behind a check.
+    fn cold_check_seconds(&self) -> f64 {
+        0.0
+    }
+
     /// A round of `seats` seats stepped plain though a text of theirs proposed a likely copy: its price stood against it.
     fn passed_copies_over(&mut self, _seats: usize) {}
 
@@ -4568,6 +4580,10 @@ pub struct AdapterModelStepExecutor {
     round_warm: bool,
     /// The longest gap of a running client the card's row states (`BackendRules::decode_gap`).
     decode_gap: Option<std::time::Duration>,
+    /// Up to how many requests of a round it ends the drafts of a check too (`BackendRules::drafts_end_at_gap`).
+    drafts_end_at_gap: usize,
+    /// What the checks of several seats behind plain rounds took over their price, faded ([`ModelStepExecutor::cold_check_seconds`]).
+    cold_check: Option<f64>,
     /// **Dispatches recorded so far, and the one that opened the current round** (TF-P02-130): a
     /// verify round's sample names the dispatch that opened it, so the round gate reads it against
     /// what it expected of exactly that round ([`ModelStepExecutor::dispatches`]).
@@ -5143,6 +5159,8 @@ impl AdapterModelStepExecutor {
             round: None,
             round_warm: false,
             decode_gap: None,
+            drafts_end_at_gap: 0,
+            cold_check: None,
             dispatches: 0,
             round_dispatch: 0,
             drafting_seconds: 0.0,
@@ -8929,6 +8947,11 @@ impl AdapterModelStepExecutor {
             let [plain_slow, verify_slow, _] = &mut self.stalled_rounds;
             let slow = if was_verify { verify_slow } else { plain_slow };
             let stalled = host_stalled(fit, slow, was_rows, seconds);
+            if let Some(expected) = expected.filter(|_| !was_warm && was_seats > 1 && !stalled) {
+                let over = (seconds - expected).max(0.0);
+                let before = self.cold_check.unwrap_or(over);
+                self.cold_check = Some(before + (over - before) * COLD_CHECK_WEIGHT);
+            }
             if was_verify && fit.weight < priced_before {
                 // (another load's rounds price the round gate no more than they price a row)
                 self.verify_round_costs
@@ -11516,6 +11539,18 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         self.decode_gap
     }
 
+    fn drafts_gap(&self, seats: usize) -> Option<f64> {
+        let gap = self.decode_gap.filter(|_| seats <= self.drafts_end_at_gap);
+        gap.map(|gap| gap.as_secs_f64())
+    }
+
+    fn cold_check_seconds(&self) -> f64 {
+        let behind_a_check = self.round.is_some_and(|(verify, ..)| verify);
+        self.cold_check
+            .filter(|_| !behind_a_check)
+            .unwrap_or_default()
+    }
+
     fn copy_turn_seconds(&self, seats: usize) -> f64 {
         let behind_plain = self
             .round
@@ -12086,6 +12121,7 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         self.draft_verify_share = rules.draft_verify_share.max(0.0);
         self.pass_rows_of_a_verify = rules.verify_pass_rows;
         self.decode_gap = rules.decode_gap;
+        self.drafts_end_at_gap = rules.drafts_end_at_gap;
         self.depth_prices = rules
             .draft_rounds
             .filter(|_| rules.draft_pass_a_token)
@@ -18432,6 +18468,9 @@ pub fn blended_rate(own: Option<(f64, f64)>, pooled: (f64, f64)) -> f64 {
         own.1 + GATE_PRIOR_TRIALS * (1.0 - prior),
     )))
 }
+
+/// What one check behind plain rounds weighs in [`ModelStepExecutor::cold_check_seconds`].
+const COLD_CHECK_WEIGHT: f64 = 0.25;
 
 /// **The worth under which the table road stops verifying a seat** ([`SpeculationTally::table_cut`]: its yield
 /// times its per-token acceptance). A starting figure, set from AMD's tight two-model cell of 2026-11-20 (seats
@@ -36970,9 +37009,14 @@ pub(crate) fn copy_lengths(
     let prices = executor
         .try_borrow()
         .ok()
-        .and_then(|executor| executor.round_prices(seats.len()))
-        .filter(|prices| gate.is_some() && prices.pass_rows > 0);
-    if let Some(prices) = prices {
+        .and_then(|executor| {
+            let gap = executor.drafts_gap(seats.len());
+            let cold = executor.cold_check_seconds();
+            Some((executor.round_prices(seats.len())?, gap, cold))
+        })
+        .filter(|(prices, ..)| gate.is_some() && prices.pass_rows > 0);
+    if let Some((prices, gap, cold)) = prices {
+        let waited = prices.clone().off_the_chain(cold);
         let served = |lengths: &[usize]| -> Option<f64> {
             let (mut rows, mut tokens) = (seats.len(), seats.len() as f64);
             for ((copied, holds), (_, likely)) in lengths.iter().zip(&holds).zip(&drafts) {
@@ -36990,7 +37034,9 @@ pub(crate) fn copy_lengths(
         let rows = seats.len() + drafted;
         let mut rate = served(&best.0).unwrap_or(0.0);
         for more in 1..=widest / prices.pass_rows {
-            let wider = within(room_in_passes(rows, widest, prices.pass_rows, more));
+            // (nor past what the seats that copy nothing may wait)
+            let room = room_in_passes(rows, widest, prices.pass_rows, more);
+            let wider = within(waited.rows_within(gap, (seats.len(), drafted), room));
             if let Some(wide) = served(&wider.0).filter(|wide| *wide > rate) {
                 (rate, best) = (wide, wider);
             }
@@ -37163,7 +37209,7 @@ impl ExecutorFlowRuntime {
                 return None;
             }
         }
-        let (prices, next_dispatch, plain_stale) = {
+        let (prices, next_dispatch, plain_stale, gap, cold) = {
             let executor = self.executor.try_borrow().ok()?;
             tally.calibrate(executor.last_verify_round());
             if !executor.verifies_rows() || executor.round_probe_due() {
@@ -37206,6 +37252,8 @@ impl ExecutorFlowRuntime {
                 prices,
                 executor.dispatches().wrapping_add(1),
                 executor.plain_price_stale(seats.len()),
+                executor.drafts_gap(seats.len()),
+                executor.cold_check_seconds(),
             )
         };
         if prices.verify.is_empty() {
@@ -37248,10 +37296,18 @@ impl ExecutorFlowRuntime {
             .and_then(|holders| holders.clone());
         let (rates, yields) = verify_gate_inputs(&tally.draft_ready(seats), holders.as_deref());
         let calibration = tally.calibration(seats.len());
+        // **No round of as many requests as the backend's row names drafts past the gap** ([`RoundPrices::rows_within`]). Of a drafter that pays a pass a
+        // token alone: the others' cells were measured without it.
+        let gap = gap.filter(|_| tally.pass_a_token.get());
+        let waited = prices.clone().off_the_chain(cold);
+        let most_rows = widest.saturating_mul(calls);
+        let room = most_rows.saturating_sub(seats.len());
+        let room = waited.rows_within(gap, (seats.len(), 0), room);
+        let most_rows = most_rows.min(seats.len() + room);
         let (mut lengths, verify_served, plain_served) = round_draft_choice(
             (&rates, &yields),
             limit,
-            widest.saturating_mul(calls),
+            most_rows,
             &prices,
             (tally.gate_drafting.get(), tally.prompts_waiting.get()),
             calibration,
@@ -37270,7 +37326,6 @@ impl ExecutorFlowRuntime {
             lengths.iter_mut().for_each(|length| *length = 0);
         }
         if whole && lengths.iter().all(|length| *length == 0) {
-            let room = widest.saturating_mul(calls).saturating_sub(seats.len());
             for (length, slot) in lengths.iter_mut().zip(seats).take(room) {
                 let may = !tally.let_go(*slot)
                     && !tally.verify_refused(*slot)
@@ -37311,7 +37366,7 @@ impl ExecutorFlowRuntime {
             let (raw, raw_served, _) = round_draft_choice(
                 (&rates, &yields),
                 limit,
-                widest.saturating_mul(calls),
+                most_rows,
                 &prices,
                 (tally.gate_drafting.get(), tally.prompts_waiting.get()),
                 1.0,
@@ -37350,20 +37405,14 @@ impl ExecutorFlowRuntime {
                     round_draft_choice(
                         (&rates, &yields),
                         limit,
-                        widest.saturating_mul(calls),
+                        most_rows,
                         &prices,
                         (tally.gate_drafting.get(), tally.prompts_waiting.get()),
                         1.0,
                     )
                     .0
                 } else {
-                    let_go_budget(
-                        (&rates, &yields),
-                        limit,
-                        widest.saturating_mul(calls),
-                        &prices,
-                        calibration,
-                    )
+                    let_go_budget((&rates, &yields), limit, most_rows, &prices, calibration)
                 }
             });
             if !let_go.is_empty() && gate_trace() {
@@ -37417,14 +37466,12 @@ impl ExecutorFlowRuntime {
                 pending.drain(..excess);
             }
             // The rows its seats may add beyond the gate's lengths: up to the calls it priced.
-            let rows = seats.len() + lengths.iter().sum::<usize>();
+            let drafted = lengths.iter().sum::<usize>();
+            let rows = seats.len() + drafted;
             let calls_chosen = verify_round_calls_of(rows, tally.call_rows.get());
-            tally.gate_room.set(room_in_passes(
-                rows,
-                calls_chosen * widest,
-                prices.pass_rows,
-                0,
-            ));
+            let room = room_in_passes(rows, calls_chosen * widest, prices.pass_rows, 0);
+            let room = waited.rows_within(gap, (seats.len(), drafted), room);
+            tally.gate_room.set(room);
             tally.gate_calls.set(calls_chosen);
             if tally.pass_a_token.get() {
                 let none = seats

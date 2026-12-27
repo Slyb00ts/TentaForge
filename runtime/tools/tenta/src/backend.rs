@@ -3140,6 +3140,7 @@ pub(crate) fn compose_pass_rules(
         first_probe_after: first_probe_after(backend, &facts, compute_capability),
         verify_run_rows: verify_run_rows(backend, facts.shape, compute_capability),
         verify_pass_rows: verify_pass_rows(backend, facts.shape, compute_capability),
+        drafts_end_at_gap: drafts_end_at_gap(backend, &facts, compute_capability),
         draft_pass_a_token: facts.drafter_table == DrafterTable::PassAToken,
         drafter_ends_drafts: drafter_ends_drafts(backend, &facts, compute_capability),
         draft_verify_share: draft_verify_share(backend, &facts),
@@ -3150,6 +3151,29 @@ pub(crate) fn compose_pass_rules(
         tail_balance: tail_balance(backend, &facts, compute_capability),
     };
     (rules, line)
+}
+
+/// **Up to how many requests of NemoChonk Nano's a check ends its drafts at the decode gap**
+/// ([`tenta_serving::concurrent::BackendRules::drafts_end_at_gap`]), by backend, compute capability and cards: every round of two
+/// R9700s, up to eight requests on one GB10 (`evidence/TF-P02-142/drafts-end-at-the-gap-20261227.md`). Elsewhere not measured.
+#[allow(clippy::type_complexity)]
+const NANO_DRAFTS_END_AT_GAP: &[(&str, Option<(u32, u32)>, u32, usize)] = &[
+    ("amd", None, 2, usize::MAX),
+    ("nvidia", Some((12, 1)), 1, 8),
+];
+
+fn drafts_end_at_gap(
+    backend: Backend,
+    facts: &PassFacts<'_>,
+    compute_capability: Option<(u32, u32)>,
+) -> usize {
+    let mut rows = NANO_DRAFTS_END_AT_GAP.iter();
+    rows.find(|row| {
+        facts.shape.gdp != [0; 4]
+            && (row.0, row.2) == (backend.as_str(), facts.cards)
+            && row.1.is_none_or(|own| Some(own) == compute_capability)
+    })
+    .map_or(0, |row| row.3)
 }
 
 /// **The rows one pass of a verify holds** ([`tenta_serving::concurrent::BackendRules::verify_pass_rows`]): one GB10 (sm_121a) checks
@@ -3545,7 +3569,8 @@ const NVIDIA_SM86_NANO_HEAD: tenta_serving::concurrent::DraftBreakEven =
 /// **From nine seats on one draft a request, from thirteen none** (measured 2026-12-27, sixteen clients,
 /// `evidence/TF-P02-142/a-busy-load-never-drafted-20261227.md`). This card checks 32 rows a pass. A check that fits one serves
 /// 253 to 261 tokens a second there and plain rounds behind one another 255; one of two passes stands for 150 to 200 ms, where a
-/// running answer may wait 125. Up to twelve requests a draft each fits (calculated, no load of nine to twelve was served).
+/// running answer may wait 125. Without this row, the drafts ended at the gap instead, 12 to 32 clients served up to 4.5 % less
+/// (`evidence/TF-P02-142/drafts-end-at-the-gap-20261227.md`).
 #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
 const NVIDIA_SM121A_NANO_HEAD: tenta_serving::concurrent::DraftBreakEven =
     tenta_serving::concurrent::DraftBreakEven {
@@ -11472,6 +11497,7 @@ mod pass_rules_tests {
                 draft_pass_a_token: false,
                 drafter_ends_drafts: false,
                 verify_pass_rows: 0,
+                drafts_end_at_gap: 0,
                 draft_verify_share: 0.0,
                 draft_rounds: None,
                 late_probes: false,

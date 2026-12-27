@@ -2151,6 +2151,8 @@ struct Card {
     /// The segments of a prompt of 1K between plain rounds, and one's time.
     segments: usize,
     segment: f64,
+    /// What a running request may wait, where the gate is told.
+    gap: Option<f64>,
 }
 
 /// Two R9700s, NemoChonk Nano MXFP4, 1K prompts, read off AMD's round logs of 2026-12-27.
@@ -2174,6 +2176,7 @@ const R9700_PAIR: Card = Card {
     pass_rows: 0,
     segments: 1,
     segment: 100.0,
+    gap: None,
 };
 
 /// One GB10, the same release, `gt-gnew.log` and `gt-gone.log` of 2026-12-27: a check of more than 32 rows is two passes.
@@ -2208,6 +2211,7 @@ const GB10: Card = Card {
     pass_rows: 32,
     segments: 6,
     segment: 58.0,
+    gap: None,
 };
 
 /// Seconds of a step over `rows` rows on `card`, `verify` for a round that checks drafts.
@@ -2253,7 +2257,8 @@ fn drawn_text(seat: usize, length: usize) -> Vec<u32> {
 }
 
 /// `loads` one behind another, each of so many closed loops of `turns` answers a loop, under `points`; the head is right with
-/// the chance `hits`, a request the next of them: tokens a second by [`card_seconds`], the verify rounds and the drafts.
+/// the chance `hits`, a request the next of them: tokens a second by [`card_seconds`], the verify rounds, the drafts and the
+/// verify rounds longer than the gap, 125 ms where the card states none.
 fn replayed(
     card: Card,
     loads: &[usize],
@@ -2261,7 +2266,7 @@ fn replayed(
     hits: &[f64],
     points: Option<&'static [(usize, f64)]>,
     speculating: bool,
-) -> (f64, usize, u64) {
+) -> (f64, usize, u64, usize) {
     let clients = loads.iter().copied().max().expect("a load");
     let scripts: Vec<Vec<u32>> = (0..clients)
         .map(|seat| drawn_text(seat, 160 + seat * 222 / clients))
@@ -2329,6 +2334,9 @@ fn replayed(
     if let Some(points) = points {
         steps = steps.breaking_even(points);
     }
+    steps.gap = card
+        .gap
+        .map(|gap| std::time::Duration::from_secs_f64(gap / 1e3));
     let seats = u32::try_from(clients).expect("clients");
     let mut world = speculating_world_opening(steps, seats, 470, speculating, 32);
     // (every prompt beside decoders goes in segments, a plain round between two of them)
@@ -2357,6 +2365,7 @@ fn replayed(
     let mut spent = [0.0_f64; 4];
     // (checks of one request beside others: its part of the round's check was lost)
     let mut alone = 0_usize;
+    let mut long = 0_usize;
     // (the requests so far, and those whose prompt is written)
     let (mut seated, mut written) = (0_usize, 0_usize);
     // (whether the last round checked; the checks of more than one pass; the prompts' seconds)
@@ -2405,8 +2414,11 @@ fn replayed(
             let rows = pass.iter().map(|(_, _, run)| run.len()).sum::<usize>();
             let second = card.pass_rows > 0 && rows > card.pass_rows;
             wide += usize::from(second);
-            seconds += card_seconds(card, rows, true);
-            seconds += if warm { 0.0 } else { card.cold / 1e3 };
+            let cold = if warm { 0.0 } else { card.cold / 1e3 };
+            let took = card_seconds(card, rows, true) + cold;
+            // (the prices are lines through the measured points, 2 ms off at most)
+            long += usize::from(took * 1e3 > card.gap.map_or(125.0, |gap| gap + 2.0));
+            seconds += took;
             warm = true;
             rounds += 1;
         }
@@ -2416,6 +2428,7 @@ fn replayed(
             .filter(|(_, kind)| *kind == super::StepKind::Decode)
             .count();
         warm &= stepped == 0;
+        let cold = if warm { 0.0 } else { card.cold / 1e3 };
         // (a request that left says nothing of the ones that step)
         let ahead = !steps.order[ran..]
             .iter()
@@ -2432,6 +2445,7 @@ fn replayed(
         let wrote: usize = steps.cut_calls[segments..].iter().map(Vec::len).sum();
         let wrote = wrote as f64 * card.segment / 1e3;
         drop(steps);
+        world.steps.borrow_mut().cold_check = cold;
         // (a round is told once it is whole: its seats step or commit a turn each)
         let (took, checks) = (seconds - before, rounds > checked);
         let ended = round.verify || round.tokens >= round.seats as u64;
@@ -2458,14 +2472,14 @@ fn replayed(
         .speculation_counts()
         .map_or(0, |counts| counts.drafted);
     println!(
-        "-- x{clients} right {hits:?} row {} spec {speculating}: tokens {tokens} seconds {seconds:.2}, plain off the chain {:.2} s in {:.0}, on it {:.2} s in {:.0}, checks {rounds} ({alone} of one request, {wide} of two passes) drafts {drafted}, prompts {prompts:.1} s",
+        "-- x{clients} right {hits:?} row {} spec {speculating}: tokens {tokens} seconds {seconds:.2}, plain off the chain {:.2} s in {:.0}, on it {:.2} s in {:.0}, checks {rounds} ({alone} of one request, {wide} of two passes, {long} past the gap) drafts {drafted}, prompts {prompts:.1} s",
         points.is_some(),
         spent[0],
         spent[2],
         spent[1],
         spent[3]
     );
-    (tokens as f64 / seconds, rounds, drafted)
+    (tokens as f64 / seconds, rounds, drafted, long)
 }
 
 /// What the gate makes of loads that are busy from their first request on, beside one draft a request in every round.
@@ -2517,11 +2531,48 @@ fn replay_busy_loads(name: &str, card: Card, row: &'static [(usize, f64)], loads
 fn a_busy_load_finds_out_whether_its_drafts_pay() {
     for (hits, least, most) in [(0.9, 1.2, 2.0), (0.3, 0.97, 1.0)] {
         let plain = replayed(R9700_PAIR, &[8], 2, &[hits], None, false).0;
-        let (served, checks, _) = replayed(R9700_PAIR, &[8], 2, &[hits], Some(R9700_ROW), true);
+        let (served, checks, ..) = replayed(R9700_PAIR, &[8], 2, &[hits], Some(R9700_ROW), true);
         let served = served / plain;
         assert!(served > least && served < most, "{hits}: {served}");
         assert!(checks >= 8, "a look of {checks} checks at {hits}");
     }
+}
+
+/// **A round that checks drafts keeps the gap of its requests** ([`tenta_schedule::planner::RoundPrices::rows_within`]), on the
+/// measured round times of one GB10, where a check of more than 32 rows takes 144 ms and more and the first one behind plain
+/// rounds 19 ms more than its price. Twenty requests then check the twelve drafts that one pass holds: more tokens than plain
+/// rounds, where a draft each lost by it.
+///
+/// **Mutations.** The gap not handed to the round's rows; the first check at the price of the others.
+#[test]
+fn a_round_of_drafts_keeps_the_gap() {
+    let keeps = Card {
+        gap: Some(125.0),
+        ..GB10
+    };
+    // (a full pass of 103 ms keeps this one, and the first check behind plain rounds does not)
+    let tight = Card {
+        gap: Some(118.0),
+        ..GB10
+    };
+    let runs = [
+        (keeps, 20, 0.9, false),
+        (keeps, 20, 0.9, true),
+        (GB10, 20, 0.9, true),
+        (keeps, 20, 0.3, true),
+        (tight, 16, 0.9, true),
+    ];
+    let [plain, kept, free, poor, tight] = std::thread::scope(|scope| {
+        runs.map(|(card, clients, hits, speculating)| {
+            scope.spawn(move || replayed(card, &[clients], 2, &[hits], None, speculating))
+        })
+        .map(|run| run.join().expect("a replay"))
+    });
+    assert!(free.3 > 0, "no check is long without the limit");
+    assert_eq!((kept.3, poor.3), (0, 0), "of {} and {}", kept.1, poor.1);
+    assert!(tight.3 == 0 && tight.1 > 0, "{tight:?}");
+    assert!(kept.0 > plain.0 && kept.0 > free.0, "{kept:?} {free:?}");
+    assert!(poor.0 > plain.0 * 0.96, "{poor:?} {plain:?}");
 }
 
 /// The clients of each load and the hit rates its requests take in turn.

@@ -1280,6 +1280,28 @@ impl RoundPrices {
         let calls_apart = calls as f64 - nearest.calls as f64;
         Some((along + calls_apart * self.plain).max(self.plain))
     }
+
+    /// **How many of `more` rows a verify round of `seats` that drafts `drafted` may add and still end within `gap` seconds**, what
+    /// a running client may wait (`BackendRules::decode_gap`): of a round of many requests most get one token or two, and each
+    /// waits for all its rows. All of them where no gap is stated and where the plain step alone is longer.
+    #[must_use]
+    pub fn rows_within(
+        &self,
+        gap: Option<f64>,
+        (seats, drafted): (usize, usize),
+        more: usize,
+    ) -> usize {
+        let Some(gap) = gap.filter(|gap| self.plain <= *gap) else {
+            return more;
+        };
+        let fits = |added: &usize| {
+            let drafted = drafted + added;
+            let calls = verify_round_calls_of(seats + drafted, self.pass_rows);
+            self.verify_seconds(drafted, calls)
+                .is_none_or(|seconds| seconds <= gap)
+        };
+        (1..=more).take_while(fits).count()
+    }
 }
 
 /// **The rows a round of `rows` rows has left** up to `most`: those of the pass its last row lies in and of `more` passes behind it.
@@ -1777,6 +1799,10 @@ pub struct BackendRules {
     /// One GB10 checks 40 rows of NemoChonk Nano in two passes of 32 and takes 152 ms where a line through its rounds of one
     /// said 121 (2026-12-27). Zero where a call is one pass.
     pub verify_pass_rows: usize,
+    /// **Up to how many requests a round has whose drafts end at the decode gap** ([`RoundPrices::rows_within`]), read where
+    /// [`Self::draft_pass_a_token`] is set. A measured row of the backend: one GB10 won with 8 requests and lost with 12 and
+    /// more, where a check of its eight verify lanes serves few and holds up all. Zero ends no draft there.
+    pub drafts_end_at_gap: usize,
     /// **Whether each token of a draft costs the attached drafter a pass of its own**, as a prediction head's does, which reads
     /// the token before it: a request then asks it for the tokens its round verifies and no more. `false` for a drafter that
     /// proposes a block in one pass: that is asked for every request's share, so a pass that drafts for others drafts what they
@@ -2002,6 +2028,7 @@ impl BackendRules {
         verify_run_rows: None,
         draft_pass_a_token: false,
         verify_pass_rows: 0,
+        drafts_end_at_gap: 0,
         draft_verify_share: 0.0,
         draft_rounds: None,
         drafter_ends_drafts: false,
@@ -2556,6 +2583,32 @@ mod tests {
             written: Duration::ZERO,
             owed: Duration::ZERO,
         }
+    }
+
+    /// **A round's rows end where a running client's wait does**: by the price of its passes, and nowhere without a gap or where
+    /// the plain step is past it.
+    ///
+    /// **Mutation.** Count the passes by the drafted rows alone: the second pass is priced as the first.
+    #[test]
+    fn a_rounds_rows_end_at_the_gap() {
+        let price = |calls, extra_rows, seconds, slope| super::VerifyRoundPrice {
+            calls,
+            extra_rows,
+            seconds,
+            slope: Some(slope),
+        };
+        let prices = super::RoundPrices {
+            plain: 0.060,
+            verify: vec![price(1, 16.0, 0.102, 0.002), price(2, 24.0, 0.155, 0.001)],
+            pass_rows: 32,
+        };
+        assert_eq!(prices.rows_within(Some(0.125), (16, 0), 48), 16);
+        assert_eq!(prices.rows_within(Some(0.125), (16, 10), 38), 6);
+        assert_eq!(prices.rows_within(Some(0.0905), (16, 0), 48), 10);
+        assert_eq!(prices.rows_within(Some(0.1505), (16, 0), 48), 19);
+        assert_eq!(prices.rows_within(Some(0.061), (16, 0), 48), 0);
+        assert_eq!(prices.rows_within(Some(0.050), (16, 0), 48), 48);
+        assert_eq!(prices.rows_within(None, (16, 0), 48), 48);
     }
 
     /// **A short last chunk is balanced against the one before it, on the grid, and nothing else is** (ADR-0055

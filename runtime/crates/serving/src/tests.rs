@@ -3157,6 +3157,8 @@ struct ScriptedSteps {
     copy_turn: f64,
     /// The longest gap a running client may see ([`crate::execute::ModelStepExecutor::decode_gap`]).
     gap: Option<Duration>,
+    /// What a check that follows no other takes over its price, in seconds.
+    cold_check: f64,
     /// **Row buffers the serving core handed back**, kept for the next row to be written into.
     ///
     /// One per declared seat at most, which is the bound `PreparedRows` keeps on the real path:
@@ -3695,6 +3697,7 @@ impl ScriptedSteps {
             lone_rounds: None,
             copy_turn: 0.0,
             gap: None,
+            cold_check: 0.0,
             verifies: false,
             verify_start: Vec::new(),
             verify_passes: Vec::new(),
@@ -5344,6 +5347,14 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
 
     fn decode_gap(&self) -> Option<Duration> {
         self.gap
+    }
+
+    fn drafts_gap(&self, _seats: usize) -> Option<f64> {
+        self.gap.map(|gap| gap.as_secs_f64())
+    }
+
+    fn cold_check_seconds(&self) -> f64 {
+        self.cold_check
     }
 
     fn copy_turn_seconds(&self, seats: usize) -> f64 {

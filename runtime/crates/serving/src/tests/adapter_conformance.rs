@@ -11185,3 +11185,49 @@ fn slow_rounds_of_a_loaded_host_leave_the_gate_where_it_was() {
         fixture.shutdown();
     }
 }
+
+/// **A backend's row says up to how many requests a round's drafts end at the gap** (`BackendRules::drafts_end_at_gap`); a
+/// larger round ends them as the gate chose, and so does every round without the row.
+///
+/// **Mutation.** The row not read: a round of nine ends at the gap too.
+#[test]
+fn a_backends_row_ends_the_drafts_of_small_rounds_at_the_gap() {
+    let (mut fixture, mut executor, _execution) = create_conforming_executor(16);
+    for (row, ends) in [(8, [true, false]), (0, [false; 2]), (usize::MAX, [true; 2])] {
+        executor.set_pass_rules(&crate::concurrent::BackendRules {
+            decode_gap: Some(std::time::Duration::from_millis(125)),
+            drafts_end_at_gap: row,
+            ..crate::concurrent::BackendRules::UNBATCHED
+        });
+        let told = [8, 9].map(|seats| executor.drafts_gap(seats));
+        assert_eq!(told, ends.map(|ends| ends.then_some(0.125)), "{row}");
+    }
+    fixture.shutdown();
+}
+
+/// **The first check behind plain rounds is known to take longer** ([`ModelStepExecutor::cold_check_seconds`]): six requests
+/// whose checks take 48 ms, and 78 behind plain rounds, where the drafter reads what it owes. Behind a check nothing is added.
+///
+/// **Mutations.** What it takes over its price not kept; asked of a check behind a check too.
+#[test]
+fn a_check_behind_plain_rounds_is_priced_with_what_the_drafter_owes() {
+    let (mut fixture, executor, _execution) = create_conforming_executor(16);
+    let mut rounds = RoundClock {
+        executor,
+        now: Instant::now(),
+        seats: 6,
+    };
+    rounds.run(6, 6, 20);
+    rounds.run(6, 12, 48);
+    rounds.run(4, 6, 20);
+    assert!(rounds.executor.cold_check_seconds() < 0.001);
+    for _ in 0..2 {
+        rounds.run(1, 12, 78);
+        rounds.run(3, 12, 48);
+        assert!(rounds.executor.cold_check_seconds() < 0.001);
+        rounds.run(4, 6, 20);
+        let owes = rounds.executor.cold_check_seconds();
+        assert!((0.028..0.032).contains(&owes), "{owes}");
+    }
+    fixture.shutdown();
+}
