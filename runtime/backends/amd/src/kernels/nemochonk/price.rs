@@ -440,7 +440,7 @@ pub(crate) fn mapped_bytes(bytes: u64) -> io::Result<u64> {
 }
 
 /// What a card's budget holds when it lends the rows of a verify their large room beside one seat of `positions` positions: that
-/// memory, what has to stay idle beside it, and the seat.
+/// memory, what has to stay idle beside it, and the seat with the head's rows.
 pub(crate) fn drafting_budget(positions: usize) -> io::Result<u64> {
     let shares = seat_state(1, PAIR_CARDS).map_err(other)?;
     let records = NanoGdpLayout::for_ranks(PAIR_CARDS).map_err(other)?;
@@ -450,8 +450,15 @@ pub(crate) fn drafting_budget(positions: usize) -> io::Result<u64> {
     let mut most = 0;
     for (rank, (waiting, record)) in waiting.into_iter().zip(&records).enumerate() {
         let extent = SeatRoomShape::extent_bytes(CacheBlock::of(rank, PAIR_CARDS));
-        let seat =
-            mapped_bytes(RecordShape::of(record).bytes as u64)? + extents * mapped_bytes(extent)?;
+        let head = if rank + 1 == PAIR_CARDS {
+            let pieces = SeatRoomShape::head_pieces(extents as usize) as u64;
+            pieces * mapped_bytes(SeatRoomShape::HEAD_PIECE_BYTES)?
+        } else {
+            0
+        };
+        let seat = mapped_bytes(RecordShape::of(record).bytes as u64)?
+            + extents * mapped_bytes(extent)?
+            + head;
         most = most.max(mapped_bytes(waiting)? + LOAN_SPARE + seat);
     }
     Ok(most)

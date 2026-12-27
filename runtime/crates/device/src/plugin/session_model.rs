@@ -2261,7 +2261,8 @@ pub struct PreparedSpanTensor<'a, B> {
 impl<'a> SpanTensorCall<'a> {
     /// **A load run as a tensor-parallel group, before its first write** (ABI 23): the load this
     /// session holds, still loading, and `ranks` — each a device this session opened, in rank order
-    /// — that are a group ([`crate::plugin::repr::admit_tensor_span`]). Refused here before any
+    /// — that are a group ([`crate::plugin::repr::admit_tensor_span`]), each with the byte budget of its own card or zero
+    /// under the load's `policy` ([`crate::plugin::repr::admit_rank_pools`]). Refused here before any
     /// effect otherwise; rank zero's device being the load's own and the engines running the group
     /// are the backend's to check.
     pub fn prepare<B>(
@@ -2269,7 +2270,8 @@ impl<'a> SpanTensorCall<'a> {
         source: &'a CurrentSourceOperation<'a, B>,
         expected_security: SecurityEnvelope,
         load: &ModelLoadFront,
-        ranks: &[&DeviceFront],
+        ranks: &[(&DeviceFront, u64)],
+        policy: &WorkspacePolicyRepr,
     ) -> PluginResult<PreparedSpanTensor<'a, B>> {
         let function = GroupFunction::SpanTensor;
         let (session, permit) = self.take();
@@ -2283,14 +2285,18 @@ impl<'a> SpanTensorCall<'a> {
         representations
             .try_reserve_exact(ranks.len())
             .map_err(|_| malformed(function))?;
-        for device in ranks {
+        for &(device, pool_bytes) in ranks {
             let rank_owner = device_owner(&session, device, function)?;
             if rank_owner.security != owner.security {
                 return Err(malformed(function));
             }
-            representations.push(crate::plugin::repr::TensorRankRepr::new(rank_owner.device));
+            representations.push(crate::plugin::repr::TensorRankRepr::with_pool(
+                rank_owner.device,
+                pool_bytes,
+            ));
         }
         crate::plugin::repr::admit_tensor_span(&representations)?;
+        crate::plugin::repr::admit_rank_pools(&representations, policy)?;
         Ok(PreparedSpanTensor {
             permit,
             load: load.handle,

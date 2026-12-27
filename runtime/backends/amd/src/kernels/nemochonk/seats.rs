@@ -11,6 +11,11 @@
 //! every program to all the seat keeps, and the programs find the list and the record in an *entry* of
 //! [`ENTRY_BYTES`].
 //!
+//! **The prediction head** ([`super::head`]) is one more sparse layer, whole on the last card. While it is attached every
+//! block also has a part for it there ([`CacheBlock::HEAD`]), in pieces of its own beside the others, so a handle of a prefix
+//! has the head's rows of its positions as it has the layers'. A position the head has not read is made zeros before anybody
+//! may see it ([`SeatRoom::blank`]).
+//!
 //! **Memory.** Both are taken from a card's byte budget as seats ask for them, on all cards or on none, and stay backed when
 //! a seat is done: the next one maps nothing. What lies idle is given back only once the other kind is short of room, or for
 //! another workspace of the card ([`SeatRoom::trim`]). Which record is whose the shared table says
@@ -44,6 +49,9 @@ const CODES: usize = 256;
 const UNIT_BYTES: usize = CODES;
 /// Blocks of one piece of card memory. A piece is a whole number of huge pages on either card of a pair.
 pub(super) const EXTENT_BLOCKS: usize = 64;
+/// Pieces of the blocks that share one piece of the head's memory. A piece's own part would be 1.25 MiB of huge pages of two;
+/// that of eight is five whole ones.
+const HEAD_EXTENTS: usize = 8;
 /// Bytes of a row's entry: the addresses of the seat's record, of its list of blocks, and of the places of the codes and
 /// of the index row of the row's own position.
 pub(super) const ENTRY_BYTES: usize = 32;
@@ -64,22 +72,31 @@ pub(super) const KEPT_RECORDS: usize = 8;
 const _: () =
     assert!(NANO.query_heads == HEADS && BLOCK_POSITIONS == PAIR_CARDS * GRID_BLOCK_POSITIONS);
 
-/// One card's part of a block.
+/// One card's part of a block, or the prediction head's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct CacheBlock {
-    /// The card's own positions of a block.
+    /// The positions of a block whose keys and values lie behind each other.
     pub(super) places: usize,
-    /// Whether the card has the index rows.
-    indexed: bool,
+    /// The planes of keys and values, and of index rows: one for each sparse layer that has them here.
+    planes: usize,
+    indexes: usize,
 }
 
 impl CacheBlock {
     pub(super) const fn of(rank: usize, cards: usize) -> Self {
         Self {
             places: BLOCK_POSITIONS / cards,
-            indexed: rank + 1 == cards,
+            planes: SPARSE_LAYERS,
+            indexes: if rank + 1 == cards { SPARSE_LAYERS } else { 0 },
         }
     }
+    /// The head's part of a block. Its two runs of sixteen positions are planes of their own, as if either lay on a card of
+    /// a pair, so the programs that choose for a pair and attend on its cards do so for the head on one.
+    pub(super) const HEAD: Self = Self {
+        places: GRID_BLOCK_POSITIONS,
+        planes: PAIR_CARDS,
+        indexes: 1,
+    };
     /// Where the keys, the values and the index rows of the sparse layer `ordinal` begin in the part.
     pub(super) const fn keys(self, ordinal: usize) -> usize {
         ordinal * self.places * 2 * CODES
@@ -88,10 +105,10 @@ impl CacheBlock {
         self.keys(ordinal) + self.places * CODES
     }
     pub(super) const fn index(self, ordinal: usize) -> usize {
-        self.keys(SPARSE_LAYERS) + ordinal * BLOCK_POSITIONS * NANO_INDEX_COLUMNS
+        self.keys(self.planes) + ordinal * BLOCK_POSITIONS * NANO_INDEX_COLUMNS
     }
     pub(super) const fn bytes(self) -> usize {
-        self.index(if self.indexed { SPARSE_LAYERS } else { 0 })
+        self.index(self.indexes)
     }
     /// The distance of two blocks in positions of 256 codes.
     pub(super) const fn units(self) -> usize {
@@ -180,6 +197,12 @@ impl SeatRoomShape {
     pub(super) const fn extent_bytes(shape: CacheBlock) -> u64 {
         (EXTENT_BLOCKS * shape.bytes()) as u64
     }
+    /// The pieces of the head's memory beside `extents` pieces of the blocks, and the bytes of one.
+    pub(super) const fn head_pieces(extents: usize) -> usize {
+        extents.div_ceil(HEAD_EXTENTS)
+    }
+    pub(super) const HEAD_PIECE_BYTES: u64 =
+        HEAD_EXTENTS as u64 * Self::extent_bytes(CacheBlock::HEAD);
 }
 
 /// What the seats keep on one card.
@@ -188,12 +211,23 @@ struct SeatCard {
     budget: Option<PoolLedger>,
     shape: CacheBlock,
     blocks: SlotArena,
+    /// The head's part of the blocks, on the last card while a head is attached: a piece for [`HEAD_EXTENTS`] of theirs, with
+    /// memory while one of them has some.
+    head: Option<SlotArena>,
     /// None on a card that steps no heads.
     records: Option<SlotArena>,
     record: RecordShape,
     lists: MemoryBuffer,
     /// What the card's budget lends the rows of a verify, and has back when a seat is short.
     lent: u64,
+}
+
+/// Where the head's part of the blocks begins, by address.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct HeadHomes {
+    /// The keys and the values of the first and of the second sixteen positions of a block.
+    pub(super) runs: [(u64, u64); PAIR_CARDS],
+    pub(super) index: u64,
 }
 
 /// The blocks a seat lacks, and those there are for it, which are fewer.
@@ -252,7 +286,9 @@ pub(super) struct SeatRoom {
     /// The blocks of each seat, as the cards' lists name them, and the positions it is promised.
     rows: Vec<Vec<u32>>,
     promised: Vec<usize>,
-    /// The blocks a lone seat could have when the room was opened.
+    /// The first position of each seat behind all that the head has read or [`Self::blank`] has emptied.
+    viewed: Vec<usize>,
+    /// The blocks a lone seat could have when the room was opened, or when a head came or went.
     most: usize,
 }
 
@@ -288,6 +324,7 @@ impl SeatRoom {
                     .transpose()?,
                 context: context.clone(),
                 shape: part,
+                head: None,
                 record,
                 lists,
                 budget,
@@ -314,6 +351,7 @@ impl SeatRoom {
             kept: Default::default(),
             rows: vec![Vec::new(); shape.seats],
             promised: vec![0; shape.seats],
+            viewed: vec![0; shape.seats],
             most: 0,
         };
         for slot in (0..SHADOWS).chain([zeros]) {
@@ -360,26 +398,18 @@ impl SeatRoom {
     /// Backs a piece on every card, or on none where one is short of room.
     fn place(&mut self, piece: Piece) -> io::Result<bool> {
         for rank in 0..self.cards.len() {
-            let SeatCard {
-                context,
-                blocks,
-                records,
-                ..
-            } = &mut self.cards[rank];
-            let (arena, slot) = match piece {
-                Piece::Blocks(slot) => (blocks, slot),
-                Piece::Record(slot) => match records {
-                    Some(records) => (records, slot),
-                    None => continue,
-                },
-            };
-            if arena.holds_parked() {
-                arena.trim(context);
+            let (context, arenas) = self.cards[rank].arenas(piece);
+            let mut placed = Ok(());
+            for (arena, slot) in arenas.into_iter().flatten() {
+                if arena.holds_parked() {
+                    arena.trim(context);
+                }
+                placed = placed.and_then(|()| arena.map(context, slot).map(drop));
             }
-            match arena.map(context, slot) {
-                Ok(_) => {}
+            match placed {
+                Ok(()) => {}
                 Err(error) if short(&error) => {
-                    self.take_away(piece, rank)?;
+                    self.take_away(piece, rank + 1)?;
                     return Ok(false);
                 }
                 Err(error) => return Err(error),
@@ -388,14 +418,23 @@ impl SeatRoom {
         Ok(true)
     }
 
-    /// Gives a piece back on the first `ranks` cards.
+    /// Gives a piece back on the first `ranks` cards, as far as they have it. One of the blocks is no longer among the backed
+    /// ones, and the head's piece stays while another that shares it is.
     fn take_away(&mut self, piece: Piece, ranks: usize) -> io::Result<()> {
+        let shared = match piece {
+            Piece::Blocks(extent) => {
+                let group = extent / HEAD_EXTENTS;
+                self.backed_extents().any(|at| at / HEAD_EXTENTS == group)
+            }
+            Piece::Record(_) => false,
+        };
         for card in &mut self.cards[..ranks] {
-            match (piece, &mut card.records) {
-                (Piece::Blocks(slot), _) => card.blocks.unmap(&card.context, slot)?,
-                (Piece::Record(slot), Some(records)) => records.unmap(&card.context, slot)?,
-                (Piece::Record(_), None) => false,
-            };
+            let (context, [own, head]) = card.arenas(piece);
+            for (arena, slot) in [own, head.filter(|_| !shared)].into_iter().flatten() {
+                if arena.is_mapped(slot) {
+                    arena.unmap(context, slot)?;
+                }
+            }
         }
         Ok(())
     }
@@ -519,12 +558,21 @@ impl SeatRoom {
         })
     }
 
+    /// Backed pieces of the blocks, counted, and the head's pieces that no other backed one shares with them.
+    fn count(&self, extents: impl Iterator<Item = usize>) -> [u64; 2] {
+        let mut stay = self.backed.clone();
+        let extents = extents.inspect(|&extent| stay[extent] = false).count();
+        let groups = self.backed.chunks(HEAD_EXTENTS);
+        let groups = groups.zip(stay.chunks(HEAD_EXTENTS));
+        let heads = groups.filter(|(before, stay)| before.contains(&true) && !stay.contains(&true));
+        [extents as u64, heads.count() as u64]
+    }
+
     /// What lies idle on each card, what it lends the rows of a verify included.
     fn idle(&self) -> impl Fn(&SeatCard) -> u64 + use<> {
-        let pieces = [self.idle_pieces(), self.idle_extents().count()].map(|count| count as u64);
-        move |card| {
-            card.lent + pieces[0] * card.record_charge() + pieces[1] * card.blocks.slot_charge()
-        }
+        let records = self.idle_pieces() as u64;
+        let extents = self.count(self.idle_extents());
+        move |card| card.lent + records * card.record_charge() + card.blocks_charge(extents)
     }
 
     /// Whether that much is free, with nothing given back.
@@ -550,17 +598,15 @@ impl SeatRoom {
                 .iter()
                 .for_each(|&block| kept[block as usize / EXTENT_BLOCKS] = true);
         }
-        let extents = self
-            .backed_extents()
-            .filter(|extent| !kept[*extent])
-            .count();
-        let extents = (extents - self.idle_extents().count()) as u64;
-        let idle = self.idle();
+        // What lies idle is among them.
+        let extents = self.count(self.backed_extents().filter(|extent| !kept[*extent]));
+        let records = self.idle_pieces() as u64 + over;
         if self.lacks(bytes, |card| {
-            idle(card) + over * card.record_charge() + extents * card.blocks.slot_charge()
+            card.lent + records * card.record_charge() + card.blocks_charge(extents)
         }) {
             return None;
         }
+        let idle = self.idle();
         let missing = self.cards.iter().zip(bytes).filter_map(|(card, bytes)| {
             let room = card.budget.as_ref()?.available() + idle(card);
             Some((bytes + LOAN_SPARE).saturating_sub(room))
@@ -589,43 +635,54 @@ impl SeatRoom {
         }
     }
 
-    /// How many more pieces of `charge` bytes a card every budget could back, `idle` bytes a card given back.
-    fn pieces(&self, charge: impl Fn(&SeatCard) -> u64, idle: impl Fn(&SeatCard) -> u64) -> usize {
-        let cards = self.cards.iter().filter(|card| charge(card) > 0);
-        let room = cards.filter_map(|card| {
-            let budget = card.budget.as_ref()?;
-            Some((budget.available() + card.lent + idle(card)) / charge(card))
-        });
-        room.min().map_or(usize::MAX, |pieces| {
-            usize::try_from(pieces).unwrap_or(usize::MAX)
-        })
-    }
-
     /// The blocks a seat could take now.
     pub(super) fn free(&self) -> usize {
         let records = self.idle_pieces() as u64;
-        let more = self.pieces(
-            |card| card.blocks.slot_charge(),
-            |card| records * card.record_charge(),
-        );
-        let bare = self.backed.iter().enumerate();
-        let bare = bare.filter(|(_, backed)| !**backed).take(more);
-        let blocks = bare.map(|(at, _)| self.blocks_in(at).len());
-        self.table.free_blocks() + blocks.sum::<usize>()
+        let room = |card: &SeatCard| {
+            let budget = card.budget.as_ref()?;
+            Some(budget.available() + card.lent + records * card.record_charge())
+        };
+        let mut rooms = self.cards.iter().map(room).collect::<Vec<_>>();
+        // The first piece without memory is backed first. One of the head's comes with the first that needs it.
+        let mut opened = None;
+        let mut blocks = self.table.free_blocks();
+        for (extent, _) in self.backed.iter().enumerate().filter(|(_, own)| !**own) {
+            let group = extent / HEAD_EXTENTS;
+            for (card, room) in self.cards.iter().zip(&mut rooms) {
+                let bare = |head: &&SlotArena| opened != Some(group) && !head.is_mapped(group);
+                let head = card
+                    .head
+                    .as_ref()
+                    .filter(bare)
+                    .map_or(0, SlotArena::slot_charge);
+                let Some(room) = room else { continue };
+                match room.checked_sub(card.blocks.slot_charge() + head) {
+                    Some(left) => *room = left,
+                    None => return blocks,
+                }
+            }
+            opened = Some(group);
+            blocks += self.blocks_in(extent).len();
+        }
+        blocks
     }
 
-    /// The blocks a lone seat could have when the room was opened.
+    /// The blocks a lone seat could have when the room was opened, or when a head came or went.
     pub(super) const fn most(&self) -> usize {
         self.most
     }
 
     /// The records [`Self::acquire`] could back now, and the bytes of one over all cards.
     pub(super) fn record_supply(&self) -> (usize, u64) {
-        let [extents, kept] =
-            [self.idle_extents().count(), self.idle_kept().count()].map(|own| own as u64);
-        let more = self.pieces(SeatCard::record_charge, |card| {
-            extents * card.blocks.slot_charge() + kept * card.record_charge()
+        let extents = self.count(self.idle_extents());
+        let kept = self.idle_kept().count() as u64;
+        let more = self.cards.iter().filter(|card| card.records.is_some());
+        let more = more.filter_map(|card| {
+            let room = card.budget.as_ref()?.available() + card.lent + card.blocks_charge(extents);
+            Some(room / card.record_charge() + kept)
         });
+        let more = more.min().unwrap_or(u64::MAX);
+        let more = usize::try_from(more).unwrap_or(usize::MAX);
         let bytes = self.cards.iter().map(SeatCard::record_charge).sum();
         (self.idle_records().len().saturating_add(more), bytes)
     }
@@ -660,11 +717,12 @@ impl SeatRoom {
     pub(super) fn retire(&mut self, seat: usize) {
         self.lapse(seat);
         self.forget_kept(seat);
+        self.viewed[seat] = 0;
         self.records.give(RecordKind::State, seat);
     }
 
     /// Promises a seat the blocks of its first `positions` positions, or answers what is missing with nothing taken. What a
-    /// seat has beyond them and beyond the `held` positions it stores goes back.
+    /// seat has beyond them and beyond the `held` positions it stores goes back, but for what the head has read ahead.
     pub(super) fn promise(
         &mut self,
         seat: usize,
@@ -676,7 +734,9 @@ impl SeatRoom {
             return Ok(Some(shortage));
         }
         self.promised[seat] = positions;
-        self.keep(seat, held.max(positions))?;
+        // The head may have stored the seat's next row already, in a block behind those of its positions.
+        let stored = if held > 0 { self.viewed[seat] } else { 0 };
+        self.keep(seat, held.max(positions).max(stored))?;
         Ok(None)
     }
 
@@ -754,6 +814,7 @@ impl SeatRoom {
     /// its own back and has the promise in others, as far as there are any: a pass takes what is missing, or is refused.
     pub(super) fn clear(&mut self, seat: usize) -> io::Result<usize> {
         self.lapse(seat);
+        self.viewed[seat] = 0;
         let promised = self.promised[seat];
         if self.table.frozen_positions(seat).map_err(other)? == 0 {
             return self.keep(seat, promised);
@@ -772,6 +833,7 @@ impl SeatRoom {
 
     /// Holds the blocks of a seat's first `positions` positions for a handle. They are numbered alike on every card.
     pub(super) fn share(&mut self, seat: usize, positions: usize) -> io::Result<Vec<u32>> {
+        self.blank(seat, positions)?;
         let shared = self.table.share(seat, positions / BLOCK_POSITIONS);
         shared.map_err(other)
     }
@@ -786,6 +848,7 @@ impl SeatRoom {
         self.keep(seat, 0)?;
         self.table.adopt(seat, blocks).map_err(other)?;
         self.rows[seat] = blocks.to_vec();
+        self.viewed[seat] = blocks.len() * BLOCK_POSITIONS;
         self.list(seat, 0)?;
         // the blocks the seat gave are more than it lacks
         self.reserve(seat, self.promised[seat]).map(|_| ())
@@ -832,21 +895,18 @@ impl SeatRoom {
     /// Gives memory to the record `at` for a state that is kept. A server that has warmed its pool has all of it in blocks, so
     /// those that lie idle go for the record, and the idle records of seats, but only where they are enough.
     fn back_kept(&mut self, at: usize) -> io::Result<bool> {
-        let short = |room: &Self, [extents, records]: [usize; 2]| {
+        let short = |room: &Self, extents: [u64; 2], records: usize| {
             room.cards.iter().any(|card| {
-                let idle = extents as u64 * card.blocks.slot_charge()
-                    + records as u64 * card.record_charge();
+                let idle = card.blocks_charge(extents) + records as u64 * card.record_charge();
                 let budget = card.budget.as_ref();
                 budget.is_some_and(|budget| budget.available() + idle < card.record_charge())
             })
         };
-        if short(
-            self,
-            [self.idle_extents().count(), self.idle_records().len()],
-        ) {
+        let idle = self.count(self.idle_extents());
+        if short(self, idle, self.idle_records().len()) {
             return Ok(false);
         }
-        while short(self, [0; 2]) && (self.give_extent()? || self.give_record()?) {}
+        while short(self, [0; 2], 0) && (self.give_extent()? || self.give_record()?) {}
         self.place(Piece::Record(self.zeros + 1 + at))
     }
 
@@ -944,12 +1004,16 @@ impl SeatRoom {
 
     // ---- a seat that leaves its cards ------------------------------------------------------------
 
-    /// The bytes of all that a seat of `positions` positions keeps on each card: its record, and its blocks behind it.
+    /// The bytes of all that a seat of `positions` positions keeps on each card: its record, its blocks behind it, and then the
+    /// head's part of them.
     pub(super) fn seat_bytes(&self, positions: usize) -> Vec<usize> {
         let blocks = positions.div_ceil(BLOCK_POSITIONS);
         let cards = self.cards.iter();
         cards
-            .map(|card| card.record.bytes + blocks * card.shape.bytes())
+            .map(|card| {
+                let head = card.head.as_ref().map_or(0, |_| CacheBlock::HEAD.bytes());
+                card.record.bytes + blocks * (card.shape.bytes() + head)
+            })
             .collect()
     }
 
@@ -984,9 +1048,166 @@ impl SeatRoom {
                 Some(way(own, page, count * bytes))
             });
             copies.push(run.collect());
+            let cards = self.cards.iter().zip(pages);
+            let run = cards.map(|(card, page)| {
+                let head = card.head.as_ref()?;
+                let bytes = CacheBlock::HEAD.bytes();
+                let own = head.va() + u64::from(block) * bytes as u64;
+                let page = page + (card.record.bytes + blocks.len() * card.shape.bytes()) as u64;
+                Some(way(own, page + (at * bytes) as u64, count * bytes))
+            });
+            copies.push(run.collect());
             at += count;
         }
+        copies.retain(|cards| cards.iter().any(Option::is_some));
         Ok(copies)
+    }
+
+    // ---- what the prediction head keeps of the seats ----------------------------------------------
+
+    /// Has every block keep the head's rows too. The answer is false, with nothing changed, where the last card has no room for
+    /// those of the blocks that hold something. No step may be under way.
+    pub(super) fn open_view(&mut self) -> io::Result<bool> {
+        let pieces = SeatRoomShape::head_pieces(self.shape.extents());
+        let bytes = SeatRoomShape::HEAD_PIECE_BYTES;
+        // What lies idle has its memory anew, with a part for the head.
+        while self.give_extent()? {}
+        let mut held = self
+            .backed_extents()
+            .map(|extent| extent / HEAD_EXTENTS)
+            .collect::<Vec<_>>();
+        held.dedup();
+        let Some(card) = self.cards.last_mut().filter(|card| card.head.is_none()) else {
+            return Err(refused("a second prediction head beside the seats"));
+        };
+        let mut head = match card.budget.clone() {
+            Some(budget) => SlotArena::reserve_under(&card.context, pieces, bytes, budget)?,
+            None => SlotArena::reserve(&card.context, pieces, bytes)?,
+        };
+        let placed = held.iter().try_for_each(|&piece| {
+            head.map(&card.context, piece)?;
+            Ok(())
+        });
+        card.head = Some(head);
+        self.viewed.fill(0);
+        match placed {
+            Ok(()) => {
+                self.most = self.whole();
+                Ok(true)
+            }
+            Err(error) => {
+                self.close_view();
+                if short(&error) { Ok(false) } else { Err(error) }
+            }
+        }
+    }
+
+    /// The blocks keep the head's rows no more. No step may be under way.
+    pub(super) fn close_view(&mut self) {
+        if let Some(card) = self.cards.last_mut() {
+            // The arena gives its pieces and their charge back.
+            card.head = None;
+        }
+        self.most = self.whole();
+    }
+
+    /// The blocks a lone seat could have now, were it the only holder.
+    fn whole(&self) -> usize {
+        let held = (0..self.shape.blocks).filter(|&block| self.table.holders(block as u32) > 0);
+        self.free() + held.count()
+    }
+
+    /// Where the head's rows begin on the last card: the keys and the values of either run of sixteen positions of a block, and
+    /// the index rows. None without a head.
+    pub(super) fn view(&self) -> Option<HeadHomes> {
+        let first = self.cards.last()?.head.as_ref()?.va();
+        let at = |place: usize| first + place as u64;
+        let own = CacheBlock::HEAD;
+        Some(HeadHomes {
+            runs: [0, 1].map(|run| (at(own.keys(run)), at(own.values(run)))),
+            index: at(own.index(0)),
+        })
+    }
+
+    /// The entry of a row of the head: where the row before it lies, the seat's list, and the places of the codes and of the
+    /// index row of its own `position`.
+    pub(super) fn view_entry(
+        &self,
+        before: u64,
+        seat: usize,
+        position: usize,
+    ) -> io::Result<[u8; ENTRY_BYTES]> {
+        let first = self.view().ok_or_else(|| refused("a row of no head"))?;
+        let block = self.rows[seat].get(position / BLOCK_POSITIONS);
+        let block = *block.ok_or_else(|| refused("a position without its block"))? as usize;
+        let behind = (block * CacheBlock::HEAD.bytes()) as u64;
+        let within = position % BLOCK_POSITIONS;
+        let (run, place) = (within / GRID_BLOCK_POSITIONS, within % GRID_BLOCK_POSITIONS);
+        let [_, list] = self.entry(self.cards.len() - 1, seat);
+        Ok(entry_bytes([
+            before,
+            list,
+            first.runs[run].0 + behind + (place * CODES) as u64,
+            // The store adds where the index rows begin in a block.
+            first.runs[0].0 + behind + (within * NANO_INDEX_COLUMNS) as u64,
+        ]))
+    }
+
+    /// Makes zeros of the head's rows that a seat has not read in front of the position `to`, so that what an earlier seat left
+    /// there is nobody's. No packet in flight reads them.
+    pub(super) fn blank(&mut self, seat: usize, to: usize) -> io::Result<()> {
+        let from = self.viewed[seat];
+        let Self {
+            cards,
+            rows,
+            viewed,
+            ..
+        } = self;
+        let Some(head) = cards.last_mut().and_then(|card| card.head.as_mut()) else {
+            return Ok(());
+        };
+        const HEAD_BLOCKS: usize = HEAD_EXTENTS * EXTENT_BLOCKS;
+        let own = CacheBlock::HEAD;
+        for start in (from..to).filter(|at| *at == from || at.is_multiple_of(GRID_BLOCK_POSITIONS))
+        {
+            let end = to.min((start / GRID_BLOCK_POSITIONS + 1) * GRID_BLOCK_POSITIONS);
+            let block = rows[seat].get(start / BLOCK_POSITIONS);
+            let block = *block.ok_or_else(|| refused("a position without its block"))? as usize;
+            let within = start % BLOCK_POSITIONS;
+            let (run, place) = (within / GRID_BLOCK_POSITIONS, within % GRID_BLOCK_POSITIONS);
+            let first = block % HEAD_BLOCKS * own.bytes();
+            for (at, bytes) in [
+                (own.keys(run) + place * CODES, CODES),
+                (own.values(run) + place * CODES, CODES),
+                (
+                    own.index(0) + within * NANO_INDEX_COLUMNS,
+                    NANO_INDEX_COLUMNS,
+                ),
+            ] {
+                head.zero_range(block / HEAD_BLOCKS, first + at, (end - start) * bytes)?;
+            }
+        }
+        viewed[seat] = from.max(to);
+        Ok(())
+    }
+
+    /// The rows the head stored of a seat from `position` on are nobody's: the call that ran them was dropped.
+    pub(super) fn unsees(&mut self, seat: usize, position: usize) {
+        self.viewed[seat] = self.viewed[seat].min(position);
+    }
+
+    /// A seat has come back with the head's rows of all its positions.
+    pub(super) fn came_back(&mut self, seat: usize, positions: usize) {
+        self.viewed[seat] = positions;
+    }
+
+    /// The head stores the row of a seat at `position`, behind all that it has read of it before or among that.
+    pub(super) fn sees(&mut self, seat: usize, position: usize) -> io::Result<()> {
+        if position > self.viewed[seat] {
+            self.blank(seat, position)?;
+        }
+        self.viewed[seat] = self.viewed[seat].max(position + 1);
+        Ok(())
     }
 
     // ---- the records -----------------------------------------------------------------------------
@@ -1078,18 +1299,13 @@ impl SeatRoom {
         } else {
             scrap
         };
-        let index = if shape.indexed {
+        let index = if shape.indexes > 0 {
             first + (within * NANO_INDEX_COLUMNS) as u64
         } else {
             scrap
         };
         let [record, list] = self.entry(rank, seat);
-        let mut bytes = [0; ENTRY_BYTES];
-        let words = [record, list, codes, index];
-        for (part, word) in bytes.as_chunks_mut::<8>().0.iter_mut().zip(words) {
-            *part = word.to_le_bytes();
-        }
-        Ok(bytes)
+        Ok(entry_bytes([record, list, codes, index]))
     }
 
     /// The first `count` of the card's own positions of a seat, as a list names them.
@@ -1140,6 +1356,15 @@ impl SeatRoom {
     }
 }
 
+/// The bytes of an entry.
+fn entry_bytes(words: [u64; ENTRY_BYTES / 8]) -> [u8; ENTRY_BYTES] {
+    let mut bytes = [0; ENTRY_BYTES];
+    for (part, word) in bytes.as_chunks_mut::<8>().0.iter_mut().zip(words) {
+        *part = word.to_le_bytes();
+    }
+    bytes
+}
+
 /// Whether a record has memory on every card that has records.
 fn backed(cards: &[SeatCard], slot: usize) -> bool {
     let mut records = cards.iter().filter_map(|card| card.records.as_ref());
@@ -1159,6 +1384,23 @@ impl SeatCard {
     fn record_charge(&self) -> u64 {
         self.records.as_ref().map_or(0, SlotArena::slot_charge)
     }
+    /// What it grants for so many pieces of the blocks, and of the head's part of them.
+    fn blocks_charge(&self, [extents, heads]: [u64; 2]) -> u64 {
+        let head = self.head.as_ref().map_or(0, SlotArena::slot_charge);
+        extents * self.blocks.slot_charge() + heads * head
+    }
+    /// Where a piece lies on the card: the arenas that have a part of it, and the number of the part in each.
+    fn arenas(&mut self, piece: Piece) -> (&NativeContext, [Option<(&mut SlotArena, usize)>; 2]) {
+        let parts = match piece {
+            Piece::Blocks(extent) => {
+                let head = self.head.as_mut();
+                let head = head.map(|head| (head, extent / HEAD_EXTENTS));
+                [Some((&mut self.blocks, extent)), head]
+            }
+            Piece::Record(slot) => [self.records.as_mut().map(|own| (own, slot)), None],
+        };
+        (&self.context, parts)
+    }
     /// Writes bytes at a place of a block.
     fn write(&mut self, block: usize, place: usize, bytes: &[u8]) -> io::Result<()> {
         let within = block % EXTENT_BLOCKS * self.shape.bytes() + place;
@@ -1168,6 +1410,19 @@ impl SeatCard {
 
 #[cfg(test)]
 impl SeatRoom {
+    /// Takes the memory of all blocks that hold nothing, as a seat that needs a record does. The answer is how many of the head's
+    /// pieces went.
+    pub(super) fn bare(&mut self) -> usize {
+        let pieces = |room: &Self| {
+            let head = room.cards.last().and_then(|card| card.head.as_ref());
+            head.map_or(0, |head| {
+                (0..head.slots()).filter(|&at| head.is_mapped(at)).count()
+            })
+        };
+        let before = pieces(self);
+        while self.give_extent().unwrap() {}
+        before - pieces(self)
+    }
     /// The card's part of a record.
     pub(super) fn record(&self, rank: usize) -> RecordShape {
         self.cards[rank].record
@@ -1211,7 +1466,7 @@ impl SeatRoom {
                 (own, shape.keys(ordinal) + place, CODES),
                 (own, shape.values(ordinal) + place, CODES),
                 (
-                    shape.indexed,
+                    shape.indexes > 0,
                     shape.index(ordinal) + within * NANO_INDEX_COLUMNS,
                     NANO_INDEX_COLUMNS,
                 ),
@@ -1234,8 +1489,13 @@ fn the_parts_of_a_block_have_the_agreed_bytes() {
     assert_eq!(CacheBlock::of(0, 2).bytes(), 65_536);
     assert_eq!(CacheBlock::of(1, 2).bytes(), 98_304);
     assert!(CacheBlock::of(1, 2).bytes() <= CacheBlock::SCRAP_BYTES);
-    for rank in 0..2 {
-        let bytes = SeatRoomShape::extent_bytes(CacheBlock::of(rank, 2));
+    // 640 bytes a position of the head's, whole blocks of 256 codes, and each half as its card's in a pair.
+    let head = CacheBlock::HEAD;
+    assert_eq!((head.bytes(), head.units()), (BLOCK_POSITIONS * 640, 80));
+    assert_eq!([head.keys(1), head.values(1)], [8_192, 12_288]);
+    assert_eq!(head.slot(&[7, 3], 17), Some(3 * 80 + 1));
+    let pieces = [0, 1].map(|rank| SeatRoomShape::extent_bytes(CacheBlock::of(rank, 2)));
+    for bytes in pieces.into_iter().chain([SeatRoomShape::HEAD_PIECE_BYTES]) {
         assert_eq!(bytes % (2 << 20), 0);
     }
     let shape = CacheBlock::of(1, 2);

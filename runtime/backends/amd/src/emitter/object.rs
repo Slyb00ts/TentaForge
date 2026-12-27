@@ -198,8 +198,7 @@ use super::{
     nano_book_product_program, nano_coarse_codes_program, nano_coarse_list_program,
     nano_coarse_pick_program, nano_coarse_ranks_program, nano_coarse_rows_program,
     nano_delta_program, nano_expert_tiles_program, nano_grid_product_program,
-    nano_head_dots_program, nano_head_join_program, nano_head_store_program,
-    nano_head_sums_program, nano_int8_iq1s_program, nano_int8_iq2s_program,
+    nano_head_join_program, nano_int8_iq1s_program, nano_int8_iq2s_program,
     nano_int8_iq2xs_program, nano_int8_iq2xs_up_program, nano_int8_iq2xxs_program,
     nano_int8_iq2xxs_up_program, nano_int8_iq3s_program, nano_int8_iq3xxs_program,
     nano_int8_iq4xs_program, nano_int8_iq4xs_up_program, nano_int8_mxfp4_program,
@@ -2965,15 +2964,6 @@ pub(super) fn build_nano_sparse_join(emitter: Emitter) -> Result<NativeModule, E
 }
 pub(super) fn build_nano_head_join(emitter: Emitter) -> Result<NativeModule, EmitterError> {
     build(emitter, nano_head_join_spec())
-}
-pub(super) fn build_nano_head_store(emitter: Emitter) -> Result<NativeModule, EmitterError> {
-    build(emitter, nano_head_store_spec())
-}
-pub(super) fn build_nano_head_dots(emitter: Emitter) -> Result<NativeModule, EmitterError> {
-    build(emitter, nano_head_dots_spec())
-}
-pub(super) fn build_nano_head_sums(emitter: Emitter) -> Result<NativeModule, EmitterError> {
-    build(emitter, nano_head_sums_spec())
 }
 pub(super) fn build_nano_unsure_mix(emitter: Emitter) -> Result<NativeModule, EmitterError> {
     build(emitter, nano_unsure_mix_spec())
@@ -8052,27 +8042,6 @@ fn nano_head_join_spec() -> ModuleSpec {
         ..nano_block_spec("gfx1201-nano-head-join-v1", b"gfx1201-nanohejo")
     }
 }
-fn nano_head_store_spec() -> ModuleSpec {
-    ModuleSpec {
-        compute_pgm_rsrc1: 0xe00f_0003,
-        program: nano_head_store_program().to_vec(),
-        ..nano_block_spec("gfx1201-nano-head-store-v1", b"gfx1201-nanohest")
-    }
-}
-fn nano_head_dots_spec() -> ModuleSpec {
-    ModuleSpec {
-        compute_pgm_rsrc1: 0xe00f_0009,
-        program: nano_head_dots_program().to_vec(),
-        ..nano_block_spec("gfx1201-nano-head-dots-v1", b"gfx1201-nanohedo")
-    }
-}
-fn nano_head_sums_spec() -> ModuleSpec {
-    ModuleSpec {
-        compute_pgm_rsrc1: 0xe00f_0017,
-        program: nano_head_sums_program().to_vec(),
-        ..nano_block_spec("gfx1201-nano-head-sums-v1", b"gfx1201-nanohesu")
-    }
-}
 fn nano_unsure_mix_spec() -> ModuleSpec {
     ModuleSpec {
         compute_pgm_rsrc1: 0xe00f_0005,
@@ -9964,9 +9933,6 @@ fn spec_for_version(version: &str) -> Result<ModuleSpec, EmitterError> {
         "gfx1201-nano-sparse-sums-v1" => Ok(nano_sparse_sums_spec()),
         "gfx1201-nano-sparse-join-v1" => Ok(nano_sparse_join_spec()),
         "gfx1201-nano-head-join-v1" => Ok(nano_head_join_spec()),
-        "gfx1201-nano-head-store-v1" => Ok(nano_head_store_spec()),
-        "gfx1201-nano-head-dots-v1" => Ok(nano_head_dots_spec()),
-        "gfx1201-nano-head-sums-v1" => Ok(nano_head_sums_spec()),
         "gfx1201-nano-unsure-mix-v1" => Ok(nano_unsure_mix_spec()),
         "gfx1201-nano-unsure-delta-v1" => Ok(nano_unsure_delta_spec()),
         "gfx1201-nano-coarse-codes-v1" => Ok(nano_coarse_codes_spec()),

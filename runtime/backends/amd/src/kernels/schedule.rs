@@ -6804,9 +6804,6 @@ fn weight_bytes(dispatch: &Dispatch) -> u64 {
         | Program::NanoSparseSums
         | Program::NanoSparseJoin
         | Program::NanoHeadJoin
-        | Program::NanoHeadStore
-        | Program::NanoHeadDots
-        | Program::NanoHeadSums
         | Program::NanoUnsureMix
         | Program::NanoUnsureDelta
         | Program::NanoCoarseCodes

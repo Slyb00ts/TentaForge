@@ -4465,7 +4465,7 @@ impl Wire for PrecisionRowsMessage {
 wire_struct!(crate::plugin::repr::TensorRankRepr {
     struct_size: usize,
     device: nested,
-    reserved: u64,
+    pool_bytes: u64,
 });
 
 wire_struct!(crate::plugin::repr::TensorPlacementQueryRepr {

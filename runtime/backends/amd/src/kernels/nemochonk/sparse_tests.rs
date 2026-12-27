@@ -11,7 +11,7 @@ use super::price::index_room;
 use super::sparse::{
     Choice, HEADS, INDEX_WORDS, LIST_BYTES, LedPlanes, Listed, ListedAttention,
     NANO_CHOSEN_POSITIONS, NANO_INDEX_COLUMNS, NANO_INDEX_HEADS, NANO_MATCHED_ROWS, NANO_SUM_RUN,
-    SCORED_POSITIONS, SeatsSeen, Sought, listed_at, scored_words,
+    PAIR_PARTS, SCORED_POSITIONS, SeatsSeen, Sought, listed_at, scored_words,
 };
 use super::{BLOCK_ROWS, QUERY_WORDS, STREAM_WORDS, WINDOW};
 use std::f32::consts::LOG2_E;
@@ -558,6 +558,7 @@ fn no_start_of_a_pass_outgrows_the_scores() {
                     stride,
                     visible: 0,
                     lists: [listed; 2],
+                    parts: PAIR_PARTS,
                     fault: 0,
                     rows,
                 };

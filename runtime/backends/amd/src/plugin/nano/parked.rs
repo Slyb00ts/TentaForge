@@ -5,8 +5,8 @@
 // =============================================================================
 
 //! The pair is one [`SeatCard`]. A seat leaves from the position it stands at, wherever that is, and comes back to an empty
-//! seat, in other blocks and under another number maybe, with the bits it had. The prediction head's ring stays behind: the
-//! head reads the seat's next rows and drafts from them.
+//! seat, in other blocks and under another number maybe, with the bits it had. The prediction head's rows of it lie in its
+//! blocks and go with them, once the head has read all it owes of the seat.
 //!
 //! The pages of a seat that came back serve the next one that leaves, as far as they are long enough: the driver takes
 //! longer to give and to map a page than the card takes to fill it.
@@ -14,6 +14,7 @@
 use super::super::seat_cards::SeatCard;
 use super::NanoResidentPair;
 use crate::kernels::chunk::Seat;
+use crate::kernels::nemochonk::Readout;
 use crate::memory::{MemoryBuffer, MemoryKind};
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -35,6 +36,8 @@ struct ParkedSeat<P> {
     pages: Vec<P>,
     positions: usize,
     pictured: bool,
+    /// The target's hidden row of its last position, which the prediction head reads beside the next one.
+    readout: Option<Readout>,
 }
 
 /// The seats in host memory, and the bytes they may take.
@@ -164,6 +167,7 @@ impl SeatCard for NanoResidentPair {
         if !hold(&pages, &self.target.seat_bytes(positions)) {
             return Err(io::Error::other("a seat that leaves with no page staged"));
         }
+        let readout = self.leaves(seat.index(), positions)?;
         let pictured = self.target.pictured(seat.index());
         self.target
             .save_seat(seat.index(), positions, &places(&pages))?;
@@ -171,6 +175,7 @@ impl SeatCard for NanoResidentPair {
             pages,
             positions,
             pictured,
+            readout,
         };
         self.parked.keep(handle, parked);
         Ok(())
@@ -195,11 +200,11 @@ impl SeatCard for NanoResidentPair {
             io::Error::new(io::ErrorKind::NotFound, "a waiting seat nobody holds")
         })?;
         let stood = (parked.positions, parked.pictured);
+        let readout = parked.readout.clone();
         let blocks = self
             .target
             .load_seat(seat.index(), stood, &places(&parked.pages))?;
-        // the head has read none of these rows, and drafts from the seat's next ones on
-        self.drafting.begin(seat.index());
+        self.comes_back(seat.index(), stood.0, readout);
         Ok((stood.0, blocks))
     }
 
@@ -245,6 +250,7 @@ mod tests {
             pages: Counted::pair(sizes, live),
             positions: 33,
             pictured: false,
+            readout: None,
         }
     }
 

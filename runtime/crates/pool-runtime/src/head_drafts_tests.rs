@@ -78,6 +78,7 @@ impl Script {
             let tokens = (last..last + count).map(next).collect::<Vec<_>>();
             for (at, &token) in tokens.iter().enumerate().skip(1) {
                 ring.push(HeadRow {
+                    position: last + at,
                     token: tokens[at - 1],
                     before: Some(last + at - 1),
                 });
@@ -194,6 +195,7 @@ impl Script {
             let own = |own: &(usize, &u32)| *own.1 == told(seat, first + 1 + own.0);
             let kept = 1 + runs[seat][1..].iter().enumerate().take_while(own).count();
             let row = |at: usize| HeadRow {
+                position: at,
                 token: told(seat, at),
                 before: Some(at - 1),
             };
@@ -233,7 +235,11 @@ impl Script {
             let token = told(seat, position);
             assert_eq!(
                 row,
-                &HeadRow { token, before },
+                &HeadRow {
+                    position,
+                    token,
+                    before
+                },
                 "seat {seat} row {position}"
             );
         }
@@ -578,6 +584,7 @@ fn a_gap_and_an_image_are_not_read() {
     own.saw(14, 5, 14, None);
     let owed = own.owes(0, 8).unwrap();
     let row = |token, before| HeadRow {
+        position: before + 1,
         token,
         before: Some(before),
     };

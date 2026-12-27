@@ -64,6 +64,7 @@ pub(super) fn goes_on_keeping(
             tokens: &ids[first..],
             last: seat % 3 != 1,
             left: None,
+            before: None,
             kept,
         });
     let runs = runs.collect::<Vec<_>>();
@@ -153,6 +154,7 @@ fn a_dropped_call_moves_no_seat() {
         tokens: &ids[seat][first..],
         last: true,
         left: None,
+        before: None,
         kept: None,
     };
     let held = |seat: usize| 40 + seat;
@@ -229,6 +231,7 @@ fn a_prompt_with_no_number_ends_alone() {
         tokens: &ids[20 + seat..],
         last: true,
         left: None,
+        before: None,
         kept: None,
     });
     let runs = runs.collect::<Vec<_>>();
@@ -284,6 +287,7 @@ fn the_pace_of_stopped_prompts() {
                 tokens: &ids[rows..rows + rows / seats],
                 last: true,
                 left: None,
+                before: None,
                 kept: None,
             });
             let runs = runs.collect::<Vec<_>>();

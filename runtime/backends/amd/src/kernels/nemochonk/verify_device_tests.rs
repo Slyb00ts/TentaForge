@@ -316,6 +316,7 @@ fn waiting_rows_and_prompts_keep_apart() {
         tokens: &ids[seat][HELD..],
         last: true,
         left: None,
+        before: None,
         kept: None,
     };
     let last = |target: &mut NemochonkTarget, seat: usize| {
@@ -567,5 +568,64 @@ fn the_pace_of_verifies() {
         });
         let medians = medians.collect::<Vec<_>>().join(", ");
         eprintln!("diagnostic: {seats} seats of {depth} rows, median ms: {medians}");
+    }
+}
+
+/// Far behind that, over a text in which nothing repeats: a check of any width answers the rows of as many steps, a step goes
+/// on behind it and behind refused rows, and the widest blocks of a prompt leave the state of the narrow ones.
+#[test]
+#[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"]
+fn deep_rows_are_as_many_steps() {
+    const TAIL: usize = 6;
+    let row = |answer: StepAnswer| digest(&answer.row().expect("a row of numbers"));
+    let mut target = coded(UNIT_FILE, 1, 32_768);
+    target.tries().unwrap();
+    for length in [12_000, 29_000] {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let ids = (0..length + TAIL + 1).map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            1000 + (state >> 20) as u32 % 60_000
+        });
+        let ids = ids.collect::<Vec<_>>();
+        let (prompt, tail) = ids.split_at(length);
+        let fill = |target: &mut NemochonkTarget, most: usize| {
+            target.reset(0).unwrap();
+            for ids in prompt.chunks(most) {
+                target.prompt_block(0, ids, false).unwrap();
+            }
+            target.settle();
+        };
+        let step = |target: &mut NemochonkTarget, at: usize| {
+            let mut rows = target.decode(&[(0, tail[at])]).unwrap();
+            digest(&rows.remove(0).expect("a row of numbers"))
+        };
+        fill(&mut target, length);
+        let wide = target.state_digests(0).unwrap();
+        let most = target.most_rows();
+        fill(&mut target, most);
+        assert_eq!(target.state_digests(0).unwrap(), wide, "{length} tokens");
+        let known = (0..=TAIL)
+            .map(|at| step(&mut target, at))
+            .collect::<Vec<_>>();
+        for rows in [1, 2, 4, TAIL] {
+            fill(&mut target, length);
+            let asked = tail[..rows].iter().map(|&token| row_of(0, token));
+            let answers = target.verify(&asked.collect::<Vec<_>>()).unwrap();
+            let answers = answers.into_iter().map(row).collect::<Vec<_>>();
+            assert_eq!(answers, known[..rows], "{rows} rows behind {length}");
+            target.keep(&[(0, rows)]).unwrap();
+            assert_eq!(step(&mut target, rows), known[rows]);
+        }
+        fill(&mut target, length);
+        for at in [0, 2] {
+            let asked = [tail[at], tail[at + 1], 77_777, 88_888, 99_999, 66_666];
+            let answers = target.verify(&asked.map(|token| row_of(0, token))).unwrap();
+            let answers = answers.into_iter().take(2).map(row).collect::<Vec<_>>();
+            assert_eq!(answers, known[at..at + 2], "beside refused rows");
+            target.keep(&[(0, 2)]).unwrap();
+        }
+        assert_eq!(step(&mut target, 4), known[4], "behind refused rows");
     }
 }

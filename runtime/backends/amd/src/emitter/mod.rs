@@ -345,10 +345,7 @@ mod nano_coarse_rows;
 mod nano_delta;
 mod nano_expert_tiles;
 mod nano_grid_product;
-mod nano_head_dots;
 mod nano_head_join;
-mod nano_head_store;
-mod nano_head_sums;
 mod nano_int16_iq1s;
 mod nano_int16_iq2s;
 mod nano_int16_iq2xs;
@@ -1019,9 +1016,6 @@ pub enum Instruction {
     /// The runs of a lone Nano row's attention, added up.
     NanoSparseJoinProgram,
     NanoHeadJoinProgram,
-    NanoHeadStoreProgram,
-    NanoHeadDotsProgram,
-    NanoHeadSumsProgram,
     NanoUnsureMixProgram,
     NanoUnsureDeltaProgram,
     NanoCoarseCodesProgram,
@@ -9968,18 +9962,6 @@ impl Emitter {
                 output.extend_from_slice(&nano_head_join::program());
                 return Ok(());
             }
-            Instruction::NanoHeadStoreProgram => {
-                output.extend_from_slice(&nano_head_store::program());
-                return Ok(());
-            }
-            Instruction::NanoHeadDotsProgram => {
-                output.extend_from_slice(&nano_head_dots::program());
-                return Ok(());
-            }
-            Instruction::NanoHeadSumsProgram => {
-                output.extend_from_slice(&nano_head_sums::program());
-                return Ok(());
-            }
             Instruction::NanoUnsureMixProgram => {
                 output.extend_from_slice(&nano_unsure_mix::program());
                 return Ok(());
@@ -12522,15 +12504,6 @@ impl Emitter {
     pub fn emit_nano_head_join(self) -> Result<NativeModule, EmitterError> {
         object::build_nano_head_join(self)
     }
-    pub fn emit_nano_head_store(self) -> Result<NativeModule, EmitterError> {
-        object::build_nano_head_store(self)
-    }
-    pub fn emit_nano_head_dots(self) -> Result<NativeModule, EmitterError> {
-        object::build_nano_head_dots(self)
-    }
-    pub fn emit_nano_head_sums(self) -> Result<NativeModule, EmitterError> {
-        object::build_nano_head_sums(self)
-    }
     pub fn emit_nano_unsure_mix(self) -> Result<NativeModule, EmitterError> {
         object::build_nano_unsure_mix(self)
     }
@@ -14715,15 +14688,6 @@ fn nano_sparse_join_program() -> [Instruction; 1] {
 }
 fn nano_head_join_program() -> [Instruction; 1] {
     [Instruction::NanoHeadJoinProgram]
-}
-fn nano_head_store_program() -> [Instruction; 1] {
-    [Instruction::NanoHeadStoreProgram]
-}
-fn nano_head_dots_program() -> [Instruction; 1] {
-    [Instruction::NanoHeadDotsProgram]
-}
-fn nano_head_sums_program() -> [Instruction; 1] {
-    [Instruction::NanoHeadSumsProgram]
 }
 fn nano_unsure_mix_program() -> [Instruction; 1] {
     [Instruction::NanoUnsureMixProgram]

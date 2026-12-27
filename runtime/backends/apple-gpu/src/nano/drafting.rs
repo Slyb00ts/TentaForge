@@ -473,6 +473,7 @@ impl NanoEngine {
         let parts = (0..seats).map(|seat| {
             let rows = rows.iter().cloned();
             let rows = rows.map(|(token, before)| tenta_pool_runtime::head_drafts::HeadRow {
+                position: 0,
                 token,
                 before: Some(before),
             });

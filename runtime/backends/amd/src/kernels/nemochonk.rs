@@ -118,8 +118,7 @@ use tenta_tensor_parallel::nemochonk::ExpertShares;
 
 pub(crate) use block::{LONE_ROWS, UNIT_ROWS};
 pub(crate) use drafts::{
-    DRAFTS, HEAD_ROWS, HEAD_SEATS, HeadRun, LeftRows, Readout, Readouts, SPARE_READOUTS,
-    head_rings, head_room,
+    DRAFTS, HEAD_ROWS, HEAD_SEATS, HeadRun, LeftRows, Readout, Readouts, head_room,
 };
 pub(crate) use price::{
     NemochonkAllowance, NemochonkHolding, NemochonkQuote, NemochonkSeats, drafting_budget,
@@ -148,10 +147,10 @@ const QUERY_WORDS: usize = NANO.query_heads * NANO.head_dim;
 /// The cards of the one placement this backend has run the target on.
 pub(crate) const PAIR_CARDS: usize = 2;
 /// The experts of each card of a pair of R9700s, which are the only cards the engine runs on: the second card has the
-/// prediction head beside its share, so seven experts of its half lie on the first. A card sums what it holds before the cards
+/// prediction head beside its share, and the head's rows beside its blocks, so ten experts of its half lie on the first. A card sums what it holds before the cards
 /// meet, so the bits of a text follow the shares. That is why they are this constant for every load over a pair, with the
 /// head or without, and never follow what a start finds free.
-const PAIR_EXPERTS: [usize; PAIR_CARDS] = [263, 249];
+const PAIR_EXPERTS: [usize; PAIR_CARDS] = [266, 246];
 /// Experts of the card `rank` of so many.
 const fn own_experts(rank: usize, cards: usize) -> usize {
     if cards == PAIR_CARDS {

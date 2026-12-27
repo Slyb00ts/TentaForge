@@ -4,6 +4,9 @@
 // Example: let drafts = pair.draft(seat, last, 3)?; pair.verify(&[(seat, position, &tokens)], &mut answers)?; pair.commit(&[(seat, 2)])?;
 // =============================================================================
 
+//! **The head stores a prompt's rows as the target runs it**, so a prompt leaves the readout of its last row alone, which
+//! stands before the seat's next token. What the seat writes behind it is read with its next draft.
+//!
 //! What the host keeps of a seat for the head, and which seats a draft carries, is the shared crate's
 //! ([`tenta_pool_runtime::head_drafts`]). A readout is a place in host memory here, which both cards reach. It is another
 //! row's once nobody names it, so rows that were refused give theirs back by being forgotten.
@@ -12,9 +15,9 @@
 
 use super::{NanoChunk, NanoResidentPair, lost, put};
 use crate::kernels::nemochonk::{
-    DRAFTS, FEW_ROWS, HEAD_ROWS, HEAD_SEATS, HeadRun, LeftRows, MOST_STEP_SEATS, NANO,
-    NemochonkTarget, Readout, Readouts, SPARE_READOUTS, StepAnswer, StepAsk, StepAsked, StepToken,
-    UNSURE_ROWS, head_rings,
+    BLOCK_POSITIONS, DRAFTS, FEW_ROWS, HEAD_ROWS, HEAD_SEATS, HeadRun, LeftRows, MOST_STEP_SEATS,
+    NANO, NemochonkTarget, Readout, Readouts, StepAnswer, StepAsk, StepAsked, StepToken,
+    UNSURE_ROWS,
 };
 use crate::kernels::qwen::JudgedProposal;
 use crate::kernels::schedule::RowAnswer;
@@ -27,8 +30,7 @@ use std::time::{Duration, Instant};
 use tenta_device::plugin::repr::SampledPickRepr;
 use tenta_execution_artifact::NanoMtpHead;
 use tenta_pool_runtime::head_drafts::{
-    CatchingUp, HeadAsk, HeadDraft, HeadPart, HeadRings, HeadSeat, HeadTokens, READ_ROWS,
-    drafted_beside,
+    CatchingUp, HeadAsk, HeadDraft, HeadPart, HeadSeat, HeadTokens, drafted_beside,
 };
 
 /// The rows of a seat in a pass that has not ended.
@@ -46,12 +48,18 @@ impl Noted {
     }
 }
 
+/// What a chunk of a prompt reads beside its first token, and where its last row goes.
+#[derive(Default)]
+pub(super) struct ChunkPlaces {
+    pub(super) left: Option<LeftRows>,
+    pub(super) before: Option<Readout>,
+}
+
 /// What the pair keeps for the head.
 #[derive(Default)]
 pub(super) struct Drafting {
     /// Empty without a head.
     seats: Vec<HeadSeat<Readout>>,
-    rings: HeadRings,
     /// The chunks of the prompt call that is open, or that stopped behind a layer.
     call: Vec<Noted>,
     /// The steps queued and not completed.
@@ -113,17 +121,14 @@ impl Drafting {
         let rows = tokens.len();
         self.catching_up = CatchingUp::default();
         let places = self.seats.get_mut(seat).and_then(|own| {
-            if !self.rings.joins(seat, own) {
+            if own.is_let_go() {
                 return None;
             }
-            let wanted = own.reads(prompt, &(first..first + rows), READ_ROWS);
-            let mut places = target.readouts(wanted, if prompt { SPARE_READOUTS } else { 0 });
-            if places.is_none() && prompt && wanted > 0 {
-                // The head goes on from one readout.
-                places = target.readouts(1, 0);
-            }
-            let places = places.filter(|places| prompt || places.rows() == rows);
-            if places.is_none() && wanted > 0 {
+            // The head reads a prompt's rows on the cards.
+            let wanted = if prompt { 1 } else { rows };
+            let places = target.readouts(wanted, 0);
+            let places = places.filter(|places| places.rows() == wanted);
+            if places.is_none() {
                 own.clear();
             }
             places
@@ -178,7 +183,6 @@ impl Drafting {
         if let Some(own) = self.seats.get_mut(seat) {
             own.begin();
         }
-        self.rings.give(seat);
     }
 
     /// The places of the rows of a step, each a seat's next one.
@@ -231,9 +235,9 @@ impl Drafting {
         &mut self,
         target: &NemochonkTarget,
         chunks: &[NanoChunk<'_>],
-    ) -> Vec<Option<LeftRows>> {
+    ) -> Vec<ChunkPlaces> {
         if self.seats.is_empty() {
-            return vec![None; chunks.len()];
+            return chunks.iter().map(|_| ChunkPlaces::default()).collect();
         }
         let same = |(held, chunk): (&Noted, &NanoChunk<'_>)| {
             let given = chunk.tokens.iter().map(|&token| StepToken::Given(token));
@@ -243,9 +247,6 @@ impl Drafting {
         if self.call.len() != chunks.len() || !self.call.iter().zip(chunks).all(same) {
             self.call.clear();
             for chunk in chunks {
-                if let Some(own) = self.seats.get_mut(chunk.seat) {
-                    own.note_prompt_end(chunk.prompt_end);
-                }
                 let tokens = chunk.tokens.iter().map(|&token| StepToken::Given(token));
                 let noted = self.noted(
                     target,
@@ -256,13 +257,23 @@ impl Drafting {
                 self.call.push(noted);
             }
         }
-        self.call.iter().map(Noted::left).collect()
+        let places = self.call.iter().map(|rows| ChunkPlaces {
+            left: rows.left(),
+            before: { self.seats.get(rows.seat) }
+                .and_then(|own| own.readout_before(rows.first))
+                .cloned(),
+        });
+        places.collect()
     }
 
     /// The prompt call has ended. The host picks behind it.
     pub(super) fn ends_call(&mut self) {
         for rows in std::mem::take(&mut self.call) {
-            self.saw(rows, None);
+            let Some(own) = self.seats.get_mut(rows.seat) else {
+                continue;
+            };
+            let last = rows.places.and_then(|places| places.each().pop());
+            own.stored(rows.first + rows.tokens.len(), last);
         }
     }
 
@@ -286,9 +297,11 @@ impl NanoResidentPair {
         self.held.cards.last().map_or(0, NativeContext::gpu_id)
     }
 
-    /// Refuses a head while a step is under way or a verify waits, and one the pair has no room for.
+    /// Refuses a head while a step is under way, a verify waits or a seat is away, whose pages have no rows for it, and one the
+    /// pair has no room for.
     pub(crate) fn admit_head(&self) -> AmdPluginResult<()> {
-        if self.target.under_way() > 0 || !self.drafting.unsure.is_empty() {
+        let away = self.parked_seats().0 > 0;
+        if away || self.target.under_way() > 0 || !self.drafting.unsure.is_empty() {
             return Err(AmdPluginRefusal::DrafterSeatsHeld);
         }
         if !self.target.may_try() {
@@ -318,7 +331,6 @@ impl NanoResidentPair {
         let (seats, _) = self.target.shape();
         self.drafting = Drafting {
             seats: (0..seats).map(|_| HeadSeat::default()).collect(),
-            rings: HeadRings::new(head_rings(seats)),
             ..Drafting::default()
         };
         Ok(())
@@ -342,7 +354,23 @@ impl NanoResidentPair {
         if let Some(own) = self.drafting.seats.get_mut(seat) {
             own.let_go();
         }
-        self.drafting.rings.give(seat);
+    }
+
+    /// Has the head read all of a seat that leaves the cards at `positions`. The answer is the readout of its last row, where the
+    /// seat drafts.
+    pub(super) fn leaves(&mut self, seat: usize, positions: usize) -> io::Result<Option<Readout>> {
+        self.store_owed(seat)
+            .map_err(|refusal| io::Error::other(refusal.to_string()))?;
+        let own = self.drafting.seats.get(seat);
+        Ok(own.and_then(|own| own.readout_before(positions)).cloned())
+    }
+
+    /// A seat is back at `positions`, with the head's rows of them and the `readout` that [`Self::leaves`] answered.
+    pub(super) fn comes_back(&mut self, seat: usize, positions: usize, readout: Option<Readout>) {
+        self.drafting.begin(seat);
+        if let Some(own) = self.drafting.seats.get_mut(seat) {
+            own.stored(positions, readout);
+        }
     }
 
     /// The seat's request has ended: the next one may draft again.
@@ -508,6 +536,33 @@ impl NanoResidentPair {
         (own.can_draft(held) && !self.drafting.unsure.contains_key(&seat)).then_some(held)
     }
 
+    /// Has the head read what it owes of a seat, before other rows come behind them or a handle holds them.
+    pub(super) fn store_owed(&mut self, seat: usize) -> AmdPluginResult<()> {
+        loop {
+            let own = self.drafting.seats.get_mut(seat);
+            let Some(rows) = own.and_then(|own| own.owes(0, HEAD_ROWS)) else {
+                return Ok(());
+            };
+            let count = rows.len();
+            let part = HeadPart {
+                seat,
+                rows,
+                wants: 0,
+            };
+            if let Err(refusal) = self.head_tokens(&[part]) {
+                self.drafting.seats[seat].clear();
+                return Err(refusal);
+            }
+            self.drafting.seats[seat].has_read(count);
+        }
+    }
+
+    /// The longest draft of a seat behind `position`: its rows lie in the blocks the seat has.
+    fn within_blocks(&self, seat: usize, position: usize, depth: usize) -> usize {
+        let room = self.target.held_blocks(seat) * BLOCK_POSITIONS;
+        depth.min(room.saturating_sub(position))
+    }
+
     /// Up to `depth` tokens that the head proposes for the seat behind `token`, and in the same call for the other seats that
     /// have been drafting and whose next token their last pass picked, which are answered when those seats ask. Nothing for a
     /// seat whose last rows the head cannot know.
@@ -526,6 +581,7 @@ impl NanoResidentPair {
         };
         // Where the rows of a verify have no room, a round without drafts is the faster one.
         let depth = self.depth(depth.min(DRAFTS))?;
+        let depth = self.within_blocks(seat, position, depth);
         if depth == 0 {
             return Ok(Vec::new());
         }
@@ -566,6 +622,10 @@ impl NanoResidentPair {
             &able,
             HEAD_ROWS,
         ));
+        for ask in &mut asks {
+            ask.depth = self.within_blocks(ask.seat, ask.position, ask.depth);
+        }
+        asks.retain(|ask| ask.depth > 0);
         asks.truncate(HEAD_SEATS);
         let begun = HeadDraft::begin(&mut self.drafting.seats, asks);
         let Some((mut draft, parts)) = begun else {
@@ -586,19 +646,16 @@ impl NanoResidentPair {
     /// The tokens behind the last row of each part, as many as it wants.
     fn head_tokens(&mut self, parts: &[HeadPart<Readout>]) -> AmdPluginResult<Vec<HeadTokens>> {
         let runs = parts.iter().map(|part| {
-            let ring = self.drafting.rings.of(part.seat).ok_or_else(|| {
-                AmdPluginRefusal::DraftPassFailed("a draft without a ring".to_owned())
-            })?;
             let rows = part.rows.iter();
-            Ok(HeadRun {
-                ring,
-                taken: self.drafting.seats[part.seat].written(),
-                rows: rows.map(|row| (row.token, row.before.as_ref())).collect(),
+            let rows = rows.map(|row| (row.position, row.token, row.before.as_ref()));
+            HeadRun {
+                seat: part.seat,
+                rows: rows.collect(),
                 wants: part.wants,
                 ends: true,
-            })
+            }
         });
-        let runs = runs.collect::<AmdPluginResult<Vec<_>>>()?;
+        let runs = runs.collect::<Vec<_>>();
         let drafted = self.target.draft(&runs);
         drafted.map_err(|error| {
             if self.target.failed() {

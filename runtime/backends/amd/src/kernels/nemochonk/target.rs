@@ -2621,6 +2621,11 @@ impl NemochonkTarget {
         Ok(rows)
     }
 
+    /// Whether a picture's row stands at a position of a seat in place of a token.
+    pub(super) fn is_placed(&self, seat: usize, position: usize) -> bool {
+        self.overlaid(&[(seat, position..position + 1)])
+    }
+
     /// Whether the rows of a picture lie over any of these positions of seats.
     pub(super) fn overlaid(&self, parts: &[(usize, Range<usize>)]) -> bool {
         super::prompt::overlaid(&self.placed, parts)
@@ -2917,6 +2922,7 @@ impl NemochonkTarget {
         if !self.may_leave(seat, positions) {
             return Err(refused("a seat that cannot leave its cards as it stands"));
         }
+        self.seats.blank(seat, positions)?;
         self.move_seat((seat, positions), pages, false)
     }
 
@@ -2941,6 +2947,7 @@ impl NemochonkTarget {
         self.tried[seat] = None;
         self.hold(seat, positions)?;
         self.move_seat((seat, positions), pages, true)?;
+        self.seats.came_back(seat, positions);
         self.held[seat] = Held {
             position: positions,
             ended: false,

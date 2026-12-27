@@ -1690,7 +1690,7 @@ mod tests {
         assert_eq!(size_of::<TensorRankRepr>(), 32);
         assert_eq!(align_of::<TensorRankRepr>(), 8);
         assert_eq!(offset_of!(TensorRankRepr, device), 8);
-        assert_eq!(offset_of!(TensorRankRepr, reserved), 24);
+        assert_eq!(offset_of!(TensorRankRepr, pool_bytes), 24);
         assert_eq!(size_of::<TensorPlacementQueryRepr>(), 48);
         assert_eq!(offset_of!(TensorPlacementQueryRepr, ranks), 8);
         assert_eq!(offset_of!(TensorPlacementQueryRepr, key_encoding), 12);

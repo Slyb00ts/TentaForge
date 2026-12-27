@@ -1,6 +1,6 @@
 // =============================================================================
 // File: head.rs
-// Description: NemoChonk Nano's own prediction head on one card: its matrices, the planes of a pass, and the packets that read rows into the rings of their seats and draft a token behind the last row of each.
+// Description: NemoChonk Nano's own prediction head on one card: its matrices, the planes of a pass, and the packets that store rows of seats and draft a token behind the last row of each.
 // Example: let script = HeadBench { head: &head, planes: &planes, form, .. }.script()?;
 // =============================================================================
 
@@ -8,18 +8,20 @@
 //! (`tenta_schedule::nemochonk::mtp_hidden` is the definition). It reads the embedding of a token beside the normed row the
 //! target left before it, and its own normed row goes to the target's vocabulary matrix.
 //!
-//! **A pass** reads rows of several seats. All of them leave a key and a value in the ring of their seat, and the first
+//! **A pass** reads rows of several seats. All of them leave a key, a value and an index row at their positions, and the first
 //! [`HeadForm::answered`] ones, the last of each seat, also attend, take their experts and answer. The next pass of a draft
-//! reads the token those rows picked and the rows themselves, both where this pass has left them.
+//! reads the token those rows picked and the rows themselves, both where this pass has left them. A pass that answers no row
+//! only stores.
 //!
-//! **A ring** holds [`NANO_CHOSEN_POSITIONS`] rows, as many as a row may see, in half precision. The head's attention knows
-//! no positions, so a row needs no more than the place it takes and how many places are filled. The index of the file is
-//! not read: it would pick among more rows than a ring has. A row does not see the [`AHEAD_ROWS`] places after its own: once the ring
-//! has gone round, they hold what the draft before guessed and the target did not take.
+//! **What a row sees** is every position of its seat, or the [`NANO_CHOSEN_POSITIONS`] the head's own index picks where there are
+//! more: its attention is one more sparse layer of the target's, whole on one card. The rows lie in the seats' blocks
+//! ([`super::seats::CacheBlock::HEAD`]) as if the two runs of sixteen positions of a block were two cards' of a pair, so the
+//! programs of a step choose for them, attend over each and join the two parts.
 //!
 //! **The products** read 16-bit codes on the matrix unit as a coded step of the target does, and a matrix whose type has no
 //! such program, the router among them, reads FP32 rows. A row has the same bits alone and beside any others.
 
+use super::block::LONE_ROWS;
 use super::coarse::{CoarsePick, CoarsePlanes, Vocabulary};
 use super::matrix::{
     CodeWidth, Leaves, PART_WORDS, ProductParts, Records, SourceRows, TILE_ROWS, TokenTiles,
@@ -31,47 +33,48 @@ use super::rows::{
     stream_bytes,
 };
 use super::script::{Room, Script, Shelf};
-use super::sparse::{DOT_BYTES, HEADS, NANO_CHOSEN_POSITIONS, NANO_SUM_RUN, turned};
+use super::seats::{CacheBlock, ENTRY_BYTES, HeadHomes};
+use super::sparse::{
+    Choice, DOT_BYTES, HEADS, INDEX_WORDS, LIST_BYTES, Listed, ListedAttention,
+    NANO_CHOSEN_POSITIONS, NANO_INDEX_COLUMNS, NANO_INDEX_HEADS, SCORED_POSITIONS, SeatsSeen,
+    Sought, normed, scored_words, turned,
+};
 use super::step::{
     GatheredRecords, MOST_STEP_SEATS, OWN_EXPERT_BYTES, RECORDS_BYTES, SLOTS_BYTES, StepGather,
-    StepRoute, embedded, gathered,
+    StepRoute, StepStore, embedded, gathered, ordered,
 };
 use super::tables::align;
 use super::target::EmbeddingRows;
-use super::{GATES, LATENT_WORDS, NANO, PAIR_WORDS, QUERY_WORDS, STREAM_WORDS, other, refused};
+use super::{
+    GATES, LATENT_WORDS, NANO, PAIR_CARDS, PAIR_WORDS, QUERY_WORDS, STREAM_WORDS, other, refused,
+};
 use crate::kernels::program::{Dispatch, Program};
 use crate::kernels::schedule::{CHAIN_ROWS, chain_ids_dispatch};
 use std::io;
 use tenta_execution_artifact::{NEMOCHONK_EXPERTS, NanoMtpHead, NanoRowGeometry};
-use tenta_pool_runtime::head_drafts::{AHEAD_ROWS, READ_ROWS};
 
 const WIDTH: CodeWidth = CodeWidth::Int16;
-/// The most rows a pass reads into the rings, and the most it answers.
-pub(super) const MOST_READ: usize = 256;
+/// The most rows a pass stores, and the most it answers.
+pub(super) const MOST_READ: usize = 512;
 pub(super) const MOST_ANSWERED: usize = MOST_STEP_SEATS;
-/// The most passes of one draft.
+/// The most passes of one draft, and the passes that store the rows of a prompt's block in one submission.
 pub(super) const TURNS: usize = 5;
-// `NanoHeadDots` hides these places from a row: it draws them, and the length of a ring, from the forge's own constants.
-const _: () = assert!(AHEAD_ROWS == 8 && READ_ROWS == NANO_CHOSEN_POSITIONS);
-const _: () = assert!(TURNS <= AHEAD_ROWS + 1);
+pub(super) const READS: usize = LONE_ROWS / MOST_READ;
+/// The passes whose rows the kept buffer has a place for: those of a draft, then those of a prompt.
+pub(super) const PASSES: usize = TURNS + READS;
 /// Words the head reads: an embedding, and the row before it.
 const JOINED_WORDS: usize = 2 * STREAM_WORDS;
-/// Words of a key or of a value, and the bytes of one in a ring.
+/// Words of a key or of a value.
 const KEPT_WORDS: usize = QUERY_WORDS / HEADS;
-const KEPT_BYTES: usize = KEPT_WORDS * 2;
-/// Bytes of a seat's ring: its keys, then its values.
-pub(super) const RING_BYTES: usize = 2 * NANO_CHOSEN_POSITIONS * KEPT_BYTES;
-/// Bytes of a row's entry, which `NanoHeadJoin`, `NanoHeadStore`, `NanoHeadDots` and `NanoHeadSums` read.
-pub(super) const HEAD_ENTRY_BYTES: usize = 32;
-/// Places of a ring one wave of the dots takes.
+/// Positions of one run of a block that a wave of the dots takes.
 pub(super) const DOT_PLACES: usize = 64;
 /// The most products of a script, and the bytes of its records: those, and the FP32 tiles behind them.
-const PARTS: usize = 128;
+const PARTS: usize = 256;
 const PART_BYTES: usize = PARTS * PART_WORDS * 4;
-const TILES: usize = 128;
+const TILES: usize = 256;
 const SCRIPT_BYTES: usize = PART_BYTES + TILES * TILE_RECORD * 4;
 /// The scripts whose records the card keeps.
-pub(super) const HEAD_SCRIPTS: usize = 16;
+pub(super) const HEAD_SCRIPTS: usize = 32;
 
 fn packet(
     program: Program,
@@ -104,14 +107,20 @@ struct HeadGains {
     routed: u64,
     answer: u64,
     corrections: u64,
+    /// The gain and the bias in front of the index's query, and those of an index row.
+    asking: [u64; 2],
+    stored: [u64; 2],
 }
 
 /// The head of a file where its image lies on a card.
 pub(super) struct HeadLayer {
     /// From the joined row to the residual one.
     enter: ProductMatrix,
-    /// Query, key and value.
-    inputs: [ProductMatrix; 3],
+    /// Query, key, value and index row.
+    inputs: [ProductMatrix; 4],
+    /// The index's query, and the weights of its heads.
+    asked: ProductMatrix,
+    leaning: ProductMatrix,
     output: ProductMatrix,
     /// The router and the way into the experts' width.
     choosing: [ProductMatrix; 2],
@@ -201,7 +210,10 @@ impl HeadLayer {
                 bound.whole("attn_q.weight", QUERY_WORDS, STREAM_WORDS)?,
                 bound.whole("attn_k.weight", KEPT_WORDS, STREAM_WORDS)?,
                 bound.whole("attn_v.weight", KEPT_WORDS, STREAM_WORDS)?,
+                bound.whole("indexer.attn_k.weight", NANO_INDEX_COLUMNS, STREAM_WORDS)?,
             ],
+            asked: bound.whole("indexer.attn_q_b.weight", INDEX_WORDS, STREAM_WORDS)?,
+            leaning: bound.whole("indexer.proj.weight", NANO_INDEX_HEADS, STREAM_WORDS)?,
             output: bound.whole("attn_output.weight", STREAM_WORDS, QUERY_WORDS)?,
             choosing: [
                 bound.whole("ffn_gate_inp.weight", NEMOCHONK_EXPERTS, STREAM_WORDS)?,
@@ -224,6 +236,11 @@ impl HeadLayer {
                 routed: bound.vector("ffn_routed_norm.weight", LATENT_WORDS)?,
                 answer: gain("nextn.shared_head_norm.weight")?,
                 corrections: bound.vector("exp_probs_b.bias", NEMOCHONK_EXPERTS)?,
+                asking: [gain("indexer.q_norm.weight")?, gain("indexer.q_norm.bias")?],
+                stored: [
+                    bound.vector("indexer.k_norm.weight", NANO_INDEX_COLUMNS)?,
+                    bound.vector("indexer.k_norm.bias", NANO_INDEX_COLUMNS)?,
+                ],
             },
         };
         let ProductPair { up, down } = layer.expert;
@@ -250,36 +267,55 @@ fn coded(matrix: &ProductMatrix) -> bool {
 /// What the packets of a pass follow from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct HeadForm {
-    /// Its number in the draft.
-    pub(super) turn: usize,
+    /// Its number among [`PASSES`].
+    pub(super) pass: usize,
     pub(super) rows: usize,
     /// How many of them attend and answer. They come first.
     pub(super) answered: usize,
-    /// The most places of its ring one of those sees.
-    pub(super) seen: usize,
+    /// The most positions one of those attends to in either run of its blocks.
+    pub(super) longest: usize,
+    /// Whether the index picks the positions: one of them sees more than [`NANO_CHOSEN_POSITIONS`].
+    pub(super) chosen: bool,
 }
 
 /// What the host says of the rows of one pass.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct HeadTurn {
-    /// The entry of each row.
+    /// The entry of each row ([`super::seats::SeatRoom::view_entry`]).
     pub(super) entries: u64,
-    /// How many places of its ring each row sees.
-    pub(super) counts: u64,
+    /// How many positions each row sees, and how many of them lie in either run of its blocks.
+    pub(super) visible: u64,
+    pub(super) counts: [u64; PAIR_CARDS],
     /// The token of each row, and the row of the pass before whose pick it is.
     pub(super) ids: u64,
     pub(super) sources: u64,
+}
+
+/// What the choice of positions takes, where a seat's window asks for one.
+#[derive(Clone, Copy, Debug)]
+struct HeadChoice {
+    /// The normed rows the index is asked with, their token tiles, the queries and the weights of their heads.
+    asking: u64,
+    asking_tiles: u64,
+    asked: u64,
+    leaning: u64,
+    sought: Sought,
+    scores: u64,
+    stride: usize,
+    counts: [u64; PAIR_CARDS],
 }
 
 /// The planes of a pass by address. What the next pass of the draft or a later draft reads lies in the kept buffer, and the
 /// rest in the card's scratch.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct HeadPlanes {
-    pub(super) turns: [HeadTurn; TURNS],
+    pub(super) turns: [HeadTurn; PASSES],
     /// The normed rows of the last pass, which the next one reads as the rows before its own.
     pub(super) row: u64,
     /// A row of zeros, which stands before the first token of a seat.
     pub(super) none: u64,
+    /// The last row of a prompt's block, which stands before the first one of the next.
+    pub(super) carried: u64,
     powers: u64,
     visits: [u64; 3],
     offsets: u64,
@@ -294,7 +330,8 @@ pub(super) struct HeadPlanes {
     shortcut_tiles: u64,
     queries: u64,
     turned: u64,
-    stored: [u64; 2],
+    stored: [u64; 3],
+    choice: Option<HeadChoice>,
     scores: u64,
     latent: u64,
     weights: u64,
@@ -304,9 +341,10 @@ pub(super) struct HeadPlanes {
     gathered: u64,
     hidden: u64,
     picks: u64,
-    dots: u64,
-    runs: u64,
-    sums: ExpertSums,
+    lists: [u64; PAIR_CARDS],
+    dots: [u64; PAIR_CARDS],
+    runs: [u64; PAIR_CARDS],
+    sums: [ExpertSums; PAIR_CARDS],
     attended: u64,
     small_tiles: u64,
     pair: u64,
@@ -317,7 +355,8 @@ pub(super) struct HeadPlanes {
 }
 
 impl HeadPlanes {
-    pub(super) fn at(base: Room) -> Self {
+    /// The planes for seats of `window` positions.
+    pub(super) fn at(base: Room, window: usize) -> Self {
         let (mut kept, mut scratch) = (Shelf(base.kept), Shelf(base.scratch));
         let mut keep = |bytes: usize| kept.take(bytes);
         let mut bytes = |count: usize| scratch.take(count);
@@ -327,14 +366,16 @@ impl HeadPlanes {
             |rows: usize, columns: usize| rows.div_ceil(TILE_ROWS) * WIDTH.tile_bytes(columns);
         let (_, expert_tiles) = gathered(MOST_ANSWERED, NEMOCHONK_EXPERTS);
         Self {
-            turns: [(); TURNS].map(|()| HeadTurn {
-                entries: keep(MOST_READ * HEAD_ENTRY_BYTES),
-                counts: keep(read(1)),
+            turns: [(); PASSES].map(|()| HeadTurn {
+                entries: keep(MOST_READ * ENTRY_BYTES),
+                visible: keep(answered(1)),
+                counts: [(); PAIR_CARDS].map(|()| keep(answered(1))),
                 ids: keep(MOST_READ.max(CHAIN_ROWS) * 4),
                 sources: keep(MOST_READ.max(CHAIN_ROWS) * 4),
             }),
             row: keep(read(STREAM_WORDS)),
             none: keep(STREAM_WORDS * 4),
+            carried: keep(STREAM_WORDS * 4),
             powers: keep(size_of_val(&POWERS)),
             visits: [(); 3].map(|()| keep(align(VISIT_WORDS * 4))),
             offsets: keep(NEMOCHONK_EXPERTS * OWN_EXPERT_BYTES),
@@ -349,7 +390,24 @@ impl HeadPlanes {
             shortcut_tiles: bytes(tiles(MOST_READ, STREAM_WORDS)),
             queries: bytes(answered(QUERY_WORDS)),
             turned: bytes(answered(QUERY_WORDS)),
-            stored: [(); 2].map(|()| bytes(read(KEPT_WORDS))),
+            stored: [KEPT_WORDS, KEPT_WORDS, NANO_INDEX_COLUMNS].map(|words| bytes(read(words))),
+            choice: (window > NANO_CHOSEN_POSITIONS).then(|| {
+                let stride = window.next_multiple_of(SCORED_POSITIONS);
+                let rows = MOST_ANSWERED + Sought::BEHIND;
+                HeadChoice {
+                    asking: bytes(answered(STREAM_WORDS)),
+                    asking_tiles: bytes(tiles(MOST_ANSWERED, STREAM_WORDS)),
+                    asked: bytes(answered(INDEX_WORDS)),
+                    leaning: bytes(answered(NANO_INDEX_HEADS)),
+                    sought: Sought::Codes {
+                        codes: bytes(rows * INDEX_WORDS),
+                        factors: bytes(rows * NANO_INDEX_HEADS * 4),
+                    },
+                    scores: bytes(answered(scored_words(stride))),
+                    stride,
+                    counts: [(); PAIR_CARDS].map(|()| bytes(answered(1))),
+                }
+            }),
             scores: bytes(answered(NEMOCHONK_EXPERTS)),
             latent: bytes(answered(LATENT_WORDS)),
             weights: bytes(answered(GATES)),
@@ -363,12 +421,16 @@ impl HeadPlanes {
             gathered: bytes(expert_tiles * WIDTH.tile_bytes(LATENT_WORDS)),
             hidden: bytes(expert_tiles * WIDTH.tile_bytes(PAIR_WORDS)),
             picks: bytes(answered(GATES * LATENT_WORDS)),
-            dots: bytes(MOST_ANSWERED * DOT_BYTES),
-            runs: bytes(answered(NANO_CHOSEN_POSITIONS / NANO_SUM_RUN * QUERY_WORDS)),
-            sums: ExpertSums {
+            lists: [(); PAIR_CARDS].map(|()| bytes(MOST_ANSWERED * LIST_BYTES)),
+            dots: [(); PAIR_CARDS].map(|()| bytes(MOST_ANSWERED * DOT_BYTES)),
+            runs: [(); PAIR_CARDS].map(|()| {
+                let parts = ListedAttention::parts(NANO_CHOSEN_POSITIONS);
+                bytes(answered(parts * QUERY_WORDS))
+            }),
+            sums: [(); PAIR_CARDS].map(|()| ExpertSums {
                 values: bytes(MOST_ANSWERED * ExpertSums::ROW_BYTES),
                 marks: bytes(MOST_ANSWERED * ExpertSums::MARK_BYTES),
-            },
+            }),
             attended: bytes(answered(QUERY_WORDS)),
             small_tiles: bytes(tiles(MOST_ANSWERED, QUERY_WORDS)),
             pair: bytes(tiles(MOST_ANSWERED, PAIR_WORDS).max(answered(PAIR_WORDS))),
@@ -406,22 +468,13 @@ impl HeadPlanes {
     pub(super) const fn answer(&self, row: usize) -> u64 {
         self.row + (row * STREAM_WORDS * 4) as u64
     }
-}
 
-/// The entry of a row: the normed row before it, the ring of its seat, and the place it takes there.
-pub(super) fn head_entry(
-    before: u64,
-    ring: u64,
-    place: usize,
-) -> io::Result<[u8; HEAD_ENTRY_BYTES]> {
-    if place >= NANO_CHOSEN_POSITIONS {
-        return Err(refused("a place past the ring of the head"));
+    /// Where the positions lie that the index chose for the first row of the last pass, and how many they are, by run.
+    #[cfg(test)]
+    pub(super) fn chosen(&self) -> Option<[(u64, u64); PAIR_CARDS]> {
+        let choice = self.choice?;
+        Some([0, 1].map(|run| (self.lists[run], choice.counts[run])))
     }
-    let mut entry = [0; HEAD_ENTRY_BYTES];
-    entry[..8].copy_from_slice(&before.to_le_bytes());
-    entry[8..16].copy_from_slice(&ring.to_le_bytes());
-    entry[16..24].copy_from_slice(&(place as u64).to_le_bytes());
-    Ok(entry)
 }
 
 /// The normed embedding of each row beside the normed row before it.
@@ -441,82 +494,14 @@ pub(super) fn joined_rows(
     packet(Program::NanoHeadJoin, rows * 2, arguments)
 }
 
-/// The key and the value of each row into the place of its ring.
-pub(super) fn stored_rows(
-    [keys, values]: [u64; 2],
-    entries: u64,
-    rows: usize,
-) -> io::Result<Dispatch> {
-    let arguments = vec![(0x00, keys), (0x08, values), (0x10, entries)];
-    packet(Program::NanoHeadStore, rows, arguments)
-}
-
-/// The attention of rows over the filled places of their rings.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct RingAttention {
-    /// Turned queries.
-    pub(super) queries: u64,
-    pub(super) entries: u64,
-    /// How many places each row sees.
-    pub(super) counts: u64,
-    /// [`DOT_BYTES`] a row, and [`QUERY_WORDS`] a row and run of its sums.
-    pub(super) dots: u64,
-    pub(super) runs: u64,
-    pub(super) to: ExpertSums,
-    pub(super) rows: usize,
-    /// The most places one of them sees.
-    pub(super) seen: usize,
-}
-
-impl RingAttention {
-    /// The dots, the weights, the runs of the sums and the sums. Each waits for the one before it.
-    pub(super) fn packets(&self) -> io::Result<[Dispatch; 4]> {
-        if !(1..=NANO_CHOSEN_POSITIONS).contains(&self.seen) {
-            return Err(refused("rows that see no or too many places of a ring"));
-        }
-        let rows = self.rows;
-        let waves = self.seen.div_ceil(DOT_PLACES).next_power_of_two();
-        let runs = self.seen.div_ceil(NANO_SUM_RUN).next_power_of_two();
-        let log = |parts: usize| (0x20, u64::from(parts.trailing_zeros()));
-        let dots = vec![
-            (0x00, self.queries),
-            (0x08, self.entries),
-            (0x10, self.counts),
-            (0x18, self.dots),
-            log(waves),
-        ];
-        let shares = vec![
-            (0x00, self.dots),
-            (0x08, self.counts),
-            (0x10, self.to.marks),
-        ];
-        let sums = vec![
-            (0x00, self.entries),
-            (0x08, self.counts),
-            (0x10, self.dots),
-            (0x18, self.runs),
-            log(runs),
-        ];
-        let added = vec![
-            (0x00, self.runs),
-            (0x08, runs as u64),
-            (0x10, self.to.values),
-        ];
-        Ok([
-            packet(Program::NanoHeadDots, rows * waves, dots)?,
-            packet(Program::NanoSparseShares, rows * HEADS / 2, shares)?,
-            packet(Program::NanoHeadSums, rows * runs * 2, sums)?,
-            packet(Program::NanoSparseJoin, rows * HEADS, added)?,
-        ])
-    }
-}
-
 /// Everything the packets of a pass are made from.
 pub(super) struct HeadBench<'a> {
     pub(super) head: &'a HeadLayer,
     pub(super) planes: &'a HeadPlanes,
     pub(super) embedding: &'a EmbeddingRows,
     pub(super) vocabulary: &'a Vocabulary,
+    /// Where the rows of all seats begin.
+    pub(super) homes: HeadHomes,
     /// The host's page of the picks, and that of the pass before.
     pub(super) page: u64,
     pub(super) before: u64,
@@ -587,29 +572,48 @@ impl HeadBench<'_> {
         .stepped(copies, 0)
     }
 
-    /// The rows that attend over the rings of their seats.
-    fn attention(&self) -> io::Result<[Dispatch; 5]> {
+    /// The attention of the answered rows over both runs of their seats' blocks, and the join of the two.
+    fn attention(&self) -> io::Result<Vec<Vec<Dispatch>>> {
         let (own, form) = (self.planes, self.form);
-        let turn = own.turns[form.turn];
-        let ring = RingAttention {
-            queries: own.turned,
-            entries: turn.entries,
-            counts: turn.counts,
-            dots: own.dots,
-            runs: own.runs,
-            to: own.sums,
-            rows: form.answered,
-            seen: form.seen,
+        let counts = match own.choice.filter(|_| form.chosen) {
+            Some(choice) => choice.counts,
+            None => own.turns[form.pass].counts,
         };
-        let [dots, shares, sums, added] = ring.packets()?;
+        let run = |run: usize| {
+            ListedAttention {
+                queries: own.turned,
+                home: self.homes.runs[run],
+                listed: Listed {
+                    // The positions of either run have the same numbers in their order.
+                    lists: own.lists[if form.chosen { run } else { 0 }],
+                    stride: LIST_BYTES,
+                    counts: counts[run],
+                },
+                dots: own.dots[run],
+                to: own.sums[run],
+                rows: form.answered,
+                longest: form.longest,
+                runs: Some(own.runs[run]),
+            }
+            .stages()
+        };
+        let stages = run(0)?.into_iter().zip(run(1)?);
+        let mut stages = stages.map(|(one, two)| vec![one, two]).collect::<Vec<_>>();
         let tiles = if coded(&self.head.output) {
             own.small_tiles
         } else {
             0
         };
         let heads = (own.attended, tiles);
-        let folded = folded(own.sums, None, heads, own.powers, form.answered)?;
-        Ok([dots, shares, sums, added, folded])
+        let [first, second] = own.sums;
+        stages.push(vec![folded(
+            first,
+            Some(second),
+            heads,
+            own.powers,
+            form.answered,
+        )?]);
+        Ok(stages)
     }
 
     /// The four stages of the experts behind the route.
@@ -670,16 +674,18 @@ impl HeadBench<'_> {
     pub(super) fn script(&self) -> io::Result<WrittenPass> {
         let (own, head, form) = (self.planes, self.head, self.form);
         let HeadForm {
-            turn,
+            pass,
             rows,
             answered,
-            seen,
+            chosen,
+            ..
         } = form;
-        if turn >= TURNS
+        let choice = own.choice.filter(|_| chosen);
+        if pass >= PASSES
             || self.slot >= HEAD_SCRIPTS
-            || !(1..=MOST_ANSWERED).contains(&answered)
-            || !(answered..=MOST_READ).contains(&rows)
-            || !(1..=NANO_CHOSEN_POSITIONS).contains(&seen)
+            || answered > MOST_ANSWERED
+            || !(answered.max(1)..=MOST_READ).contains(&rows)
+            || chosen != choice.is_some()
         {
             return Err(refused("a pass of the head over no or too many rows"));
         }
@@ -695,10 +701,10 @@ impl HeadBench<'_> {
             ids,
             sources,
             ..
-        } = own.turns[turn];
+        } = own.turns[pass];
         let gains = head.gains;
         // The tokens, their embeddings, and the row before each beside them.
-        if turn > 0 {
+        if (1..TURNS).contains(&pass) {
             desk.script.stage([chain_ids_dispatch(
                 ids,
                 sources,
@@ -746,7 +752,7 @@ impl HeadBench<'_> {
             row: 0,
             shortcut: own.shortcut_tiles,
         };
-        let shortcut = Some(gains.shortcut);
+        let shortcut = (answered > 0).then_some(gains.shortcut);
         desk.script.stage([self.visit(
             (0, rows),
             Change::Start,
@@ -764,17 +770,50 @@ impl HeadBench<'_> {
             rows: own.shortcut,
             tiles: own.shortcut_tiles,
         };
-        let [query, key, value] = head.inputs;
+        let [query, stored @ ..] = head.inputs;
         let [router, narrow] = head.choosing;
-        let mut stage = Vec::with_capacity(5);
+        if let Some(choice) = choice {
+            desk.script
+                .stage([normed(own.row, gains.asking, choice.asking, answered)?]);
+        }
+        let mut stage = Vec::with_capacity(8);
+        for (matrix, to) in stored.into_iter().zip(own.stored) {
+            stage.extend(self.product(&mut desk, matrix, row, (rows, to))?);
+        }
+        let store = StepStore {
+            codes: own.stored,
+            norm: gains.stored,
+            entries,
+            shape: CacheBlock::HEAD,
+            ordinal: 0,
+            fault: self.fault,
+            rows,
+        }
+        .packet()?;
+        if answered == 0 {
+            desk.script.stage(stage);
+            desk.script.stage([store]);
+            return self.written(desk, [parts, sheet]);
+        }
         for (matrix, fed, to) in [
-            (query, row, (answered, own.queries)),
-            (key, row, (rows, own.stored[0])),
-            (value, row, (rows, own.stored[1])),
-            (router, shortcut, (answered, own.scores)),
-            (narrow, shortcut, (answered, own.latent)),
+            (query, row, own.queries),
+            (router, shortcut, own.scores),
+            (narrow, shortcut, own.latent),
         ] {
-            stage.extend(self.product(&mut desk, matrix, fed, to)?);
+            stage.extend(self.product(&mut desk, matrix, fed, (answered, to))?);
+        }
+        if let Some(choice) = choice {
+            stage.extend(self.product(&mut desk, head.leaning, row, (answered, choice.leaning))?);
+            if coded(&head.asked) {
+                let from = SourceRows {
+                    address: choice.asking,
+                    stride: STREAM_WORDS,
+                    list: None,
+                    slots: answered,
+                };
+                let to = head.asked.tiles(choice.asking_tiles, WIDTH);
+                stage.push(quantized(&from, to)?);
+            }
         }
         desk.script.stage(stage);
         let route = StepRoute {
@@ -787,16 +826,50 @@ impl HeadBench<'_> {
             powers: own.powers,
             rows: answered,
         };
-        desk.script.stage([
-            stored_rows(own.stored, entries, rows)?,
+        let listing = match choice {
+            None => Some(ordered(entries, own.lists[0], CacheBlock::HEAD, answered)?),
+            Some(choice) => {
+                let asking = Fed {
+                    rows: choice.asking,
+                    tiles: choice.asking_tiles,
+                };
+                self.product(&mut desk, head.asked, asking, (answered, choice.asked))?
+            }
+        };
+        let first = [
+            store,
             turned(own.queries, own.turned, (HEADS, KEPT_WORDS), answered)?,
             route.packet()?,
-        ]);
-        // The attention, and the experts beside it.
+        ];
+        desk.script.stage(first.into_iter().chain(listing));
+        // The choice and the attention, and the experts beside them.
         let mut experts = self.experts()?.into_iter();
-        for packet in self.attention()? {
+        if let Some(own) = choice {
+            let sought = own.sought.packet(own.asked, own.leaning, answered)?;
             desk.script
-                .stage([packet].into_iter().chain(experts.next()));
+                .stage([sought].into_iter().chain(experts.next()));
+            let lists = [0, 1].map(|run| Listed {
+                lists: self.planes.lists[run],
+                stride: LIST_BYTES,
+                counts: own.counts[run],
+            });
+            let choice = Choice {
+                index: self.homes.index,
+                entries,
+                seen: SeatsSeen::SeatEach,
+                sought: own.sought,
+                scores: own.scores,
+                stride: own.stride,
+                visible: self.planes.turns[pass].visible,
+                lists,
+                parts: [CacheBlock::HEAD; PAIR_CARDS],
+                fault: self.fault,
+                rows: answered,
+            };
+            desk.script.choose(&choice, 0)?;
+        }
+        for stage in self.attention()? {
+            desk.script.stage(stage.into_iter().chain(experts.next()));
         }
         let attended = Fed {
             rows: own.attended,
@@ -852,14 +925,18 @@ impl HeadBench<'_> {
         for packet in pick.stages()? {
             desk.script.stage([packet]);
         }
-        let records = [desk.parts.bytes(), desk.sheet.bytes()];
-        if records[0].len() > PART_BYTES || records[1].len() > SCRIPT_BYTES - PART_BYTES {
+        self.written(desk, [parts, sheet])
+    }
+
+    /// The pass with the bytes of its records, which go to `places`.
+    fn written(&self, desk: Desk, places: [u64; 2]) -> io::Result<WrittenPass> {
+        let [parts, sheet] = [desk.parts.bytes(), desk.sheet.bytes()];
+        if parts.len() > PART_BYTES || sheet.len() > SCRIPT_BYTES - PART_BYTES {
             return Err(refused("a pass of the head of too many products"));
         }
-        let [parts_bytes, sheet_bytes] = records;
         Ok(WrittenPass {
             script: desk.script,
-            records: [(parts, parts_bytes), (sheet, sheet_bytes)],
+            records: [(places[0], parts), (places[1], sheet)],
         })
     }
 

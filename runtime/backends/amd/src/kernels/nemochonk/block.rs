@@ -48,7 +48,8 @@ use super::script::{Room, Script, Shelf, signal_at};
 use super::seats::{CacheBlock, ENTRY_BYTES};
 use super::sparse::{
     Choice, INDEX_WORDS, LIST_BYTES, Listed, NANO_CHOSEN_POSITIONS, NANO_INDEX_HEADS,
-    NANO_MATCHED_ROWS, SeatsSeen, Sought, WEIGHT_BYTES, WeighedAttention, normed, scored_words,
+    NANO_MATCHED_ROWS, PAIR_PARTS, SeatsSeen, Sought, WEIGHT_BYTES, WeighedAttention, normed,
+    scored_words,
 };
 use super::step::{StepStore, embedded, ordered};
 use super::tables::{CardTables, VisitPlace};
@@ -1469,6 +1470,7 @@ impl Bench<'_> {
                 stride: planes.stride,
                 visible: past(planes.visible, start),
                 lists: [0, 1].map(|rank| self.listed(rank).behind(start)),
+                parts: PAIR_PARTS,
                 fault: self.fault(start),
                 rows: rows.len(),
             };

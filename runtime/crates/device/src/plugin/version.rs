@@ -789,7 +789,13 @@ use std::fmt;
 /// same chunks go on with it, bit for bit; a word that does not name the run's seat runs between two segments and neither
 /// moves a bit of it nor has one of its own moved. No layout moves (`PluginTables` 2520 bytes) and no opcode is added (144);
 /// conformance check 75 `held-chunk-run-is-left-alone` (75 checks); ABI 92 is refused by exact equality.
-pub const PLUGIN_ABI_VERSION: u32 = 93;
+///
+/// Version 94 (ADR-0013 amendment of 2026-12-27 on a rank's own byte budget) makes `TensorRankRepr`'s reserved word
+/// `pool_bytes`, the byte budget of the rank's own card: zero, or under one budget at least the policy's `pool_value`, which
+/// stays the least of all ranks (`admit_rank_pools`, on both sides). A member of a group across plugin instances names none,
+/// and a backend refuses by name a figure its engine does not read. No layout moves (`PluginTables` 2520 bytes), no opcode and
+/// no conformance check is added (144, 75); ABI 93 is refused by exact equality.
+pub const PLUGIN_ABI_VERSION: u32 = 94;
 
 /// A version of the plugin ABI, as a value both sides compare.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

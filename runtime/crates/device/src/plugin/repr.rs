@@ -8043,15 +8043,16 @@ pub const TENSOR_LINKS_MAX: usize = TENSOR_SPAN_MAX_RANKS * (TENSOR_SPAN_MAX_RAN
 /// offset  width  field
 /// 0       8      struct_size
 /// 8       16     device: DeviceHandle
-/// 24      8      reserved (zero)
+/// 24      8      pool_bytes
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct TensorRankRepr {
     pub struct_size: usize,
     pub device: DeviceHandle,
-    /// Must be zero.
-    pub reserved: u64,
+    /// The byte budget of this rank's own card (ABI 94), or zero for the workspace policy's `pool_value`
+    /// ([`admit_rank_pools`]).
+    pub pool_bytes: u64,
 }
 
 impl TensorRankRepr {
@@ -8061,12 +8062,20 @@ impl TensorRankRepr {
         Self {
             struct_size: std::mem::size_of::<Self>(),
             device,
-            reserved: 0,
+            pool_bytes: 0,
         }
     }
 
-    /// Admits what one rank says without the others: the size, the zero reserved word and a device
-    /// that is not null. Whether the device is open on this backend is the backend's to check.
+    /// The rank `device` runs under a byte budget of its own card.
+    #[must_use]
+    pub const fn with_pool(device: DeviceHandle, pool_bytes: u64) -> Self {
+        let mut rank = Self::new(device);
+        rank.pool_bytes = pool_bytes;
+        rank
+    }
+
+    /// Admits what one rank says without the others: the size and a device that is not null. Its budget is held to the
+    /// policy ([`admit_rank_pools`]). Whether the device is open on this backend is the backend's to check.
     pub fn admit(&self) -> PluginResult<()> {
         let malformed = || PluginRefusal::MalformedBuffer {
             function: GroupFunction::SpanTensor,
@@ -8077,10 +8086,27 @@ impl TensorRankRepr {
             self.struct_size,
         )
         .map_err(|_| malformed())?;
-        if self.reserved != 0 || self.device.is_null() {
+        if self.device.is_null() {
             return Err(malformed());
         }
         Ok(())
+    }
+}
+
+/// **The byte budgets a group's ranks name (ABI 94)**, held by this one function on both sides, where the load's workspace
+/// policy is known: each rank names none, or under [`WorkspacePolicyRepr::POOL_ONE_BUDGET`] at least the policy's
+/// `pool_value`, which stays the least of all ranks. A backend refuses by name a figure its engine does not read.
+pub fn admit_rank_pools(
+    ranks: &[TensorRankRepr],
+    policy: &WorkspacePolicyRepr,
+) -> PluginResult<()> {
+    let one_budget = policy.pool_kind == WorkspacePolicyRepr::POOL_ONE_BUDGET;
+    let held = |bytes: u64| bytes == 0 || (one_budget && bytes >= policy.pool_value);
+    match ranks.iter().all(|rank| held(rank.pool_bytes)) {
+        true => Ok(()),
+        false => Err(PluginRefusal::MalformedBuffer {
+            function: GroupFunction::SpanTensor,
+        }),
     }
 }
 
@@ -8906,7 +8932,7 @@ impl TensorMemberRepr {
 
 /// **What a `join_tensor_group` may name, checked before the call (ABI 25)**, by this one function
 /// on both sides: the member admitted with as many local ranks as `ranks` lists, and each listed
-/// rank admitted and naming a device once. The loading device, the devices this backend has open
+/// rank admitted, with no byte budget of its own, and naming a device once. The loading device, the devices this backend has open
 /// and whether its engines run the group are the backend's to check.
 pub fn admit_tensor_member(
     member: &TensorMemberRepr,
@@ -8918,10 +8944,11 @@ pub fn admit_tensor_member(
     member.admit(ranks.len())?;
     for (index, rank) in ranks.iter().enumerate() {
         rank.admit().map_err(|_| malformed())?;
-        if ranks
-            .iter()
-            .take(index)
-            .any(|other| other.device == rank.device)
+        if rank.pool_bytes != 0
+            || ranks
+                .iter()
+                .take(index)
+                .any(|other| other.device == rank.device)
         {
             return Err(malformed());
         }

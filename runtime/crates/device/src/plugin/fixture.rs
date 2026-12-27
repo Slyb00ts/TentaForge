@@ -7361,6 +7361,9 @@ extern "C" fn span_tensor(
         {
             return Status::INVALID;
         }
+        if crate::plugin::repr::admit_rank_pools(&ranks, &session.policy).is_err() {
+            return Status::INVALID;
+        }
         let loading = session.device;
         let security = session.context;
         let layers = session.snapshot.shape.layers;

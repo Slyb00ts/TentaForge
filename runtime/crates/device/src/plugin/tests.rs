@@ -3382,7 +3382,7 @@ fn abi33_refuses_other_versions() {
         tables
     };
     let mismatch = |declared: u32| PluginRefusal::AbiVersionMismatch {
-        supported: AbiVersion(93),
+        supported: AbiVersion(94),
         declared: AbiVersion(declared),
     };
     let size_mismatch = |declared: usize| PluginRefusal::StructSizeMismatch {
@@ -3580,7 +3580,9 @@ fn abi33_refuses_other_versions() {
         ("v91, 2520 bytes", with(91, 2520), mismatch(91)),
         ("v92, 2512 bytes", with(92, 2512), mismatch(92)),
         ("v92, 2520 bytes", with(92, 2520), mismatch(92)),
-        ("v93, 2512 bytes", with(93, 2512), size_mismatch(2512)),
+        ("v93, 2512 bytes", with(93, 2512), mismatch(93)),
+        ("v93, 2520 bytes", with(93, 2520), mismatch(93)),
+        ("v94, 2512 bytes", with(94, 2512), size_mismatch(2512)),
         ("v46, 2048 bytes", with(46, 2048), mismatch(46)),
         ("v47, 2048 bytes", with(47, 2048), mismatch(47)),
         ("v46, 2016 bytes", with(46, 2016), mismatch(46)),
@@ -3616,7 +3618,7 @@ fn abi33_refuses_other_versions() {
             "{case}: InProcessAdapter::new"
         );
     }
-    assert_eq!(with(93, 2520).admit(), Ok(()));
+    assert_eq!(with(94, 2520).admit(), Ok(()));
 }
 
 #[test]
@@ -5031,8 +5033,8 @@ fn model_encode_group_function_and_predicate_are_one_row() {
 #[test]
 fn abi33_layout_rows_and_version_are_pinned() {
     // W04.
-    assert_eq!(PLUGIN_ABI_VERSION, 93);
-    assert_eq!(AbiVersion::SUPPORTED, AbiVersion(93));
+    assert_eq!(PLUGIN_ABI_VERSION, 94);
+    assert_eq!(AbiVersion::SUPPORTED, AbiVersion(94));
     let pinned = crate::plugin::layout::PINNED_LAYOUT;
     let expected = [
         ("Status", 4, 4),
@@ -31796,13 +31798,6 @@ fn a_tensor_span_is_two_to_thirty_two_distinct_ranks() {
         refused,
         "a device twice"
     );
-    let mut reserved = Rank::new(device(2));
-    reserved.reserved = 1;
-    assert_eq!(
-        admit_tensor_span(&[Rank::new(device(1)), reserved]),
-        refused,
-        "a reserved word"
-    );
     assert_eq!(
         admit_tensor_span(&[Rank::new(device(1)), Rank::new(DeviceHandle::NULL)]),
         refused,
@@ -31815,6 +31810,31 @@ fn a_tensor_span_is_two_to_thirty_two_distinct_ranks() {
         refused,
         "another size"
     );
+}
+
+/// **A rank names no byte budget, or at least the policy's under one budget** (ABI 94).
+///
+/// **Mutation.** Drop either clause of `admit_rank_pools`: its row is admitted.
+#[test]
+fn a_ranks_byte_budget_is_at_least_the_policys() {
+    use super::repr::{TensorRankRepr as Rank, WorkspacePolicyRepr as Policy, admit_rank_pools};
+    let mut policy = super::fixture::canonical_fixture_policy();
+    policy.pool_value = 64;
+    let device = |raw: u64| DeviceHandle::new(raw, 1);
+    let ranks = |second: u64| [Rank::new(device(1)), Rank::with_pool(device(2), second)];
+    for (kind, bytes, held) in [
+        (Policy::POOL_ONE_BUDGET, 0, true),
+        (Policy::POOL_ONE_BUDGET, 64, true),
+        (Policy::POOL_ONE_BUDGET, 65, true),
+        (Policy::POOL_ONE_BUDGET, 63, false),
+        (Policy::POOL_POSITIONS, 0, true),
+        (Policy::POOL_POSITIONS, 65, false),
+    ] {
+        policy.pool_kind = kind;
+        let answer = admit_rank_pools(&ranks(bytes), &policy);
+        assert_eq!(answer.is_ok(), held, "kind {kind}, {bytes} bytes");
+    }
+    assert_eq!(Rank::with_pool(device(1), 0), Rank::new(device(1)));
 }
 
 /// **A placement question is admitted by one rule on both sides** (ABI 23), and its answer is held
@@ -32913,10 +32933,7 @@ fn a_tensor_member_is_held_to_its_rules() {
     padded.relay_path[20] = b'x';
     let twice = [Rank::new(device(1)), Rank::new(device(1))];
     let null = [Rank::new(DeviceHandle::NULL)];
-    let reserved_rank = [Rank {
-        reserved: 1,
-        ..Rank::new(device(1))
-    }];
+    let own_pool = [Rank::with_pool(device(1), 1)];
     let cases: Vec<(&str, Member, &[Rank])> = vec![
         (
             "another size",
@@ -33023,7 +33040,7 @@ fn a_tensor_member_is_held_to_its_rules() {
         ("a path with bytes past its NUL", padded, &two),
         ("a device listed twice", member, &twice),
         ("a null device", member, &null),
-        ("a rank's reserved word", member, &reserved_rank),
+        ("a rank's own byte budget", member, &own_pool),
     ];
     for (case, member, ranks) in cases {
         assert_eq!(admit_tensor_member(&member, ranks), refused, "{case}");

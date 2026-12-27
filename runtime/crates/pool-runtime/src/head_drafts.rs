@@ -132,9 +132,11 @@ impl HeadRings {
     }
 }
 
-/// A row the head reads: a token, and the target's readout of the position before it, none before the first.
+/// A row the head reads: the position of its seat, the token there, and the target's readout of the position before it, none
+/// before the first.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HeadRow<R> {
+    pub position: usize,
     pub token: u32,
     pub before: Option<R>,
 }
@@ -283,7 +285,11 @@ impl<R: Clone> HeadSeat<R> {
             // the rows before are not known: the head reads on from the next
             _ => return,
         };
-        self.owed.push_back(HeadRow { token, before });
+        self.owed.push_back(HeadRow {
+            position,
+            token,
+            before,
+        });
         if self.owed.len() > READ_ROWS {
             self.owed.pop_front();
         }
@@ -292,6 +298,21 @@ impl<R: Clone> HeadSeat<R> {
     /// The seat's `position` holds a row of an image: the head reads tokens alone.
     pub fn saw_image(&mut self, position: usize, readout: R) {
         self.last = Some((position, readout));
+    }
+
+    /// **The head has read the rows of a prompt as the target ran it**, all up to the position `end`, and the target left
+    /// `readout` of the last one, none where there was no place for it. A backend whose head keeps a row for every position of a
+    /// seat says so in place of [`Self::saw`].
+    pub fn stored(&mut self, end: usize, readout: Option<R>) {
+        self.clear();
+        self.last = end.checked_sub(1).zip(readout);
+    }
+
+    /// The readout of the position in front of `position`, where the seat's last row is that one.
+    #[must_use]
+    pub fn readout_before(&self, position: usize) -> Option<&R> {
+        let (at, own) = self.last.as_ref()?;
+        (at + 1 == position).then_some(own)
     }
 
     /// The next row of a verify, which is the seat's once [`Self::commit`] says so.
@@ -583,6 +604,7 @@ impl HeadDraft {
             let before = Some(own.last.as_ref()?.1.clone());
             let mut rows = own.owed.drain(..).collect::<Vec<_>>();
             rows.push(HeadRow {
+                position: ask.position,
                 token: ask.token,
                 before,
             });
@@ -669,6 +691,7 @@ impl HeadDraft {
                 parts.push(HeadPart {
                     seat: ask.seat,
                     rows: vec![HeadRow {
+                        position: ask.position + drafts.len(),
                         token,
                         before: Some(readout),
                     }],

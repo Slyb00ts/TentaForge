@@ -4,6 +4,7 @@
 // Example: cargo test --release -p tenta-backend-amd --features amd --lib kernels::nemochonk::sparse_device_tests -- --ignored --nocapture --test-threads=1
 // =============================================================================
 
+use super::head::MOST_ANSWERED;
 use super::matrix_device_tests::{floats, read, runner};
 use super::plan::past;
 use super::plan_tests::Noise;
@@ -11,8 +12,9 @@ use super::rows::{ExpertSums, READ_BEHIND};
 use super::seats::{BLOCK_POSITIONS, CacheBlock, ENTRY_BYTES};
 use super::sparse::{
     Choice, DOT_BYTES, HEADS, INDEX_WORDS, LIST_BYTES, Listed, ListedAttention,
-    NANO_CHOSEN_POSITIONS, NANO_INDEX_COLUMNS, NANO_INDEX_HEADS, SCORE_TILE, SCORED_POSITIONS,
-    SeatsSeen, Sought, WEIGHT_BYTES, WeighedAttention, normed, scored_words, turned,
+    NANO_CHOSEN_POSITIONS, NANO_INDEX_COLUMNS, NANO_INDEX_HEADS, PAIR_PARTS, SCORE_TILE,
+    SCORED_POSITIONS, SeatsSeen, Sought, WEIGHT_BYTES, WeighedAttention, normed, scored_words,
+    turned,
 };
 use super::sparse_tests::{self, COLUMNS, codes, wide};
 use super::{NANO, QUERY_WORDS, STREAM_WORDS};
@@ -116,6 +118,8 @@ impl Chosen {
 
 /// The blocks of a pool on the card that has the index, of which each seat names some in an order of its own.
 struct Pooled {
+    /// What the two lists of a choice name positions of. The second has the index.
+    parts: [CacheBlock; 2],
     /// The index rows of a layer, block behind block.
     index: Vec<u8>,
     pool: MemoryBuffer,
@@ -126,17 +130,21 @@ struct Pooled {
 }
 
 impl Pooled {
-    const PART: CacheBlock = CacheBlock::of(1, 2);
-    const LAYER: usize = 5;
+    /// The sparse layer of the pool that the index is of: the head has one alone.
+    fn layer(&self) -> usize {
+        if self.parts == PAIR_PARTS { 5 } else { 0 }
+    }
 
-    fn of(runner: &DispatchRunner, noise: &mut Noise, index: Vec<u8>, seats: usize) -> Self {
+    fn of(
+        runner: &DispatchRunner,
+        noise: &mut Noise,
+        index: Vec<u8>,
+        seats: usize,
+        parts: [CacheBlock; 2],
+    ) -> Self {
         let codes = BLOCK_POSITIONS * NANO_INDEX_COLUMNS;
         let blocks = index.len() / codes;
-        let mut pool = plane(runner, blocks * Self::PART.bytes());
-        for (block, rows) in index.chunks(codes).enumerate() {
-            let at = block * Self::PART.bytes() + Self::PART.index(Self::LAYER);
-            pool.write(at, rows).unwrap();
-        }
+        let pool = plane(runner, blocks * parts[1].bytes());
         let lists = (0..seats).map(|_| {
             let mut list = (0..blocks as u32).collect::<Vec<_>>();
             for i in 0..blocks {
@@ -149,16 +157,23 @@ impl Pooled {
         let entries =
             (0..seats).flat_map(|seat| [0, named.va() + (seat * blocks * 4) as u64, 0, 0]);
         let entries = entries.flat_map(u64::to_le_bytes).collect::<Vec<_>>();
-        Self {
+        let mut own = Self {
+            parts,
             index,
             pool,
             entries: on_card(runner, &entries),
             lists,
             _named: named,
+        };
+        let first = parts[1].index(own.layer());
+        for (block, rows) in own.index.chunks(codes).enumerate() {
+            let at = block * parts[1].bytes() + first;
+            own.pool.write(at, rows).unwrap();
         }
+        own
     }
     fn index_va(&self) -> u64 {
-        self.pool.va() + Self::PART.index(Self::LAYER) as u64
+        self.pool.va() + self.parts[1].index(self.layer()) as u64
     }
     /// The index row of a seat's position.
     fn row(&self, seat: usize, position: usize) -> &[u8] {
@@ -276,11 +291,18 @@ fn a_choice_has_the_positions_of_the_host() {
             3 => index.fill(0x80),
             _ => {}
         }
-        let pooled = Pooled::of(&runner, &mut noise, index, if each { rows } else { 1 });
         let queries = wide(&mut noise, rows * INDEX_WORDS);
         let weights = wide(&mut noise, rows * NANO_INDEX_HEADS);
-        for coded in [false, true] {
-            let what = format!("{rows} rows behind {first}, kind {flat}, {each}, coded {coded}");
+        // The blocks of the two cards, and those of the prediction head, whose lists are of two runs of one card.
+        let kinds = [(PAIR_PARTS, false), (PAIR_PARTS, true)].into_iter();
+        let head = (each && rows <= MOST_ANSWERED).then_some(([CacheBlock::HEAD; 2], true));
+        for (parts, coded) in kinds.chain(head) {
+            let seats = if each { rows } else { 1 };
+            let pooled = Pooled::of(&runner, &mut noise, index.clone(), seats, parts);
+            let own = parts == PAIR_PARTS;
+            let what = format!(
+                "{rows} rows behind {first}, kind {flat}, {each}, coded {coded}, of the pair {own}"
+            );
             chosen_for(
                 (&mut runner, &pooled, &what),
                 [&queries, &weights],
@@ -356,6 +378,7 @@ fn a_choice_goes_over_a_long_row_in_rounds() {
             stride,
             visible: seen.va(),
             lists: chosen.listed(),
+            parts: PAIR_PARTS,
             fault: fault.va(),
             rows,
         };
@@ -434,6 +457,7 @@ fn chosen_for(
         stride,
         visible: seen.va(),
         lists: chosen.listed(),
+        parts: pooled.parts,
         fault: fault.va(),
         rows,
     };
@@ -480,7 +504,7 @@ fn chosen_for(
             );
         }
         for (rank, host) in sparse_tests::choice(card).into_iter().enumerate() {
-            let shape = CacheBlock::of(rank, 2);
+            let shape = pooled.parts[rank];
             let blocks = &pooled.lists[seat];
             let host = host
                 .iter()
@@ -835,7 +859,7 @@ fn rates_of_the_sparse_attention() {
             .copied()
             .cycle()
             .take(positions * NANO_INDEX_COLUMNS);
-        let pooled = Pooled::of(&runner, &mut noise, index.collect(), 1);
+        let pooled = Pooled::of(&runner, &mut noise, index.collect(), 1, PAIR_PARTS);
         let queries = on_card(&runner, &bytes_of(&wide(&mut noise, rows * QUERY_WORDS)));
         let weights = on_card(
             &runner,
@@ -875,6 +899,7 @@ fn rates_of_the_sparse_attention() {
                         stride: positions,
                         visible: past(visible.va(), first),
                         lists: chosen.listed().map(|listed| listed.behind(first)),
+                        parts: PAIR_PARTS,
                         fault: past(fault.va(), first),
                         rows: abreast,
                     };
@@ -891,9 +916,9 @@ fn rates_of_the_sparse_attention() {
             }
         }
         // the lists name positions by the distance of the pool's blocks
-        let (home, part) = (pooled.pool.va(), Pooled::PART);
+        let (home, part) = (pooled.pool.va(), PAIR_PARTS[1]);
         let home =
-            [part.keys(Pooled::LAYER), part.values(Pooled::LAYER)].map(|at| home + at as u64);
+            [part.keys(pooled.layer()), part.values(pooled.layer())].map(|at| home + at as u64);
         let left = [
             rows * DOT_BYTES,
             rows.max(16) * ExpertSums::ROW_BYTES,

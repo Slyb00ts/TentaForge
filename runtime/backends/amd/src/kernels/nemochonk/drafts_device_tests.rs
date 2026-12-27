@@ -6,19 +6,16 @@
 
 use super::block_device_tests::UNIT_FILE;
 use super::decode_device_tests::{coded, own};
-use super::drafts::{DRAFTS, HEAD_ROWS, HEAD_SEATS, HeadRun, Readout, Readouts, SPARE_READOUTS};
+use super::drafts::{DRAFTS, HEAD_SEATS, HeadRun, Readout, Readouts};
 use super::head_device_tests::published;
+use super::prefix_device_tests::Kept;
 use super::prompt::SeatPrompt;
 use super::round::{StepAnswer, StepAsk, StepToken};
 use super::step::{MOST_STEP_ROWS, MOST_STEP_SEATS};
 use super::target::{NemochonkTarget, StepAsked};
 use super::unsure::UNSURE_ROWS;
-use crate::memory::MemoryBuffer;
+use crate::memory::{MemoryBuffer, MemoryKind};
 use std::time::{Duration, Instant};
-use tenta_pool_runtime::head_drafts::{HeadTokens, READ_ROWS, SEAT_READOUTS};
-
-/// So many seats that two prompts may leave the head every row of a ring: with fewer it gets a part, and no ring is ever full.
-const FULL_RING_SEATS: usize = (2 * READ_ROWS).div_ceil(SEAT_READOUTS);
 
 fn with_head(seats: usize, positions: usize) -> (NemochonkTarget, MemoryBuffer) {
     let mut target = coded(UNIT_FILE, seats, positions);
@@ -46,38 +43,44 @@ fn picks(answers: Vec<StepAnswer>) -> Vec<u32> {
 
 /// What a test keeps of a seat for the head.
 struct Drafting {
-    taken: usize,
-    /// The rows the head has not read.
-    owed: Vec<(u32, Option<Readout>)>,
+    /// The rows the head has not read, with their positions.
+    owed: Vec<(usize, u32, Option<Readout>)>,
     /// The readout of the last position, and the token behind it.
     last: Readout,
     next: u32,
+    /// The position of that token.
+    position: usize,
     text: Vec<u32>,
 }
 
-/// Runs the prompts, all of them in one call, and answers their first tokens and, where asked, what the head is to read.
+/// Runs the prompts, all of them in one call, and answers their first tokens and, where asked, the readout of the last position.
 fn prompted(
     target: &mut NemochonkTarget,
     prompts: &[Vec<u32>],
     reads: bool,
-) -> Vec<(u32, Vec<Readout>)> {
-    let places = prompts.iter().enumerate().map(|(seat, ids)| {
+) -> Vec<(u32, Option<Readout>)> {
+    prompted_from(target, 0, prompts, reads)
+}
+
+/// The same with the first prompt in the seat `first`.
+fn prompted_from(
+    target: &mut NemochonkTarget,
+    first: usize,
+    prompts: &[Vec<u32>],
+    reads: bool,
+) -> Vec<(u32, Option<Readout>)> {
+    let places = (first..first + prompts.len()).map(|seat| {
         target.reset(seat).unwrap();
-        reads.then(|| {
-            // As a served prompt: the head goes on from one readout where too few places are free.
-            target
-                .readouts(ids.len().min(READ_ROWS), SPARE_READOUTS)
-                .or_else(|| target.readouts(1, 0))
-                .unwrap()
-        })
+        reads.then(|| target.readouts(1, 0).unwrap())
     });
     let places = places.collect::<Vec<_>>();
     let runs = prompts.iter().zip(&places).enumerate();
     let runs = runs.map(|(seat, (tokens, places))| SeatPrompt {
-        seat,
+        seat: first + seat,
         tokens,
         last: true,
         left: places.as_ref().map(Readouts::left),
+        before: None,
         kept: None,
     });
     let rows = target
@@ -86,8 +89,8 @@ fn prompted(
         .unwrap();
     let rows = rows.into_iter().zip(places);
     rows.map(|(row, places)| {
-        let places = places.map_or_else(Vec::new, Readouts::each);
-        (best(&row.expect("a row of numbers")), places)
+        let last = places.map(|places| places.each().remove(0));
+        (best(&row.expect("a row of numbers")), last)
     })
     .collect()
 }
@@ -114,58 +117,50 @@ fn plain(target: &mut NemochonkTarget, prompts: &[Vec<u32>], count: usize) -> Ve
     texts
 }
 
-/// Seats whose prompts have run and whose heads have read all but the last rows.
+/// Gives a seat at `position` the blocks its next draft writes to, as a request's promise does.
+fn lends(target: &mut NemochonkTarget, seat: usize, position: usize) {
+    let short = target.promise(seat, position + 1 + DRAFTS).unwrap();
+    assert_eq!(short, None);
+}
+
+/// Seats whose prompts have run. The head has read them behind every block.
 fn drafting(target: &mut NemochonkTarget, prompts: &[Vec<u32>]) -> Vec<Drafting> {
-    let first = prompted(target, prompts, true);
-    let seats = prompts.iter().zip(first).map(|(ids, (next, readouts))| {
-        let from = ids.len() - readouts.len();
-        let before = readouts.iter().cloned().map(Some);
-        let start = (from == 0).then_some((ids[0], None));
-        let owed = start
-            .into_iter()
-            .chain(ids[from + 1..].iter().copied().zip(before));
-        Drafting {
-            taken: 0,
-            owed: owed.collect(),
-            last: readouts.last().unwrap().clone(),
-            next,
-            text: vec![next],
-        }
-    });
-    let mut seats = seats.collect::<Vec<_>>();
-    for (seat, own) in seats.iter_mut().enumerate() {
-        while own.owed.len() > DRAFTS {
-            let rows = own
-                .owed
-                .drain(..own.owed.len().min(HEAD_ROWS))
-                .collect::<Vec<_>>();
-            let run = HeadRun {
-                ring: seat,
-                taken: own.taken,
-                rows: rows
-                    .iter()
-                    .map(|(token, before)| (*token, before.as_ref()))
-                    .collect(),
-                wants: 0,
-                ends: true,
-            };
-            let read = HeadTokens::to_the_length(Vec::new(), 0);
-            assert_eq!(target.draft(&[run]).unwrap(), [read]);
-            own.taken += rows.len();
-        }
+    drafting_from(target, 0, prompts)
+}
+
+/// The same with the first prompt in the seat `begin`.
+fn drafting_from(
+    target: &mut NemochonkTarget,
+    begin: usize,
+    prompts: &[Vec<u32>],
+) -> Vec<Drafting> {
+    let first = prompted_from(target, begin, prompts, true);
+    for (seat, ids) in (begin..).zip(prompts) {
+        lends(target, seat, ids.len());
     }
-    seats
+    let seats = prompts
+        .iter()
+        .zip(first)
+        .map(|(ids, (next, last))| Drafting {
+            owed: Vec::new(),
+            last: last.unwrap(),
+            next,
+            position: ids.len(),
+            text: vec![next],
+        });
+    seats.collect()
 }
 
 fn run_of(seat: usize, own: &Drafting, wants: usize, ends: bool) -> HeadRun<'_> {
     let rows = own
         .owed
         .iter()
-        .map(|(token, before)| (*token, before.as_ref()));
+        .map(|(position, token, before)| (*position, *token, before.as_ref()));
     HeadRun {
-        ring: seat,
-        taken: own.taken,
-        rows: rows.chain([(own.next, Some(&own.last))]).collect(),
+        seat,
+        rows: rows
+            .chain([(own.position, own.next, Some(&own.last))])
+            .collect(),
         wants,
         ends,
     }
@@ -198,6 +193,9 @@ fn drafted(
             .enumerate()
             .filter(|(_, own)| own.text.len() < count);
         let going = going.map(|(seat, _)| seat).collect::<Vec<_>>();
+        for &seat in &going {
+            lends(target, seat, seats[seat].position);
+        }
         let began = Instant::now();
         let mut told = vec![None; going.len()];
         for (going, all) in going.chunks(HEAD_SEATS).zip(told.chunks_mut(HEAD_SEATS)) {
@@ -211,14 +209,8 @@ fn drafted(
             for (run, own) in runs.iter().zip(target.draft(&runs).unwrap()) {
                 assert!(!own.no_number && own.tokens.len() <= run.wants);
                 assert!(ends || own.tokens.len() == run.wants);
-                let at = going.iter().position(|&seat| seat == run.ring).unwrap();
+                let at = going.iter().position(|&seat| seat == run.seat).unwrap();
                 all[at] = Some(own.tokens);
-            }
-        }
-        for (&seat, told) in going.iter().zip(&told) {
-            // The head has read the owed rows and the next token's. What it read behind them is written over.
-            if told.is_some() {
-                seats[seat].taken += seats[seat].owed.len() + 1;
             }
         }
         let read = told.iter().map(Option::is_some).collect::<Vec<_>>();
@@ -269,10 +261,13 @@ fn drafted(
             if read {
                 own.owed.clear();
             } else {
-                own.owed.push((own.next, Some(own.last.clone())));
+                own.owed
+                    .push((own.position, own.next, Some(own.last.clone())));
             }
-            own.owed
-                .extend((0..held).map(|at| (drafts[at], Some(left[at].clone()))));
+            own.owed.extend(
+                (0..held).map(|at| (own.position + 1 + at, drafts[at], Some(left[at].clone()))),
+            );
+            own.position += 1 + held;
             own.last = left[held].clone();
             own.next = picks[held];
             own.text.extend(&picks[..=held]);
@@ -342,7 +337,6 @@ fn drafted_texts_are_the_plain_ones() {
             pace.rounds
         );
     }
-    // A draft's rows take the places of the oldest ones in a full ring, so each side drafts behind prompts read anew.
     let [alone, together] = [1, MOST_STEP_SEATS].map(|beside| {
         let seats = drafting(&mut target, &prompts);
         let runs = seats
@@ -358,17 +352,14 @@ fn drafted_texts_are_the_plain_ones() {
     }
 }
 
-/// A draft whose tokens are refused leaves rows in the ring of its seat. The next draft does not read them, also where they took
-/// the places of rows long read: the same draft twice behind each other has the same bits, on both sides of a full ring.
+/// A draft whose tokens are refused leaves rows behind the seat's own. The next draft writes over them before it reads them:
+/// the same draft twice behind each other has the same bits, behind a short prompt, where the choice begins and behind it.
 #[test]
 #[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf and its prediction head"]
 fn a_refused_draft_is_never_read() {
-    let (mut target, _image) = with_head(FULL_RING_SEATS, 6144);
-    for length in [900, READ_ROWS + 1, READ_ROWS + 300, 5000] {
+    let (mut target, _image) = with_head(2, 6144);
+    for length in [900, 2045, 2049, 5000] {
         let seats = drafting(&mut target, &[own(0, length)]);
-        let run = run_of(0, &seats[0], DRAFTS, false);
-        let read = run.taken + run.rows.len();
-        assert_eq!(read, (length + 1).min(READ_ROWS), "behind {length} tokens");
         let [first, again] = [(); 2].map(|()| {
             let told = target
                 .draft(&[run_of(0, &seats[0], DRAFTS, false)])
@@ -379,47 +370,164 @@ fn a_refused_draft_is_never_read() {
     }
 }
 
-/// Two seats write the same text while their rings go round. One has a draft refused before every token, the other drafts nothing.
-/// Whatever the refused rows covered, both draft alike at the end of it, to the bit.
+/// A seat whose list still names blocks of a longer prompt it had, which have no memory any more, drafts beside one that sees
+/// further than its own blocks go and one that sees less, and each as alone.
 #[test]
 #[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf and its prediction head"]
-fn a_ring_forgets_its_refused_drafts() {
-    const ROUNDS: usize = 60;
-    let (mut target, _image) = with_head(FULL_RING_SEATS, 4096);
-    let prompt = own(0, READ_ROWS - ROUNDS / 2);
-    let mut seats = drafting(&mut target, &[prompt.clone(), prompt.clone()]);
-    for own in &seats {
-        assert_eq!(own.taken + own.owed.len(), prompt.len());
+fn a_short_seat_drafts_beside_longer_ones() {
+    let (mut target, _image) = with_head(3, 24 * 1024);
+    // Blocks behind each other, so that the last ones are all the second seat's.
+    for (seat, positions) in [(0, 20_100), (1, 14_100)] {
+        assert_eq!(target.promise(seat, positions).unwrap(), None);
     }
-    for _ in 0..ROUNDS {
-        for (seat, wants) in [(0, DRAFTS), (1, 0)] {
-            let run = run_of(seat, &seats[seat], wants, false);
-            target.draft(&[run]).unwrap();
+    let mut seats = drafting(&mut target, &[own(0, 20_000), own(1, 14_000)]);
+    assert_eq!(target.promise(1, 0).unwrap(), None);
+    target.reset(1).unwrap();
+    seats.pop();
+    assert!(target.seats.bare() > 0, "the head has all its memory still");
+    seats.extend(drafting_from(&mut target, 1, &[own(1, 2_100), own(2, 40)]));
+    let mut told = |runs: &[usize]| {
+        let runs = runs
+            .iter()
+            .map(|&seat| run_of(seat, &seats[seat], DRAFTS, false));
+        target.draft(&runs.collect::<Vec<_>>()).unwrap()
+    };
+    let alone = [0, 1, 2].map(|seat| told(&[seat]).remove(0));
+    assert_eq!(told(&[0, 1, 2]), alone);
+}
+
+/// A seat that begins with another's blocks drafts to the bit as one that has read the whole prompt itself, and so does one
+/// whose prompt came in several calls: the blocks carry the head's rows, and the readout in front of a call its first one. A
+/// handle of the plugin keeps no readout, so there the first row behind it is stored beside zeros.
+#[test]
+#[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf and its prediction head"]
+fn a_seat_behind_a_prefix_drafts_like_one_that_read_it() {
+    let (mut target, _image) = with_head(3, 8192);
+    for length in [1500, 6000] {
+        let ids = own(0, length);
+        let cold = drafting(&mut target, std::slice::from_ref(&ids)).remove(0);
+        let told = target.draft(&[run_of(0, &cold, DRAFTS, false)]).unwrap();
+        let known = (told, target.shares(DRAFTS).unwrap());
+        // In calls of whole chunks, of which each leaves the readout the next one reads in front of its first row.
+        let cut = length / 2 / 512 * 512;
+        target.reset(1).unwrap();
+        let mut before = None::<Readout>;
+        let mut handle = None;
+        let mut row = None;
+        for tokens in [&ids[..cut], &ids[cut..]] {
+            let places = target.readouts(1, 0).unwrap();
+            let run = SeatPrompt {
+                seat: 1,
+                tokens,
+                last: true,
+                left: Some(places.left()),
+                before: before.as_ref(),
+                kept: None,
+            };
+            row = target.prompt(&[run], None).unwrap().unwrap().remove(0);
+            before = Some(places.each().remove(0));
+            if handle.is_none() {
+                handle = Some((Kept::of(&mut target, 1), before.clone()));
+            }
         }
-        let left = [(); 2].map(|()| target.readouts(1, 0).unwrap());
-        let rows = seats.iter().zip(&left).enumerate();
-        let rows = rows.map(|(seat, (own, left))| StepAsked {
-            seat,
-            token: StepToken::Given(own.next),
-            ask: StepAsk::Greedy,
-            left: Some(left.left()),
-        });
-        let answers = target.step(&rows.collect::<Vec<_>>()).unwrap();
-        for ((own, pick), left) in seats.iter_mut().zip(picks(answers)).zip(left) {
-            own.taken += own.owed.len() + 1;
-            own.owed.clear();
-            own.last = left.each().remove(0);
-            own.next = pick;
-            own.text.push(pick);
-        }
+        let next = best(&row.unwrap());
+        assert_eq!(next, cold.next);
+        let own = Drafting {
+            owed: Vec::new(),
+            last: before.unwrap(),
+            next,
+            position: length,
+            text: Vec::new(),
+        };
+        lends(&mut target, 1, length);
+        let told = target.draft(&[run_of(1, &own, DRAFTS, false)]).unwrap();
+        assert_eq!(
+            (told, target.shares(DRAFTS).unwrap()),
+            known,
+            "in two calls"
+        );
+        // Behind the blocks of the first call.
+        let (prefix, before) = handle.unwrap();
+        assert!(target.acquire(2).unwrap());
+        prefix.begins(&mut target, 2);
+        let places = target.readouts(1, 0).unwrap();
+        let run = SeatPrompt {
+            seat: 2,
+            tokens: &ids[cut..],
+            last: true,
+            left: Some(places.left()),
+            before: before.as_ref(),
+            kept: None,
+        };
+        let row = target.prompt(&[run], None).unwrap().unwrap().remove(0);
+        let own = Drafting {
+            last: places.each().remove(0),
+            next: best(&row.unwrap()),
+            ..own
+        };
+        lends(&mut target, 2, length);
+        let told = target.draft(&[run_of(2, &own, DRAFTS, false)]).unwrap();
+        assert_eq!(
+            (told, target.shares(DRAFTS).unwrap()),
+            known,
+            "behind a prefix"
+        );
     }
-    assert_eq!(seats[0].text, seats[1].text);
-    let told = [0, 1].map(|seat| {
-        let run = run_of(seat, &seats[seat], DRAFTS, false);
-        let told = target.draft(&[run]).unwrap();
-        (told, target.shares(DRAFTS).unwrap())
+}
+
+/// What the head has read of a seat's next row stays through a smaller promise, whose blocks end in front of that row, and goes
+/// with a seat that leaves the cards: the draft behind the next step is the one of a seat that kept all of its blocks.
+#[test]
+#[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf and its prediction head"]
+fn a_seat_that_gives_blocks_or_leaves_drafts_on() {
+    const LENGTH: usize = 1536;
+    let (mut target, _image) = with_head(4, 4096);
+    let prompts = [own(0, LENGTH), own(0, LENGTH)];
+    let seats = drafting(&mut target, &prompts);
+    for (seat, own) in seats.iter().enumerate() {
+        target.draft(&[run_of(seat, own, DRAFTS, false)]).unwrap();
+    }
+    // The second seat's promise ends where the row begins that both have drafted behind.
+    assert_eq!(target.promise(1, LENGTH).unwrap(), None);
+    assert_eq!(target.held_blocks(1), LENGTH / 32 + 1);
+    target.prompt_block(3, &own(3, 700), false).unwrap();
+    let places = [0, 1].map(|_| target.readouts(1, 0).unwrap());
+    let rows = [0, 1].map(|seat: usize| StepAsked {
+        seat,
+        token: StepToken::Given(seats[seat].next),
+        ask: StepAsk::Greedy,
+        left: Some(places[seat].left()),
     });
-    assert_eq!(told[0], told[1]);
+    let next = picks(target.step(&rows).unwrap());
+    let told = places.into_iter().zip(next).map(|(places, next)| Drafting {
+        owed: Vec::new(),
+        last: places.each().remove(0),
+        next,
+        position: LENGTH + 1,
+        text: Vec::new(),
+    });
+    let seats = told.collect::<Vec<_>>();
+    let told = |target: &mut NemochonkTarget, seat: usize, own: &Drafting| {
+        lends(target, seat, own.position);
+        let told = target.draft(&[run_of(seat, own, DRAFTS, false)]).unwrap();
+        (told, target.shares(DRAFTS).unwrap())
+    };
+    let known = told(&mut target, 0, &seats[0]);
+    assert_eq!(told(&mut target, 1, &seats[1]), known, "given blocks");
+    // Away, and back in another seat and in other blocks.
+    let bytes = target.seat_bytes(LENGTH + 1);
+    let cards = target.grid.cards.iter().zip(bytes);
+    let pages = cards.map(|(card, bytes)| {
+        let context = card.runner.context();
+        MemoryBuffer::allocate(context, bytes as u64, MemoryKind::HostData).unwrap()
+    });
+    let pages = pages.collect::<Vec<_>>();
+    let places = pages.iter().map(MemoryBuffer::va).collect::<Vec<_>>();
+    target.save_seat(1, LENGTH + 1, &places).unwrap();
+    target.retire(1).unwrap();
+    target.prompt_block(3, &own(5, 700), false).unwrap();
+    target.load_seat(2, (LENGTH + 1, false), &places).unwrap();
+    assert_eq!(told(&mut target, 2, &seats[1]), known, "away and back");
 }
 
 /// How many scripts a run with uneven depths builds, and what one costs the host.

@@ -16,7 +16,7 @@
 //! is emptied.
 
 use super::block::{BLOCK_RUNS, LONE_ROWS, UNIT_ROWS};
-use super::drafts::LeftRows;
+use super::drafts::{LeftRows, PassRow, Readout};
 use super::host::Team;
 use super::lead::{BlockRun, FirstRows, Units};
 use super::plan;
@@ -38,6 +38,9 @@ pub(crate) struct SeatPrompt<'a> {
     pub(crate) last: bool,
     /// Where the normed hidden rows of the last tokens go that the prediction head reads.
     pub(crate) left: Option<LeftRows>,
+    /// The normed hidden row of the position before the first token, which the prediction head reads beside it. None where
+    /// nobody knows it, and at the first position.
+    pub(crate) before: Option<&'a Readout>,
     /// A position of the seat inside these tokens or behind the last one whose state is kept for a handle, if there is room.
     pub(crate) kept: Option<usize>,
 }
@@ -107,6 +110,7 @@ struct Asked {
     tokens: Vec<u32>,
     last: bool,
     left: Option<LeftRows>,
+    before: Option<Readout>,
     kept: Option<usize>,
     /// The last hidden row, once its block has ended, or the vocabulary row of the last token that was stepped.
     hidden: Option<Vec<f32>>,
@@ -291,6 +295,7 @@ impl NemochonkTarget {
     fn drop_stopped(&mut self) {
         for run in self.stopped.take().into_iter().flat_map(|pass| pass.runs) {
             self.seats.lapse(run.seat);
+            self.seats.unsees(run.seat, run.first);
             if run.kept.is_some() {
                 self.seats.forget_kept(run.seat);
             }
@@ -336,6 +341,7 @@ impl NemochonkTarget {
             tokens: run.tokens.to_vec(),
             last: run.last,
             left: run.left,
+            before: run.before.cloned(),
             kept: None,
             hidden: None,
             row: None,
@@ -458,11 +464,60 @@ impl NemochonkTarget {
                     let last = part.first + part.rows == run.first + run.tokens.len();
                     run.hidden = hidden.filter(|_| last && run.last);
                 }
+                if self.head.is_some() {
+                    let began = Instant::now();
+                    let count = parts.iter().map(|(_, part)| part.rows).sum();
+                    let normed = units.normed_rows(count, self.width);
+                    let rows = self.head_rows(runs, &parts, &normed);
+                    self.head_stores(&rows, normed.last().copied())?;
+                    if let Some(units) = &mut self.units {
+                        units.stored(count, began.elapsed());
+                    }
+                }
                 (*begun, moved) = (false, true);
             }
             *next += 1;
         }
         Ok(true)
+    }
+
+    /// The rows of a block's `parts` for the prediction head, each beside the one before it: `normed` has the places of the
+    /// block's own. A picture's rows are left out, for the head reads tokens.
+    fn head_rows(
+        &self,
+        runs: &[Asked],
+        parts: &[(usize, BlockRun)],
+        normed: &[u64],
+    ) -> Vec<PassRow> {
+        let mut rows = Vec::with_capacity(normed.len());
+        let mut start = 0;
+        for (of, part) in parts {
+            let run = &runs[*of];
+            let own = &normed[start..start + part.rows];
+            start += part.rows;
+            if run.dead {
+                continue;
+            }
+            let first = if part.first > run.first {
+                self.carried()
+            } else {
+                run.before.as_ref().map_or(0, Readout::address)
+            };
+            let tokens = &run.tokens[part.first - run.first..];
+            let befores = [first].into_iter().chain(own.iter().copied());
+            let own = (part.first..)
+                .zip(tokens.iter().zip(befores))
+                .take(part.rows);
+            let own = own.map(|(position, (&token, before))| PassRow {
+                seat: part.seat,
+                position,
+                token: Ok(token),
+                before,
+            });
+            let pictured = self.overlaid(&[(part.seat, part.first..part.first + part.rows)]);
+            rows.extend(own.filter(|row| !pictured || !self.is_placed(row.seat, row.position)));
+        }
+        rows
     }
 
     /// Runs a call in the exact products, whose blocks the host leads, or token by token where a type has no tile program.
@@ -480,7 +535,14 @@ impl NemochonkTarget {
                 let seat = (part.seat, part.first);
                 let left = run.left_of(part).map(|(_, left)| left);
                 let wanted = left.map_or(0, LeftRows::rows).max(usize::from(last));
-                let hidden = self.block(&team, seat, &run.tokens[within], wanted)?;
+                // The prediction head reads all of them.
+                let wanted = if self.has_head() { part.rows } else { wanted };
+                let tokens = &run.tokens[within];
+                let hidden = self.block(&team, seat, tokens, wanted)?;
+                if self.head.is_some() {
+                    run.before =
+                        self.head_stores_given(seat, tokens, &hidden, run.before.take())?;
+                }
                 if let (Some(left), Some(head)) = (left, &mut self.head) {
                     let rows = left.rows() * STREAM_WORDS;
                     head.write(left, &hidden[hidden.len() - rows..])?;
@@ -494,17 +556,30 @@ impl NemochonkTarget {
                     rows: 1,
                     ..*part
                 };
+                // The row the head reads beside the next token, and where the last one's goes.
+                let place = self.readouts(1, 0).and_then(|own| own.each().pop());
                 let row = NextToken {
                     seat: part.seat,
                     position,
                     token: StepToken::Given(token),
                     ask: StepAsk::Row,
-                    left: run.left_of(&own).map(|(_, left)| left.row(0)),
+                    left: place.as_ref().map(Readout::address),
                 };
                 run.row = self.stepped(&[row], false)?.pop().and_then(StepAnswer::row);
                 run.dead = run.row.is_none();
                 if run.dead {
                     break;
+                }
+                let before = std::mem::replace(&mut run.before, place);
+                let stored = PassRow {
+                    seat: part.seat,
+                    position,
+                    token: Ok(token),
+                    before: before.as_ref().map_or(0, Readout::address),
+                };
+                self.head_stores(&[stored], None)?;
+                if let (Some((_, left)), Some(row)) = (run.left_of(&own), &run.before) {
+                    self.head_copies(left, row)?;
                 }
             }
         }
@@ -565,6 +640,7 @@ impl NemochonkTarget {
             tokens,
             last,
             left: None,
+            before: None,
             kept: None,
         };
         let rows = self.prompt_of(&[run], None, most)?;
@@ -616,6 +692,7 @@ fn a_call_packs_its_runs_into_blocks_and_cuts_a_lone_one_at_their_multiples() {
         tokens: vec![0; rows],
         last: true,
         left: None,
+        before: None,
         kept: None,
         hidden: None,
         row: None,

@@ -5825,6 +5825,12 @@ extern "C" fn span_tensor(
         finish_unit(named(
             "span_tensor",
             (|| {
+                if ranks.iter().any(|rank| rank.pool_bytes != 0) {
+                    return Err(refused(
+                        "a byte budget of its own for a rank: every rank's pool is cut by the policy's"
+                            .to_owned(),
+                    ));
+                }
                 let devices = {
                     let backend = executor::backend();
                     ranks

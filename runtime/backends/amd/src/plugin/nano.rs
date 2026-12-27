@@ -1,7 +1,7 @@
 // =============================================================================
 // File: nano.rs
 // Description: The owner of a NemoChonk Nano target on a pair of R9700s: what a load of it may ask for, the memory it is admitted under, and the seats it steps.
-// Example: let mut load = NanoLoad::open(cards, &context, &address, &metadata, &policy, &plan)?; load.put(COMPONENT_WEIGHTS, offset, bytes, &hash)?;
+// Example: let mut load = NanoLoad::open(cards, &context, &address, &metadata, (&policy, &pools), &plan)?; load.put(COMPONENT_WEIGHTS, offset, bytes, &hash)?;
 // =============================================================================
 
 //! `ResidentEngine::Nano` is one engine over both cards (ADR-0016 amendment of 2026-12-22 on the resident Nano pair).
@@ -495,7 +495,7 @@ impl NanoLoad {
         context: &ResidentMetadataContext<'_>,
         address: &ContentHash,
         metadata: &[u8],
-        policy: &Policy,
+        (policy, pools): (&Policy, &[u64]),
         plan: &[Role],
     ) -> AmdPluginResult<Self> {
         let named = cards
@@ -518,7 +518,11 @@ impl NanoLoad {
         let asked = policy.selected_context;
         let budgets = cards
             .iter()
-            .map(|card| budget_of(card, policy, plan))
+            .enumerate()
+            .map(|(rank, card)| {
+                let own = pools.get(rank).copied().filter(|&own| own != 0);
+                budget_of(card, policy, own.unwrap_or(policy.pool_value), plan)
+            })
             .collect::<AmdPluginResult<Vec<_>>>()?;
         let left = budgets
             .iter()
@@ -610,6 +614,7 @@ impl NanoLoad {
 fn budget_of(
     card: &NativeContext,
     policy: &Policy,
+    bytes: u64,
     plan: &[Role],
 ) -> AmdPluginResult<Option<PoolLedger>> {
     if policy.pool_kind != Policy::POOL_ONE_BUDGET {
@@ -621,7 +626,7 @@ fn budget_of(
         .available();
     pool_account(
         (card.device_ledger(), card.parked_credits()),
-        Some(policy.pool_value),
+        Some(bytes),
         free,
         LedgerShare {
             card: true,
@@ -812,12 +817,16 @@ impl NanoResidentPair {
         for chunk in chunks {
             self.start_at(chunk.seat, chunk.first)?;
         }
+        for chunk in chunks {
+            self.store_owed(chunk.seat)?;
+        }
         let places = self.drafting.opens_call(&self.target, chunks);
-        let runs = chunks.iter().zip(places).map(|(chunk, left)| SeatPrompt {
+        let runs = chunks.iter().zip(&places).map(|(chunk, place)| SeatPrompt {
             seat: chunk.seat,
             tokens: chunk.tokens,
             last: chunk.last,
-            left,
+            left: place.left,
+            before: place.before.as_ref(),
             kept: chunk.prompt_end.filter(|_| self.keeps).and_then(kept_in),
         });
         let runs = runs.collect::<Vec<_>>();

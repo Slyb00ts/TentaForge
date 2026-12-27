@@ -51,7 +51,8 @@ use super::script::{Room, Script, Shelf, signal_at};
 use super::seats::{CacheBlock, ENTRY_BYTES};
 use super::sparse::{
     Choice, DOT_BYTES, HEADS, INDEX_WORDS, LIST_BYTES, Listed, ListedAttention,
-    NANO_CHOSEN_POSITIONS, NANO_INDEX_HEADS, SeatsSeen, Sought, normed, scored_words, turned,
+    NANO_CHOSEN_POSITIONS, NANO_INDEX_HEADS, PAIR_PARTS, SeatsSeen, Sought, normed, scored_words,
+    turned,
 };
 use super::step::{
     GatheredRecords, MOST_STEP_ROWS, RECORDS_BYTES, RoutedLists, SLOTS_BYTES, StepDelta,
@@ -1585,6 +1586,7 @@ impl StepBench<'_> {
                     stride: planes.stride,
                     visible: past(round.visible, first),
                     lists: [0, 1].map(|rank| self.listed(rank).behind(first)),
+                    parts: PAIR_PARTS,
                     fault: past(self.host.fault, first),
                     rows: planes.at_once.min(self.rows() - first),
                 };

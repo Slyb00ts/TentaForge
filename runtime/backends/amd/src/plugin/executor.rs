@@ -3095,11 +3095,6 @@ impl AmdBackend {
             .ok_or(AmdPluginRefusal::UnknownHandle(AmdHandleKind::Executable))?;
         let mut named = Vec::with_capacity(ranks.len());
         for rank in ranks {
-            if rank.reserved != 0 {
-                return Err(AmdPluginRefusal::SpanRefused(
-                    "a rank's reserved word is not zero".to_owned(),
-                ));
-            }
             let opened = self.device_security(rank.device)?;
             if opened != security {
                 return Err(AmdPluginRefusal::SpanRefused(
@@ -3108,8 +3103,9 @@ impl AmdBackend {
             }
             named.push(self.device_physical(rank.device)?);
         }
-        self.load_mut(load, context, GroupFunction::SpanTensor)?
-            .admit_tensor_span(&named)?;
+        let session = self.load_mut(load, context, GroupFunction::SpanTensor)?;
+        session.admit_tensor_span(&named)?;
+        session.admit_rank_pools(ranks)?;
         // Every check passed: now the cards are opened, and a context this group opened is cached
         // only once the session holds the group.
         let mut resolved = Vec::with_capacity(named.len());
@@ -3122,7 +3118,7 @@ impl AmdBackend {
             resolved.push(card);
         }
         self.load_mut(load, context, GroupFunction::SpanTensor)?
-            .set_tensor_span(resolved)?;
+            .set_tensor_span(resolved, ranks.iter().map(|rank| rank.pool_bytes).collect())?;
         self.peer_contexts.extend(opened_here);
         Ok(())
     }
@@ -3150,11 +3146,6 @@ impl AmdBackend {
             .ok_or(AmdPluginRefusal::UnknownHandle(AmdHandleKind::Executable))?;
         let mut named = Vec::with_capacity(ranks.len());
         for rank in ranks {
-            if rank.reserved != 0 {
-                return Err(AmdPluginRefusal::SpanRefused(
-                    "a rank's reserved word is not zero".to_owned(),
-                ));
-            }
             let opened = self.device_security(rank.device)?;
             if opened != security {
                 return Err(AmdPluginRefusal::SpanRefused(

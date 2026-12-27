@@ -231,7 +231,7 @@ pub const MODULE_BYTES: u64 = 36_864;
 /// Allocation and
 /// placement both read this constant; [`load_every_program`] refuses a list that outgrows it rather
 /// than writing past its end.
-pub const CODE_BYTES: u64 = 247 * 65_536; // Includes the Nano programs and the 48-token products, 438 slots.
+pub const CODE_BYTES: u64 = 245 * 65_536; // Includes the Nano programs and the 48-token products, 435 slots.
 
 const _: () = assert!(
     MODULE_BYTES * Program::COUNT as u64 <= CODE_BYTES,
@@ -1294,9 +1294,6 @@ pub enum Program {
     /// The runs of a lone row's sums, added up in their order.
     NanoSparseJoin,
     NanoHeadJoin,
-    NanoHeadStore,
-    NanoHeadDots,
-    NanoHeadSums,
     NanoUnsureMix,
     NanoUnsureDelta,
     NanoCoarseCodes,
@@ -1308,7 +1305,7 @@ pub enum Program {
 
 impl Program {
     /// How many programs there are. A forty-seventh joins [`Self::ALL`] or the count refuses to match.
-    pub const COUNT: usize = 438;
+    pub const COUNT: usize = 435;
 
     /// Every program, in the order their code objects sit in the shared buffer.
     ///
@@ -1744,9 +1741,6 @@ impl Program {
         Self::NanoSparseSums,
         Self::NanoSparseJoin,
         Self::NanoHeadJoin,
-        Self::NanoHeadStore,
-        Self::NanoHeadDots,
-        Self::NanoHeadSums,
         Self::NanoUnsureMix,
         Self::NanoUnsureDelta,
         Self::NanoCoarseCodes,
@@ -2009,9 +2003,6 @@ impl Program {
             Self::NanoSparseSums => "emit_nano_sparse_sums",
             Self::NanoSparseJoin => "emit_nano_sparse_join",
             Self::NanoHeadJoin => "emit_nano_head_join",
-            Self::NanoHeadStore => "emit_nano_head_store",
-            Self::NanoHeadDots => "emit_nano_head_dots",
-            Self::NanoHeadSums => "emit_nano_head_sums",
             Self::NanoUnsureMix => "emit_nano_unsure_mix",
             Self::NanoUnsureDelta => "emit_nano_unsure_delta",
             Self::NanoCoarseCodes => "emit_nano_coarse_codes",
@@ -2501,9 +2492,6 @@ impl Program {
             Self::NanoSparseSums => emitter.emit_nano_sparse_sums(),
             Self::NanoSparseJoin => emitter.emit_nano_sparse_join(),
             Self::NanoHeadJoin => emitter.emit_nano_head_join(),
-            Self::NanoHeadStore => emitter.emit_nano_head_store(),
-            Self::NanoHeadDots => emitter.emit_nano_head_dots(),
-            Self::NanoHeadSums => emitter.emit_nano_head_sums(),
             Self::NanoUnsureMix => emitter.emit_nano_unsure_mix(),
             Self::NanoUnsureDelta => emitter.emit_nano_unsure_delta(),
             Self::NanoCoarseCodes => emitter.emit_nano_coarse_codes(),
@@ -3003,9 +2991,6 @@ impl Program {
             Self::NanoSparseSums => Some("nano_sparse_sums_gfx1201_v1.s"),
             Self::NanoSparseJoin => Some("nano_sparse_join_gfx1201_v1.s"),
             Self::NanoHeadJoin => Some("nano_head_join_gfx1201_v1.s"),
-            Self::NanoHeadStore => Some("nano_head_store_gfx1201_v1.s"),
-            Self::NanoHeadDots => Some("nano_head_dots_gfx1201_v1.s"),
-            Self::NanoHeadSums => Some("nano_head_sums_gfx1201_v1.s"),
             Self::NanoUnsureMix => Some("nano_unsure_mix_gfx1201_v1.s"),
             Self::NanoUnsureDelta => Some("nano_unsure_delta_gfx1201_v1.s"),
             Self::NanoCoarseCodes => Some("nano_coarse_codes_gfx1201_v1.s"),
@@ -3506,9 +3491,6 @@ impl Program {
             Self::NanoSparseSums => 32,
             Self::NanoSparseJoin => 32,
             Self::NanoHeadJoin => 32,
-            Self::NanoHeadStore => 32,
-            Self::NanoHeadDots => 32,
-            Self::NanoHeadSums => 32,
             Self::NanoUnsureMix => 32,
             Self::NanoUnsureDelta => 32,
             Self::NanoCoarseCodes => 32,
@@ -3962,9 +3944,6 @@ impl Program {
             Self::NanoSparseSums => 0,
             Self::NanoSparseJoin => 0,
             Self::NanoHeadJoin => 0,
-            Self::NanoHeadStore => 0,
-            Self::NanoHeadDots => 0,
-            Self::NanoHeadSums => 0,
             Self::NanoUnsureMix => 0,
             Self::NanoUnsureDelta => 0,
             Self::NanoCoarseCodes => 0,

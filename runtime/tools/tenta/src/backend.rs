@@ -2311,6 +2311,15 @@ pub(crate) fn stated_seat_records(
     }
 }
 
+/// **Whether a tensor group's ranks each take the byte budget of their own card** (ABI 94): a GDP model's on AMD, whose engine
+/// keeps different parts of a block on its two cards. Every other engine cuts all ranks by the least.
+pub(crate) fn a_rank_takes_its_own_pool(
+    backend: Backend,
+    shape: &tenta_serving::plugin::ModelShapeRepr,
+) -> bool {
+    backend == Backend::Amd && shape.gdp != [0; 4]
+}
+
 /// **Whether `backend` takes a snapshot of a GDP model's seat** (NemoChonk Nano: groups 28 and 29 for it), so the host keeps
 /// its prompts' prefixes and a store for the pages. A backend joins with the words that take one and give it back.
 pub(crate) const fn gives_gdp_snapshots(backend: Backend) -> bool {
@@ -3428,10 +3437,12 @@ const AMD_PAIR_QWEN4_DFLASH: tenta_serving::concurrent::DraftBreakEven =
 /// `evidence/TF-P02-142/amd-mtp-20261225.md`). A plain round, which has the next one queued behind it, takes 10.6 ms for
 /// four seats, 13.9 for eight and 26.6 for 32. A round of one draft a seat takes 16, 22 and 51 with what the host does between
 /// its passes: ties at a per-token acceptance of 0.52, 0.57 and 0.92. Up to four seats the gate decides alone. Past them a load
-/// that it steps plain is held plain as a whole, and only then its rounds queue.
+/// that it steps plain is held plain as a whole, and only then its rounds queue. So at sixteen seats the row of 32 stands: a seat
+/// that the gate lets go alone takes all the others off the queue, and 1.2 such rounds in a hundred tokens cost 2.8 %
+/// (measured 2026-12-27, `evidence/TF-P02-142/amd-head-view-20261227.md`).
 const AMD_PAIR_NANO_HEAD: tenta_serving::concurrent::DraftBreakEven =
     tenta_serving::concurrent::DraftBreakEven {
-        points: &[(4, 0.52), (8, 0.57), (32, 0.92)],
+        points: &[(4, 0.52), (8, 0.57), (16, 0.92), (32, 0.92)],
     };
 
 /// **NemoChonk Nano's own prediction head on the Apple GPU**: a measured row

@@ -212,13 +212,15 @@ pub(super) struct Choice {
     pub(super) visible: u64,
     /// Where each card finds its lists, [`LIST_BYTES`] a row.
     pub(super) lists: [Listed; 2],
+    /// The parts of a block the lists name positions of: [`PAIR_PARTS`], or the head's for its two runs.
+    pub(super) parts: [CacheBlock; PAIR_CARDS],
     /// A word a row.
     pub(super) fault: u64,
     pub(super) rows: usize,
 }
 
-/// The parts of a block on the two cards of a pair, the only place where positions are chosen.
-const PARTS: [CacheBlock; PAIR_CARDS] =
+/// The parts of a block on the two cards of a pair. The second one has the index rows.
+pub(super) const PAIR_PARTS: [CacheBlock; PAIR_CARDS] =
     [CacheBlock::of(0, PAIR_CARDS), CacheBlock::of(1, PAIR_CARDS)];
 
 impl Choice {
@@ -246,7 +248,7 @@ impl Choice {
                     (0x20, low_high(rows, self.stride)?),
                     (0x28, bands as u64 | (tile_magic(bands) << 32)),
                     (0x30, self.entries + (first * ENTRY_BYTES) as u64),
-                    (0x38, PARTS[1].bytes() as u64),
+                    (0x38, self.parts[1].bytes() as u64),
                 ],
             )
         };
@@ -269,7 +271,7 @@ impl Choice {
             return Err(refused("a choice among too many positions"));
         }
         let [near, far] = self.lists;
-        let units = PARTS.map(CacheBlock::units);
+        let units = self.parts.map(CacheBlock::units);
         let entry = match self.seen {
             SeatsSeen::OneSeat => 0,
             SeatsSeen::SeatEach => ENTRY_BYTES,
@@ -530,6 +532,7 @@ impl LedPlanes {
             stride: positions.next_multiple_of(SCORED_POSITIONS),
             visible,
             lists: [near, self.listed().behind(rows.start)],
+            parts: PAIR_PARTS,
             fault,
             rows: count,
         };

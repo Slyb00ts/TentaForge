@@ -492,12 +492,18 @@ fn a_stored_position_has_the_bits_of_the_host() {
         CacheBlock::of(0, 2),
         CacheBlock::of(1, 2),
         CacheBlock::of(0, 1),
+        CacheBlock::HEAD,
     ]
     .into_iter()
     .enumerate()
     {
-        for (group, rows) in made.chunks([1, 13, 32][case]).enumerate() {
-            let ordinal = (group + 3 * case) % 8;
+        for (group, rows) in made.chunks([1, 13, 32, 29][case]).enumerate() {
+            // The head's part of a block is one layer's.
+            let ordinal = if shape == CacheBlock::HEAD {
+                0
+            } else {
+                (group + 3 * case) % 8
+            };
             // Every row has a block of its own, and its position a place in it.
             let bytes = CacheBlock::SCRAP_BYTES;
             let blocks = on_card(&runner, &vec![0xee; rows.len() * bytes]);

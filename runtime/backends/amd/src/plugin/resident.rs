@@ -10667,6 +10667,8 @@ pub struct PendingLoad {
     /// group 25): its cards are ranks in list order, every one over every layer, and their layer
     /// ends are not read. `false` for a span of stages and for a load that is not spanned.
     pub tensor_span: bool,
+    /// The byte budget of each rank's own card, zero for the policy's (ABI 94).
+    pub rank_pools: Vec<u64>,
     /// **The group this load is one member of, across plugin instances** (ABI 25 group 27,
     /// `join_tensor_group`): `span` holds this member's cards, ranks `first_rank..` of a group of
     /// `ranks`, and every other rank runs in another plugin instance, reached through the host's
@@ -10851,6 +10853,7 @@ impl PendingLoad {
             poisoned: false,
             span: Vec::new(),
             tensor_span: false,
+            rank_pools: Vec::new(),
             member: None,
             emulated: None,
             emulated_card: None,
@@ -11499,7 +11502,7 @@ impl PendingLoad {
                 context,
                 &address,
                 &self.metadata.bytes,
-                &self.policy,
+                (&self.policy, &self.rank_pools),
                 self.plan.as_deref().unwrap_or(&[]),
             )
         })?;
@@ -12629,6 +12632,26 @@ impl PendingLoad {
         self.admit_span_cards(cards)
     }
 
+    /// The byte budgets the ranks name for their own cards (ABI 94), held to the policy. NemoChonk Nano's pair cuts each card
+    /// by its own; every other engine cuts all of them by the policy's one and refuses a figure.
+    pub fn admit_rank_pools(
+        &self,
+        ranks: &[tenta_device::plugin::repr::TensorRankRepr],
+    ) -> AmdPluginResult<()> {
+        if tenta_device::plugin::repr::admit_rank_pools(ranks, &self.policy).is_err() {
+            return Err(AmdPluginRefusal::SpanRefused(
+                "a rank's byte budget under the policy's, or beside no byte budget".to_owned(),
+            ));
+        }
+        if ranks.iter().any(|rank| rank.pool_bytes != 0) && !super::nano::is_nano(&self.manifest) {
+            return Err(AmdPluginRefusal::SpanRefused(
+                "a byte budget of its own for a rank: this engine cuts every rank's pool by the policy's"
+                    .to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
     /// The checks a span of either kind makes of the load before its cards: a load that is not
     /// poisoned, declared no span, wrote nothing, set no weight tiers, is no drafter and is not
     /// emulated.
@@ -12815,9 +12838,11 @@ impl PendingLoad {
     pub fn set_tensor_span(
         &mut self,
         ranks: Vec<crate::submit::NativeContext>,
+        pools: Vec<u64>,
     ) -> AmdPluginResult<()> {
         let named: Vec<u64> = ranks.iter().map(|card| u64::from(card.gpu_id())).collect();
         self.admit_tensor_span(&named)?;
+        self.rank_pools = pools;
         // the layer ends of a group's ranks are not read: every rank runs every layer
         self.span = ranks.into_iter().map(|card| (card, 0)).collect();
         self.tensor_span = true;
@@ -16539,6 +16564,7 @@ mod tests {
             poisoned: false,
             span: Vec::new(),
             tensor_span: false,
+            rank_pools: Vec::new(),
             member: None,
             emulated: None,
             emulated_card: None,

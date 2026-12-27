@@ -547,8 +547,8 @@ pub fn dspine_drafter_host_bytes(
 }
 
 /// **What NemoChonk Nano's prediction head takes beside `seats` seats**: the bytes of the last card (its image, a copy of the
-/// first card's half of the output matrix, the matrix's coarse copy, a ring for each seat of a draft) and of the host (the readouts the
-/// target's rows leave for it).
+/// first card's half of the output matrix, the matrix's coarse copy) and of the host (the readouts the target's rows leave for it).
+/// What the head keeps of the seats' positions lies in their blocks, which are the byte budget's.
 ///
 /// # Errors
 ///

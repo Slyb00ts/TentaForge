@@ -111,6 +111,9 @@ impl SnapshotCard for NanoResidentPair {
     }
 
     fn share_prefix(&mut self, seat: Seat, positions: usize) -> io::Result<Vec<u32>> {
+        // A handle has the head's rows of all its positions.
+        self.store_owed(seat.index())
+            .map_err(|refusal| io::Error::other(refusal.to_string()))?;
         self.target.share_prefix(seat.index(), positions)
     }
 
@@ -167,7 +170,8 @@ impl SnapshotCard for NanoResidentPair {
     fn restore_snapshot(&mut self, seat: Seat, handle: u64, positions: usize) -> io::Result<usize> {
         let places = self.pages.places(handle)?;
         self.target.load_record(seat.index(), positions, &places)?;
-        // a request begins: the head has read none of these rows, and drafts from the seat's next ones on
+        // A request begins. The blocks have the head's rows of these positions. The target's hidden row of the last one is not
+        // kept, so the head stores the next one beside zeros.
         self.drafting.begin(seat.index());
         Ok(positions)
     }

@@ -16,7 +16,7 @@ use crate::memory::{MemoryBuffer, MemoryKind};
 use std::time::{Duration, Instant};
 
 /// A handle: its blocks of the cache, a page for each card's record, and where it ends.
-struct Kept {
+pub(super) struct Kept {
     blocks: Vec<u32>,
     pages: Vec<MemoryBuffer>,
     positions: usize,
@@ -24,7 +24,7 @@ struct Kept {
 
 impl Kept {
     /// Keeps all a seat holds.
-    fn of(target: &mut NemochonkTarget, seat: usize) -> Self {
+    pub(super) fn of(target: &mut NemochonkTarget, seat: usize) -> Self {
         let positions = target.position(seat);
         Self::at(target, seat, positions)
     }
@@ -64,7 +64,7 @@ impl Kept {
     }
 
     /// Begins an empty seat with it.
-    fn begins(&self, target: &mut NemochonkTarget, seat: usize) {
+    pub(super) fn begins(&self, target: &mut NemochonkTarget, seat: usize) {
         target.reset(seat).unwrap();
         target.adopt_prefix(seat, &self.blocks).unwrap();
         let places = self.pages.iter().map(MemoryBuffer::va).collect::<Vec<_>>();
@@ -295,6 +295,7 @@ fn a_state_is_kept_in_a_pool_that_was_warmed() {
             tokens: &ids,
             last: true,
             left: None,
+            before: None,
             kept,
         };
         let clock = Instant::now();
@@ -354,6 +355,7 @@ fn the_time_a_kept_state_takes() {
                     tokens: &ids[first..end],
                     last: end == rows,
                     left: None,
+                    before: None,
                     kept,
                 };
                 target.prompt(&[run], None).unwrap().unwrap();
@@ -438,6 +440,7 @@ fn seats_share_the_blocks_of_one_handle() {
         tokens: &ids[SHARED..],
         last: true,
         left: None,
+        before: None,
         kept: None,
     });
     let warm = target.prompt(&runs.collect::<Vec<_>>(), None).unwrap();
@@ -463,6 +466,7 @@ fn seats_share_the_blocks_of_one_handle() {
         tokens: &prompts[1][SHARED..],
         last: false,
         left: None,
+        before: None,
         kept: None,
     };
     assert!(

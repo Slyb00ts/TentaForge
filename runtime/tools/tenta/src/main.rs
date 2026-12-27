@@ -11251,6 +11251,14 @@ fn room_to_draft(pool: KvPoolSize, least: u64) -> io::Result<()> {
     }
 }
 
+/// **The byte budget each rank of a group names for its own card** (ABI 94): zero for the group's, the least of `rooms`, which
+/// is every rank's where the engine cuts all cards alike (`own` false).
+fn rank_pools(rooms: &[u64], own: bool) -> Vec<u64> {
+    let least = rooms.iter().min().copied().unwrap_or(0);
+    let named = |&room: &u64| if own && room > least { room } else { 0 };
+    rooms.iter().map(named).collect()
+}
+
 /// **The cards one model is spanned across, and where its layers divide** (ABI 21 group 23,
 /// multi-GPU slice E1), or `None` when `--devices` named none.
 ///
@@ -11388,6 +11396,8 @@ fn span_plan(
             (context, false, false),
         )?;
     }
+    // the byte budget each card's rank names for itself, in the order of `devices`
+    let mut own_pools = Vec::new();
     // **One pool for every stage**: what the smallest stage's card holds, at most every position
     // of every seat; a pool the operator declared is cut as declared.
     let span_pool = match pool {
@@ -11403,7 +11413,7 @@ fn span_plan(
                 .as_ref()
                 .and_then(|group| group.first())
                 .map_or(0, |rank| rank.exchange_bytes);
-            let mut least = u64::MAX;
+            let mut rooms = Vec::with_capacity(devices.len());
             for (rank, device) in devices.iter().enumerate() {
                 let weights = held_weights.get(rank).copied().unwrap_or(0);
                 let room = device
@@ -11415,9 +11425,10 @@ fn span_plan(
                     "tenta serve one_budget card={} rank={rank} p={room} device_free={} fixed={} exchange={exchange} weights={weights}",
                     ordinals[rank], device.free, device.fixed
                 );
-                least = least.min(room);
+                rooms.push(room);
             }
-            if least == 0 || least == u64::MAX {
+            let least = rooms.iter().min().copied().unwrap_or(0);
+            if least == 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::OutOfMemory,
                     "a card of this group has no room for its shards, its exchange and one block of cache",
@@ -11426,6 +11437,11 @@ fn span_plan(
             println!(
                 "tenta serve one_budget group p={least} ranks={}",
                 devices.len()
+            );
+            own_pools = rank_pools(
+                &rooms,
+                arguments.tensor_span
+                    && backend::a_rank_takes_its_own_pool(arguments.backend, &shape),
             );
             // **each rank's fixed parts, a line a card after the load** (the memory contract's C6): its weights, the group's
             // exchange, its drafter's share and the probe's overhead; its working set is the rank's placement answer's
@@ -11469,7 +11485,7 @@ fn span_plan(
                             },
                         ),
                         driver_overhead: host.process_overhead_charged(card),
-                        p: least,
+                        p: own_pools[rank].max(least),
                         ..memory_ceiling::MemoryParts::default()
                     },
                 );
@@ -11722,7 +11738,12 @@ fn span_plan(
     }
     // the card index each rank runs on, in rank order: the plan's own order
     let ranks = tenta_serving::stages::span_order(&plan);
+    let own_pools = order.iter().map(|card| {
+        let at = ordinals.iter().position(|own| own == card);
+        at.and_then(|at| own_pools.get(at)).copied().unwrap_or(0)
+    });
     Ok(Some(plugin_session::SpanPlan {
+        rank_pools: own_pools.collect(),
         peers: order.get(1..).unwrap_or_default().to_vec(),
         ends,
         stage_cached,
@@ -12335,6 +12356,7 @@ fn member_span_plan(
         }
     );
     Ok(plugin_session::SpanPlan {
+        rank_pools: Vec::new(),
         peers: ordinals.get(1..).unwrap_or_default().to_vec(),
         ends: Vec::new(),
         stage_cached: Vec::new(),
@@ -33487,6 +33509,24 @@ mod ",
         ));
         shape.gdp[0] ^= 1;
         assert!(one_budget_seat_records(true, false, backend, &shape, 16384).is_err());
+    }
+
+    #[test]
+    fn a_rank_names_a_budget_of_its_own_only_past_the_least() {
+        assert_eq!(rank_pools(&[7, 5, 5], true), [7, 0, 0]);
+        assert_eq!(rank_pools(&[7, 5, 5], false), [0; 3]);
+        assert_eq!(rank_pools(&[5, 5], true), [0; 2]);
+        let nano = tenta_serving::plugin::ModelShapeRepr::nemochonk_nano();
+        assert!(backend::a_rank_takes_its_own_pool(
+            backend::Backend::Amd,
+            &nano
+        ));
+        let mut dense = nano;
+        dense.gdp = [0; 4];
+        assert!(!backend::a_rank_takes_its_own_pool(
+            backend::Backend::Amd,
+            &dense
+        ));
     }
 
     #[test]

@@ -147,6 +147,8 @@ pub(crate) struct WorkspacePlan {
 #[derive(Clone)]
 pub(crate) struct SpanPlan {
     pub peers: Vec<u64>,
+    /// **The byte budget of each rank's own card** (ABI 94), in rank order: zero, or none at all, for the load's pool.
+    pub rank_pools: Vec<u64>,
     /// The layer ends of a span of stages; empty for a tensor group.
     pub ends: Vec<u32>,
     /// **Each stage's cached layers**, a span of stages, the share of the pool its card holds (empty for a tensor group).
@@ -707,7 +709,8 @@ fn span_tensor(
     port: &ModelPort,
     source: &SourceOperation<'_>,
     load: &ModelLoadFront,
-    ranks: &[&DeviceFront],
+    ranks: &[(&DeviceFront, u64)],
+    policy: &WorkspacePolicyRepr,
 ) -> io::Result<()> {
     let begun = port
         .try_begin_call(ModelOperation::SpanTensor)
@@ -716,7 +719,7 @@ fn span_tensor(
         return Err(wrong_call(ModelOperation::SpanTensor, &begun));
     };
     let mut prepared = call
-        .prepare(source, SECURITY, load, ranks)
+        .prepare(source, SECURITY, load, ranks, policy)
         .map_err(|refusal| refused("running the load as a tensor-parallel group", &refusal))?;
     prepared
         .check_authenticated_owner()
@@ -9018,13 +9021,16 @@ impl PluginSession {
                         // **A tensor-parallel group** (ABI 23 group 25): every card a rank, in
                         // order, the loading card rank zero
                         if span.tensor.is_some() {
-                            let ranks: Vec<&DeviceFront> =
-                                std::iter::once(device).chain(peer_devices.iter()).collect();
+                            let pools = span.rank_pools.iter().copied().chain(std::iter::repeat(0));
+                            let ranks: Vec<(&DeviceFront, u64)> = std::iter::once(device)
+                                .chain(peer_devices.iter())
+                                .zip(pools)
+                                .collect();
                             return sourced(
                                 &parent,
                                 row,
                                 "running the load as a tensor-parallel group",
-                                |source| span_tensor(port, source, load, &ranks),
+                                |source| span_tensor(port, source, load, &ranks, policy),
                             );
                         }
                         let mut stages: Vec<(&DeviceFront, u32)> = Vec::new();

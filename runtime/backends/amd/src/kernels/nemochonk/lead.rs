@@ -273,6 +273,8 @@ struct Clock {
     classes: Vec<ClassTimes>,
     /// What came behind the last layer of the last call that answered rows.
     answer: Duration,
+    /// How long the prediction head took to store the rows of a whole block, by the time of each.
+    stored: Duration,
 }
 
 /// The times of a class of blocks. Zero is one that is not known.
@@ -292,6 +294,7 @@ impl Default for Clock {
         Self {
             classes: vec![unknown; Self::SIZES * Self::DEPTHS],
             answer: Duration::ZERO,
+            stored: Duration::ZERO,
         }
     }
 }
@@ -343,8 +346,9 @@ impl Clock {
             let took = self.known(load, |class| class.layers[end]);
             let borrowed = took.is_some() && own[end].is_zero();
             let mut took = took.unwrap_or(Self::UNKNOWN);
-            if answers && end + 1 == NANO.layers {
-                took += self.answer;
+            if end + 1 == NANO.layers {
+                took += self.stored * load.rows as u32 / UNIT_ROWS as u32;
+                took += if answers { self.answer } else { Duration::ZERO };
             }
             left = match left.checked_sub(took) {
                 Some(left) => left,
@@ -764,6 +768,25 @@ impl Units {
     /// Notes how long the rows of a call took behind its last layer.
     pub(super) fn answered(&mut self, took: Duration) {
         Clock::timed(&mut self.clock.answer, took);
+    }
+
+    /// Notes how long the prediction head took to store so many rows of a block behind its last layer.
+    pub(super) fn stored(&mut self, rows: usize, took: Duration) {
+        // The few rows of a small block say little of a whole one.
+        if (UNIT_ROWS / 4..=UNIT_ROWS).contains(&rows) {
+            let whole = took * UNIT_ROWS as u32 / rows as u32;
+            Clock::timed(&mut self.clock.stored, whole);
+        }
+    }
+
+    /// Where the normed last rows of the block that has just ended lie, each on the card that ran it.
+    pub(super) fn normed_rows(&self, rows: usize, width: CodeWidth) -> Vec<u64> {
+        let shares = shares(rows, width);
+        let own = self.room.berth().own.iter().zip(shares);
+        let places = own.flat_map(|(own, share)| {
+            (0..share.len()).map(move |row| past(own.read, row * STREAM_WORDS))
+        });
+        places.collect()
     }
 
     /// Drops the block under way. The records its programs stepped are worth nothing.
