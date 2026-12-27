@@ -585,10 +585,10 @@ mod tests {
     use super::*;
     use tenta_serving::producer::{ManifestProducer, OriginalModelProduction, WeightBridges};
 
-    pub(super) fn retained_target() -> OriginalModelProduction {
-        let path = std::path::Path::new(tenta_test_models::path(
-            "whole/NemoChonk-Nano-95B-A7B-Preview-UD-Q3_K_XL.gguf",
-        ));
+    /// The host's own reading of the target's file in the encoding of that name.
+    pub(super) fn retained_target(encoding: &str) -> OriginalModelProduction {
+        let path = format!("whole/NemoChonk-Nano-95B-A7B-Preview-{encoding}.gguf");
+        let path = std::path::Path::new(tenta_test_models::path(&path));
         let schema = ManifestProducer::decoder_binding_schema().unwrap();
         let mut original = OriginalModelProduction::prepare(
             tenta_serving::moe_artifact::RoutedEngine::Declared,
@@ -623,7 +623,7 @@ mod tests {
     #[test]
     #[ignore = "reads the retained Nano Q3 target"]
     fn a_cached_target_is_priced_to_the_byte_and_refused_one_short() {
-        let original = retained_target();
+        let original = retained_target("UD-Q3_K_XL");
         let manifest = original.produced().unwrap().manifest();
         let card = CardInfo {
             ordinal: 0,
@@ -665,9 +665,9 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "reads the retained Nano Q3 target"]
+    #[ignore = "reads the retained Nano MXFP4 target"]
     fn manifest_reservation_checks_every_card_and_host_before_upload() {
-        let original = retained_target();
+        let original = retained_target("MXFP4");
         let manifest = original.produced().unwrap().manifest();
         for ends in [None, Some(vec![20, 40]), Some(vec![10, 20, 30, 40])] {
             let cards = ends.as_ref().map_or(1, Vec::len);

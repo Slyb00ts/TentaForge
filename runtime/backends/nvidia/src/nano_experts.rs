@@ -65,8 +65,14 @@ const ROW_INPUT: usize = ROUTES * PICK_INPUT;
 const ROW_RESULT: usize = ROUTES * 4 * EXPERT_WIDTH;
 const _: () = assert!(ROW_RESULT == NANO_PACKET_BYTES - NANO_PACKET_HEAD);
 /// Bytes on each rank for a block of `rows`: the inputs, then the results.
-pub(super) const fn work(rows: usize) -> usize {
+const fn block(rows: usize) -> usize {
     rows * (ROW_INPUT + ROW_RESULT)
+}
+/// Bytes on each rank for the passes of `shape`: a block's, or what the slices of the widest pass need together where that is
+/// more.
+pub(super) const fn work(shape: PromptShape) -> usize {
+    let [block, joined] = [block(shape.rows), joined::work(shape)];
+    if joined > block { joined } else { block }
 }
 const _: () = assert!(TILE >= HEADER);
 /// Bytes of one latent row in codes. A pass over codes takes less than an exact one: its activations have a third of the
@@ -76,8 +82,9 @@ const _: () =
     assert!(ROUTES * (2 * int8_tile(128) + int8_row_bytes(INNER)) + CODED_ROW <= ROW_INPUT);
 /// The granules either form is charged as.
 const _: () = assert!(
-    (work(PromptShape::CODED.rows) as u64).div_ceil(CLASS_GRANULE) == 221
-        && (work(PromptShape::EXACT.rows) as u64).div_ceil(CLASS_GRANULE) == 28
+    (work(PromptShape::CODED) as u64).div_ceil(CLASS_GRANULE) == 221
+        && (work(PromptShape::CODED.sliced(4)) as u64).div_ceil(CLASS_GRANULE) == 221
+        && (work(PromptShape::EXACT) as u64).div_ceil(CLASS_GRANULE) == 28
 );
 
 /// The latent rows of a block, in token order.
@@ -625,7 +632,7 @@ impl NanoExperts {
         for (rank, cut) in cuts.iter().enumerate() {
             let card = arenas.buffers[rank].card();
             let target = target_of(card)?;
-            price(&mut left[rank], work(most))?;
+            price(&mut left[rank], work(prompt))?;
             // Only the card that holds every expert chooses the picks of a decode row itself, and that choice writes the codes.
             let chooses = cache.is_none() && arenas.buffers.len() == 1;
             let turns = arenas.turns().filter(|_| chooses && codes_picks(target));
@@ -762,7 +769,7 @@ impl NanoExperts {
             }
             ranks.push(Rank {
                 layers,
-                work: card.alloc(work(most))?,
+                work: card.alloc(work(prompt))?,
             });
         }
         let beside = match (&cache, ranks.as_slice()) {
@@ -1416,7 +1423,7 @@ mod tests {
             let input = rows * ROW_INPUT;
             let mut room = Room {
                 input: 0..input,
-                lines: input..work(rows),
+                lines: input..block(rows),
             };
             let pick =
                 tile_header(&[(0, 0)]) + 4 * EXPERT_WIDTH + tile_header(&[(0, 0)]) + 4 * INNER;

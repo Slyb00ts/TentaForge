@@ -2090,7 +2090,7 @@ mod tests {
 
     const SEATS: usize = 4;
     /// The blocks of a seat, for the longest of [`LONG`] and the rows behind it.
-    const WINDOW: usize = 656;
+    const WINDOW: usize = 1128;
     /// The prompts of the seats, chunk by chunk, and the decode rows behind them.
     const PROMPTS: [&[usize]; SEATS] = [&[39], &[700], &[1], &[1700, 900]];
     const ROWS: usize = 6;
@@ -2108,7 +2108,7 @@ mod tests {
         use crate::nano_arena::tests::retained_target;
         use crate::nano_arena::{NanoSeatPlan, NanoTargetUpload};
         use tenta_execution_artifact as artifact;
-        let original = retained_target();
+        let original = retained_target("MXFP4");
         let (model, produced) = (original.model().unwrap(), original.produced().unwrap());
         let manifest = produced.manifest();
         let source = artifact::AdmittedSourceDescriptor {
@@ -2368,7 +2368,7 @@ mod tests {
     /// chunks of other seats in its call, rounds of other seats between the walks of its prompt, each of any length, and a
     /// prompt that was given up. So does one card. Cards are lent from the first three that the driver names.
     #[test]
-    #[ignore = "opens cards 0 to 2 and reads the retained Nano Q3 target"]
+    #[ignore = "opens cards 0 to 2 and reads the retained Nano MXFP4 target"]
     fn a_span_leaves_one_cards_bits() {
         let mut targets = targets(&[&[8], &[4, 8], &[2, 5, 8]]);
         // they give every seat one block, so they come before the seats that take more
@@ -2403,7 +2403,7 @@ mod tests {
 
     /// The chunks of prompts that pass a block. They end before, at and behind the ends of blocks, on both sides of the start of
     /// the selection, and with one row behind the last block.
-    const LONG: [&[usize]; SEATS] = [&[8300, 2100], &[2047, 3], &[6145], &[1000, 9000, 40]];
+    const LONG: [&[usize]; SEATS] = [&[8300, 2100], &[2047, 3], &[6145], &[1000, 16_900, 40]];
 
     /// The seats one after the other, each with decode rows between its chunks. With `counts` the passes that each chunk took.
     fn long(span: &mut NanoSpan, mut counts: Option<&mut Vec<usize>>) -> Vec<Vec<u8>> {
@@ -2427,13 +2427,17 @@ mod tests {
     /// layer among them, for prompts that end anywhere in a block, and behind it a seat that lost its numbers on the way is
     /// lost alone.
     #[test]
-    #[ignore = "opens card 0 and reads the retained Nano Q3 target"]
+    #[ignore = "opens card 0 and reads the retained Nano MXFP4 target"]
     fn a_wide_pass_leaves_the_bits_of_its_blocks() {
-        let mut targets = sliced_targets(&[(&[8], 1), (&[8], 2), (&[8], 4)]);
+        let mut targets = sliced_targets(&[(&[8], 1), (&[8], 2), (&[8], 4), (&[8], 8)]);
         let blocks = long(&mut targets[0], None);
         assert!((1..blocks.len()).all(|n| !blocks[..n].contains(&blocks[n])));
         // the passes of each chunk of [`LONG`] in slices of a block
-        let passes = [[3, 1, 1, 1, 2, 1, 3, 1], [2, 1, 1, 1, 1, 1, 2, 1]];
+        let passes = [
+            [3, 1, 1, 1, 2, 1, 5, 1],
+            [2, 1, 1, 1, 1, 1, 3, 1],
+            [1, 1, 1, 1, 1, 1, 2, 1],
+        ];
         for (span, passes) in targets[1..].iter_mut().zip(passes) {
             let mut counts = Vec::new();
             assert!(long(span, Some(&mut counts)) == blocks, "{passes:?}");
@@ -2553,9 +2557,9 @@ mod tests {
     /// A wide pass that stops behind every step leaves the bits of one that never does, whatever runs meanwhile: rows of
     /// another seat, and prompts of others that stop too, share calls and pass a block. Those have the bits that they have alone.
     #[test]
-    #[ignore = "opens card 0 and reads the retained Nano Q3 target"]
+    #[ignore = "opens card 0 and reads the retained Nano MXFP4 target"]
     fn a_wide_pass_stands_while_others_run() {
-        let mut targets = sliced_targets(&[(&[8], 1), (&[8], 2), (&[8], 4)]);
+        let mut targets = sliced_targets(&[(&[8], 1), (&[8], 2), (&[8], 4), (&[8], 8)]);
         let blocks = beside(&mut targets[0], None);
         assert!((1..blocks.len()).all(|n| !blocks[..n].contains(&blocks[n])));
         for span in &mut targets[1..] {
@@ -2570,7 +2574,7 @@ mod tests {
     /// and behind its first rows, in one walk and stopped behind every step beside another seat's rows. The prompt leaves what
     /// it does where nothing is kept.
     #[test]
-    #[ignore = "opens card 0 and reads the retained Nano Q3 target"]
+    #[ignore = "opens card 0 and reads the retained Nano MXFP4 target"]
     fn a_wide_pass_keeps_the_state_of_a_row_that_it_passes() {
         const ROWS: usize = 7000;
         let run = |span: &mut NanoSpan, rows: usize, kept: Option<usize>, budget| {
@@ -2588,7 +2592,7 @@ mod tests {
             }
             assert_eq!(stood > 0, budget.is_some() && rows == ROWS);
         };
-        let mut targets = sliced_targets(&[(&[8], 1), (&[8], 2), (&[8], 4)]);
+        let mut targets = sliced_targets(&[(&[8], 1), (&[8], 2), (&[8], 4), (&[8], 8)]);
         let places = [96, 2016, 2048, 2080, 4096, 6144, 6976];
         let span = &mut targets[0];
         let ended = places.map(|at| {
@@ -2695,7 +2699,7 @@ mod tests {
     /// in the rounds behind it, its numbers go on any stage, and the call stops at every layer or runs whole. The others
     /// keep their picks and leave the bits that they leave beside a healthy seat.
     #[test]
-    #[ignore = "opens cards 0 to 2 and reads the retained Nano Q3 target"]
+    #[ignore = "opens cards 0 to 2 and reads the retained Nano MXFP4 target"]
     fn a_span_loses_a_seat_without_numbers_alone() {
         let mut targets = targets(&[&[8], &[2, 5, 8]]);
         let healthy = shared(&mut targets[0], None, None);
@@ -2831,7 +2835,7 @@ mod tests {
     /// seat's rows, and in another seat's life that goes on from the page and the cache blocks of the first. So does one that
     /// goes on at any position.
     #[test]
-    #[ignore = "opens cards 0 and 1 and reads the retained Nano Q3 target"]
+    #[ignore = "opens cards 0 and 1 and reads the retained Nano MXFP4 target"]
     fn a_prompt_leaves_the_same_bits_wherever_it_is_cut() {
         const GRID: usize = 32;
         let none = |_: &mut NanoSpan| ();
@@ -3045,7 +3049,7 @@ mod tests {
     /// back under another number, in blocks that lie elsewhere and in another order. Its record and its cache have the bits
     /// that they had, and its next rows those of a seat that never left.
     #[test]
-    #[ignore = "opens cards 0 to 2 and reads the retained Nano Q3 target"]
+    #[ignore = "opens cards 0 to 2 and reads the retained Nano MXFP4 target"]
     fn a_seat_that_waited_in_host_memory_goes_on_as_if_it_had_stayed() {
         use tenta_pool_runtime::transfer::CopyDirection;
         let [stays, leaves, other, back] = [0, 1, 2, 3];
@@ -3209,7 +3213,7 @@ mod tests {
     /// leaves what it does where nothing is kept: alone, in a call of all seats, and stopped at every layer beside another
     /// seat's rows. It stands behind later calls and decode rows, and one that is given up keeps nothing.
     #[test]
-    #[ignore = "opens cards 0 and 1 and reads the retained Nano Q3 target"]
+    #[ignore = "opens cards 0 and 1 and reads the retained Nano MXFP4 target"]
     fn a_prompt_keeps_the_state_of_a_row_that_it_passes() {
         const LAYERS: usize = 8;
         let none = |_: &mut NanoSpan| ();
@@ -3342,7 +3346,7 @@ mod tests {
     /// over two stages they leave the bits of each seat alone in short chunks. They are read where they lie: another value in
     /// the last row of a picture moves its seat and no other.
     #[test]
-    #[ignore = "opens cards 0 and 1 and reads the retained Nano Q3 target"]
+    #[ignore = "opens cards 0 and 1 and reads the retained Nano MXFP4 target"]
     fn a_picture_leaves_the_same_bits_on_every_road() {
         const ROW: usize = 2 * MODEL.hidden;
         let mut targets = targets(&[&[8], &[4, 8]]);

@@ -62,9 +62,9 @@ const SPARSE_QUERY_LANES: usize = 16;
 const SPREAD: usize = 64;
 const THREADS: usize = 8;
 
-/// Most slices of a pass. The experts' room holds the lines and the coded latent rows of this many, and the activations of
-/// 3,900 of their rows at a time (`routed::work`).
-pub(in crate::nano_arena) const MOST_SLICES: usize = 4;
+/// Most slices of a pass. The experts' room holds the lines and the coded latent rows of as many as a pass has, and the
+/// activations of some of their rows at a time (`routed::work`).
+pub(in crate::nano_arena) const MOST_SLICES: usize = 8;
 /// The places of the streams of a prompt: those slices, and behind them a block's of its own, whose pass may run while the
 /// slices stand between two of their steps.
 const PLACES: usize = MOST_SLICES + 1;
@@ -341,7 +341,7 @@ const _: () = assert!(BESIDE_AT.is_multiple_of(16) && BESIDE_CODES_AT.is_multipl
 const _: () = assert!(
     (work(PromptShape::CODED) as u64).div_ceil(CLASS_GRANULE) == 179
         && (work(PromptShape::CODED.sliced(2)) as u64).div_ceil(CLASS_GRANULE) == 247
-        && (work(PromptShape::CODED.sliced(MOST_SLICES)) as u64).div_ceil(CLASS_GRANULE) == 314
+        && (work(PromptShape::CODED.sliced(4)) as u64).div_ceil(CLASS_GRANULE) == 314
         && (work(PromptShape::EXACT) as u64).div_ceil(CLASS_GRANULE) == 24
 );
 

@@ -6733,6 +6733,21 @@ fn plan_at_the_widest_word<T>(
     planned
 }
 
+/// **The runs of a lone prompt that a start is planned with, the first that fits taken**, each with whether the card keeps the
+/// copy of the dense projections. The copy serves every prompt, so a run of more than [`RUN_BESIDE_THE_COPY`] rows, which
+/// serves only longer ones, goes before it; below that width the run gives a prompt more than the copy.
+fn runs_with_the_copy(runs: &[usize], copies: bool) -> impl Iterator<Item = (usize, bool)> + '_ {
+    let wide = move |word: usize| copies && word >= RUN_BESIDE_THE_COPY;
+    let kept = runs.iter().filter(move |&&word| wide(word));
+    let bare = runs.iter();
+    let bare = bare.filter(move |&&word| !copies || word <= RUN_BESIDE_THE_COPY);
+    let kept = kept.map(|&word| (word, true));
+    kept.chain(bare.map(|&word| (word, false)))
+}
+
+/// The rows of a run that a start keeps rather than the copy of the dense projections.
+const RUN_BESIDE_THE_COPY: usize = 8_192;
+
 /// **A plan at the widest word of a lone prompt's run whose pool still holds a whole served window**, and that word: the
 /// words of `runs` are asked widest first, `plan_at` answering a plan and whether its pool holds the window. Where none does,
 /// or a word leaves no room for a plan, the prompt runs its chunks one by one (word zero), so no start is refused and no
@@ -15821,11 +15836,7 @@ fn execute_admitted_server(
             if runs.is_empty() {
                 return plan_the_words();
             }
-            // the copy of the dense projections goes first where the ceiling is small: the widest run gives a prompt more
-            let widest = runs.first().filter(|_| copies).map(|&word| (word, true));
-            let runs = widest
-                .into_iter()
-                .chain(runs.iter().map(|&word| (word, false)));
+            let runs = runs_with_the_copy(runs, copies);
             let (planned, chosen) = plan_at_the_widest_run(runs, |(word, copy)| {
                 precision::cut_the_prompt_word(backend::prefill_chunk_tokens(), word);
                 if copies {
@@ -37014,6 +37025,23 @@ mod ",
         assert!(lost.is_err());
         assert_eq!(asked, 1);
         memory_ceiling::clear_store_defaults();
+    }
+
+    /// Every start before the last keeps the copy or the width that gives a prompt more. **Mutation.** The copy given up
+    /// before the widest run is: the second line fails.
+    #[test]
+    fn a_run_past_the_copys_width_goes_before_the_copy() {
+        let of = |copies| runs_with_the_copy(&[16_384, 8_192, 4_096], copies).collect::<Vec<_>>();
+        let bare = [(16_384, false), (8_192, false), (4_096, false)];
+        let kept = [
+            (16_384, true),
+            (8_192, true),
+            (8_192, false),
+            (4_096, false),
+        ];
+        assert_eq!(of(true), kept);
+        assert_eq!(of(false), bare);
+        assert_eq!(runs_with_the_copy(&[], true).count(), 0);
     }
 
     /// **The host allowance's refusal is cured by a narrower prompt word as by a cut window** (the coordinator's order of

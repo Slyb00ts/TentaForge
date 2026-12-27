@@ -680,7 +680,7 @@ mod tests {
     }
 
     /// **A run of NemoChonk Nano reaches its engine as the rows that read the experts together**, through the enum that every
-    /// served word crosses: four chunks of a block each, what the host sends by default, are one pass. The engine stands on no
+    /// served word crosses: eight chunks of a block each, as many as the widest word holds, are one pass. The engine stands on no
     /// card, and only its own words refuse a run whose first pass asks for its scores.
     ///
     /// **Mutation caught:** an arm that leaves the engine out of one of the four words, or a widest pass of one block, after
@@ -697,9 +697,9 @@ mod tests {
         // the question of a word's admission, which an arm left out would answer with a yes: no card has no room
         assert!(!StepEngine::has_room_for(&engine, 0, 1));
         let block = crate::plugin::NANO_BLOCK_ROWS;
-        let chunks: Vec<_> = (0..8).map(|i| chunk((block * i) as u64, block)).collect();
+        let chunks: Vec<_> = (0..16).map(|i| chunk((block * i) as u64, block)).collect();
         let pieces = pieces_of(&chunks, block);
-        assert_eq!(passes_of(&pieces, widest), vec![0..4, 4..8]);
+        assert_eq!(passes_of(&pieces, widest), vec![0..8, 8..16]);
         let pass = |headless| crate::plugin::WidePass {
             rows: &[],
             pieces: &[],

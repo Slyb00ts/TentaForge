@@ -641,7 +641,7 @@ mod tests {
     /// in rounds of several rows, behind prompts that ran so too. Five steps, because a history that a late copy spoiled is
     /// read up to three tokens later.
     #[test]
-    #[ignore = "opens card 0 and loads eight layers of UD-Q3_K_XL (10 GB), six times"]
+    #[ignore = "opens card 0 and loads eight layers of the model (10 GB), six times"]
     fn a_late_stream_changes_no_bits() {
         use crate::nano_arena::side::late::{self, Side};
         const SEATS: usize = 32;
@@ -651,7 +651,7 @@ mod tests {
             // The streams of every row, by the rows of the round and the step.
             let run = |side: Side| -> Option<Vec<Vec<Vec<Vec<u8>>>>> {
                 let shape = [SEATS, 4096];
-                let open = || session("UD-Q3_K_XL", Opens::Layers(8), shape, coded);
+                let open = || session(MXFP4, Opens::Layers(8), shape, coded);
                 let mut span = late::with(side, open)?;
                 let rounds = ROWS.map(|rows| {
                     let seats: Vec<_> = (0..rows).map(|row| (row, row % 3 == 1)).collect();
@@ -689,7 +689,7 @@ mod tests {
     /// rows that select leaves the other rows alone. The rows that select are few or most of the round, its first ones, its
     /// last ones or apart, and one seat crosses that position between two rounds. Eight layers have both kinds of attention.
     #[test]
-    #[ignore = "opens card 0 and loads eight layers of UD-Q3_K_XL (10 GB)"]
+    #[ignore = "opens card 0 and loads eight layers of the model (10 GB)"]
     fn rounds_of_short_and_long_seats_keep_the_bits_of_their_rows() {
         const SEATS: usize = 32;
         const STEPS: usize = 4;
@@ -707,7 +707,7 @@ mod tests {
             [20, 32],
         ];
         for coded in [true, false] {
-            let opened = session("UD-Q3_K_XL", Opens::Layers(8), [SEATS, WINDOW], coded);
+            let opened = session(MXFP4, Opens::Layers(8), [SEATS, WINDOW], coded);
             let Some(mut span) = opened else {
                 return;
             };
@@ -1447,7 +1447,7 @@ mod tests {
     /// whole. The seat can draft in every round; what the head proposes may still be nothing, where it is unsure, so tokens
     /// are asked for behind a page and behind rows that repeat.
     #[test]
-    #[ignore = "opens card 0 and loads the whole model (27 GB)"]
+    #[ignore = "opens card 0 and loads the whole model (53 GB)"]
     fn a_seat_that_goes_on_drafts_again() {
         use crate::engine::{MixedRun, SpeculativeRun};
         use crate::plugin::nano::CudaNanoEngine;
@@ -1456,7 +1456,7 @@ mod tests {
         const PROMPT: usize = 700;
         const ANSWERS: usize = 24;
         let Some(image) = head_image() else { return };
-        let Some(span) = session("UD-IQ2_XXS", Opens::Spanned, [1, 4096], true) else {
+        let Some(span) = session(MXFP4, Opens::Spanned, [1, 4096], true) else {
             return;
         };
         let mut engine = CudaNanoEngine::of_span(span, 1);
@@ -1620,6 +1620,14 @@ mod tests {
             flight = behind;
         }
         println!("coded {coded}: {TURNS} rounds of {SEATS} seats draw the same alone and chained");
+    }
+
+    #[test]
+    #[ignore = "opens card 0 and loads the whole model (53 GB)"]
+    fn chained_draws_are_the_draws_alone_in_mxfp4() {
+        for coded in [true, false] {
+            chained_draws_are_the_draws_alone(MXFP4, coded);
+        }
     }
 
     #[test]

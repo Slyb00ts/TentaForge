@@ -195,7 +195,7 @@ impl NanoSession {
         debit(&mut left, copies)?;
         debit(&mut left, spans)?;
         tables::debit(&tables::encodings(scope, 0)?, &mut left)?;
-        debit(&mut left, super::super::routed::work(prompt.rows))?;
+        debit(&mut left, super::super::routed::work(prompt))?;
         debit(&mut left, recurrence::WORK)?;
         if part.first() {
             debit(&mut left, Lookup::work(prompt.rows))?;

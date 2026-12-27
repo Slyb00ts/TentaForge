@@ -294,14 +294,25 @@ impl Int8Matrix {
         let size = codes + scales + self.height() * self.weights.pitch();
         let fits = (SHARED - self.weights.grid()[1]) / size;
         let most = MOST_SPANS * SPAN / stage;
+        let least = self.least();
         let depth = if fits > most {
             most
-        } else if fits < 2 {
-            2
+        } else if fits < least {
+            least
         } else {
             fits
         };
         [codes, codes + scales, size, depth]
+    }
+
+    /// Stages of a ring that does not fit static shared memory. The copies are most of what a wide tile over the turned bank
+    /// takes (measured on sm_121a: a third stage takes 8 % off its launch), and no other wide tile has room for a third under
+    /// the 99 KiB that a block may ask for.
+    const fn least(self) -> u32 {
+        match (self.weights, self.form) {
+            (Int8Weights::Mxfp4Columns, Int8Form::Routed { tiles: 16 }) => 3,
+            _ => 2,
+        }
     }
 
     /// Where a lone row's codes and its scales lie: behind the ring.

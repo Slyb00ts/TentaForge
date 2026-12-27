@@ -94,7 +94,11 @@ pub const fn nano_verify_rows(target: Option<(u32, u32)>) -> usize {
 /// read a layer's experts together before the hold may stop the run. A block picks nearly every expert, so each block alone
 /// reads nearly all of the banks again. A wider word costs scratch, and the host offers the widest that leaves the pool a
 /// whole served window; a plan that names none runs its blocks one by one.
-pub const NANO_RUN_WORDS: [usize; 2] = [4 * NANO_BLOCK_ROWS, 2 * NANO_BLOCK_ROWS];
+pub const NANO_RUN_WORDS: [usize; 3] = [
+    8 * NANO_BLOCK_ROWS,
+    4 * NANO_BLOCK_ROWS,
+    2 * NANO_BLOCK_ROWS,
+];
 
 /// The blocks of a run of the word that the answers to a plan offer, one where they offer none.
 fn offered_slices(answers: &[Role]) -> usize {

@@ -222,7 +222,7 @@ impl NanoPredictionHead {
         let mut left = u64::MAX;
         tables::debit(&BTreeSet::new(), &mut left)?;
         for bytes in [
-            routed::work(PromptShape::HEAD.rows),
+            routed::work(PromptShape::HEAD),
             recurrence::WORK,
             4 * (MODEL.hidden + MODEL.vocabulary),
             block_work(PromptShape::HEAD),

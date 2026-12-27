@@ -11,7 +11,6 @@
 
 use super::{
     CODED_ROW, INNER, NANO_PACKET_BYTES, NANO_PACKET_HEAD, NanoExperts, ROUTES, ROW_RESULT, gates,
-    work,
 };
 use crate::driver::{DeviceBuffer, DeviceView};
 use crate::emitter::kernels::nano_prefill::experts::side_by_side;
@@ -19,7 +18,7 @@ use crate::emitter::kernels::nemochonk::int8::{int8_row_bytes, int8_tile};
 use crate::emitter::kernels::nemochonk::residual::EXPERT_WIDTH;
 use crate::engine::EngineError;
 use crate::kernel::LaunchConfig;
-use crate::nano_arena::products::{MOST_SLICES, PromptShape};
+use crate::nano_arena::products::PromptShape;
 use std::ops::Range;
 use tenta_tensor_parallel::nemochonk::{ExpertJob, expert_dispatch};
 
@@ -51,16 +50,28 @@ impl Places {
     }
 }
 
-/// The widest pass has its lines, its latent rows and its packets, and still the activations of a third of its jobs, in
-/// tiles of either width.
-const fn room(tokens: usize) -> bool {
-    let rows = PromptShape::CODED.rows * MOST_SLICES;
-    let tiles = rows * ROUTES / tokens + 512;
-    let fixed = rows * (ROW_RESULT + CODED_ROW + NANO_PACKET_HEAD) + 2 * tiles * int8_tile(tokens);
-    let activations = rows * ROUTES / 3 * int8_row_bytes(INNER);
-    fixed + activations <= work(PromptShape::CODED.rows)
+/// Rows whose activations stand together in the widest pass: a third of those of four blocks. More would cost room and save
+/// only the wait between two launches, because a launch ends where an expert's rows do.
+const ACTIVATED: usize = 4 * PromptShape::CODED.rows / 3;
+
+/// Most descriptor bytes of both launches over the jobs of `rows` rows.
+const fn tiles(rows: usize, tokens: usize) -> usize {
+    2 * (rows * ROUTES / tokens + 512) * int8_tile(tokens)
 }
-const _: () = assert!(room(64) && room(128));
+
+/// Bytes of the widest pass of `shape` with several slices: its lines, its latent rows and its packets, and the activations of
+/// [`ACTIVATED`] rows, in tiles of either width.
+pub(super) const fn work(shape: PromptShape) -> usize {
+    let rows = shape.most();
+    let [a, b] = [tiles(rows, 64), tiles(rows, 128)];
+    let tiles = if a > b { a } else { b };
+    let joined = rows * (ROW_RESULT + CODED_ROW + NANO_PACKET_HEAD) + tiles;
+    if shape.slices > 1 {
+        joined + ACTIVATED * ROUTES * int8_row_bytes(INNER)
+    } else {
+        0
+    }
+}
 
 /// Jobs whose activations stand together: an up launch and the down launch behind it, each with the place of its
 /// descriptors.
@@ -210,6 +221,7 @@ impl NanoExperts {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::nano_arena::products::MOST_SLICES;
 
     /// The goes have every job once and in order, none has more than fits, and together they have the tiles of one launch.
     #[test]
@@ -244,8 +256,8 @@ mod tests {
     /// The parts of a joined pass of any slices follow each other to the last byte of the work, each at a multiple of 16.
     #[test]
     fn the_parts_of_a_joined_pass_fill_the_work() {
-        let bytes = work(PromptShape::CODED.rows);
         for slices in 1..=MOST_SLICES {
+            let bytes = super::super::work(PromptShape::CODED.sliced(slices));
             for rows in [1, 1000, 2048].map(|last| (slices - 1) * 2048 + last) {
                 let at = Places::of(bytes, rows).unwrap();
                 let parts = [&at.heads, &at.room, &at.latents, &at.lines];
@@ -254,6 +266,7 @@ mod tests {
                 assert_eq!([at.heads.start, at.lines.end], [0, bytes]);
             }
         }
+        let bytes = super::super::work(PromptShape::CODED.sliced(4));
         assert!(Places::of(bytes, 0).is_none() && Places::of(bytes, 1 << 14).is_none());
     }
 }
