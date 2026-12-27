@@ -50,6 +50,7 @@ use std::time::{Duration, Instant};
 use tenta_device::plugin::refusal::RefusalClass;
 use tenta_device::plugin::repr::{RefusalReasonRepr, SeatAcquireRepr};
 use tenta_execution_artifact::ResidentMetadata;
+use tenta_pool_runtime::head_drafts::CatchingUp;
 use tenta_schedule::image_rows::{CallPlan, ImageCursor};
 use tenta_schedule::nemochonk::{Crew, hand_out, prompt_cuts};
 
@@ -505,6 +506,8 @@ pub(crate) struct NanoEngine {
     suppressed: Vec<u32>,
     /// The model's prediction head, where one is attached.
     head: Option<NanoHead>,
+    /// What the head has read of new prompts since the last pass of the rows themselves.
+    catching_up: CatchingUp,
 }
 
 impl NanoEngine {
@@ -634,6 +637,7 @@ impl NanoEngine {
             page,
             suppressed: Vec::new(),
             head: None,
+            catching_up: CatchingUp::default(),
         })
     }
 

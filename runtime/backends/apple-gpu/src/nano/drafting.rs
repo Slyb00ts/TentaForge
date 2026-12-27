@@ -21,8 +21,8 @@
 
 use tenta_execution_artifact::NanoMtpHead;
 use tenta_pool_runtime::head_drafts::{
-    DraftsWithHead, HeadAsk, HeadDraft, HeadPart, HeadSeat, HeadTokens, READ_ROWS, RideBehind,
-    drafted_beside, rides_behind,
+    CatchingUp, DraftsWithHead, HeadAsk, HeadDraft, HeadPart, HeadSeat, HeadTokens, READ_ROWS,
+    RideBehind, drafted_beside, rides_behind,
 };
 
 use crate::device::{MetalBuffer, MetalDevice};
@@ -292,6 +292,7 @@ impl NanoEngine {
         answers: &Answers,
     ) {
         const ROW: usize = MODEL_WIDTH * 4;
+        self.catching_up = CatchingUp::default();
         let (Some(_), Passes::OnDevice(passes)) = (&self.head, &self.passes) else {
             return;
         };
@@ -368,7 +369,10 @@ impl NanoEngine {
             Err(refusal) if is_short(&refusal) => return Ok(Vec::new()),
             made => made?,
         }
-        while let Some(rows) = self.seats[seat].drafting.head.owes(DRAFT_PASSES, STEP_ROWS) {
+        // Rows from before the draft, which passes of their own read, as many as [`CatchingUp`] has for a round.
+        while self.catching_up.takes(STEP_ROWS)
+            && let Some(rows) = self.seats[seat].drafting.head.owes(DRAFT_PASSES, STEP_ROWS)
+        {
             let count = rows.len();
             self.pass(
                 device,
@@ -380,6 +384,10 @@ impl NanoEngine {
                 }],
             )?;
             self.seats[seat].drafting.head.has_read(count);
+            self.catching_up.took(count);
+        }
+        if self.seats[seat].drafting.head.is_behind(DRAFT_PASSES) {
+            return Ok(Vec::new());
         }
         let mut asks = vec![HeadAsk {
             seat,
