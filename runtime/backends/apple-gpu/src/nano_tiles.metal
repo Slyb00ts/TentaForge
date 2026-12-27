@@ -526,6 +526,42 @@ inline NanoHalf nano_half_later(thread const NanoHalf &half_unit, bool later) {
 // 10 times slower a row. Unrolled whole, none states any.
 #define NANO_WHOLE _Pragma("clang loop unroll(full)")
 
+// **A few input rows by a matrix of plain values**, BF16 or F32, one SIMD group a matrix row and a residue a lane: the chain and the pairs of the other
+// kernels. The rounds are unrolled by six. A lane that waits for each of its loads runs three times as long, and one with
+// more under way runs out of registers. An input row past the last one repeats it, and its answers are not written.
+kernel void nano_plain_rows(device const uchar *raw [[buffer(0)]],
+                           device const float *x [[buffer(1)]],
+                           device float *y [[buffer(2)]],
+                           constant NanoBlock &shape [[buffer(3)]],
+                           uint2 group [[threadgroup_position_in_grid]],
+                           uint lane [[thread_index_in_simdgroup]]) {
+    device const uchar *own = raw + shape.base + group.x * shape.units * shape.stride;
+    device const ushort *halves = reinterpret_cast<device const ushort *>(own) + lane;
+    device const float *wholes = reinterpret_cast<device const float *>(own) + lane;
+    const uint start = group.y * nano_lane_inputs;
+    uint from[4];
+    float sum[4];
+    NANO_WHOLE
+    for (uint j = 0; j < nano_lane_inputs; ++j) {
+        from[j] = 256 * shape.units * min(start + j, shape.count - 1) + lane;
+        sum[j] = 0.0f;
+    }
+    _Pragma("clang loop unroll_count(6)")
+    for (uint n = 0; n < 8 * shape.units; ++n) {
+        const float weight = nano_code == 0 ? wholes[32 * n] : as_type<float>(uint(halves[32 * n]) << 16);
+        NANO_WHOLE
+        for (uint j = 0; j < nano_lane_inputs; ++j) sum[j] = fma(weight, x[from[j] + 32 * n], sum[j]);
+    }
+    NANO_WHOLE
+    for (uint j = 0; j < nano_lane_inputs; ++j) {
+        float answer = sum[j];
+        NANO_WHOLE
+        for (ushort d = 16; d != 0; d >>= 1) answer += simd_shuffle_xor(answer, d);
+        if (shape.square != 0) answer = nano_positive_square(answer);
+        if (lane == 0 && start + j < shape.count) y[(start + j) * shape.pitch + group.x] = answer;
+    }
+}
+
 // Input tiles of a band. Consecutive rows are taken a band of input tiles at a
 // time with the matrix rows running across it, so a stored row is read from
 // memory once a band and not once a tile. Only which threadgroup computes a

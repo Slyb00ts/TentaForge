@@ -257,15 +257,17 @@ pub(super) const fn most_rows(kind: RowKind) -> usize {
 }
 
 /// **Where a decode pass keeps the codes of a slot's rows**: behind the `f32` ones of the most rows it has, `jobs` to a row,
-/// for a slot holds a prompt's. A row's whole codes come first and then the bands of the listed tiles of four jobs and of
-/// eight.
+/// for a slot holds a prompt's. A row's whole codes come first and then the bands of the listed tiles the units answer.
 const fn codes_at(width: usize, jobs: usize) -> usize {
     STEP_ROWS * jobs * width * 4
 }
 
-/// The most listed tiles of [`SHARED_JOBS`]`[height]` jobs that `jobs` jobs make: each holds more than half as many.
+/// The most listed tiles of [`SHARED_JOBS`]`[height]` jobs that `jobs` jobs make: each holds more than the height before does.
 const fn most_tiles(jobs: usize, height: usize) -> usize {
-    jobs / (SHARED_JOBS[height] / 2 + 1)
+    match height {
+        0 => jobs,
+        _ => jobs / (SHARED_JOBS[height - 1] + 1),
+    }
 }
 
 /// The bytes behind [`codes_at`] where the bands of a height begin.
@@ -452,6 +454,8 @@ struct Pass<'s> {
     arena: &'s MetalBuffer,
     seats: &'s [SeatRows<'s>],
     count: usize,
+    /// The rows whose codes its first step leaves: more than its own where only some of them go on.
+    laid: usize,
     kind: RowKind,
     heads: &'s [Heads],
 }
@@ -545,24 +549,36 @@ impl<'s> Pass<'s> {
         own.filter(|_| banks.iter().all(|bank| coded_type(bank.code, true)))
     }
 
-    /// [`Self::matrix_of`] of a product that a decode row takes over its codes, where the pass has them. Several rows read
-    /// what [`Self::codes`] left for them, one row its `f32` ones.
+    /// [`Self::matrix_of`] of a product that a decode row takes over its codes, where the pass has them: those the step that wrote
+    /// the rows left ([`Self::left`]), or [`Self::codes`] laid for them.
     fn through(
+        self,
+        part: NanoPlace,
+        slots: [usize; 2],
+        answer: UnitAnswer,
+        rows: Rows,
+    ) -> Vec<Build<'s>> {
+        self.among(part, slots, answer, (rows, rows.count))
+    }
+
+    /// The same of rows whose codes were laid among those of `laid`.
+    fn among(
         self,
         part: NanoPlace,
         [x, y]: [usize; 2],
         answer: UnitAnswer,
-        rows: Rows,
+        (rows, laid): (Rows, usize),
     ) -> Vec<Build<'s>> {
         let Some(own) = self.coded_by(part) else {
             return self.matrix_of(part, [x, y], answer, rows);
         };
         let Rows { first, count } = rows;
+        let form = CodedForm::behind(part, count, laid);
         vec![build(move |set| {
             let ([x], [y]) = set.slots([x], [y])?;
             let written = part.rows * 4;
-            let form = CodedForm::of_rows(part, count);
-            let at = if form.on_vectors() {
+            // the codes begin with those of the first row
+            let at = if matches!(form, CodedForm::Few { .. }) {
                 first * part.width * 4
             } else {
                 codes_at(part.width, 1)
@@ -572,7 +588,7 @@ impl<'s> Pass<'s> {
                 self.stored(part),
                 MetalView::new(x, at, x.byte_len() - at)?,
                 MetalViewMut::new(y, first * written, count * written)?,
-                CodedInputs::Rows(count),
+                CodedInputs::Rows { count, laid },
                 if answer == UnitAnswer::Sums {
                     CodedAnswer::Sums
                 } else {
@@ -582,37 +598,24 @@ impl<'s> Pass<'s> {
         })]
     }
 
-    /// The matrix of `parts` whose products of `count` rows read codes, and what codes them: none where none of them does, or
-    /// for few rows, which their products code themselves.
-    fn coding<const N: usize>(
-        self,
-        parts: [NanoPlace; N],
-        count: usize,
-    ) -> Option<(&'s NanoCoded, NanoPlace)> {
-        let units = |part: &NanoPlace| !CodedForm::of_rows(*part, count).on_vectors();
-        let mut own = parts.into_iter().filter(units);
-        own.find_map(|part| Some((self.coded_by(part)?, part)))
-    }
-
-    /// The codes a step that writes `count` rows leaves beside them for the products by `parts`.
+    /// The codes a step that writes `count` rows leaves beside them for the products by `parts`: none where they code the
+    /// rows themselves.
     fn left<const N: usize>(self, parts: [NanoPlace; N], count: usize) -> Option<CodedRows> {
-        let (_, part) = self.coding(parts, count)?;
-        Some(CodedRows::halves(part, count))
+        let mut own = parts
+            .into_iter()
+            .filter(|&part| self.coded_by(part).is_some());
+        own.find_map(|part| CodedForm::leaves(part, count))
     }
 
-    /// The codes of some rows of a slot, for the products of [`Self::through`] by `parts`, where the step that wrote the rows
-    /// did not leave them ([`Self::left`]).
-    fn codes<const N: usize>(
-        self,
-        slot: usize,
-        parts: [NanoPlace; N],
-        rows: Rows,
-    ) -> Vec<Build<'s>> {
-        let code = self.coding(parts, rows.count).map(|(own, part)| {
+    /// The codes of some rows of a slot, for the product of [`Self::through`] by `part`, where the step that wrote the rows did
+    /// not leave them ([`Self::left`]).
+    fn codes(self, slot: usize, part: NanoPlace, rows: Rows) -> Vec<Build<'s>> {
+        let code = self.coded_by(part).zip(self.left([part], rows.count));
+        let code = code.map(|(own, lay)| {
             build(move |set| {
                 let ([], [room]) = set.slots([], [slot])?;
                 let lie = (rows.first * part.width * 4, codes_at(part.width, 1));
-                own.codes(room, lie, (rows.count, CodedRows::halves(part, rows.count)))
+                own.codes(room, lie, (rows.count, lay))
             })
         });
         code.into_iter().collect()
@@ -759,7 +762,8 @@ impl<'s> Pass<'s> {
             (gate, wide::GATE),
         ] {
             let slots = [wide::INPUT_HALF, out];
-            project.extend(self.through(part, slots, UnitAnswer::Sums, self.rows()));
+            let laid = (self.rows(), self.laid);
+            project.extend(self.among(part, slots, UnitAnswer::Sums, laid));
         }
         lane.push_back(project);
         let slots = [wide::ATTENDED_HALF, wide::UPDATE];
@@ -773,7 +777,7 @@ impl<'s> Pass<'s> {
             lane.push_back(self.a_seat(|seat| self.recurrence(seat, own, at, codes)));
             let Some(asked) = asked else { return };
             if codes.is_none() {
-                ready(lane, self.codes(slots[0], [own.output], asked));
+                ready(lane, self.codes(slots[0], own.output, asked));
             }
             lane.push_back(self.through(own.output, slots, UnitAnswer::Sums, asked));
             return;
@@ -810,7 +814,7 @@ impl<'s> Pass<'s> {
             let watch = (self.kind == RowKind::Prompt).then_some((status, site));
             self.parts.rows.gate(rows, inputs, norm, out, watch)
         })]);
-        ready(lane, self.codes(slots[0], [own.output], asked));
+        ready(lane, self.codes(slots[0], own.output, asked));
         lane.push_back(self.through(own.output, slots, UnitAnswer::Sums, asked));
     }
 
@@ -955,7 +959,8 @@ impl<'s> Pass<'s> {
             (v, wide::VALUE, UnitAnswer::Sums),
         ];
         for (part, out, answer) in sides {
-            project.extend(self.through(part, [wide::INPUT_HALF, out], answer, self.rows()));
+            let laid = (self.rows(), self.laid);
+            project.extend(self.among(part, [wide::INPUT_HALF, out], answer, laid));
         }
         // the index keeps its exact products
         let asked = listed.then_some((own.gate, wide::INDEX_GATE));
@@ -986,7 +991,7 @@ impl<'s> Pass<'s> {
             lane.push_back(steps.flatten().collect());
         }
         let slots = [wide::ATTENDED_HALF, wide::UPDATE];
-        ready(lane, self.codes(slots[0], [own.output], self.rows()));
+        ready(lane, self.codes(slots[0], own.output, self.rows()));
         lane.push_back(self.through(own.output, slots, UnitAnswer::Sums, self.rows()));
     }
 
@@ -1171,9 +1176,8 @@ impl<'s> Pass<'s> {
         } else {
             (wide::ORDER, self.heights().len())
         };
-        let answer = |height: usize| {
+        let answer = move |(height, (skips, form)): (usize, (usize, CodedForm))| {
             build(move |set| {
-                let form = CodedForm::of_jobs(banks[usize::from(down)], SHARED_JOBS[height]);
                 let tiles = if form.reads_bands() {
                     most_tiles(STEP_ROWS * ROUTE_PICKS, height)
                 } else {
@@ -1205,6 +1209,7 @@ impl<'s> Pass<'s> {
                     tiles,
                     picks,
                     slots,
+                    skips,
                     grid: (self.count > 1).then_some((grids, shared_grid(down, height))),
                 };
                 own.answer(
@@ -1217,7 +1222,11 @@ impl<'s> Pass<'s> {
                 )
             })
         };
-        (0..heights).map(answer).collect()
+        let launches = (0..heights).flat_map(|height| {
+            let own = CodedForm::launches(banks[usize::from(down)], SHARED_JOBS[height]);
+            own.map(move |own| (height, own))
+        });
+        launches.map(answer).collect()
     }
 
     /// The whole codes of the up bank's inputs, a row's of every pass.
@@ -1264,30 +1273,31 @@ impl<'s> Pass<'s> {
     fn experts(self, lane: &mut Lane<'s>, own: &'s RoutedFeed, site: u32) {
         let rows = self.count;
         let slots = [wide::SHORTCUT_HALF, wide::LATENT];
-        let mut asked = self.through(own.reduce, slots, UnitAnswer::Sums, self.rows());
+        let laid = (self.rows(), self.laid);
+        let mut asked = self.among(own.reduce, slots, UnitAnswer::Sums, laid);
         let slots = [wide::SHORTCUT_HALF, wide::ROUTER];
         asked.extend(self.matrix(own.router, slots, UnitAnswer::Sums));
         lane.push_back(asked);
-        let named = match self.kind {
-            RowKind::Prompt => wide::ORDER,
-            RowKind::Decode => wide::TILES,
-        };
+        let shares = self.kind == RowKind::Decode && rows > 1;
         let mut route = vec![build(move |set| {
+            let turns = &self.own.turns;
+            let told = (own.bias.as_slice(), site);
+            if shares {
+                let out = [wide::ORDER, wide::WEIGHTS, wide::GRIDS, wide::STATUS];
+                let ([scores], out) = set.slots([wide::ROUTER], out)?;
+                let coded = self.coded_banks(own.experts).is_some();
+                return turns.share(rows, scores, out, told, own.experts, coded);
+            }
+            let named = match self.kind {
+                RowKind::Prompt => wide::ORDER,
+                RowKind::Decode => wide::TILES,
+            };
             let out = [named, wide::WEIGHTS, wide::COUNTS, wide::STATUS];
             let ([scores], out) = set.slots([wide::ROUTER], out)?;
-            let turns = &self.own.turns;
-            turns.route(rows, scores, out, &own.bias, site, self.kind)
+            turns.route(rows, scores, out, told, self.kind)
         })];
         route.extend(self.job_codes(own.experts));
         lane.push_back(route);
-        if self.kind == RowKind::Decode && rows > 1 {
-            lane.push_back(vec![build(move |set| {
-                let ([list], out) = set.slots([wide::TILES], [wide::ORDER, wide::GRIDS])?;
-                let turns = &self.own.turns;
-                let coded = self.coded_banks(own.experts).is_some();
-                turns.share(rows * ROUTE_PICKS, list, out, own.experts, coded)
-            })]);
-        }
         if self.kind == RowKind::Prompt {
             lane.push_back(vec![build(move |set| {
                 let out = [wide::STARTS, wide::TILES, wide::GRIDS];
@@ -1317,7 +1327,7 @@ impl<'s> Pass<'s> {
                 .merge(rows, answers, places, gain, out, site, self.kind)
         })]);
         let slots = [wide::MERGED_HALF, wide::EXPANDED];
-        ready(lane, self.codes(slots[0], [own.expand], self.rows()));
+        ready(lane, self.codes(slots[0], own.expand, self.rows()));
         lane.push_back(self.through(own.expand, slots, UnitAnswer::Sums, self.rows()));
     }
 
@@ -1396,7 +1406,7 @@ impl<'s> Pass<'s> {
         let sides = [wide::FEED_HALF, between];
         lane.push_back(self.through(up, sides, UnitAnswer::Activations, rows));
         let sides = [between, wide::SHARED];
-        ready(lane, self.codes(sides[0], [down], rows));
+        ready(lane, self.codes(sides[0], down, rows));
         lane.push_back(self.through(down, sides, UnitAnswer::Sums, rows));
         slots
     }
@@ -1411,7 +1421,7 @@ impl<'s> Pass<'s> {
             return [Vec::new(), vec![head]];
         }
         [
-            self.codes(slots[0], [plan.output], rows),
+            self.codes(slots[0], plan.output, rows),
             self.through(plan.output, slots, UnitAnswer::Sums, rows),
         ]
     }
@@ -1667,6 +1677,7 @@ impl NanoOnDevice {
                 arena,
                 seats: &seats,
                 count,
+                laid: count,
                 kind,
                 heads: &heads_of,
             };

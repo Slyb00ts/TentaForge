@@ -3323,20 +3323,20 @@ mod imp {
             Ok(())
         }
 
-        /// Tests: NemoChonk Nano's head over rows a test gives it ([`crate::nano::NanoEngine::head_behind`]).
+        /// Tests: NemoChonk Nano's head over rows a test gives it ([`crate::nano::NanoEngine::heads_behind`]).
         #[cfg(test)]
-        pub(crate) fn head_behind(
+        pub(crate) fn heads_behind(
             &mut self,
             device: &PlatformDevice,
             arena: &tenta_pool_runtime::weights::StreamArena<PlatformBuffer>,
-            seat: usize,
-            rows: Vec<(u32, Vec<f32>)>,
+            seats: usize,
+            rows: &[(u32, Vec<f32>)],
             most: usize,
-        ) -> crate::refusal::AppleResult<(Vec<u32>, Vec<f32>)> {
+        ) -> crate::refusal::AppleResult<Vec<(Vec<u32>, Vec<f32>)>> {
             let view = view_of(arena)?;
             match self {
                 Self::Nano(engine) => {
-                    engine.head_behind(device.metal(), view.resident, seat, rows, most)
+                    engine.heads_behind(device.metal(), view.resident, seats, rows, most)
                 }
                 _ => Err(crate::refusal::AppleRefusal::NoEngine("no Nano engine")),
             }

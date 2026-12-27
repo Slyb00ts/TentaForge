@@ -214,9 +214,11 @@ fn round(stepping: &mut Stepping, texts: &mut [Telling]) -> f64 {
 }
 
 /// **The head answers its control's tokens, and nearly its readouts**, over the external target's readouts: two rows of the
-/// prompt and one behind it, then two of the head's own.
+/// prompt and one behind it, then two of the head's own. **As many seats as a pass holds each answer the lone seat's tokens and
+/// its readout, bit for bit**.
 ///
 /// **Mutation:** join the readout before the embedding, or read the shortcut behind the attention: the first proposal differs.
+/// Read the experts' codes as those of the rows asked for alone: four seats and more answer other readouts.
 fn against_its_control(stepping: &mut Stepping, report: &mut Report) {
     let read = |name: &str| {
         let path = PathBuf::from(tenta_test_models::path(name));
@@ -238,17 +240,31 @@ fn against_its_control(stepping: &mut Stepping, report: &mut Report) {
         ),
     ];
     let bound = stepping.seat(0).model.0.raw;
+    let beside = |seats: usize, most: usize| {
+        let own = executor::backend().with_engine(bound, |engine, device, arena| {
+            engine.heads_behind(device, arena, seats, &rows, most)
+        });
+        own.expect("an engine").expect("the heads' rows")
+    };
     // a draft of one token, of two and of three: the readout is the last one's
     let answers = (1..=3).map(|most| {
-        let rows = rows.clone();
-        let own = executor::backend().with_engine(bound, |engine, device, arena| {
-            engine.head_behind(device, arena, 0, rows, most)
-        });
-        let (tokens, readout) = own.expect("an engine").expect("the head's rows");
+        let mut own = beside(1, most);
+        let (tokens, readout) = own.pop().expect("a seat");
         assert_eq!(tokens.len(), most);
         (tokens[most - 1], readout)
     });
     let answers = answers.collect::<Vec<_>>();
+    for most in 1..=3 {
+        let alone = beside(1, most);
+        for seats in [2, 3, 4, 5, 8] {
+            let own = beside(seats, most);
+            let others = (0..seats).filter(|&seat| own[seat] != alone[0]);
+            let others = others.collect::<Vec<_>>();
+            report.holds(others.is_empty(), || {
+                format!("{most} tokens of {seats} seats: seats {others:?} answer another than a lone one")
+            });
+        }
+    }
     let control = read(CONTROL);
     let (control, _) = control.as_chunks::<8>();
     let control = control.iter().map(|&value| f64::from_le_bytes(value));

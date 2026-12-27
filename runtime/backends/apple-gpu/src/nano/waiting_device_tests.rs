@@ -244,7 +244,7 @@ fn a_step_of_the_recurrence_answers_as_its_four_steps() {
     let start = [HISTORY_BYTES, MATRIX_BYTES, WAITING_BYTES].map(|bytes| random(bytes / 4));
     let copied = |from: &MetalBuffer| held(device, from.as_bytes()).expect("a buffer");
     let whole = |own: &'_ MetalBuffer| own.byte_len();
-    let coder = coder(device, ANSWER, ROWS);
+    let (coder, [lay, _]) = coder(device, ANSWER, ROWS);
     // their codes lie behind the rows, and all of the pass's have theirs
     const TO: usize = ROWS * ANSWER * 4;
     let mut checks = 0;
@@ -320,8 +320,8 @@ fn a_step_of_the_recurrence_answers_as_its_four_steps() {
 
         let [mut one_history, mut one_matrix, mut one_kept] =
             [0, 1, 2].map(|part| copied(&start[part]));
-        let mut one = empty(TO + coder.1.bytes());
-        let codes = (checks % 2 == 0).then_some((coder.1, TO));
+        let mut one = empty(TO + lay.bytes());
+        let codes = (checks % 2 == 0).then_some((lay, TO));
         let room = waits.map(|own| (own, Waits::block(&mut one_kept, at).expect("the room")));
         let [convolution, bias, decay, norm] = [0, 1, 2, 3].map(|part| view(&own[part]));
         let reads = Recurring {
@@ -357,7 +357,7 @@ fn a_step_of_the_recurrence_answers_as_its_four_steps() {
         );
         assert!(kept.as_bytes() == one_kept.as_bytes(), "{way}: what waits");
         if codes.is_some() && count > 0 {
-            let coded = coded_slot(device, &coder, &one, (0, TO), span.end);
+            let coded = coded_slot(device, (&coder, lay), &one, (0, TO), span.end);
             // the rows before the seat's hold nothing, and nothing is what their codes are
             assert!(one.as_bytes()[TO..] == coded[TO..], "{way}: the codes");
         }

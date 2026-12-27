@@ -247,6 +247,27 @@ pub(crate) fn lay_banks<'a>(
     Ok(())
 }
 
+/// Whether `name` is a block's router, which a file may hold as F32 where its values are BF16 ones.
+pub(crate) fn is_router(name: &str) -> bool {
+    let block = name
+        .strip_prefix("blk.")
+        .and_then(|own| own.split_once('.'));
+    block.is_some_and(|(_, matrix)| matrix == "ffn_gate_inp.weight")
+}
+
+/// **Lays the BF16 values of an F32 matrix behind one another at its front**, so a pass reads half its bytes for the same
+/// numbers. `false`, and nothing moved, where one of them needs more bits.
+pub(crate) fn narrow(matrix: &mut [u8]) -> bool {
+    let (values, rest) = matrix.as_chunks::<4>();
+    if !rest.is_empty() || values.iter().any(|&[low, next, ..]| low | next != 0) {
+        return false;
+    }
+    for at in 0..values.len() {
+        matrix.copy_within(4 * at + 2..4 * at + 4, 2 * at);
+    }
+    true
+}
+
 /// Sixteen bytes, one a row or one a column.
 type Bytes = [u8; 16];
 
@@ -428,6 +449,37 @@ mod tests {
         let mut other = vec![7; BAND_BYTES * 8];
         lay(18, 8, &other.clone(), &mut other);
         assert_eq!(other, vec![7; BAND_BYTES * 8]);
+    }
+
+    /// A router of BF16 values lies as those behind the seal, and one with a value of more bits stays as it was.
+    ///
+    /// **Mutation caught:** the low halves kept, a value of more bits cut.
+    #[test]
+    fn a_router_of_bf16_values_is_narrowed_and_no_other() {
+        let values = [1.5_f32, -0.0, 3.140_625, f32::MIN_POSITIVE, -65_536.].repeat(7);
+        let file = values
+            .iter()
+            .flat_map(|own| own.to_le_bytes())
+            .collect::<Vec<_>>();
+        let mut own = file.clone();
+        assert!(narrow(&mut own));
+        for (own, value) in own.as_chunks::<2>().0.iter().zip(&values) {
+            let wide = u32::from(u16::from_le_bytes(*own)) << 16;
+            assert_eq!(wide, value.to_bits());
+        }
+        for low in [0, 1] {
+            let mut other = file.clone();
+            other[4 * 34 + low] = 1;
+            let was = other.clone();
+            assert!(!narrow(&mut other));
+            assert_eq!(other, was);
+        }
+        let named = [
+            "blk.4.ffn_gate_inp.weight",
+            "blk.4.ffn_gate_inp.bias",
+            "v.blk.4.ffn_gate_inp.weight",
+        ];
+        assert_eq!(named.map(is_router), [true, false, false]);
     }
 
     /// A tensor that takes its order while it arrives lies as one laid whole, wherever its writes are cut: inside a band, at

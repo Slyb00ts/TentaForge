@@ -2,7 +2,7 @@
 // File: nano/turns.rs
 // Description: What a NemoChonk Nano pass takes on the device between its products, a dispatch a call: its streams, the
 //              routes, the experts' job lists and their sums, the sparse blocks' cache rows, their picks and attention.
-// Example: let job = turns.route(rows, scores, [order, weights, counts, status], &routed.bias, site)?;
+// Example: let job = turns.route(rows, scores, [order, weights, counts, status], (&routed.bias, site), kind)?;
 // =============================================================================
 
 //! The numbers are `f32`: sums over a SIMD group are the butterfly at distances 16, 8, 4, 2 and 1, and every other sum
@@ -13,6 +13,7 @@ use std::ops::Range;
 
 use crate::device::{
     MetalBinding, MetalBuffer, MetalDevice, MetalDispatch, MetalPipeline, MetalView, MetalViewMut,
+    SIMD_WIDTH,
 };
 use crate::error::MetalError;
 use crate::nano_price::{
@@ -138,10 +139,13 @@ pub(super) struct ResidualReading<'a> {
     pub(super) codes: Option<(CodedRows, usize)>,
 }
 
+/// The bit beside the reads' own that has `nano_advance_rows` leave whole codes.
+const WHOLE_CODES: u32 = 4;
+
 /// The compiled kernels of one load. A pair is by [`RowKind`] where nothing else is said.
 pub(super) struct NanoTurns {
     /// By the updates that advance the streams, then the rows read from them less one: a prompt's, then a decode pass's by a
-    /// bit a read whose codes are written beside it.
+    /// bit a read whose codes are written beside it, in halves, and then whole.
     advance: [[Vec<MetalPipeline>; 2]; 3],
     route: [MetalPipeline; 2],
     share: MetalPipeline,
@@ -261,8 +265,8 @@ impl PassSpan {
 
     /// **The steps that pick a row's best positions**: what each scores, by extent and column, and then picks. A prompt's rows
     /// fill the device and take one wave behind the other. A decode row's few groups leave it idle, so its waves are scored
-    /// and picked beside one another, the whole ones' lists merged [`MERGED_LISTS`] at a time, and the last wave, which a row
-    /// may see a part of, goes into the one that is left. A best score is one of the best of every set that holds it, and
+    /// and picked beside one another, and the whole ones' lists merged [`MERGED_LISTS`] at a time until so many are left, which
+    /// one step merges with the last wave, of which a row may see a part. A best score is one of the best of every set that holds it, and
     /// among equals the lists keep the earlier first, so both ways pick the same positions.
     pub(super) fn picking(self) -> Vec<(Vec<(usize, usize)>, PickStep)> {
         let extents = self.end().div_ceil(LIMIT);
@@ -281,11 +285,13 @@ impl PassSpan {
         let whole = waves - 1;
         let scored = (0..extents).map(|extent| (extent, column(extent)));
         let mut steps = vec![(scored.collect(), PickStep::Each { whole })];
-        let apart = std::iter::successors(Some(1), |apart| Some(apart * MERGED_LISTS));
-        let merged = apart.take_while(|&apart| apart < whole);
+        let mut apart = std::iter::successors(Some(1), |apart| Some(apart * MERGED_LISTS));
+        let more = |apart: &usize| whole > apart * MERGED_LISTS;
+        let merged = apart.clone().take_while(more);
         steps.extend(merged.map(|apart| (Vec::new(), PickStep::Lists { apart, whole })));
-        let last = whole * WAVE..extents;
-        steps.push((Vec::new(), PickStep::Last(last)));
+        let apart = apart.find(|apart| !more(apart)).unwrap_or(1);
+        let wave = whole * WAVE..extents;
+        steps.push((Vec::new(), PickStep::Last { wave, apart }));
         steps
     }
 }
@@ -299,8 +305,8 @@ pub(super) enum PickStep {
     Each { whole: usize },
     /// The lists of [`MERGED_LISTS`] of them that stand `apart` waves from one another.
     Lists { apart: usize, whole: usize },
-    /// The last wave's extents, and the one list of those before it.
-    Last(Range<usize>),
+    /// The last wave's extents, and the lists of those before it, [`MERGED_LISTS`] at most, that stand `apart` waves from one another.
+    Last { wave: Range<usize>, apart: usize },
 }
 
 impl NanoTurns {
@@ -335,7 +341,8 @@ impl NanoTurns {
         };
         let advance = |updates: u32| {
             let own = |reads: u32| {
-                let decode = (0..1 << reads).map(|codes| [1, codes]);
+                let whole = (1..1 << reads).map(|codes| WHOLE_CODES | codes);
+                let decode = (0..1 << reads).chain(whole).map(|codes| [1, codes]);
                 let ways = [[0, 0]].into_iter().chain(decode);
                 let way = |[kind, codes]: [u32; 2]| {
                     let constants = [0, kind, updates, reads, 0, 0, codes];
@@ -351,7 +358,7 @@ impl NanoTurns {
                 kernel("nano_route_rows", 32, &[0, 0])?,
                 kernel("nano_route_rows", 32, &[0, 1])?,
             ],
-            share: kernel("nano_share_jobs", STEP_JOBS, &[])?,
+            share: kernel("nano_route_shared", STEP_ROWS * SIMD_WIDTH, &[0, 1])?,
             start: kernel("nano_start_jobs", 32, &[])?,
             lay: [
                 kernel("nano_lay_jobs", 32, &[0, 0, 0, 0, 0])?,
@@ -419,6 +426,8 @@ impl NanoTurns {
         };
         let mut words = [0u32; 23];
         let mut coded = 0;
+        let mut whole = None;
+        let reads = readings.len();
         let mut bindings = vec![
             MetalBinding::WriteAt(MetalViewMut::new(
                 streams,
@@ -449,7 +458,8 @@ impl NanoTurns {
             let mut bytes = rows * read;
             if let Some((own, to)) = reading.codes.filter(|_| kind == RowKind::Decode) {
                 let places = own.beside((rows, MODEL_WIDTH), (from, to), slot)?;
-                if coded != 0 && words[21..] != places {
+                let same = *whole.get_or_insert(own.are_whole()) == own.are_whole();
+                if !same || coded != 0 && words[21..] != places {
                     return Err(MetalError::InvalidShape {
                         kernel: NAME,
                         reason: "codes of two reads that lie apart".to_owned(),
@@ -474,8 +484,14 @@ impl NanoTurns {
         }
         bindings.push(MetalBinding::Inline(super::words(words)));
         bindings.extend(own);
+        // the ways of whole codes lie behind those of halves
+        let behind = if whole == Some(true) {
+            (1 << reads) - 1
+        } else {
+            0
+        };
         Ok(MetalDispatch::checked(
-            &pipeline[kind as usize + coded],
+            &pipeline[kind as usize + coded + behind],
             bindings,
             [rows, 1, 1],
             [STREAMED, 1, 1],
@@ -483,15 +499,13 @@ impl NanoTurns {
     }
 
     /// **Every row's ten experts and their weights.** A prompt's experts lie in `order`, and the count of each one's jobs is
-    /// added to `counts`; a decode row's are the tiles of [`super::products::Run::single`].
-    #[allow(clippy::too_many_arguments)]
+    /// added to `counts`; a lone decode row's are the tiles of [`super::products::Run::single`].
     pub(super) fn route<'a>(
         &'a self,
         rows: usize,
         scores: &'a MetalBuffer,
         [order, weights, counts, status]: [&'a mut MetalBuffer; 4],
-        bias: &[f32],
-        site: u32,
+        (bias, site): (&[f32], u32),
         kind: RowKind,
     ) -> Result<MetalDispatch<'a>, MetalError> {
         const NAME: &str = "nano_route_rows";
@@ -530,26 +544,33 @@ impl NanoTurns {
         ))
     }
 
-    /// **The tiles of a decode pass whose rows share experts** ([`Run::shared`]), of the router's `list` of one job a tile, and
-    /// the grids that answer them for the up and the down bank ([`shared_grid`]).
+    /// **[`Self::route`] of a decode pass of several rows, and the tiles their experts are answered in**, which rows that name one
+    /// expert share ([`Run::shared`]), and the grids of those for the up and the down bank ([`shared_grid`]).
     pub(super) fn share<'a>(
         &'a self,
-        jobs: usize,
-        list: &'a MetalBuffer,
-        [tiles, grids]: [&'a mut MetalBuffer; 2],
+        rows: usize,
+        scores: &'a MetalBuffer,
+        [tiles, weights, grids, status]: [&'a mut MetalBuffer; 4],
+        (bias, site): (&[f32], u32),
         banks: [NanoPlace; 2],
         coded: bool,
     ) -> Result<MetalDispatch<'a>, MetalError> {
-        let list_bytes = jobs * TILE_WORDS * 4;
+        const NAME: &str = "nano_route_shared";
+        admit_rows(NAME, rows)?;
+        let jobs = rows * ROUTE_PICKS;
+        let listed = SHARED_JOBS.len() * jobs * TILE_WORDS * 4;
         hold(
-            "nano_share_jobs",
+            NAME,
             &[
                 ("jobs", STEP_JOBS, jobs),
-                ("list", list.byte_len(), list_bytes),
-                ("tiles", tiles.byte_len(), SHARED_JOBS.len() * list_bytes),
+                ("scores", scores.byte_len(), rows * EXPERTS * 4),
+                ("tiles", tiles.byte_len(), listed),
+                ("weights", weights.byte_len(), jobs * 4),
                 ("grids", grids.byte_len(), 3 * SHARED_JOBS.len() * GRID),
+                ("bias", bias.len(), EXPERTS),
             ],
         )?;
+        let bias = bias.iter().map(|value| value.to_bits());
         let across = [false, true]
             .into_iter()
             .zip(banks)
@@ -565,17 +586,20 @@ impl NanoTurns {
                 })
             });
         let coders = SHARED_JOBS.map(|_| NanoCoded::banded_groups(banks[0].width));
-        let own = [jobs].into_iter().chain(across).chain(coders);
+        let across = across.chain(coders).map(|groups| groups as u32);
         Ok(MetalDispatch::checked(
             &self.share,
             vec![
-                MetalBinding::Read(list),
+                MetalBinding::Read(scores),
                 MetalBinding::Write(tiles),
+                MetalBinding::Write(weights),
                 MetalBinding::Write(grids),
-                MetalBinding::Inline(words(own.map(|word| word as u32))),
+                fault_words(status, 0..rows)?,
+                MetalBinding::Inline(words(bias.chain([SCALE.to_bits(), site]))),
+                MetalBinding::Inline(words(across)),
             ],
             [1, 1, 1],
-            [jobs, 1, 1],
+            [rows * SIMD_WIDTH, 1, 1],
         ))
     }
 
@@ -879,13 +903,13 @@ impl NanoTurns {
                 apart,
                 whole,
             ),
-            PickStep::Last(wave) => (3, 1, wave.clone(), 1, wave.start / WAVE),
+            PickStep::Last { wave, apart } => (3, 1, wave.clone(), *apart, wave.start / WAVE),
         };
         let start = wave.start * LIMIT;
         // the first wave alone gives every row its positions, and a whole one all of its own to pick from
         let least = match picks {
             PickStep::Wave(_) if start == 0 => span.base + 1,
-            PickStep::Wave(_) | PickStep::Last(_) => LIMIT,
+            PickStep::Wave(_) | PickStep::Last { .. } => LIMIT,
             _ => (span.base + 1).saturating_sub((whole - 1) * full),
         };
         let rooms = if form == 0 {

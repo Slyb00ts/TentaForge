@@ -2,7 +2,7 @@
 // File: nano/coded.rs
 // Description: NemoChonk Nano's decode products over 16-bit codes on Metal: the quantizer of a pass's rows, and which
 //              kernel answers how many of them, on the vector units or the matrix units, to the same bits.
-// Example: let job = coded.answer(form, (part, arena), x, y, CodedInputs::Rows(rows), false)?;
+// Example: let job = coded.answer(form, (part, arena), x, y, CodedInputs::Rows { count, laid }, answer)?;
 // =============================================================================
 
 //! The definition is `tenta_quant::block_int16`: the integer of a block of 32 columns is exact, so no order of its
@@ -26,7 +26,7 @@ use super::units::{Draw, UnitMatrix, held, stride};
 const NAME: &str = "nano_coded";
 
 /// The words of the kernels' `NanoCodedShape`, in bytes.
-const SHAPE_BYTES: usize = 36;
+const SHAPE_BYTES: usize = 40;
 /// The rows the coded ones are rounded up to: a tile reads its whole height, past the last row too.
 const ROOM: usize = STEP_ROWS;
 /// The columns under one scale of a row.
@@ -82,6 +82,11 @@ impl CodedRows {
         }
     }
 
+    /// Whether they are a row's whole codes, for the vector units.
+    pub(super) fn are_whole(self) -> bool {
+        self.code == Code::Whole
+    }
+
     /// Where the scales begin.
     const fn sizes(self) -> usize {
         let bytes = match self.code {
@@ -107,7 +112,7 @@ impl CodedRows {
         (from, to): (usize, usize),
         slot: usize,
     ) -> Result<[u32; 2], MetalError> {
-        let own = self.code == Code::Bytes && self.width == width && rows <= self.rows;
+        let own = self.code != Code::Pairs && self.width == width && rows <= self.rows;
         let end = to + self.bytes();
         if !own || from + rows * width * 4 > to || end > slot || u32::try_from(end).is_err() {
             return Err(refused(format!(
@@ -123,6 +128,8 @@ impl CodedRows {
 pub(super) enum CodedForm {
     /// Eight lanes to a matrix row and `inputs` input rows, on the vector units.
     Few { inputs: usize },
+    /// A SIMD group to two matrix rows of `Q8_0` and `inputs` consecutive input rows whose whole codes lie ready.
+    Wide { inputs: usize },
     /// Sixteen SIMD groups to 128 rows of a bank of [`COLUMNS`] and `inputs` input rows, on the vector units: they read the
     /// columns alone that an input has a value for.
     Lines { inputs: usize },
@@ -183,17 +190,51 @@ impl CodedForm {
         }
     }
 
+    /// The form of the first `rows` of `laid` consecutive rows whose codes the step that wrote them left ([`Self::leaves`]).
+    pub(super) const fn behind(part: NanoPlace, rows: usize, laid: usize) -> Self {
+        match laid {
+            1..=3 if part.code == 8 && Self::Wide { inputs: rows }.fills(part.width) => {
+                Self::Wide { inputs: rows }
+            }
+            _ => Self::of_rows(part, rows),
+        }
+    }
+
+    /// The codes a step leaves beside `rows` rows it writes for the product by `part`: none where the product codes them itself.
+    pub(super) const fn leaves(part: NanoPlace, rows: usize) -> Option<CodedRows> {
+        match Self::behind(part, rows, rows) {
+            Self::Few { .. } | Self::Lines { .. } => None,
+            Self::Wide { .. } => Some(CodedRows::whole(part.width, rows)),
+            _ => Some(CodedRows::halves(part, rows)),
+        }
+    }
+
     /// The form of a listed tile of up to `jobs` jobs of one expert of the bank `part`.
     pub(super) const fn of_jobs(part: NanoPlace, jobs: usize) -> Self {
         match jobs {
-            1 | 2 => Self::vector(part, jobs),
+            1..=3 => Self::vector(part.code, jobs),
             _ => Self::split(8, 32, 4, 1),
         }
     }
 
-    /// The vector units' form for `inputs` rows of `part`.
-    pub(super) const fn vector(part: NanoPlace, inputs: usize) -> Self {
-        if part.code == COLUMNS {
+    /// **The launches that answer such a tile**, each with the slots before its own, one form or several of one height: the
+    /// columns three rows have a value in are many, so the lines of two of them and of the third cost less.
+    pub(super) fn launches(part: NanoPlace, jobs: usize) -> impl Iterator<Item = (usize, Self)> {
+        let own = match Self::of_jobs(part, jobs) {
+            Self::Lines { inputs: 3 } => [2, 1].map(|inputs| Some(Self::Lines { inputs })),
+            own => [Some(own), None],
+        };
+        let mut before = 0;
+        own.into_iter().flatten().map(move |form| {
+            let skips = before;
+            before += form.inputs();
+            (skips, form)
+        })
+    }
+
+    /// The vector units' form for `inputs` rows of a matrix of the GGUF type `code`, whatever step wrote them.
+    pub(super) const fn vector(code: u32, inputs: usize) -> Self {
+        if code == COLUMNS {
             Self::Lines { inputs }
         } else {
             Self::Few { inputs }
@@ -202,7 +243,10 @@ impl CodedForm {
 
     /// Whether it runs on the vector units, over whole codes or the rows themselves.
     pub(super) const fn on_vectors(self) -> bool {
-        matches!(self, Self::Few { .. } | Self::Lines { .. })
+        matches!(
+            self,
+            Self::Few { .. } | Self::Wide { .. } | Self::Lines { .. }
+        )
     }
 
     /// Whether its listed tiles read the codes [`NanoCoded::banded`] lays, or a row's whole ones.
@@ -222,6 +266,7 @@ impl CodedForm {
     pub(super) const fn inputs(self) -> usize {
         match self {
             Self::Few { inputs }
+            | Self::Wide { inputs }
             | Self::Lines { inputs }
             | Self::Many { inputs, .. }
             | Self::Split { inputs, .. } => inputs,
@@ -233,6 +278,7 @@ impl CodedForm {
         match self {
             Self::Few { .. } if leaves_codes => BLOCK,
             Self::Few { .. } => 4,
+            Self::Wide { .. } => 2,
             Self::Lines { .. } => 128,
             Self::Many { tall, .. } | Self::Split { tall, .. } => tall,
         }
@@ -243,6 +289,7 @@ impl CodedForm {
         match self {
             Self::Split { groups, turn, .. } => (width / BLOCK).is_multiple_of(groups * turn),
             Self::Lines { .. } => (width / BLOCK).is_multiple_of(16),
+            Self::Wide { .. } => (width / BLOCK).is_multiple_of(32),
             _ => true,
         }
     }
@@ -250,6 +297,7 @@ impl CodedForm {
     const fn threads(self, leaves_codes: bool) -> usize {
         match self {
             Self::Few { .. } => 32 * self.tall(leaves_codes) / 4,
+            Self::Wide { .. } => 32,
             Self::Lines { .. } => 32 * 16,
             Self::Many { groups, .. } | Self::Split { groups, .. } => 32 * groups,
         }
@@ -295,6 +343,10 @@ fn function((code, _, form, leaves): Key) -> (String, String) {
                 format!("NANO_FEW({stored}, {code}, {inputs}, {groups})\n"),
             )
         }
+        CodedForm::Wide { inputs } => (
+            format!("nano_wide_{inputs}"),
+            format!("NANO_WIDE({inputs})\n"),
+        ),
         CodedForm::Lines { inputs } => (
             format!("nano_lines_{inputs}"),
             format!("NANO_LINES({inputs})\n"),
@@ -325,16 +377,18 @@ fn function((code, _, form, leaves): Key) -> (String, String) {
 /// Where a coded product's input rows come from.
 #[derive(Clone, Copy)]
 pub(super) enum CodedInputs<'a> {
-    /// This many rows behind one another.
-    Rows(usize),
+    /// The first `count` rows, whose codes were laid as those of `laid` rows.
+    Rows { count: usize, laid: usize },
     /// Tiles of the list from the `first` on, `picks` slots to a row and `slots` in all, as
     /// [`super::products::Inputs::Jobs`] has them; `tiles` of them, or as many as a grid an earlier dispatch wrote says.
+    /// Another launch answers the first `skips` slots of every tile, which [`CodedForm::Lines`] alone leaves out.
     Jobs {
         list: &'a MetalBuffer,
         first: usize,
         tiles: usize,
         picks: usize,
         slots: usize,
+        skips: usize,
         grid: Option<(&'a MetalBuffer, usize)>,
     },
 }
@@ -383,20 +437,27 @@ impl NanoCoded {
         books: &NanoTiles,
     ) -> Result<Self, MetalError> {
         let rows = parts.into_iter().flat_map(|part| {
-            let forms = (1..=STEP_ROWS).map(move |rows| CodedForm::of_rows(part, rows));
+            let forms = (1..=STEP_ROWS).flat_map(move |rows| {
+                [
+                    CodedForm::of_rows(part, rows),
+                    CodedForm::behind(part, rows, rows),
+                ]
+            });
             forms.map(move |form| (part, false, form, CodedAnswer::Sums))
         });
         let jobs = banks.into_iter().flat_map(|[up, down]| {
             SHARED_JOBS.into_iter().flat_map(move |jobs| {
                 let [first, second] = [up, down].map(|bank| CodedForm::of_jobs(bank, jobs));
                 let codes = CodedAnswer::Codes(second.read(down, 1));
-                [
+                // each once more for the known question
+                let up = [
                     (up, true, first, codes),
-                    (down, true, second, CodedAnswer::Sums),
-                    // the known question's
                     (up, false, first, CodedAnswer::Sums),
-                    (down, false, second, CodedAnswer::Sums),
-                ]
+                ];
+                let downs = CodedForm::launches(down, jobs).flat_map(move |(_, form)| {
+                    [true, false].map(|listed| (down, listed, form, CodedAnswer::Sums))
+                });
+                up.into_iter().chain(downs)
             })
         });
         let own = Self::compile_forms(device, rows.chain(jobs), books)?;
@@ -412,7 +473,7 @@ impl NanoCoded {
         books: &NanoTiles,
     ) -> Result<(), MetalError> {
         // whole turns of every form
-        const WIDTH: usize = 1536;
+        const WIDTH: usize = 3072;
         const TALL: usize = 128;
         let mut draw = Draw::new();
         let x = super::words(draw.halves(ROOM * WIDTH).into_iter().map(f32::to_bits));
@@ -421,7 +482,7 @@ impl NanoCoded {
             own.filter(move |own| own.0 == code && !own.1)
                 .map(|own| own.2)
         };
-        let vector = |own: &&Key| !own.1 && own.2.on_vectors() && own.2.inputs() == 1;
+        let vector = |own: &&Key| !own.1 && own.2 == CodedForm::vector(own.0, 1);
         for code in self.pipelines.keys().filter(vector).map(|own| own.0) {
             let part = NanoPlace {
                 at: 0,
@@ -431,13 +492,24 @@ impl NanoCoded {
                 stride: stride(code, WIDTH),
             };
             let matrix = held(device, &draw.weights(part))?;
-            let lay = CodedRows::halves(part, ROOM);
-            let mut room = device.allocate(x.len() + lay.bytes())?;
+            let lays = [CodedRows::halves(part, ROOM), CodedRows::whole(WIDTH, ROOM)];
+            let whole_at = x.len() + lays[0].bytes().next_multiple_of(16);
+            let mut room = device.allocate(whole_at + lays[1].bytes())?;
             room.as_bytes_mut()[..x.len()].copy_from_slice(&x);
-            device.run(&[self.codes(&mut room, (0, x.len()), (ROOM, lay))?])?;
+            for (lay, to) in lays.into_iter().zip([x.len(), whole_at]) {
+                device.run(&[self.codes(&mut room, (0, to), (ROOM, lay))?])?;
+            }
             let answers = |form: CodedForm| {
-                let from = if form.on_vectors() { 0 } else { x.len() };
-                let mut y = device.allocate(ROOM * TALL * 4)?;
+                let from = match form {
+                    CodedForm::Wide { .. } => whole_at,
+                    _ if form.on_vectors() => 0,
+                    _ => x.len(),
+                };
+                let count = match form {
+                    CodedForm::Wide { inputs } => inputs,
+                    _ => ROOM,
+                };
+                let mut y = device.allocate(count * TALL * 4)?;
                 let bytes = y.byte_len();
                 let job = self.answer(
                     form,
@@ -448,15 +520,16 @@ impl NanoCoded {
                     },
                     MetalView::new(&room, from, room.byte_len() - from)?,
                     MetalViewMut::new(&mut y, 0, bytes)?,
-                    CodedInputs::Rows(ROOM),
+                    CodedInputs::Rows { count, laid: ROOM },
                     CodedAnswer::Sums,
                 )?;
                 device.run(&[job])?;
                 Ok::<_, MetalError>(y)
             };
-            let wanted = answers(CodedForm::vector(part, 1))?;
+            let wanted = answers(CodedForm::vector(code, 1))?;
             for form in asked(code) {
-                if answers(form)?.as_bytes() != wanted.as_bytes() {
+                let own = answers(form)?;
+                if !wanted.as_bytes().starts_with(own.as_bytes()) {
                     return Err(MetalError::KernelSelfTest {
                         device: device.identity().name.clone(),
                         kernel: NAME,
@@ -600,7 +673,7 @@ impl NanoCoded {
     }
 
     /// **`part` times rows by one form.** A few rows' form reads consecutive rows as they come, in `f32`, and listed ones as
-    /// [`CodedRows::whole`]; the units' forms read [`CodedRows::halves`], listed ones as [`Self::banded`] lays them.
+    /// [`CodedRows::whole`], as [`CodedForm::Wide`] reads consecutive ones; the units' forms read [`CodedRows::halves`], listed ones as [`Self::banded`] lays them.
     ///
     /// # Errors
     ///
@@ -623,10 +696,13 @@ impl NanoCoded {
         } else {
             part.rows
         };
-        let (count, first, picks, tiles, walked, answers) = match from {
-            CodedInputs::Rows(count) => {
+        let (count, first, picks, tiles, walked, answers, skips) = match from {
+            CodedInputs::Rows { count, laid } => {
+                if laid < count {
+                    return Err(refused(format!("{count} rows of {laid}")));
+                }
                 let tiles = count.div_ceil(form.inputs());
-                (count, 0, 1, tiles, count, count)
+                (count, 0, 1, tiles, laid, count, 0)
             }
             CodedInputs::Jobs {
                 list,
@@ -634,23 +710,25 @@ impl NanoCoded {
                 tiles,
                 picks,
                 slots,
+                skips,
                 ..
             } => {
                 // the kernels divide a slot by one or by ten
                 if !matches!(picks, 1 | ROUTE_PICKS)
                     || list.byte_len() < (first + tiles) * TILE_WORDS * 4
+                    || skips > 0 && !matches!(form, CodedForm::Lines { .. })
                 {
                     return Err(refused(format!(
-                        "{tiles} tiles from {first} on, {picks} slots a row"
+                        "{tiles} tiles from {first} on, {picks} slots a row, but for {skips}"
                     )));
                 }
-                (0, first, picks, tiles, slots.div_ceil(picks), slots)
+                (0, first, picks, tiles, slots.div_ceil(picks), slots, skips)
             }
         };
         let few = form.on_vectors();
         let coded = match (few, listed) {
             (true, _) => CodedRows::whole(part.width, walked),
-            (false, false) => CodedRows::halves(part, count),
+            (false, false) => CodedRows::halves(part, walked),
             (false, true) => form.read(part, tiles),
         };
         let leaves = answer.leaves();
@@ -664,17 +742,19 @@ impl NanoCoded {
             }
             _ => (0, answers * rows * 4, true),
         };
+        let ready = matches!(form, CodedForm::Wide { .. });
         let whole = matches!(form, CodedForm::Few { .. })
             || rows.is_multiple_of(tall)
                 && form.fills(part.width)
                 && (few || !listed || form.inputs() == 8);
-        let read = if few && !listed {
+        let read = if !listed && matches!(form, CodedForm::Few { .. }) {
             count * part.width * 4
         } else {
             coded.bytes()
         };
         if tiles == 0
             || !whole
+            || ready && (listed || part.code != 8 || count != form.inputs())
             || !fits
             || !x.offset().is_multiple_of(16)
             || !y.offset().is_multiple_of(16)
@@ -706,6 +786,7 @@ impl NanoCoded {
             picks,
             usize::from(answer != CodedAnswer::Sums),
             behind,
+            skips,
         ];
         let mut bindings = vec![
             MetalBinding::ReadAt(part.view(stored.arena)?),
@@ -717,7 +798,7 @@ impl NanoCoded {
         let list = match from {
             CodedInputs::Jobs { list, .. } => Some(list),
             // the book is bound behind a list, and consecutive rows have none: nothing reads the place
-            CodedInputs::Rows(_) => stored.book,
+            CodedInputs::Rows { .. } => stored.book,
         };
         bindings.extend(list.into_iter().chain(stored.book).map(MetalBinding::Read));
         if let CodedInputs::Jobs {

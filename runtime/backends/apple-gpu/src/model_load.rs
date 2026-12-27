@@ -1078,6 +1078,28 @@ fn in_arena(start: u64, offset: u64) -> usize {
 }
 
 impl SealedModel<crate::platform::PlatformBuffer> {
+    /// **Narrows NemoChonk Nano's routers to the BF16 values they hold** (`crate::nano_order::narrow`), once, behind the seal's
+    /// last check and before an engine is cut: its plan reads them as BF16 matrices from then on.
+    pub(crate) fn narrow_routers(&mut self) {
+        let start = self.weights_span.0;
+        let sources = self.metadata.sources.iter().zip(&mut self.nano_geometry);
+        let routers = sources.filter(|(source, own)| {
+            own.ggml_type == 0 && crate::nano_order::is_router(&source.name)
+        });
+        let arena = self.arena.resident_mut().bytes_mut();
+        for (source, own) in routers {
+            let at = in_arena(start, source.destination_offset);
+            let length = usize::try_from(source.destination_length).unwrap_or(usize::MAX);
+            let matrix = at
+                .checked_add(length)
+                .and_then(|end| arena.get_mut(at..end));
+            if matrix.is_some_and(crate::nano_order::narrow) {
+                own.ggml_type = 30;
+                own.stride /= 2;
+            }
+        }
+    }
+
     /// How the passes of a NemoChonk Nano on the matrix units are priced: with a copy of the output matrix where decode rows pick out of
     /// one.
     pub(crate) fn nano_units(&self) -> crate::nano_price::PromptUnits {

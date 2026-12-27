@@ -118,6 +118,7 @@ kernel void nano_pick_fine(device const uchar *matrix [[buffer(0)]],
     device const uchar *row = matrix + ulong(token) * (shape.units * shape.stride);
     device const packed_float4 *own = readouts + group.y * 8 * shape.words;
     float4 four = float4(0.0f);
+    _Pragma("clang loop unroll_count(8)")
     for (uint at = lane % 8; at < 8 * shape.words; at += 8) {
         four = fma(nano_stored_four(row, at, shape, nano_booked ? book : matrix), float4(own[at]), four);
     }
@@ -134,6 +135,9 @@ kernel void nano_pick_fine(device const uchar *matrix [[buffer(0)]],
     const uint order = (bits & 0x80000000u) != 0 ? ~bits : bits | 0x80000000u;
     atomic_max_explicit(best + group.y, ulong(order) << 32 | ulong(~token), memory_order_relaxed);
 }
+
+// The loops over columns and candidates state how many loads a lane has under way: one that waits for each took 106 us for a
+// readout's products and 36 for its sureness, where these take 31 and 6 (M5 Max, 2026-12-27, diagnostic).
 
 // Field for field the words NanoPicks::ends lays out.
 struct NanoEnds {
@@ -167,9 +171,11 @@ kernel void nano_pick_ends(device const float *scores [[buffer(0)]],
     if (before != 0 && before <= run.pass) return;
     device const float *own = scores + row * run.candidates;
     float most = -INFINITY;
+    _Pragma("clang loop unroll_count(16)")
     for (uint at = lane; at < run.candidates; at += 32) most = max(most, own[at]);
     most = simd_max(most);
     float sum = 0.0f;
+    _Pragma("clang loop unroll_count(16)")
     for (uint at = lane; at < run.candidates; at += 32) sum += exp(own[at] - most);
     const bool number = isfinite(most);
     const float share = 1.0f / simd_sum(sum);

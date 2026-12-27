@@ -169,9 +169,13 @@ fn reads<'a>(
 }
 
 /// Every form some count of rows or jobs may be answered in.
-const FORMS: [CodedForm; 10] = [
+const FORMS: [CodedForm; 14] = [
     CodedForm::few(1),
     CodedForm::few(2),
+    CodedForm::few(3),
+    CodedForm::Wide { inputs: 1 },
+    CodedForm::Wide { inputs: 2 },
+    CodedForm::Wide { inputs: 3 },
     CodedForm::Lines { inputs: 1 },
     CodedForm::Lines { inputs: 2 },
     CodedForm::many(16, 32, 2),
@@ -184,7 +188,10 @@ const FORMS: [CodedForm; 10] = [
 /// The types no unit of the device reads.
 const DECODED: [u32; 6] = [16, 17, 18, 19, 21, 22];
 
-/// **Rows behind one another**: every form answers the definition for every count, one row and a whole step.
+/// **Rows behind one another**: every form answers the definition for every count, one row and a whole step, and the first of
+/// more rows whose codes were laid together.
+///
+/// **Mutation:** take the scales behind the codes of the rows asked for alone: one of three rows laid whole takes codes for scales.
 #[test]
 #[ignore = "opens the Apple GPU"]
 fn coded_rows_are_the_definitions() {
@@ -209,7 +216,7 @@ fn coded_rows_are_the_definitions() {
             match form {
                 CodedForm::Few { .. } => code != COLUMNS,
                 CodedForm::Lines { .. } => code == COLUMNS && fits,
-                CodedForm::Many { .. } => code == 8 && fits,
+                CodedForm::Wide { .. } | CodedForm::Many { .. } => code == 8 && fits,
                 CodedForm::Split { .. } => fits,
             }
         });
@@ -223,10 +230,18 @@ fn coded_rows_are_the_definitions() {
         let x = question(&mut draw, 32, width);
         for square in [false, true] {
             let truth = wanted(part, &stored, &x, square);
-            for count in [1, 2, 3, 7, 8, 13, 16, 31, 32] {
-                let lay = CodedRows::halves(part, count);
-                let (room, at) = coded(device, &own, &x[..count * width], count, lay);
+            let alone = [1, 2, 3, 7, 8, 13, 16, 31, 32].map(|count| (count, count));
+            let among = [(1, 3), (2, 3), (2, 9), (8, 9), (5, 24), (13, 32)];
+            for (count, laid) in alone.into_iter().chain(among) {
+                let lay = CodedRows::halves(part, laid);
+                let (room, at) = coded(device, &own, &x[..laid * width], laid, lay);
+                let lay = CodedRows::whole(width, laid);
+                let ready = coded(device, &own, &x[..laid * width], laid, lay);
                 for &form in &forms {
+                    // it answers its own rows alone
+                    if matches!(form, CodedForm::Wide { inputs } if inputs != count) {
+                        continue;
+                    }
                     let mut y = device.allocate(count * rows * 4).expect("answers");
                     let bytes = y.byte_len();
                     let job = own.answer(
@@ -236,9 +251,12 @@ fn coded_rows_are_the_definitions() {
                             arena: &arena,
                             book: books.book(code),
                         },
-                        reads(form, (&room, 0), (&room, at)),
+                        match form {
+                            CodedForm::Wide { .. } => reads(form, (&ready.0, ready.1), (&room, at)),
+                            _ => reads(form, (&room, 0), (&room, at)),
+                        },
                         MetalViewMut::new(&mut y, 0, bytes).expect("a view"),
-                        CodedInputs::Rows(count),
+                        CodedInputs::Rows { count, laid },
                         if square {
                             CodedAnswer::Activations
                         } else {
@@ -248,7 +266,7 @@ fn coded_rows_are_the_definitions() {
                     device.run(&[job.expect("a product")]).expect("it runs");
                     assert!(
                         same(&floats(y.as_bytes()), &truth[..count * rows]),
-                        "{form:?} answers {count} rows of {width} by {rows} of type {code}"
+                        "{form:?} answers {count} of {laid} rows of {width} by {rows} of type {code}"
                     );
                 }
             }
@@ -279,7 +297,7 @@ fn coded_jobs_are_the_definitions() {
             .filter(|form| match form {
                 CodedForm::Few { .. } => code != COLUMNS,
                 CodedForm::Lines { .. } => code == COLUMNS,
-                CodedForm::Many { .. } => false,
+                CodedForm::Wide { .. } | CodedForm::Many { .. } => false,
                 CodedForm::Split { inputs, .. } => {
                     *inputs == 8 && form.fills(width) && tall % form.tall(false) == 0
                 }
@@ -313,9 +331,15 @@ fn coded_jobs_are_the_definitions() {
             let x = question(&mut draw, slots.div_ceil(picks), width);
             let rows = slots.div_ceil(picks);
             let (whole, at) = coded(device, &own, &x, rows, CodedRows::whole(width, rows));
-            for &form in &forms {
+            let alone = forms.iter().map(|&form| (form.inputs(), vec![(0, form)]));
+            // a tile that several launches answer
+            let shared = SHARED_JOBS.map(|jobs| (jobs, CodedForm::launches(part, jobs).collect()));
+            let shared = shared
+                .into_iter()
+                .filter(|(_, own): &(_, Vec<_>)| own.len() > 1);
+            for (height, launches) in alone.chain(shared) {
                 // every slot is a job of the tile it falls in, and the last tile is not full
-                let height = form.inputs();
+                let form = launches[0].1;
                 assert!(SHARED_JOBS.contains(&height));
                 let expert = |tile: usize| (tile * 151 + 511) % EXPERTS;
                 let mut list = Vec::new();
@@ -372,29 +396,32 @@ fn coded_jobs_are_the_definitions() {
                         _ => slots * tall * 4,
                     };
                     let mut y = held(device, &vec![0; bytes]).expect("answers");
-                    let from = CodedInputs::Jobs {
-                        list: &list,
-                        first: 0,
-                        tiles,
-                        picks,
-                        slots,
-                        grid: None,
-                    };
-                    let job = own.answer(
-                        form,
-                        UnitMatrix {
-                            part,
-                            arena: &arena,
-                            book: books.book(code),
-                        },
-                        reads(form, (&whole, at), (&bands, behind)),
-                        MetalViewMut::new(&mut y, 0, bytes).expect("a view"),
-                        from,
-                        answer,
-                    );
-                    device.run(&[job.expect("jobs")]).expect("it runs");
+                    for &(skips, form) in &launches {
+                        let from = CodedInputs::Jobs {
+                            list: &list,
+                            first: 0,
+                            tiles,
+                            picks,
+                            slots,
+                            skips,
+                            grid: None,
+                        };
+                        let job = own.answer(
+                            form,
+                            UnitMatrix {
+                                part,
+                                arena: &arena,
+                                book: books.book(code),
+                            },
+                            reads(form, (&whole, at), (&bands, behind)),
+                            MetalViewMut::new(&mut y, 0, bytes).expect("a view"),
+                            from,
+                            answer,
+                        );
+                        device.run(&[job.expect("jobs")]).expect("it runs");
+                    }
                     let what = format!(
-                        "{form:?} of type {code}, {width} by {tall}, {picks} to a row, {answer:?}"
+                        "{launches:?} of type {code}, {width} by {tall}, {picks} to a row, {answer:?}"
                     );
                     let CodedAnswer::Codes(lay) = answer else {
                         assert!(same(&floats(y.as_bytes()), &truth), "{what}");

@@ -2077,7 +2077,10 @@ impl AppleBackend {
             ack.state = LoadState::Poisoned;
         }
         let mut model = match session.seal_any()? {
-            model_load::Sealed::Model(model) => model,
+            model_load::Sealed::Model(mut model) => {
+                model.narrow_routers();
+                model
+            }
             model_load::Sealed::Drafter(mut drafter) => {
                 drafter.lay_expert_banks()?;
                 // A drafter image has no engine: the target that is lent it reads its arena.

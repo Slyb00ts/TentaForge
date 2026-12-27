@@ -447,43 +447,53 @@ impl NanoEngine {
         !self.seats[seat].waiting.room.is_empty()
     }
 
-    /// Tests: the `most` tokens the head proposes behind `rows` of a seat that holds nothing, however unsure it is, each a token and
-    /// the readout of the position before it, and the readout of the last of them.
+    /// Tests: the `most` tokens the head proposes behind `rows` in each of the first `seats` seats, which hold nothing, all of one
+    /// pass, however unsure it is, each a token and the readout of the position before it, and the readout of the last of them.
     #[cfg(test)]
-    pub(crate) fn head_behind(
+    pub(crate) fn heads_behind(
         &mut self,
         device: &MetalDevice,
         arena: &MetalBuffer,
-        seat: usize,
-        rows: Vec<(u32, Vec<f32>)>,
+        seats: usize,
+        rows: &[(u32, Vec<f32>)],
         most: usize,
-    ) -> AppleResult<(Vec<u32>, Vec<f32>)> {
-        self.own_drafting(device, seat)?;
-        self.seats[seat].drafting.head.clear();
-        let rows =
-            rows.into_iter()
-                .map(|(token, before)| tenta_pool_runtime::head_drafts::HeadRow {
-                    token,
-                    before: Some(before),
-                });
-        let part = HeadPart {
-            seat,
-            rows: rows.collect(),
-            wants: most,
-        };
+    ) -> AppleResult<Vec<(Vec<u32>, Vec<f32>)>> {
+        for seat in 0..seats {
+            self.own_drafting(device, seat)?;
+            self.seats[seat].drafting.head.clear();
+        }
+        let parts = (0..seats).map(|seat| {
+            let rows = rows.iter().cloned();
+            let rows = rows.map(|(token, before)| tenta_pool_runtime::head_drafts::HeadRow {
+                token,
+                before: Some(before),
+            });
+            HeadPart {
+                seat,
+                rows: rows.collect(),
+                wants: most,
+            }
+        });
+        let parts = parts.collect::<Vec<_>>();
         let head = self.head.as_mut().ok_or(AppleRefusal::OutOfRange)?;
         let least = head.ends_under(0.);
-        let answers = self.pass(device, arena, &[part]);
+        let answers = self.pass(device, arena, &parts);
         let (Some(head), Passes::OnDevice(passes)) = (&mut self.head, &self.passes) else {
             return Err(AppleRefusal::OutOfRange);
         };
         head.ends_under(least);
         answers?;
-        let tokens = head.last_draft(most);
-        let readout = floats(&passes.readouts()[..MODEL_WIDTH * 4]);
-        self.seats[seat].drafting.head.clear();
-        self.drop_drafting(seat)?;
-        Ok((tokens, readout))
+        // equal seats lie in a pass's first rows in their own order
+        let answers = (0..seats).map(|seat| {
+            let readout = &passes.readouts()[seat * MODEL_WIDTH * 4..][..MODEL_WIDTH * 4];
+            (head.last_draft(seat, most), floats(readout))
+        });
+        let answers = answers.collect();
+        for seat in 0..seats {
+            self.seats[seat].drafting.head.clear();
+            self.drop_drafting(seat)?;
+        }
+        Ok(answers)
     }
 
     /// **The head over some rows of each seat**, which join its ring behind what it has read, and over the tokens it proposes

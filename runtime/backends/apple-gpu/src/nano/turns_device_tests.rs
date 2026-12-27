@@ -51,9 +51,12 @@ fn empty(device: &MetalDevice, bytes: usize) -> MetalBuffer {
     device.allocate(bytes).expect("a buffer")
 }
 
-/// The quantizer alone, and how it lays `rows` rows of `width` for the units: behind the byte `to` of a slot whose rows begin
-/// at `from`.
-pub(super) fn coder(device: &MetalDevice, width: usize, rows: usize) -> (NanoCoded, CodedRows) {
+/// The quantizer alone, and how it lays `rows` rows of `width` for the matrix units and for the vector units.
+pub(super) fn coder(
+    device: &MetalDevice,
+    width: usize,
+    rows: usize,
+) -> (NanoCoded, [CodedRows; 2]) {
     let part = NanoPlace {
         at: 0,
         code: 8,
@@ -65,13 +68,14 @@ pub(super) fn coder(device: &MetalDevice, width: usize, rows: usize) -> (NanoCod
     let books = NanoTiles::compile(device, &[(part, false)]).expect("the books");
     let parts = [(part, false, form, CodedAnswer::Sums)];
     let own = NanoCoded::compile_forms(device, parts, &books).expect("the quantizer");
-    (own, CodedRows::halves(part, rows))
+    let lays = [CodedRows::halves(part, rows), CodedRows::whole(width, rows)];
+    (own, lays)
 }
 
 /// `slot` with the codes of `rows` of its `f32` rows from the byte `from` on, laid by the quantizer from the byte `to` on.
 pub(super) fn coded_slot(
     device: &MetalDevice,
-    (coder, coded): &(NanoCoded, CodedRows),
+    (coder, coded): (&NanoCoded, CodedRows),
     slot: &MetalBuffer,
     (from, to): (usize, usize),
     rows: usize,
@@ -79,7 +83,7 @@ pub(super) fn coded_slot(
     let mut own = slot.as_bytes().to_vec();
     own[to..].fill(0);
     let mut own = held(device, &own).expect("a slot");
-    let job = coder.codes(&mut own, (from, to), (rows, *coded));
+    let job = coder.codes(&mut own, (from, to), (rows, coded));
     run(device, job);
     own.as_bytes().to_vec()
 }
@@ -324,7 +328,7 @@ fn an_exact_product_is_the_chain_over_every_types_weights() {
             let chains = weights.chunks(width).map(|own| chained(own, x));
             chains.collect::<Vec<_>>()
         };
-        for count in [1, 5, rows] {
+        for count in [1, 2, 3, 4, 5, rows] {
             let mut y = empty(device, count * tall * 4);
             let from = Inputs::Rows(count);
             run(
@@ -647,7 +651,7 @@ fn the_experts_are_chosen_laid_and_merged_as_defined() {
         let out = [&mut order, &mut weights, &mut counts, &mut status];
         run(
             device,
-            turns.route(count, &own, out, &bias, 3, RowKind::Prompt),
+            turns.route(count, &own, out, (&bias, 3), RowKind::Prompt),
         );
         clean(&status);
         let picks = &wanted[first..first + count];
@@ -668,7 +672,7 @@ fn the_experts_are_chosen_laid_and_merged_as_defined() {
         let out = [&mut list, &mut alike, &mut idle, &mut status];
         run(
             device,
-            turns.route(count, &own, out, &bias, 3, RowKind::Decode),
+            turns.route(count, &own, out, (&bias, 3), RowKind::Decode),
         );
         clean(&status);
         assert_eq!(words_of(&alike)[..shares.len()], shares);
@@ -791,7 +795,7 @@ fn the_experts_are_chosen_laid_and_merged_as_defined() {
 
 #[test]
 #[ignore = "opens the Apple GPU"]
-fn rows_that_name_one_expert_share_its_tiles() {
+fn rows_are_routed_and_share_the_tiles_of_one_expert() {
     let Some(opened) = open() else { return };
     let device = &opened.device;
     let turns = NanoTurns::compile(device).expect("the kernels");
@@ -799,12 +803,19 @@ fn rows_that_name_one_expert_share_its_tiles() {
         [(BANDED, WIDE), (down, LATENT_CHANNELS)]
             .map(|(code, rows)| matrix_of(code, EXPERTS * rows))
     };
-    for (rows, coded, down) in [
-        (STEP_ROWS, false, 18),
-        (STEP_ROWS, true, COLUMNS),
-        (21, true, 18),
-        (2, false, COLUMNS),
-        (1, false, 18),
+    let mut draw = Draw::new();
+    let bias = draw.halves(EXPERTS).into_iter().map(|v| v / 64.);
+    let bias = bias.collect::<Vec<_>>();
+    // the rows' picks drawn, or named so that every height of tiles is there
+    for (rows, coded, down, drawn) in [
+        (STEP_ROWS, false, 18, false),
+        (STEP_ROWS, true, COLUMNS, false),
+        (STEP_ROWS, true, COLUMNS, true),
+        (21, true, 18, false),
+        (3, true, COLUMNS, false),
+        (3, true, COLUMNS, true),
+        (2, false, COLUMNS, false),
+        (1, false, 18, true),
     ] {
         let banks = banks(down);
         // place `p` names one expert for `p` rows behind one another, and place 0 one for all of them
@@ -813,16 +824,34 @@ fn rows_that_name_one_expert_share_its_tiles() {
             (row, place) => 50 * place + row / place,
         };
         let jobs = rows * ROUTE_PICKS;
-        let experts = (0..jobs).map(named).collect::<Vec<_>>();
-        let list = experts.iter().enumerate().flat_map(|(job, &expert)| {
-            let slots = std::iter::repeat_n(job as u32, TILE_WORDS - 2);
-            [expert as u32, 1].into_iter().chain(slots)
-        });
-        let list = held(device, &super::words(list)).expect("the list");
+        let mut scores = draw.halves(rows * EXPERTS);
+        if !drawn {
+            scores.fill(-60.);
+            // the first of a row's scores the highest
+            for job in 0..jobs {
+                scores[job / ROUTE_PICKS * EXPERTS + named(job)] = 4.5 - (job % ROUTE_PICKS) as f32;
+            }
+        }
+        let bias = if drawn {
+            bias.clone()
+        } else {
+            vec![0.; EXPERTS]
+        };
+        let routes = scores.chunks(EXPERTS).map(|row| route(row, &bias));
+        let routes = routes.collect::<Vec<_>>();
+        let experts = routes.iter().flat_map(|own| own.0).collect::<Vec<_>>();
+        assert!(drawn || experts.iter().copied().eq((0..jobs).map(named)));
+        let scores = floats_of(device, &scores);
+        let mut weights = empty(device, jobs * 4);
+        let mut status = silent(device, rows);
         let mut tiles = empty(device, SHARED_JOBS.len() * jobs * TILE_WORDS * 4);
         let mut grids = empty(device, 3 * SHARED_JOBS.len() * 12);
-        let out = [&mut tiles, &mut grids];
-        run(device, turns.share(jobs, &list, out, banks, coded));
+        let out = [&mut tiles, &mut weights, &mut grids, &mut status];
+        let told = (bias.as_slice(), 3);
+        run(device, turns.share(rows, &scores, out, told, banks, coded));
+        clean(&status);
+        let shares = routes.iter().flat_map(|own| own.1).map(f32::to_bits);
+        assert!(words_of(&weights).into_iter().eq(shares));
         let (tiles, grids) = (words_of(&tiles), words_of(&grids));
         // the definition: an expert's jobs in order, eight a tile, in the list of the least most that holds them
         let mut wanted = SHARED_JOBS.map(|_| Vec::new());
@@ -839,7 +868,7 @@ fn rows_that_name_one_expert_share_its_tiles() {
         }
         for (height, wanted) in wanted.iter().enumerate() {
             assert!(
-                rows < 21 || !wanted.is_empty(),
+                rows < 21 || drawn || !wanted.is_empty(),
                 "no tile of height {height}"
             );
             for (down, bank) in [false, true].into_iter().zip(banks) {
@@ -1232,8 +1261,16 @@ fn waves_beside_one_another_pick_as_one_behind_the_other() {
     let mut draw = Draw::new();
     const FULL: usize = WAVE * LIMIT;
     let mut steps = Vec::new();
-    // the whole waves before the last one: a list, a merge of some and of five, two merges, and all there is room for
-    for (whole, more) in [(1, 299), (2, 0), (5, 8188), (6, -2), (27, 4999), (63, -1)] {
+    // the whole waves before the last one: a list, some and five merged with it, a merge before, two, and all there is room for
+    for (whole, more) in [
+        (1, 299),
+        (2, 0),
+        (3, 4096),
+        (5, 8188),
+        (6, -2),
+        (27, 4999),
+        (63, -1),
+    ] {
         let span = PassSpan {
             kind: RowKind::Decode,
             first: 1,
@@ -1271,7 +1308,7 @@ fn waves_beside_one_another_pick_as_one_behind_the_other() {
             assert_eq!(apart(own, &wanted), 0, "row {row} behind {whole} waves");
         }
     }
-    assert_eq!(steps, [2, 3, 3, 4, 5, 5]);
+    assert_eq!(steps, [2, 2, 2, 2, 3, 4, 4]);
     // past the room of a row the waves follow one another
     let behind = PassSpan {
         kind: RowKind::Decode,
@@ -1330,7 +1367,7 @@ fn the_streams_advance_and_are_read_as_defined() {
     // a block of nothing has no scale, and one of its first values alone has theirs
     gains[0][64..96].fill(0.);
     gains[1][33..64].fill(0.);
-    let coder = coder(device, MODEL_WIDTH, rows);
+    let (coder, lays) = coder(device, MODEL_WIDTH, rows);
     let to = (rows + 1) * ROW;
     let mut few = |count| draw.halves(count);
     let residual = StreamsWrite {
@@ -1367,11 +1404,12 @@ fn the_streams_advance_and_are_read_as_defined() {
         });
         let advanced = advanced.collect::<Vec<_>>();
         let decode = [[false; 2], [true, false], [false, true], [true; 2]];
-        let decode = decode.map(|codes| (RowKind::Decode, codes));
-        for (kind, codes) in [(RowKind::Prompt, [false; 2])].into_iter().chain(decode) {
+        let decode = lays.map(|lay| decode.map(|codes| (RowKind::Decode, codes, lay)));
+        let prompt = [(RowKind::Prompt, [false; 2], lays[0])];
+        for (kind, codes, lay) in prompt.into_iter().chain(decode.into_iter().flatten()) {
             let mut own = floats_of(device, &streams);
             // the rows read lie behind one that is another's, and their codes behind them all
-            let mut out = [(); 2].map(|()| empty(device, to + coder.1.bytes()));
+            let mut out = [(); 2].map(|()| empty(device, to + lay.bytes()));
             let readings = out.iter_mut().zip(&held_gains).zip(mixes).take(reads);
             let readings = readings
                 .enumerate()
@@ -1381,7 +1419,7 @@ fn the_streams_advance_and_are_read_as_defined() {
                     out,
                     at: 1,
                     site: 5 + at as u32,
-                    codes: codes[at].then_some((coder.1, to)),
+                    codes: codes[at].then_some((lay, to)),
                 });
             let readings = readings.collect();
             let write = (count > 0).then(|| Advanced {
@@ -1398,7 +1436,7 @@ fn the_streams_advance_and_are_read_as_defined() {
             wanted[place..][..some * STREAMS * MODEL_WIDTH].copy_from_slice(&advanced.concat());
             assert_eq!(apart(&words_of(&own), &bits(&wanted)), 0, "{count} updates");
             for (out, _) in out.iter().zip(codes).take(reads).filter(|own| own.1) {
-                let coded = coded_slot(device, &coder, out, (ROW, to), some);
+                let coded = coded_slot(device, (&coder, lay), out, (ROW, to), some);
                 let way = format!("{count} updates, {reads} reads, {some} rows");
                 assert!(out.as_bytes() == coded, "{way}: the codes");
                 assert!(coded[to..].iter().any(|&own| own != 0));

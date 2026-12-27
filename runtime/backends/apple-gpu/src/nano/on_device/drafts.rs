@@ -117,11 +117,11 @@ impl NanoHead {
         std::mem::replace(&mut self.picks.least, least)
     }
 
-    /// Tests: the first `most` tokens of the last draft's first row, however unsure the head was.
+    /// Tests: the first `most` tokens of row `row` of the last draft, however unsure the head was.
     #[cfg(test)]
-    pub(in crate::nano) fn last_draft(&self, most: usize) -> Vec<u32> {
+    pub(in crate::nano) fn last_draft(&self, row: usize, most: usize) -> Vec<u32> {
         let chosen = self.room[PickSlots::CHOSEN].as_bytes();
-        let every = (0..most).map_while(|pass| super::picks::token(chosen, pass * STEP_ROWS));
+        let every = (0..most).map_while(|pass| super::picks::token(chosen, pass * STEP_ROWS + row));
         every.collect()
     }
 
@@ -237,7 +237,7 @@ impl<'s> Pass<'s> {
             first: 0,
             site: site(DRAFTING, operation),
         };
-        ready(&mut lane, self.codes(JOINED, [plan.join], all));
+        ready(&mut lane, self.codes(JOINED, plan.join, all));
         let slots = [JOINED, wide::UPDATE];
         lane.push_back(self.through(plan.join, slots, UnitAnswer::Sums, all));
         // nothing of what the streams held before their first write stays
@@ -255,7 +255,8 @@ impl<'s> Pass<'s> {
             // no row that only joins a ring asks it
             if out != wide::QUERY_ROWS || asked > 0 {
                 let slots = [wide::INPUT_HALF, out];
-                project.extend(self.through(part, slots, UnitAnswer::Sums, all));
+                let laid = (all, self.laid);
+                project.extend(self.among(part, slots, UnitAnswer::Sums, laid));
             }
         }
         lane.push_back(project);
@@ -303,7 +304,7 @@ impl<'s> Pass<'s> {
         }
         lane.extend(turns);
         let slots = [wide::ATTENDED_HALF, wide::UPDATE];
-        ready(&mut lane, own.codes(slots[0], [sparse.output], own.rows()));
+        ready(&mut lane, own.codes(slots[0], sparse.output, own.rows()));
         lane.push_back(own.through(sparse.output, slots, UnitAnswer::Sums, own.rows()));
         let read = |reading, slot, at, codes| Asking {
             reading,
@@ -492,6 +493,7 @@ pub(super) fn draft<'s>(
             arena: head.arena(),
             seats: &[],
             count,
+            laid: count,
             kind: RowKind::Decode,
             heads: &[],
         };

@@ -26,6 +26,7 @@ struct NanoCodedShape {
     uint picks;   // listed inputs: slots an input row feeds, 1 where a slot is its own input
     uint square;  // the clipped squared activation on every answer
     uint behind;  // the byte behind the codes it leaves where their scales begin
+    uint skips;   // the first slots of every listed tile, which another launch answers
 };
 
 // Field for field the words of a quantizer.
@@ -443,6 +444,63 @@ kernel void nano_coded_few(device const uchar *matrix [[buffer(0)]],
         device const uchar *, device const uchar *, device float *, constant NanoCodedShape &,                       \
         device const NanoCodedTile *, device const uchar *, uint2, uint, uint);
 
+// The same of consecutive rows of Q8_0 whose whole codes lie ready: a lane has a block of its own for two matrix rows, and
+// behind each round of 32 blocks a lane of every answer chains them in order.
+template <uint INPUTS>
+kernel void nano_coded_wide(device const uchar *matrix [[buffer(0)]],
+                            device const uchar *x [[buffer(1)]],
+                            device float *y [[buffer(2)]],
+                            constant NanoCodedShape &shape [[buffer(3)]],
+                            uint group [[threadgroup_position_in_grid]],
+                            uint lane [[thread_index_in_simdgroup]]) {
+    using W = NanoCodedQ8;
+    threadgroup float parts[2 * INPUTS][32];
+    threadgroup float scales[2][32];
+    const uint blocks = shape.width / 32;
+    const uint first = 2 * group;
+    float acc = 0.0f;
+    // the first INPUTS rows alone, and a row is whole rounds: another first row, or a lane that looks for its row's end, costs more
+    // than the form gains
+    for (uint b = lane; b < blocks; b += 32) {
+        int whole[2][INPUTS];
+        device const uchar *unit[2];
+        NANO_EVERY for (uint r = 0; r < 2; ++r) {
+            unit[r] = W::unit(matrix + W::start(first + r, blocks), b);
+            NANO_EVERY for (uint j = 0; j < INPUTS; ++j) whole[r][j] = 0;
+        }
+        NANO_EVERY for (uint h = 0; h < 4; ++h) {
+            float4 own[2][2];
+            NANO_EVERY for (uint r = 0; r < 2; ++r) {
+                NANO_EVERY for (uint i = 0; i < 2; ++i) own[r][i] = W::four(unit[r], b, 2 * h + i, matrix);
+            }
+            NANO_EVERY for (uint j = 0; j < INPUTS; ++j) {
+                device const short4 *codes = (device const short4 *)x + (j * blocks + b) * 8 + 2 * h;
+                const float4 v[2] = {float4(codes[0]), float4(codes[1])};
+                // four products of at most 2^22 are exact in FP32
+                NANO_EVERY for (uint r = 0; r < 2; ++r) whole[r][j] += int(dot(v[0], own[r][0])) + int(dot(v[1], own[r][1]));
+            }
+        }
+        NANO_EVERY for (uint r = 0; r < 2; ++r) {
+            scales[r][lane] = W::step(unit[r], b).scale;
+            NANO_EVERY for (uint j = 0; j < INPUTS; ++j) {
+                const float size = ((device const float *)(x + shape.sizes))[j * blocks + b];
+                parts[2 * j + r][lane] = float(whole[r][j]) * size;
+            }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        if (lane < 2 * INPUTS) {
+            NANO_EVERY for (uint n = 0; n < 32; ++n) acc = fma(parts[lane][n], scales[lane % 2][n], acc);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (lane >= 2 * INPUTS) return;
+    y[lane / 2 * shape.rows + first + lane % 2] = shape.square != 0 ? nano_clip(acc) : acc;
+}
+
+#define NANO_WIDE(inputs)                                                                                           \
+    template [[host_name("nano_wide_" #inputs)]] kernel void nano_coded_wide<inputs>(                                \
+        device const uchar *, device const uchar *, device float *, constant NanoCodedShape &, uint, uint);
+
 // The same of a down bank by its lines: sixteen SIMD groups answer two bands and deal a row's blocks among themselves. A lane
 // has four rows of every line whose column any of the inputs has a code in: behind an activation most have none, and a code
 // of nothing adds nothing to a sum of whole numbers. A block with no number has a scale that is none.
@@ -469,9 +527,9 @@ kernel void nano_coded_lines(device const uchar *matrix [[buffer(0)]],
     if (nano_listed) {
         device const NanoCodedTile &tile = tiles[shape.first + group.y];
         matrix += tile.expert * shape.matrix;
-        count = tile.count;
+        count = max(tile.count, shape.skips) - shape.skips;
         NANO_EVERY for (uint j = 0; j < INPUTS; ++j) {
-            slot[j] = tile.slot[j];
+            slot[j] = tile.slot[min(shape.skips + j, 7u)];
             input[j] = (shape.picks == 1 ? slot[j] : slot[j] / 10) * blocks;
         }
     } else {

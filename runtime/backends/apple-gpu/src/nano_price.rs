@@ -343,7 +343,7 @@ pub(crate) const WAVE: usize = 4;
 /// (`nano::turns::tallest`), and what is left is one tile of the least height that holds it.
 pub(crate) const TILE_JOBS: [usize; 3] = [64, 32, 16];
 /// **The jobs a tile of a decode pass holds**, by the forms of [`crate::nano`]'s exact products that answer them.
-pub(crate) const SHARED_JOBS: [usize; 4] = [1, 2, 4, 8];
+pub(crate) const SHARED_JOBS: [usize; 4] = [1, 2, 3, 8];
 /// The most tiles of a height a pass lists: every expert may end in one that is not full.
 pub(crate) const LISTED: usize = EXPERTS + PROMPT_ROWS * ROUTE_PICKS / TILE_JOBS[1];
 

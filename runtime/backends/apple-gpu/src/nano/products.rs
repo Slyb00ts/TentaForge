@@ -80,6 +80,8 @@ enum Kernel {
     Shared,
     /// The matrix unit adds eight rounds a step.
     Matrix,
+    /// A SIMD group sums one matrix row of plain values, BF16 or F32, for every input row.
+    Plain,
 }
 
 /// **A form of the product**: a kernel, the matrix rows of a lane (of a threadgroup, for [`Kernel::Matrix`]) and the
@@ -123,12 +125,25 @@ impl Form {
         }
     }
 
+    /// One to four rows by a matrix of plain values. A router's 512 rows as BF16 took 10, 11 and 20 us by three, four and
+    /// eight input rows, by the tile of eight 12 each; as F32 by one to three 14, by the forms of packed types 20, 15 and
+    /// 16 (M5 Max, 2026-12-27, diagnostic).
+    const fn plain(inputs: usize) -> Self {
+        Self {
+            kernel: Kernel::Plain,
+            rows: 1,
+            inputs,
+        }
+    }
+
     /// The form of `rows` consecutive input rows. One row is cheapest in the shared kernel where a weight costs one
-    /// load (`f32`, `Q8_0`), and in the block kernel where it costs a decode. Several rows take
+    /// load (`Q8_0`), and in the block kernel where it costs a decode. Several rows take
     /// the wide tile where its last one is more than half full, or where it is one of eight or more.
     const fn of_rows(code: u32, rows: usize) -> Self {
         match (rows, code) {
-            (1, 0 | 8) => Self::shared(1),
+            (1, 8) => Self::shared(1),
+            (1..=3, 0 | 30) => Self::plain(3),
+            (4, 30) => Self::plain(4),
             (1, _) => Self::ROW,
             _ if rows.div_ceil(RECORD).is_multiple_of(2) || rows > 7 * WIDEST => Self::WIDE,
             _ => Self::MATRIX,
@@ -154,13 +169,13 @@ impl Form {
     const fn tall(self) -> usize {
         match self.kernel {
             Kernel::Block => 4 * self.rows,
-            Kernel::Shared | Kernel::Matrix => self.rows,
+            Kernel::Shared | Kernel::Matrix | Kernel::Plain => self.rows,
         }
     }
 
     const fn threads(self) -> usize {
         match self.kernel {
-            Kernel::Block | Kernel::Shared => 32,
+            Kernel::Block | Kernel::Shared | Kernel::Plain => 32,
             Kernel::Matrix => 256,
         }
     }
@@ -170,6 +185,7 @@ impl Form {
             Kernel::Block => "nano_block_product",
             Kernel::Shared => "nano_shared_four",
             Kernel::Matrix => "nano_matrix",
+            Kernel::Plain => "nano_plain_rows",
         }
     }
 }
@@ -310,7 +326,8 @@ impl NanoTiles {
                 let forms = if listed {
                     (1..=WIDEST).map(Form::of_jobs).collect::<Vec<_>>()
                 } else {
-                    vec![Form::of_rows(part.code, 1), Form::MATRIX, Form::WIDE]
+                    let few = [1, 4].map(|rows| Form::of_rows(part.code, rows));
+                    few.into_iter().chain([Form::MATRIX, Form::WIDE]).collect()
                 };
                 forms.into_iter().map(move |form| (part.code, listed, form))
             })
@@ -370,9 +387,14 @@ impl NanoTiles {
             .find_map(|(own, book)| (*own == code).then_some(book))
     }
 
-    /// The input rows a product of `rows` consecutive ones walks: its last tile is read whole.
+    /// The input rows a product of `rows` consecutive ones walks: its last tile is read whole, but by
+    /// [`Kernel::Plain`], which repeats the last row.
     pub(super) const fn walked(part: NanoPlace, rows: usize) -> usize {
-        rows.next_multiple_of(Form::of_rows(part.code, rows).inputs)
+        let form = Form::of_rows(part.code, rows);
+        match form.kernel {
+            Kernel::Plain => rows,
+            _ => rows.next_multiple_of(form.inputs),
+        }
     }
 
     /// `part` times the input rows of `x`, answer rows behind one another in `y`; with `square`, the clipped squared
@@ -401,7 +423,7 @@ impl NanoTiles {
             Inputs::Jobs { run, .. } => (true, run.form, run.tiles, EXPERTS),
         };
         let (count, first, picks, walked, answers) = match &from {
-            Inputs::Rows(rows) => (*rows, 0, 1, tiles * form.inputs, *rows),
+            Inputs::Rows(rows) => (*rows, 0, 1, Self::walked(part, *rows), *rows),
             Inputs::Jobs {
                 list,
                 run,
@@ -622,6 +644,24 @@ mod tests {
     #[test]
     fn a_form_follows_the_rows_and_a_wide_tile_reads_no_row_past_a_pass() {
         assert_eq!(Form::of_rows(14, 1), Form::ROW);
+        // a few rows by plain values have a kernel of their own, which reads none past the last
+        let few = [1, 2, 3, 4, 5].map(|rows| Form::of_rows(30, rows));
+        let [three, four] = [3, 4].map(Form::plain);
+        assert_eq!(few, [three, three, three, four, Form::MATRIX]);
+        let few = [1, 3, 4].map(|rows| Form::of_rows(0, rows));
+        assert_eq!(few, [three, three, Form::MATRIX]);
+        let part = |code| NanoPlace {
+            at: 0,
+            code,
+            width: 3072,
+            rows: 512,
+            stride: 6144,
+        };
+        assert_eq!(
+            [1, 2, 4, 5].map(|rows| NanoTiles::walked(part(30), rows)),
+            [1, 2, 4, 8]
+        );
+        assert_eq!([1, 2].map(|rows| NanoTiles::walked(part(14), rows)), [1, 8]);
         for rows in 2..=crate::nano_price::ROWS {
             let form = Form::of_rows(14, rows);
             assert!(matches!(form, Form::MATRIX | Form::WIDE), "{rows} rows");
