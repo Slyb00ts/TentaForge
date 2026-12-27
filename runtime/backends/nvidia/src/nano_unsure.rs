@@ -9,10 +9,13 @@
 //! are, and copies what the recurrence read of its rows, 67,968 bytes a row and layer. Once it is known which of them stay, the
 //! programs of every other pass take those from there. The state behind them has the bits of a pass of the kept rows alone: the
 //! rule has no other input than the state and the rows.
+//!
+//! **The kept rows go into the states beside the prediction head**, which reads none of them and drafts next: 72 small launches,
+//! 0.65 ms of one GB10. Everything else of the stage waits for them ([`NanoOperators::join_kept`]).
 
 use super::{
     Arg, DeviceBuffer, DeviceView, EngineError, LoadedKernel, MIXED, MOST_RUNS, ModuleMap,
-    NanoOperators, RATES, RESULT, ROOM_AT, RUN, Recurrence, Uploads, error,
+    NanoOperators, RATES, RESULT, ROOM_AT, RUN, Recurrence, SideRoad, Uploads, error,
     nano_recurrence_rows_grid, nano_run, target_of,
 };
 use crate::emitter::kernels::nemochonk::block::{nano_recurrence_unsure, nano_unsure_room};
@@ -29,6 +32,10 @@ pub(in crate::nano_arena) const fn unsure_bytes(layers: usize) -> usize {
 }
 
 pub(super) struct Unsure {
+    /// The stream on which the kept rows go into the states, and whether the default one has yet to wait for it. It goes before
+    /// the room does, and waits for its work.
+    beside: SideRoad,
+    open: bool,
     program: Arc<LoadedKernel>,
     room: DeviceBuffer,
     /// The GDP layers of the stage, in their order.
@@ -106,6 +113,8 @@ impl NanoOperators {
             room: card.alloc(unsure_bytes(layers.len()))?,
             layers,
             on: false,
+            beside: SideRoad::apart(card)?,
+            open: false,
         });
         Ok(())
     }
@@ -138,8 +147,21 @@ impl NanoOperators {
         Ok(uploads.put(&word, &from.address().to_le_bytes())?)
     }
 
+    /// Let what the default stream has next wait for the states that [`Self::keep_rows`] goes on with beside it. Whoever reads or
+    /// writes a state calls this first.
+    pub(in super::super) fn join_kept(&mut self) -> Result<(), EngineError> {
+        let Some(unsure) = &mut self.recurrence.unsure else {
+            return Ok(());
+        };
+        if std::mem::take(&mut unsure.open) {
+            unsure.beside.join()?;
+        }
+        Ok(())
+    }
+
     /// Take the kept rows of a pass of `rows` rows, whose inputs lie from row `at` of the room on, into the states. A run names
-    /// the record of its seat, its first row in the pass and how many of its rows are kept, one at least.
+    /// the record of its seat, its first row in the pass and how many of its rows are kept, one at least. They run behind what is
+    /// queued and beside what comes next, up to [`Self::join_kept`].
     pub(in super::super) fn keep_rows(
         &mut self,
         (at, rows): (usize, usize),
@@ -162,6 +184,8 @@ impl NanoOperators {
             .map(|&(record, run)| nano_run(record, run.map(|n| n as u32)))
             .collect();
         uploads.put(&table, entries.as_flattened())?;
+        unsure.beside.fork()?;
+        let beside = unsure.beside.stream()?;
         for &id in &unsure.layers {
             let layer = r.layers[id].ok_or("a Nano layer without a recurrence")?;
             let filters = self.weights.buffers[0].view(layer.filter, MIXED * 4)?;
@@ -175,8 +199,14 @@ impl NanoOperators {
                 [&planes, &filters, &table, &rates, &results],
                 places,
                 rows,
+                beside.as_deref(),
             )?;
-            r.queue_history(false, [&planes, &table], history, rows, None)?;
+            r.queue_history(false, [&planes, &table], history, rows, beside.as_deref())?;
+        }
+        drop(beside);
+        unsure.beside.end()?;
+        if let Some(unsure) = &mut self.recurrence.unsure {
+            unsure.open = true;
         }
         Ok(())
     }

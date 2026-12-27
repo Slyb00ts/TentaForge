@@ -280,7 +280,15 @@ impl NanoSession {
     /// Fail every seat for good and wait for the card.
     pub(super) fn fence(&mut self) {
         self.failed = true;
-        let _ = self.card().synchronize();
+        let _ = self.settle();
+    }
+
+    /// Wait for everything that the card has of this stage.
+    pub(super) fn settle(&mut self) -> Result<(), EngineError> {
+        // the card is waited for whatever the first answers: memory is freed behind this
+        let joined = self.ops.join_kept();
+        self.card().synchronize()?;
+        joined
     }
 
     /// The first position of the seat that no pass has run.
@@ -333,6 +341,9 @@ impl NanoSession {
 
     /// Give the record of the seat back, and with it where it stands. No pass of the seat may be queued behind this.
     pub fn give_back(&mut self, seat: usize) {
+        if self.ops.join_kept().is_err() {
+            self.fence();
+        }
         self.leave_pass(seat);
         self.seats.give_back(seat);
         if let Some(standing) = self.standing.get_mut(seat) {
@@ -356,7 +367,8 @@ impl NanoSession {
     }
 
     /// The seat's state behind its last pass that stays.
-    pub(super) fn state(&self, seat: usize) -> Result<DeviceView<'_>, EngineError> {
+    pub(super) fn state(&mut self, seat: usize) -> Result<DeviceView<'_>, EngineError> {
+        self.ops.join_kept()?;
         self.seats.state(seat)
     }
 
@@ -372,7 +384,7 @@ impl NanoSession {
             position,
             kept: None,
         };
-        self.seats.state(seat)
+        self.state(seat)
     }
 
     /// Let the next passes of the seat walk its record in `copy`, which [`Self::adopt`] makes its own and
@@ -409,7 +421,19 @@ impl NanoSession {
         }
     }
 
+    /// Run what a failure ends every seat of, behind the rows that seats keep.
     fn guarded<T>(
+        &mut self,
+        run: impl FnOnce(&mut Self) -> Result<T, EngineError>,
+    ) -> Result<T, EngineError> {
+        self.beside_kept(|session| {
+            session.ops.join_kept()?;
+            run(session)
+        })
+    }
+
+    /// [`Self::guarded`] for the prediction head, which has no state of a seat to wait for.
+    fn beside_kept<T>(
         &mut self,
         run: impl FnOnce(&mut Self) -> Result<T, EngineError>,
     ) -> Result<T, EngineError> {

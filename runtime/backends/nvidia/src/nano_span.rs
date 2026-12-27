@@ -542,7 +542,7 @@ impl Stage {
     /// Wait for the decode rows on the card. Their time is not the walk's.
     fn stand(&mut self) -> Result<(), EngineError> {
         if !std::mem::replace(&mut self.stands, true) {
-            self.card.session.card().synchronize()?;
+            self.card.session.settle()?;
         }
         Ok(())
     }
@@ -1163,7 +1163,7 @@ impl NanoSpan {
     /// The failure of a stage.
     pub fn settle(&mut self) -> Result<(), EngineError> {
         self.queues.ask(|stage| {
-            stage.card.session.card().synchronize()?;
+            stage.card.session.settle()?;
             Ok(stage.card.link.synchronize()?)
         })?;
         let shared = self.shared()?;

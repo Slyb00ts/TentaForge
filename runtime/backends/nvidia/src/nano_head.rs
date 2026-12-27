@@ -588,7 +588,7 @@ impl NanoSession {
         runs: &[NanoHeadRun],
         places: &[u64],
     ) -> Result<Vec<HeadPick>, EngineError> {
-        self.guarded(|session| {
+        self.beside_kept(|session| {
             let mut head = session.own_head()?.take().ok_or("no Nano head")?;
             let ran = session.head_over(&mut head, runs, places);
             *session.own_head()? = Some(head);

@@ -44,6 +44,16 @@ impl SideRoad {
         })))
     }
 
+    /// A road whose launches run beside those of the default stream one by one too, which waits for every blocking stream by
+    /// itself. A wait for the card misses this stream before [`Self::join`].
+    pub(super) fn apart(card: &Arc<Card>) -> Result<Self, EngineError> {
+        let mut own = Self::new(card)?;
+        if let Some(road) = &mut own.0 {
+            road.stream = Mutex::new(card.create_stream(StreamKind::non_blocking())?);
+        }
+        Ok(own)
+    }
+
     /// A road for launches beside the attention, the default stream itself where the target does not fork so early.
     pub(super) fn beside_attention(card: &Arc<Card>) -> Result<Self, EngineError> {
         if forks_early(target_of(card)?) {

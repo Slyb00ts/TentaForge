@@ -98,6 +98,7 @@ mod tests {
     };
     use crate::nano_attention::POSITIONS;
     use crate::nano_seats::NanoSeatPlaces;
+    use tenta_device::plugin::repr::SamplingParamsRepr;
     use tenta_execution_artifact::{
         AdmittedSourceDescriptor, BindingSchemaExpectation, COMPONENT_METADATA,
         ResidentMetadataContext, lookup_resident_profile,
@@ -758,6 +759,7 @@ mod tests {
     /// where the steps would. The seats keep other numbers of rows in every call, from all to none, some of them take plain
     /// steps between their calls, two calls wait at once, and one seat crosses the position from which the index selects.
     fn tried_rows_keep_the_bits_of_steps(file: &str, coded: bool) {
+        use crate::nano_arena::side::late::{self, Side};
         use crate::nano_arena::{SpanRow, SpanRun, SpanToken};
         const SEATS: usize = 12;
         const STEPS: usize = 14;
@@ -803,88 +805,94 @@ mod tests {
             }
             alone.push(steps);
         }
-        for (seat, steps) in alone.iter().enumerate() {
-            assert_eq!(begin(&mut span, seat), steps[0].0);
-        }
-        let mut done = [0; SEATS];
-        for turn in 0_usize.. {
-            let left: Vec<_> = (0..SEATS).filter(|&seat| done[seat] < STEPS).collect();
-            if left.is_empty() {
-                break;
+        // the kept rows go into the states beside what comes next: with either of the two streams late at every such fork too
+        for side in [Side::Neither, Side::Beside, Side::Default] {
+            span.tries(false).unwrap();
+            late::with(side, || span.tries(true)).unwrap();
+            for (seat, steps) in alone.iter().enumerate() {
+                assert_eq!(begin(&mut span, seat), steps[0].0);
             }
-            let mut keeps = Vec::new();
-            // the seats of a turn stand in two calls that wait together
-            for part in [0, 1] {
-                let depth = |seat: usize| 1 + (turn + seat) % 4;
-                let runs: Vec<(usize, Vec<u32>, usize)> = left
-                    .iter()
-                    .filter(|&&seat| seat % 2 == part && (turn + seat) % 5 != 4)
-                    .map(|&seat| {
-                        let ahead = &alone[seat][done[seat]..];
-                        let rows = depth(seat).min(ahead.len());
-                        let right = (turn * 7 + seat * 3) % (rows + 1);
-                        // the tokens behind the right ones are others than the seat's
-                        let tokens = ahead[..rows].iter().enumerate().map(|(row, own)| {
-                            if row <= right {
-                                own.0
-                            } else {
-                                (own.0 + 1 + row as u32) % MODEL.vocabulary as u32
-                            }
-                        });
-                        (seat, tokens.collect(), rows.min(right + 1))
-                    })
-                    .collect();
-                if runs.is_empty() {
-                    continue;
+            let mut done = [0; SEATS];
+            for turn in 0_usize.. {
+                let left: Vec<_> = (0..SEATS).filter(|&seat| done[seat] < STEPS).collect();
+                if left.is_empty() {
+                    break;
                 }
-                let calls: Vec<_> = runs
-                    .iter()
-                    .map(|(seat, tokens, _)| SpanRun {
-                        seat: *seat,
-                        position: span.position(*seat),
-                        tokens,
-                    })
-                    .collect();
-                let picks = span.verify(&calls).unwrap();
-                let mut row = 0;
-                for (seat, tokens, right) in &runs {
-                    for behind in 0..tokens.len() {
-                        let (_, pick, scores) = &alone[*seat][done[*seat] + behind];
-                        if behind < *right {
-                            let case =
-                                format!("coded {coded} turn {turn} seat {seat} row {behind}");
-                            assert_eq!(&picks[row], pick, "{case}");
-                            let found = span.scores(row).unwrap();
-                            let same = found.iter().map(|v| v.to_bits()).eq(scores.iter().copied());
-                            assert!(same, "scores with other bits, {case}");
-                        }
-                        row += 1;
+                let mut keeps = Vec::new();
+                // the seats of a turn stand in two calls that wait together
+                for part in [0, 1] {
+                    let depth = |seat: usize| 1 + (turn + seat) % 4;
+                    let runs: Vec<(usize, Vec<u32>, usize)> = left
+                        .iter()
+                        .filter(|&&seat| seat % 2 == part && (turn + seat) % 5 != 4)
+                        .map(|&seat| {
+                            let ahead = &alone[seat][done[seat]..];
+                            let rows = depth(seat).min(ahead.len());
+                            let right = (turn * 7 + seat * 3) % (rows + 1);
+                            // the tokens behind the right ones are others than the seat's
+                            let tokens = ahead[..rows].iter().enumerate().map(|(row, own)| {
+                                if row <= right {
+                                    own.0
+                                } else {
+                                    (own.0 + 1 + row as u32) % MODEL.vocabulary as u32
+                                }
+                            });
+                            (seat, tokens.collect(), rows.min(right + 1))
+                        })
+                        .collect();
+                    if runs.is_empty() {
+                        continue;
                     }
-                    // a client may go before any of its rows is kept
-                    let kept = if (turn + seat) % 7 == 6 { 0 } else { *right };
-                    keeps.push((*seat, kept));
+                    let calls: Vec<_> = runs
+                        .iter()
+                        .map(|(seat, tokens, _)| SpanRun {
+                            seat: *seat,
+                            position: span.position(*seat),
+                            tokens,
+                        })
+                        .collect();
+                    let picks = span.verify(&calls).unwrap();
+                    let mut row = 0;
+                    for (seat, tokens, right) in &runs {
+                        for behind in 0..tokens.len() {
+                            let (_, pick, scores) = &alone[*seat][done[*seat] + behind];
+                            if behind < *right {
+                                let case =
+                                    format!("coded {coded} turn {turn} seat {seat} row {behind}");
+                                assert_eq!(&picks[row], pick, "{case}");
+                                let found = span.scores(row).unwrap();
+                                let same =
+                                    found.iter().map(|v| v.to_bits()).eq(scores.iter().copied());
+                                assert!(same, "scores with other bits, {case}");
+                            }
+                            row += 1;
+                        }
+                        // a client may go before any of its rows is kept
+                        let kept = if (turn + seat) % 7 == 6 { 0 } else { *right };
+                        keeps.push((*seat, kept));
+                    }
                 }
-            }
-            // they are kept in another order than they came, some by themselves
-            keeps.reverse();
-            let (first, others) = keeps.split_at(keeps.len().min(1));
-            for keeps in [first, others] {
-                if !keeps.is_empty() {
-                    span.keep(keeps).unwrap();
+                // they are kept in another order than they came, some by themselves
+                keeps.reverse();
+                let (first, others) = keeps.split_at(keeps.len().min(1));
+                for keeps in [first, others] {
+                    if !keeps.is_empty() {
+                        span.keep(keeps).unwrap();
+                    }
                 }
-            }
-            for (seat, kept) in keeps {
-                done[seat] += kept;
-            }
-            for seat in left.into_iter().filter(|seat| (turn + seat) % 5 == 4) {
-                let (token, pick, scores) = &alone[seat][done[seat]];
-                let found = step(&mut span, seat, *token);
-                assert_eq!(
-                    &found.0, pick,
-                    "coded {coded} turn {turn} seat {seat} steps"
-                );
-                assert!(found.1 == *scores, "scores, turn {turn} seat {seat} steps");
-                done[seat] += 1;
+                for (seat, kept) in keeps {
+                    done[seat] += kept;
+                }
+                for seat in left.into_iter().filter(|seat| (turn + seat) % 5 == 4) {
+                    let (token, pick, scores) = &alone[seat][done[seat]];
+                    let found = step(&mut span, seat, *token);
+                    assert_eq!(
+                        &found.0, pick,
+                        "coded {coded} turn {turn} seat {seat} steps"
+                    );
+                    assert!(found.1 == *scores, "scores, turn {turn} seat {seat} steps");
+                    done[seat] += 1;
+                }
             }
         }
     }
@@ -894,6 +902,14 @@ mod tests {
     fn tried_rows_keep_the_bits_of_steps_in_q3() {
         for coded in [true, false] {
             tried_rows_keep_the_bits_of_steps("UD-Q3_K_XL", coded);
+        }
+    }
+
+    #[test]
+    #[ignore = "opens card 0 and loads the whole model (27 GB)"]
+    fn tried_rows_keep_the_bits_of_steps_in_iq2() {
+        for coded in [true, false] {
+            tried_rows_keep_the_bits_of_steps("UD-IQ2_XXS", coded);
         }
     }
 
@@ -1023,7 +1039,6 @@ mod tests {
         use crate::engine::{MixedRun, SpeculativeRun, StepRow};
         use crate::plugin::nano::CudaNanoEngine;
         use crate::plugin::serving::StepEngine;
-        use tenta_device::plugin::repr::SamplingParamsRepr;
         const SEATS: usize = 4;
         const PROMPT: usize = 60;
         const DEPTH: usize = 3;
@@ -1161,6 +1176,7 @@ mod tests {
     fn drafts_change_no_text(file: &str, coded: bool) {
         use crate::emitter::kernels::elementwise::CHAIN_SOURCE_NONE;
         use crate::engine::{ChainPlan, MixedRun, SpeculativeRun, StepRow};
+        use crate::nano_arena::side::late::{self, Side};
         use crate::plugin::nano::CudaNanoEngine;
         use crate::plugin::serving::StepEngine;
         const SEATS: usize = 8;
@@ -1174,7 +1190,9 @@ mod tests {
             return;
         };
         let mut engine = CudaNanoEngine::of_span(span, SEATS);
-        engine.enable_verify(SEATS).unwrap();
+        // the kept rows go into the states beside the drafts, and one of the two comes late
+        let side = if coded { Side::Beside } else { Side::Default };
+        late::with(side, || engine.enable_verify(SEATS)).unwrap();
         let count = |seat: usize| match seat % 4 {
             1 => 2049 + 13 * seat,
             2 => 2040 + seat / 4,
@@ -1530,7 +1548,6 @@ mod tests {
         use crate::engine::{ChainPlan, MixedRun, StepRow};
         use crate::plugin::nano::CudaNanoEngine;
         use crate::plugin::serving::StepEngine;
-        use tenta_device::plugin::repr::SamplingParamsRepr;
         const SEATS: usize = 6;
         const TURNS: usize = 32;
         let Some(span) = session(file, Opens::Spanned, [2 * SEATS, 1024], coded) else {
@@ -1626,6 +1643,14 @@ mod tests {
     fn drafts_change_no_text_in_q3() {
         for coded in [true, false] {
             drafts_change_no_text("UD-Q3_K_XL", coded);
+        }
+    }
+
+    #[test]
+    #[ignore = "opens card 0 and loads the whole model (27 GB)"]
+    fn drafts_change_no_text_in_iq2() {
+        for coded in [true, false] {
+            drafts_change_no_text("UD-IQ2_XXS", coded);
         }
     }
 

@@ -19,7 +19,7 @@
 //! on from ends before the last rows of this one's prompt. So the pass that has the row leaves the state behind it in a copy
 //! of the record, layer by layer, and runs on ([`NanoSpan::keeps_at`]). It is asked for once the prompt has its first token.
 
-use super::{Chunk, NanoSpan, Seat, Stage, StageCard, invalid};
+use super::{Chunk, NanoSession, NanoSpan, Seat, Stage, StageCard, invalid};
 use crate::driver::{DeviceView, Event, PinnedBuffer};
 use crate::engine::EngineError;
 use crate::engine::pages::PageTake;
@@ -242,15 +242,8 @@ impl StageCard {
         Ok(())
     }
 
-    fn state(&self, from: Source) -> Result<DeviceView<'_>, EngineError> {
-        match from {
-            Source::Seat(seat) => self.session.state(seat),
-            Source::Copy(copy) => self.session.kept(copy),
-        }
-    }
-
-    fn copy_out(&self, part: &OutPart) -> Result<(), EngineError> {
-        let state = self.state(part.from)?;
+    fn copy_out(&mut self, part: &OutPart) -> Result<(), EngineError> {
+        let state = state_of(&mut self.session, part.from)?;
         state.read_async(&part.page, part.at, &self.link)?;
         self.tell(&part.tell)
     }
@@ -265,6 +258,13 @@ impl StageCard {
             self.copy_out(&due.part)?;
         }
         Ok(())
+    }
+}
+
+fn state_of(session: &mut NanoSession, from: Source) -> Result<DeviceView<'_>, EngineError> {
+    match from {
+        Source::Seat(seat) => session.state(seat),
+        Source::Copy(copy) => session.kept(copy),
     }
 }
 
@@ -417,7 +417,7 @@ impl NanoSpan {
                 stage.walk(None)?;
             }
             let mut bytes = vec![0; record_bytes(&stage.card.session.layers())?];
-            stage.card.state(from)?.read(&mut bytes)?;
+            state_of(&mut stage.card.session, from)?.read(&mut bytes)?;
             Ok(bytes)
         })?;
         Ok(parts.concat())

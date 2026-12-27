@@ -214,6 +214,7 @@ impl Recurrence {
         views: [&DeviceView<'_>; 5],
         [matrix, history]: [Arg<'_>; 2],
         rows: usize,
+        stream: Option<&Stream>,
     ) -> Result<(), EngineError> {
         let invalid = || EngineError::from("invalid Nano recurrence");
         let bytes = views.map(DeviceView::len);
@@ -229,7 +230,7 @@ impl Recurrence {
         let args = [
             planes, filters, runs, rates, results, count, matrix, history,
         ];
-        program.launch(&grid, &args, None).map_err(error)
+        program.launch(&grid, &args, stream).map_err(error)
     }
 
     /// Take the planes and the runs of [`Self::queue_state`] into the histories behind it. The planes stay as they are until
@@ -351,7 +352,13 @@ impl NanoOperators {
         r.side.end()?;
         r.side.join()?;
         let [_, history] = places;
-        r.queue_state(false, [&row.qkv, &w, &runs, &rates, &result], places, 1)?;
+        r.queue_state(
+            false,
+            [&row.qkv, &w, &runs, &rates, &result],
+            places,
+            1,
+            None,
+        )?;
         r.side.fork()?;
         let on = r.side.stream()?;
         r.queue_history(false, [&row.qkv, &runs], history, 1, on.as_deref())?;
@@ -423,7 +430,7 @@ impl NanoOperators {
         let [_, history] = places;
         let views = [&b.qkv, &w, &runs, &b.rates, &result];
         if !r.queue_unsure(id, views, places, tokens)? {
-            r.queue_state(b.halved, views, places, tokens)?;
+            r.queue_state(b.halved, views, places, tokens, None)?;
             if let Some(side) = side {
                 side.fork()?;
             }
@@ -444,6 +451,7 @@ impl NanoOperators {
                 [&b.qkv, &w, &rests, &b.rates, &result],
                 places,
                 tokens,
+                None,
             )?;
             r.queue_history(b.halved, [&b.qkv, &rests], history, tokens, None)?;
         }
