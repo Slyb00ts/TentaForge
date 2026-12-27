@@ -5,8 +5,9 @@
 // =============================================================================
 
 use super::block::UNIT_ROWS;
-use super::device_tests::{SEAT, digest, loaded_over, story};
+use super::device_tests::{SEAT, digest, loaded_over, loaded_under, story};
 use super::matrix::CodeWidth;
+use super::step::MOST_STEP_SEATS;
 use super::target::NemochonkTarget;
 use std::time::Instant;
 
@@ -125,6 +126,40 @@ fn a_block_that_chooses_does_not_depend_on_its_cut() {
             (777, &[3000]),
         ],
     );
+    assert!(target.wide(), "no block was wide");
+}
+
+/// Seats have the memory of the wide blocks as soon as they are short of it, and the prompts then run in blocks of
+/// [`UNIT_ROWS`] with the same bits.
+#[test]
+#[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"]
+fn seats_take_the_memory_of_the_wide_blocks() {
+    const LENGTH: usize = 5003;
+    // Too little for every seat, also with nothing lent.
+    const BUDGET: u64 = 520 << 20;
+    let shape = (MOST_STEP_SEATS, 6144);
+    let (mut target, _) = loaded_under(UNIT_FILE, usize::MAX, true, shape, Some(BUDGET));
+    let ids = story(LENGTH);
+    let seen = |target: &mut NemochonkTarget| {
+        target.reset(0).unwrap();
+        let row = target.prompt_block(0, &ids, true).unwrap().unwrap();
+        (digest(&row), target.state_digests(0).unwrap())
+    };
+    assert!(target.acquire(0).unwrap());
+    let known = seen(&mut target);
+    assert!(target.wide());
+    for turn in 0..2 {
+        let full = (1..MOST_STEP_SEATS).find(|&seat| !target.acquire(seat).unwrap());
+        let full = full.expect("a budget that is short of a seat");
+        assert!(!target.wide(), "turn {turn}: seat {full} found no memory");
+        assert_eq!(seen(&mut target), known, "turn {turn}: in two blocks");
+        assert!(!target.wide());
+        for seat in 1..full {
+            target.retire(seat).unwrap();
+        }
+        assert_eq!(seen(&mut target), known, "turn {turn}: in one block");
+        assert!(target.wide());
+    }
 }
 
 /// The same over a file whose matrices have many stored types, with prompts on both sides of the choice.

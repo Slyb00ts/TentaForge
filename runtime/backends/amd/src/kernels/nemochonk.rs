@@ -116,7 +116,7 @@ use tenta_core_types::ModelShape;
 use tenta_execution_artifact::NEMOCHONK_EXPERTS;
 use tenta_tensor_parallel::nemochonk::ExpertShares;
 
-pub(crate) use block::UNIT_ROWS;
+pub(crate) use block::{LONE_ROWS, UNIT_ROWS};
 pub(crate) use drafts::{
     DRAFTS, HEAD_ROWS, HEAD_SEATS, HeadRun, LeftRows, Readout, Readouts, SPARE_READOUTS,
     head_rings, head_room,

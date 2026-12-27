@@ -610,3 +610,32 @@ fn new_prompts_are_read_one_rings_worth_a_round() {
         assert_eq!(read[seat], own, "seat {seat}");
     }
 }
+
+/// A ring over 1,400 rounds that go past its end: every round reads the rows that stay and then a draft, whose rows are refused
+/// from anywhere on. No row that a place says it sees was written over by a guess or by a later row.
+#[test]
+fn a_row_sees_no_refused_guess() {
+    let mut ring = vec![None; READ_ROWS];
+    let mut taken = 0;
+    for round in 0..1400 {
+        let (stay, guessed) = (1 + round * 5 % 7, round * 3 % (AHEAD_ROWS + 1));
+        let sees = |ring: &[Option<(usize, bool)>], own: usize, committed: usize| {
+            for place in first_seen(own)..=own {
+                let held = ring[place % READ_ROWS];
+                assert_eq!(held, Some((place, place >= committed)), "round {round}");
+            }
+        };
+        for _ in 0..stay {
+            ring[taken % READ_ROWS] = Some((taken, false));
+            taken += 1;
+        }
+        sees(&ring, taken - 1, taken);
+        for ahead in 0..guessed {
+            ring[(taken + ahead) % READ_ROWS] = Some((taken + ahead, true));
+            sees(&ring, taken + ahead, taken);
+        }
+    }
+    assert!(taken > 2 * READ_ROWS);
+    assert_eq!(first_seen(READ_ROWS - AHEAD_ROWS - 1), 0);
+    assert_eq!(first_seen(READ_ROWS), 1 + AHEAD_ROWS);
+}

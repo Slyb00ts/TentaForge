@@ -4,7 +4,9 @@
 // Example: let mut target = upload.finish()?; let logits = target.prompt_block(seat, &tokens, true)?;
 // =============================================================================
 
-use super::block::{ExpertBank, ForwardMatrices, MixerMatrices, RowMatrices, UNIT_ROWS};
+use super::block::{
+    EmbeddingTable, ExpertBank, ForwardMatrices, LONE_ROWS, MixerMatrices, RowMatrices, UNIT_ROWS,
+};
 use super::drafts::{HeadRoom, LeftRows};
 use super::host::{self, Attended, Decays, IndexNorm, Landed, QueryNorm, StoredRowDecoder, Team};
 use super::lead::{UnitRoom, Units};
@@ -583,7 +585,10 @@ impl NemochonkUpload {
             steps.put(rank, bytes)
         })?;
         let units = room.map(|room| binder.units(room, &layers, &tables));
-        let units = units.transpose()?;
+        let mut units = units.transpose()?;
+        if let Some(units) = &mut units {
+            units.widen(&grid.cards, seats.budgets(), (&layers, &tables))?;
+        }
         let readout = binder.readout()?;
         let embedding = binder.embedding()?;
         let bound = StepSources {
@@ -714,6 +719,14 @@ pub(super) struct EmbeddingRows {
     pub(super) decoder: StoredRowDecoder,
     /// The program that computes them on the card, for a type that has one.
     pub(super) program: Option<Program>,
+}
+
+impl EmbeddingRows {
+    /// What a card computes them with.
+    pub(super) fn table(&self) -> Option<EmbeddingTable> {
+        self.program
+            .map(|program| (program, self.address, self.stride))
+    }
 }
 
 /// The sparse layers in front of a layer.
@@ -1113,6 +1126,7 @@ impl Binder<'_> {
         Units::of(
             room,
             [self.rows(0, layers)?, self.rows(1, layers)?],
+            self.embedding()?.table(),
             (layers, tables),
         )
     }
@@ -1981,6 +1995,71 @@ impl NemochonkTarget {
         self.units.as_ref().map_or(BLOCK_ROWS, |_| UNIT_ROWS)
     }
 
+    /// The most rows of a block of one prompt while nobody waits for the cards.
+    pub(crate) fn lone_rows(&self) -> usize {
+        let units = self.units.as_ref();
+        match units.and_then(Units::lone_bytes) {
+            Some(_) => LONE_ROWS,
+            None => self.most_rows(),
+        }
+    }
+
+    /// Has the wide blocks get their memory out of what the seats leave idle, and out of what a verify was lent. The answer is
+    /// false where that is not enough. They keep it until a seat or a verify is short.
+    pub(super) fn widens(&mut self) -> io::Result<bool> {
+        let Some(units) = &self.units else {
+            return Ok(false);
+        };
+        let Some(bytes) = units.lone_bytes() else {
+            return Ok(false);
+        };
+        if units.has_lone() {
+            return Ok(true);
+        }
+        if !self.seats.leaves(&bytes) {
+            return Ok(false);
+        }
+        self.settle();
+        if !self.seats.make_way(&bytes)? && !(self.take_back()? && self.seats.make_way(&bytes)?) {
+            return Ok(false);
+        }
+        let units = { self.units.as_mut() }.ok_or_else(|| refused("no matrix units"))?;
+        let taken = units.take_lone()?;
+        self.note_lent();
+        Ok(taken)
+    }
+
+    /// Notes what the budgets lend now.
+    fn note_lent(&mut self) {
+        let loans = self.steps.loans();
+        let mut lent =
+            { self.steps.lent() }.map_or(vec![0; PAIR_CARDS], |room| loans[room].clone());
+        let units = self.units.as_ref().filter(|units| units.has_lone());
+        let lone = units.and_then(Units::lone_bytes).unwrap_or_default();
+        for (all, bytes) in lent.iter_mut().zip(lone) {
+            *all += bytes;
+        }
+        self.seats.lends(&lent);
+    }
+
+    /// Whether the wide blocks have their memory.
+    #[cfg(test)]
+    pub(super) fn wide(&self) -> bool {
+        self.units.as_ref().is_some_and(Units::has_lone)
+    }
+
+    /// Takes the memory of the wide blocks back, which nothing reads between two prompts. The answer says whether they had any.
+    fn narrows(&mut self) -> io::Result<bool> {
+        let given = match &mut self.units {
+            Some(units) => units.give_lone()?,
+            None => false,
+        };
+        if given {
+            self.note_lent();
+        }
+        Ok(given)
+    }
+
     /// The most seats one round of these takes. More of them go one round after another.
     pub(super) fn most_seats(&self, asks: impl Iterator<Item = StepAsk>) -> usize {
         let whole = asks.filter(|ask| matches!(ask, StepAsk::Row));
@@ -2076,23 +2155,28 @@ impl NemochonkTarget {
             return Ok(held.is_some());
         };
         self.settle();
-        self.take_back()?;
+        self.steps.take_back()?;
+        self.note_lent();
         let bytes = &loans[room];
-        let lent = self.seats.make_way(bytes)? && self.steps.lend(room)?;
-        if lent {
-            self.seats.lends(bytes);
+        // The next prompt's wide blocks find other memory, or none.
+        if !self.seats.has(bytes) {
+            self.narrows()?;
         }
+        let lent = self.seats.make_way(bytes)? && self.steps.lend(room)?;
+        self.note_lent();
         Ok(lent)
     }
 
-    /// Takes that memory back where no row waits in it. The answer says whether the seats have more room now.
+    /// Takes that memory back where no row waits in it, and that of the wide blocks. The answer says whether the seats have more
+    /// room now.
     pub(super) fn take_back(&mut self) -> io::Result<bool> {
+        let given = self.narrows()?;
         if self.steps.lent().is_none() || self.tried.iter().any(Option::is_some) {
-            return Ok(false);
+            return Ok(given);
         }
         self.settle();
         self.steps.take_back()?;
-        self.seats.lends(&[0; PAIR_CARDS]);
+        self.note_lent();
         Ok(true)
     }
 
@@ -2535,6 +2619,11 @@ impl NemochonkTarget {
         let mut rows = self.embedding.rows(team, &self.tokens, tokens)?;
         super::prompt::overlay(&self.placed, parts, &mut rows);
         Ok(rows)
+    }
+
+    /// Whether the rows of a picture lie over any of these positions of seats.
+    pub(super) fn overlaid(&self, parts: &[(usize, Range<usize>)]) -> bool {
+        super::prompt::overlaid(&self.placed, parts)
     }
 
     /// The last `wanted` hidden rows of one block of the exact products, which the host leads, at a position of a seat.

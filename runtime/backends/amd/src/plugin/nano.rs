@@ -65,6 +65,9 @@ use tenta_pool_runtime::ChainedPick;
 
 /// The most rows of one prompt block, of any seats.
 pub const NANO_BLOCK_ROWS: usize = crate::kernels::nemochonk::UNIT_ROWS;
+/// The rows of a lone prompt that run as one block where the pool leaves its memory idle, and as two of [`NANO_BLOCK_ROWS`]
+/// where it does not.
+pub const NANO_LONE_ROWS: usize = crate::kernels::nemochonk::LONE_ROWS;
 /// The seats of a prompt call that may stop at a layer's end, each on a copy of its record.
 pub const NANO_CUT_RUNS: usize = crate::kernels::nemochonk::CUT_RUNS;
 
@@ -716,7 +719,7 @@ impl NanoResidentPair {
     /// The chunks of a lone prompt that run as one block, and the most rows of one: a block on the matrix units reads each
     /// picked expert once, and few rows already pick most of them. The exact products have no wider block.
     pub(crate) fn joined_prompt_words(&self) -> Option<(usize, usize)> {
-        let (word, most) = (self.held.chunk, self.target.most_rows());
+        let (word, most) = (self.held.chunk, self.target.lone_rows());
         (most > word).then_some((word, most))
     }
 

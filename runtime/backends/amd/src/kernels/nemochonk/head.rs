@@ -14,7 +14,8 @@
 //!
 //! **A ring** holds [`NANO_CHOSEN_POSITIONS`] rows, as many as a row may see, in half precision. The head's attention knows
 //! no positions, so a row needs no more than the place it takes and how many places are filled. The index of the file is
-//! not read: it would pick among more rows than a ring has.
+//! not read: it would pick among more rows than a ring has. A row does not see the [`AHEAD_ROWS`] places after its own: once the ring
+//! has gone round, they hold what the draft before guessed and the target did not take.
 //!
 //! **The products** read 16-bit codes on the matrix unit as a coded step of the target does, and a matrix whose type has no
 //! such program, the router among them, reads FP32 rows. A row has the same bits alone and beside any others.
@@ -42,6 +43,7 @@ use crate::kernels::program::{Dispatch, Program};
 use crate::kernels::schedule::{CHAIN_ROWS, chain_ids_dispatch};
 use std::io;
 use tenta_execution_artifact::{NEMOCHONK_EXPERTS, NanoMtpHead, NanoRowGeometry};
+use tenta_pool_runtime::head_drafts::{AHEAD_ROWS, READ_ROWS};
 
 const WIDTH: CodeWidth = CodeWidth::Int16;
 /// The most rows a pass reads into the rings, and the most it answers.
@@ -49,6 +51,9 @@ pub(super) const MOST_READ: usize = 256;
 pub(super) const MOST_ANSWERED: usize = MOST_STEP_SEATS;
 /// The most passes of one draft.
 pub(super) const TURNS: usize = 5;
+// `NanoHeadDots` hides these places from a row: it draws them, and the length of a ring, from the forge's own constants.
+const _: () = assert!(AHEAD_ROWS == 8 && READ_ROWS == NANO_CHOSEN_POSITIONS);
+const _: () = assert!(TURNS <= AHEAD_ROWS + 1);
 /// Words the head reads: an embedding, and the row before it.
 const JOINED_WORDS: usize = 2 * STREAM_WORDS;
 /// Words of a key or of a value, and the bytes of one in a ring.

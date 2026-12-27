@@ -21,6 +21,9 @@ use crate::asm::Source;
 pub const NANO_HEAD_ROW: usize = 32;
 /// Bytes of a key or of a value of the ring.
 pub const NANO_HEAD_ENTRY: usize = 512;
+/// Places of a ring behind a row's own that the row does not see, a power of two past the most rows a draft reads ahead:
+/// they hold what earlier drafts guessed and the target did not take.
+pub const NANO_HEAD_AHEAD: usize = 8;
 /// Bytes from a ring's keys to its values.
 pub const NANO_HEAD_VALUES: usize = NANO_CHOSEN_POSITIONS * NANO_HEAD_ENTRY;
 /// Columns of a residual row.
@@ -198,7 +201,8 @@ s_endpgm"
 /// **The dots of a row's sixteen heads with the keys of its ring.** Arguments: `0x00` turned queries, `[rows][256][16]`,
 /// `0x08` the entries, `0x10` how many places of its ring each row sees, `0x18` the dots, `[rows][2048][16]`, `0x20` the
 /// binary logarithm of the waves of a row. Workgroup `row * waves + wave` takes 64 places, a lane two of them. A dot is one
-/// fused chain in column order over 16. Places behind those a row sees get a dot too, which nothing reads.
+/// fused chain in column order over 16. Places behind those a row sees get a dot too, which nothing reads. The
+/// [`NANO_HEAD_AHEAD`] places after the row's own, round the ring, get -1e30, which has no weight.
 pub fn dots() -> String {
     let mut out = Source::new(
         "nano_head_dots_gfx1201_v1.s",
@@ -224,6 +228,7 @@ s_lshl_b32 s17, s16, {}
 s_add_u32 s6, s6, s17
 s_addc_u32 s7, s7, 0
 s_load_dwordx2 s[12:13], s[6:7], 0x8
+s_load_dword s20, s[6:7], 0x10
 s_lshl_b32 s17, s16, s15
 s_sub_u32 s17, ttmp9, s17
 s_lshl_b32 s17, s17, {}
@@ -331,6 +336,26 @@ s_cbranch_scc1 .Lturns",
     two_turns(&mut out, true);
     for i in 0..SETS * 16 {
         out.line(&format!("v_mul_f32 v{0}, 0x3d800000, v{0}", SUM + i));
+    }
+    out.line(&format!("v_mov_b32 v4, {:#x}", (-1e30_f32).to_bits()));
+    for set in 0..SETS {
+        ops(
+            &mut out,
+            &format!(
+                "s_sub_u32 s21, {}, s20
+v_add_nc_u32 v3, s21, v1
+v_and_b32 v3, {}, v3
+v_cmp_gt_u32 vcc_lo, {NANO_HEAD_AHEAD}, v3",
+                NANO_CHOSEN_POSITIONS + 32 * set - 1,
+                NANO_CHOSEN_POSITIONS - 1
+            ),
+        );
+        for i in 0..16 {
+            out.line(&format!(
+                "v_cndmask_b32 v{0}, v{0}, v4, vcc_lo",
+                SUM + 16 * set + i
+            ));
+        }
     }
     out.line("v_lshlrev_b32 v1, 6, v1");
     for set in 0..SETS {

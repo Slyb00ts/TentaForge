@@ -527,6 +527,11 @@ impl SeatRoom {
         }
     }
 
+    /// Whether that much is free, with nothing given back.
+    pub(super) fn has(&self, bytes: &[u64]) -> bool {
+        !self.lacks(bytes, |_| 0)
+    }
+
     /// Whether the seats leave that much, with all that lies idle given back.
     pub(super) fn leaves(&self, bytes: &[u64]) -> bool {
         !self.lacks(bytes, self.idle())

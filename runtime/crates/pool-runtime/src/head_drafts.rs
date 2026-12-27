@@ -33,6 +33,17 @@ use std::ops::Range;
 /// Over twelve prompts of 1K to 29K tokens the target keeps 2.01 tokens a round of two drafts, where a head that had read 256
 /// rows had 1.88 (`evidence/TF-P02-142/amd-head-reads-2048-rows-20261225.md`).
 pub const READ_ROWS: usize = 2048;
+/// **The places of a ring after a row's own that the row does not see**, round the ring. A draft reads each token it guesses as a
+/// row, and those the target refuses stay in the ring until the seat's own rows come over them. Once the ring has gone round they
+/// lie where a full ring has its oldest rows, right behind the newest one, and a head that sees them drafts behind words nobody
+/// wrote. A draft may read this many rows ahead, so it has at most one token more.
+pub const AHEAD_ROWS: usize = 8;
+/// The first row of its seat that the row at `place` sees, both counted from the seat's first in the ring: none that a draft may
+/// have written over. It depends on nothing but the place, so a draft has the same bits whatever was refused before it.
+#[must_use]
+pub const fn first_seen(place: usize) -> usize {
+    (place + 1).saturating_sub(READ_ROWS - AHEAD_ROWS)
+}
 /// The readout places a backend sets aside for each seat, which all seats share: few of them wait for the head at once, and a
 /// prompt that finds fewer free leaves the readouts of its last rows alone.
 pub const SEAT_READOUTS: usize = 256 + 8;

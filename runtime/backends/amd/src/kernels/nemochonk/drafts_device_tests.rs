@@ -15,7 +15,10 @@ use super::target::{NemochonkTarget, StepAsked};
 use super::unsure::UNSURE_ROWS;
 use crate::memory::MemoryBuffer;
 use std::time::{Duration, Instant};
-use tenta_pool_runtime::head_drafts::{HeadTokens, READ_ROWS};
+use tenta_pool_runtime::head_drafts::{HeadTokens, READ_ROWS, SEAT_READOUTS};
+
+/// So many seats that two prompts may leave the head every row of a ring: with fewer it gets a part, and no ring is ever full.
+const FULL_RING_SEATS: usize = (2 * READ_ROWS).div_ceil(SEAT_READOUTS);
 
 fn with_head(seats: usize, positions: usize) -> (NemochonkTarget, MemoryBuffer) {
     let mut target = coded(UNIT_FILE, seats, positions);
@@ -353,6 +356,70 @@ fn drafted_texts_are_the_plain_ones() {
     for (seat, (alone, together)) in alone.iter().zip(&together).enumerate() {
         assert_eq!(alone, together, "seat {seat}");
     }
+}
+
+/// A draft whose tokens are refused leaves rows in the ring of its seat. The next draft does not read them, also where they took
+/// the places of rows long read: the same draft twice behind each other has the same bits, on both sides of a full ring.
+#[test]
+#[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf and its prediction head"]
+fn a_refused_draft_is_never_read() {
+    let (mut target, _image) = with_head(FULL_RING_SEATS, 6144);
+    for length in [900, READ_ROWS + 1, READ_ROWS + 300, 5000] {
+        let seats = drafting(&mut target, &[own(0, length)]);
+        let run = run_of(0, &seats[0], DRAFTS, false);
+        let read = run.taken + run.rows.len();
+        assert_eq!(read, (length + 1).min(READ_ROWS), "behind {length} tokens");
+        let [first, again] = [(); 2].map(|()| {
+            let told = target
+                .draft(&[run_of(0, &seats[0], DRAFTS, false)])
+                .unwrap();
+            (told, target.shares(DRAFTS).unwrap())
+        });
+        assert_eq!(first, again, "behind {length} tokens");
+    }
+}
+
+/// Two seats write the same text while their rings go round. One has a draft refused before every token, the other drafts nothing.
+/// Whatever the refused rows covered, both draft alike at the end of it, to the bit.
+#[test]
+#[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf and its prediction head"]
+fn a_ring_forgets_its_refused_drafts() {
+    const ROUNDS: usize = 60;
+    let (mut target, _image) = with_head(FULL_RING_SEATS, 4096);
+    let prompt = own(0, READ_ROWS - ROUNDS / 2);
+    let mut seats = drafting(&mut target, &[prompt.clone(), prompt.clone()]);
+    for own in &seats {
+        assert_eq!(own.taken + own.owed.len(), prompt.len());
+    }
+    for _ in 0..ROUNDS {
+        for (seat, wants) in [(0, DRAFTS), (1, 0)] {
+            let run = run_of(seat, &seats[seat], wants, false);
+            target.draft(&[run]).unwrap();
+        }
+        let left = [(); 2].map(|()| target.readouts(1, 0).unwrap());
+        let rows = seats.iter().zip(&left).enumerate();
+        let rows = rows.map(|(seat, (own, left))| StepAsked {
+            seat,
+            token: StepToken::Given(own.next),
+            ask: StepAsk::Greedy,
+            left: Some(left.left()),
+        });
+        let answers = target.step(&rows.collect::<Vec<_>>()).unwrap();
+        for ((own, pick), left) in seats.iter_mut().zip(picks(answers)).zip(left) {
+            own.taken += own.owed.len() + 1;
+            own.owed.clear();
+            own.last = left.each().remove(0);
+            own.next = pick;
+            own.text.push(pick);
+        }
+    }
+    assert_eq!(seats[0].text, seats[1].text);
+    let told = [0, 1].map(|seat| {
+        let run = run_of(seat, &seats[seat], DRAFTS, false);
+        let told = target.draft(&[run]).unwrap();
+        (told, target.shares(DRAFTS).unwrap())
+    });
+    assert_eq!(told[0], told[1]);
 }
 
 /// How many scripts a run with uneven depths builds, and what one costs the host.

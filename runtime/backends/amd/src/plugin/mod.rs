@@ -158,4 +158,4 @@ pub use error::{AmdHandleKind, AmdPluginRefusal, AmdPluginResult};
 pub use hosting::AMD_BACKEND_NAME;
 #[cfg(test)]
 pub use matrix::AmdWorld;
-pub use nano::{NANO_BLOCK_ROWS, NANO_CUT_RUNS};
+pub use nano::{NANO_BLOCK_ROWS, NANO_CUT_RUNS, NANO_LONE_ROWS};

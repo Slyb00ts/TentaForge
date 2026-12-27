@@ -726,6 +726,18 @@ impl NemochonkTarget {
         self.head.as_ref()?.places(rows, spare)
     }
 
+    /// How sure the head was of the first row's pick in each pass of the last draft that ran `passes`, as bits.
+    #[cfg(test)]
+    pub(super) fn shares(&self, passes: usize) -> io::Result<Vec<u32>> {
+        let room = self.head.as_ref();
+        let room = room.ok_or_else(|| refused("a draft without a head"))?;
+        let share = |turn| {
+            room.landed
+                .read_u32_volatile(page(turn) + PICK_RECORDS_OFFSET + 12)
+        };
+        (0..passes).map(share).collect()
+    }
+
     /// The tokens the head proposes behind the last row of each run, in the order of `runs`: fewer than it wants where the head is
     /// unsure, or where a row holds a value that is no number. The rows are read into the rings of their seats, also of a run
     /// that wants none.

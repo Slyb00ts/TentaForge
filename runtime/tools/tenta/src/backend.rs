@@ -3208,7 +3208,7 @@ pub(crate) const fn late_probes(
 /// **The rows a lone prompt's chunk run fills before the hold may stop it**
 /// ([`tenta_serving::concurrent::BackendRules::run_word`]): the Apple GPU's offered wide word (the Stream program runs a
 /// joined run in passes of it, [`apple_wide_pass_word`]); AMD's joined prompt pass for a routed-stream model
-/// ([`AMD_ROUTED_STREAM_RUN_WORD`]); the block of NemoChonk Nano on NVIDIA and AMD, which reads each picked expert once
+/// ([`AMD_ROUTED_STREAM_RUN_WORD`]); the widest block of NemoChonk Nano on NVIDIA and AMD, which reads each picked expert once
 /// whatever its rows (an 8K prompt on the GB10 in blocks of 2,048 rows 2,608 tokens a second, of 1,024 2,335); zero on every
 /// other backend and model and where no word was offered. A run cut by
 /// the hold at 2,048 rows ran an 8K prompt of Qwen4-35B-A3B as four passes of 2,048 where the word is 4,096: in runs of
@@ -3229,7 +3229,7 @@ pub(crate) const fn run_word(
             let _ = offered;
             AMD_ROUTED_STREAM_RUN_WORD
         }
-        Backend::Amd if shape.gdp[0] != 0 => tenta_backend_amd::plugin::NANO_BLOCK_ROWS,
+        Backend::Amd if shape.gdp[0] != 0 => tenta_backend_amd::plugin::NANO_LONE_ROWS,
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
         Backend::Nvidia if shape.gdp[0] != 0 => {
             let _ = offered;
@@ -10563,7 +10563,7 @@ mod pass_rules_tests {
     #[test]
     fn a_lone_nano_prompt_fills_its_blocks() {
         let nano = tenta_serving::plugin::ModelShapeRepr::nemochonk_nano();
-        assert_eq!(run_word(Backend::Amd, 0, &nano), 2_048);
+        assert_eq!(run_word(Backend::Amd, 0, &nano), 4_096);
         assert_eq!(run_word(Backend::Amd, 0, &qwen38_27b()), 0);
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
         {

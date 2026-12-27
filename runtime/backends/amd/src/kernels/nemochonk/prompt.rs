@@ -15,10 +15,10 @@
 //! **A row that is no number** ends its own seat: that and every later row of the seat is answered by none until the seat
 //! is emptied.
 
-use super::block::BLOCK_RUNS;
+use super::block::{BLOCK_RUNS, LONE_ROWS, UNIT_ROWS};
 use super::drafts::LeftRows;
 use super::host::Team;
-use super::lead::BlockRun;
+use super::lead::{BlockRun, FirstRows, Units};
 use super::plan;
 use super::round::{NextToken, StepAnswer, StepAsk, StepToken};
 use super::seats::RecordCopy;
@@ -65,6 +65,17 @@ const fn widened(bits: u16) -> f32 {
         0
     };
     f32::from_bits(magnitude.to_bits() | beyond | ((bits & 0x8000) as u32) << 16)
+}
+
+/// Whether placed rows lie over any of these positions of seats.
+pub(super) fn overlaid(placed: &[PlacedRows], parts: &[(usize, Range<usize>)]) -> bool {
+    parts.iter().any(|(seat, positions)| {
+        let over = |own: &PlacedRows| {
+            let end = own.first + own.rows.len() / STREAM_WORDS;
+            own.seat == *seat && own.first < positions.end && positions.start < end
+        };
+        placed.iter().any(over)
+    })
 }
 
 /// Writes the placed rows over the embeddings of a block, `rows`, whose `parts` are seats and positions one behind another.
@@ -161,10 +172,13 @@ fn blocks_of(runs: &[Asked], most: usize) -> io::Result<Vec<Vec<(usize, BlockRun
         (of, run)
     };
     if let [run] = runs {
-        let cuts = prompt_cuts(run.first..run.first + run.tokens.len(), most);
+        // Wide blocks start where the run does: a call has the rows of one.
+        let base = if most > UNIT_ROWS { run.first } else { 0 };
+        let first = run.first - base;
+        let cuts = prompt_cuts(first..first + run.tokens.len(), most);
         let cuts = cuts.ok_or_else(|| refused("a prompt of no tokens"))?;
         return Ok(cuts
-            .map(|cut| vec![part(0, cut.start, cut.len())])
+            .map(|cut| vec![part(0, base + cut.start, cut.len())])
             .collect());
     }
     let mut blocks = vec![Vec::new()];
@@ -309,6 +323,13 @@ impl NemochonkTarget {
             self.hold(run.seat, end)?;
         }
         self.drop_stopped();
+        // A lone prompt nobody waits beside runs in wide blocks, where there is memory for them.
+        let long = matches!(runs, [run] if run.tokens.len() > UNIT_ROWS);
+        let most = if long && !stops && most == UNIT_ROWS && self.widens()? {
+            LONE_ROWS
+        } else {
+            most
+        };
         let asked = runs.iter().map(|run| Asked {
             seat: run.seat,
             first: self.position(run.seat),
@@ -399,7 +420,16 @@ impl NemochonkTarget {
                         .iter()
                         .map(|part| (part.seat, part.first..part.first + part.rows))
                         .collect::<Vec<_>>();
-                    let embeddings = self.embedded(&team, &tokens, &places)?;
+                    // The rows of a picture lie over the embeddings of their tokens, which the host does.
+                    let given =
+                        !self.units.as_ref().is_some_and(Units::embeds) || self.overlaid(&places);
+                    let embeddings = given
+                        .then(|| self.embedded(&team, &tokens, &places))
+                        .transpose()?;
+                    let first = match &embeddings {
+                        Some(embeddings) => FirstRows::Given(embeddings),
+                        None => FirstRows::Tokens(&tokens),
+                    };
                     let units =
                         { self.units.as_mut() }.ok_or_else(|| refused("no matrix units"))?;
                     let bound = (self.layers.as_slice(), &self.tables);
@@ -410,7 +440,7 @@ impl NemochonkTarget {
                         bound,
                         &self.seats,
                         (&parts, &left),
-                        (&embeddings, self.width),
+                        (first, self.width),
                     )?;
                     *begun = true;
                 }

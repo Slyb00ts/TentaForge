@@ -1,7 +1,7 @@
 // =============================================================================
 // File: lead.rs
 // Description: The buffers of the prompt blocks that stay on a pair of cards, and the host's part of a block while both cards run it.
-// Example: units.begin(&mut cards, &team, bound, &seats, (&runs, &[]), (&embeddings, width))?; while !units.go_on(&mut cards, &team, bound, (left, true))? {} let hidden = units.ended()?;
+// Example: units.begin(&mut cards, &team, bound, &seats, (&runs, &[]), (FirstRows::Tokens(&tokens), width))?; while !units.go_on(&mut cards, &team, bound, (left, true))? {} let hidden = units.ended()?;
 // =============================================================================
 
 //! The host submits a card's block once and then follows the cards through the layers: it reads what each says is there by
@@ -16,13 +16,15 @@
 //! after any broken pass.
 
 use super::block::{
-    BLOCK_RUNS, Bench, BlockEvent, CardPlanes, ChoicePlanes, EVENTS, HostPlanes, OwnPlanes,
-    PromptPlanes, RoutedTable, RowMatrices, UNIT_ROWS, WIDE_ROWS, shares,
+    BLOCK_RUNS, Bench, BlockEvent, CardPlanes, ChoicePlanes, EVENTS, EmbeddingTable, HostPlanes,
+    LONE_ROWS, OwnPlanes, PromptPlanes, RoutedTable, RowMatrices, UNIT_ROWS, WIDE_ROWS,
+    WrittenRows, shares,
 };
 use super::drafts::LeftRows;
 use super::host::{self, Team};
+use super::loan::Loan;
 use super::matrix::CodeWidth;
-use super::plan::{DECAYS, HeadPlanes, past};
+use super::plan::{DECAYS, past};
 use super::rows::POWERS;
 use super::script::{Joint, Room, Script, Signals, finished, submitted};
 use super::seats::SeatRoom;
@@ -31,6 +33,7 @@ use super::tables::CardTables;
 use super::target::{Forward, PairCard, TargetLayer, TokenMixer};
 use super::{NANO, PAIR_CARDS, STREAM_WORDS, refused};
 use crate::kernels::qwen::DispatchRunner;
+use crate::memory::PoolLedger;
 use std::io;
 use std::ops::Range;
 use std::time::{Duration, Instant};
@@ -42,12 +45,19 @@ use tenta_tensor_parallel::partition::slice_positions;
 const SENT_ROWS: usize = 8;
 
 /// The bytes the blocks take of each card for its heads of the recurrent layers and a seat of `window` positions, and of
-/// the host.
+/// the host. The scratch holds what a wide block has there, for the rest of which a budget lends the memory.
 pub(super) fn unit_bytes(
     heads: [&Range<usize>; PAIR_CARDS],
     window: usize,
 ) -> ([Room; PAIR_CARDS], u64) {
-    let cards = [0, 1].map(|rank| CardPlanes::at(Room::default(), rank, heads[rank], window).bytes);
+    let cards = [0, 1].map(|rank| {
+        let usual = CardPlanes::at(Room::default(), rank, heads[rank], window).bytes;
+        let lone = CardPlanes::lone(Room::default(), rank, heads[rank], window).bytes;
+        Room {
+            scratch: usual.scratch.max(lone.scratch),
+            ..usual
+        }
+    });
     (cards, HostPlanes::of().1 + Signals::bytes(EVENTS))
 }
 
@@ -56,10 +66,36 @@ pub(super) struct UnitRoom {
     cards: Vec<Joint>,
     signals: Signals,
     host: Joint,
+    usual: Berth,
+    /// The one of blocks of up to [`LONE_ROWS`], and whether the block under way or the last one lies there.
+    lone: Option<LoneBerth>,
+    wide: bool,
+    heads: [Range<usize>; PAIR_CARDS],
+    window: usize,
+}
+
+/// Where the planes of a block lie on both cards.
+#[derive(Clone, Copy)]
+struct Berth {
     planes: [PromptPlanes; PAIR_CARDS],
     own: [OwnPlanes; PAIR_CARDS],
     choice: Option<ChoicePlanes>,
-    heads: [Range<usize>; PAIR_CARDS],
+}
+
+impl Berth {
+    fn of([near, far]: [CardPlanes; PAIR_CARDS]) -> Self {
+        Self {
+            planes: [near.all, far.all],
+            own: [near.own, far.own],
+            choice: far.choice,
+        }
+    }
+}
+
+/// The planes of a wide block over the cards' scratch and memory lent by their budgets.
+struct LoneBerth {
+    loans: Vec<Loan>,
+    berth: Berth,
 }
 
 impl UnitRoom {
@@ -89,26 +125,71 @@ impl UnitRoom {
         let mut room = Self {
             signals: Signals::open(contexts[0], peer, EVENTS)?,
             host: Joint::of(runners[0].allocate(HostPlanes::of().1)?, peer)?,
-            planes: [near.all, far.all],
-            own: [near.own, far.own],
-            choice: far.choice,
+            usual: Berth::of([near, far]),
+            lone: None,
+            wide: false,
             heads,
+            window,
             cards,
         };
+        room.prepare()?;
+        Ok(room)
+    }
+
+    /// Reserves the addresses of the planes of a wide block, whose memory each card's account in `budgets` lends. They are left
+    /// out where the scratch does not hold what lies there.
+    fn reserve(&mut self, pair: &[PairCard], budgets: Vec<Option<PoolLedger>>) -> io::Result<()> {
+        let mut loans = Vec::with_capacity(PAIR_CARDS);
+        let mut planes = Vec::with_capacity(PAIR_CARDS);
+        for ((rank, card), budget) in pair.iter().enumerate().zip(budgets) {
+            let at = |base| CardPlanes::lone(base, rank, &self.heads[rank], self.window);
+            let bytes = at(Room::default()).bytes;
+            if bytes.scratch > card.scratch_bytes() {
+                return Ok(());
+            }
+            let peer = pair[PAIR_CARDS - 1 - rank].runner.context();
+            let loan = Loan::open(card.runner.context(), Some(peer), bytes.kept, budget)?;
+            planes.push(at(Room {
+                kept: loan.va(),
+                scratch: card.scratch(),
+            }));
+            loans.push(loan);
+        }
+        let planes = <[_; PAIR_CARDS]>::try_from(planes);
+        let planes = planes.map_err(|_| refused("a wide block off a pair of cards"))?;
+        let berth = Berth::of(planes);
+        self.lone = Some(LoneBerth { loans, berth });
+        Ok(())
+    }
+
+    /// Where the block under way lies.
+    fn berth(&self) -> &Berth {
+        match &self.lone {
+            Some(lone) if self.wide => &lone.berth,
+            _ => &self.usual,
+        }
+    }
+
+    /// Writes what every block finds in place.
+    fn prepare(&mut self) -> io::Result<()> {
         let powers = POWERS.iter().flat_map(|power| power.to_le_bytes());
         let powers = powers.collect::<Vec<_>>();
         for rank in 0..PAIR_CARDS {
-            let planes = room.planes[rank];
-            room.write(rank, planes.powers, &powers)?;
+            let planes = self.berth().planes[rank];
+            self.write(rank, planes.powers, &powers)?;
             // Whatever a block that breaks off leaves of the lists, each names stored positions.
-            for row in 0..UNIT_ROWS {
-                room.write(rank, planes.list(row), &[0; LIST_BYTES])?;
+            for row in 0..planes.capacity {
+                self.write(rank, planes.list(row), &[0; LIST_BYTES])?;
             }
         }
-        Ok(room)
+        Ok(())
     }
+
     /// Writes bytes at an address of a card's own planes, which no packet in flight reads.
     pub(super) fn write(&mut self, rank: usize, address: u64, bytes: &[u8]) -> io::Result<()> {
+        if let Some(lone) = self.lone.as_mut().filter(|_| self.wide) {
+            return lone.loans[rank].write(address, bytes);
+        }
         let offset = self.cards[rank].offset(address)?;
         self.cards[rank].buffer.write(offset, bytes)
     }
@@ -133,6 +214,24 @@ struct BlockKind {
     kept: Vec<Option<usize>>,
     chooses: bool,
     width: CodeWidth,
+    table: Option<EmbeddingTable>,
+}
+
+/// What a block starts from.
+pub(super) enum FirstRows<'a> {
+    /// The token of each row, whose embeddings the cards compute.
+    Tokens(&'a [u32]),
+    /// The embeddings.
+    Given(&'a [f32]),
+}
+
+impl FirstRows<'_> {
+    const fn rows(&self) -> usize {
+        match self {
+            Self::Tokens(tokens) => tokens.len(),
+            Self::Given(words) => words.len() / STREAM_WORDS,
+        }
+    }
 }
 
 /// A block under way.
@@ -230,7 +329,7 @@ impl Clock {
     /// The layers from `layer` on that a block runs in the time that is left, one at the least. `answers` says that the rows
     /// of the call follow its last layer.
     fn reach(&self, load: Load, layer: usize, left: Option<Duration>, answers: bool) -> usize {
-        let Some(left) = left else {
+        let Some(left) = left.filter(|_| load.rows <= UNIT_ROWS) else {
             return NANO.layers;
         };
         let lead = self.known(load, |class| class.lead).unwrap_or_default();
@@ -278,6 +377,8 @@ pub(super) struct Units {
     room: UnitRoom,
     /// What each card multiplies its own rows by.
     matrices: [Vec<RowMatrices>; PAIR_CARDS],
+    /// What the cards compute the embeddings of a block with, for a type that has a program.
+    embeddings: Option<EmbeddingTable>,
     /// The scripts of the last block, and the table of its experts.
     scripts: Option<(BlockKind, [Script; PAIR_CARDS])>,
     table: RoutedTable,
@@ -295,11 +396,13 @@ impl Units {
     pub(super) fn of(
         room: UnitRoom,
         matrices: [Vec<RowMatrices>; PAIR_CARDS],
+        embeddings: Option<EmbeddingTable>,
         bound: BoundLayers<'_>,
     ) -> io::Result<Self> {
         let mut units = Self {
             room,
             matrices,
+            embeddings,
             scripts: None,
             table: RoutedTable::idle(UNIT_ROWS, CodeWidth::Int8),
             walk: None,
@@ -308,50 +411,99 @@ impl Units {
             wide_dots: false,
         };
         // A file the blocks cannot take is refused here and not inside a prompt.
-        let chooses = units.room.choice.is_some();
+        let chooses = units.room.usual.choice.is_some();
         for (rows, width) in [(WIDE_ROWS, CodeWidth::Int16), (UNIT_ROWS, CodeWidth::Int8)] {
             let kind = BlockKind {
                 runs: vec![rows],
                 kept: vec![None],
                 chooses,
                 width,
+                table: embeddings,
             };
             units.script(&kind, bound)?;
         }
         Ok(units)
     }
 
+    /// Makes blocks of up to [`LONE_ROWS`] possible, with memory that `budgets` lend while the seats leave it idle.
+    pub(super) fn widen(
+        &mut self,
+        cards: &[PairCard],
+        budgets: Vec<Option<PoolLedger>>,
+        bound: BoundLayers<'_>,
+    ) -> io::Result<()> {
+        self.room.reserve(cards, budgets)?;
+        let kind = BlockKind {
+            runs: vec![LONE_ROWS],
+            kept: vec![None],
+            chooses: self.room.usual.choice.is_some(),
+            width: CodeWidth::Int8,
+            table: self.embeddings,
+        };
+        self.room.wide = true;
+        // A window whose choices are more packets than a launch takes has no wide block.
+        if self.room.lone.is_some() && self.written(&kind, bound).is_err() {
+            self.room.lone = None;
+        }
+        self.room.wide = false;
+        Ok(())
+    }
+
+    /// What a wide block takes of each card's budget while it has its memory. None where there are no wide blocks.
+    pub(super) fn lone_bytes(&self) -> Option<Vec<u64>> {
+        let lone = self.room.lone.as_ref()?;
+        Some(lone.loans.iter().map(Loan::charge).collect())
+    }
+
+    /// Whether they have it.
+    pub(super) fn has_lone(&self) -> bool {
+        let lone = self.room.lone.as_ref();
+        lone.is_some_and(|lone| lone.loans.iter().all(Loan::taken))
+    }
+
+    /// Takes it on both cards, or on none, which the answer false says, where a budget is short.
+    pub(super) fn take_lone(&mut self) -> io::Result<bool> {
+        let Some(lone) = &mut self.room.lone else {
+            return Ok(false);
+        };
+        for loan in &mut lone.loans {
+            if !loan.take()? {
+                self.give_lone()?;
+                return Ok(false);
+            }
+        }
+        self.scripts = None;
+        self.room.wide = true;
+        self.room.prepare()?;
+        self.room.wide = false;
+        Ok(true)
+    }
+
+    /// Gives it back. No block is under way. The answer says whether there was any.
+    pub(super) fn give_lone(&mut self) -> io::Result<bool> {
+        let Some(lone) = &mut self.room.lone else {
+            return Ok(false);
+        };
+        let taken = lone.loans.iter().any(Loan::taken);
+        lone.loans.iter_mut().try_for_each(Loan::give_back)?;
+        if self.room.wide {
+            (self.scripts, self.room.wide) = (None, false);
+        }
+        Ok(taken)
+    }
+
+    /// Whether the cards compute the embeddings of a block's tokens.
+    pub(super) const fn embeds(&self) -> bool {
+        self.embeddings.is_some()
+    }
+
     fn script(&mut self, kind: &BlockKind, bound: BoundLayers<'_>) -> io::Result<()> {
         if self.scripts.as_ref().is_some_and(|(held, _)| held == kind) {
             return Ok(());
         }
-        let BlockKind {
-            ref runs,
-            ref kept,
-            chooses,
-            width,
-        } = *kind;
-        let rows = runs.iter().sum();
-        if chooses && self.room.choice.is_none() {
-            return Err(refused("a choice of positions in a window that has none"));
-        }
         self.scripts = None;
-        let bench = Bench {
-            layers: bound.0,
-            matrices: &self.matrices,
-            tables: bound.1,
-            cards: self.room.planes,
-            own: self.room.own,
-            choice: self.room.choice.filter(|_| chooses),
-            host: (HostPlanes::of().0, self.room.host.buffer.va()),
-            signals: self.room.signals.va(),
-            runs,
-            kept,
-            rows,
-            width,
-        };
-        let written = bench.scripts()?;
-        self.table = RoutedTable::idle(rows, width);
+        let written = self.written(kind, bound)?;
+        self.table = RoutedTable::idle(kind.runs.iter().sum(), kind.width);
         let mut scripts = Vec::with_capacity(PAIR_CARDS);
         for (rank, card) in written.into_iter().enumerate() {
             for (address, bytes) in card.records {
@@ -365,6 +517,42 @@ impl Units {
             scripts.map_err(|_| refused("a card without its script"))?,
         ));
         Ok(())
+    }
+
+    /// The scripts of a block where it lies, and what its cards have to hold first.
+    fn written(
+        &self,
+        kind: &BlockKind,
+        bound: BoundLayers<'_>,
+    ) -> io::Result<[WrittenRows; PAIR_CARDS]> {
+        let BlockKind {
+            ref runs,
+            ref kept,
+            chooses,
+            width,
+            table,
+        } = *kind;
+        let rows = runs.iter().sum();
+        let berth = self.room.berth();
+        if chooses && berth.choice.is_none() {
+            return Err(refused("a choice of positions in a window that has none"));
+        }
+        let bench = Bench {
+            layers: bound.0,
+            matrices: &self.matrices,
+            tables: bound.1,
+            cards: berth.planes,
+            own: berth.own,
+            choice: berth.choice.filter(|_| chooses),
+            host: (HostPlanes::of().0, self.room.host.buffer.va()),
+            signals: self.room.signals.va(),
+            runs,
+            kept,
+            rows,
+            width,
+            table,
+        };
+        bench.scripts()
     }
 
     fn lower(&mut self, layer: usize, event: BlockEvent) -> io::Result<()> {
@@ -395,7 +583,7 @@ impl Units {
         Ok(())
     }
 
-    /// Puts a block in place, one row of `embeddings` for each of its positions, which wait in the scratch: nothing but
+    /// Puts a block in place, one of `first` for each of its positions, which wait in the scratch: nothing but
     /// [`Self::go_on`] may run behind this. Each seat has the blocks of its positions,
     /// and the record its programs step stays where it is until the block has [`Self::ended`]. A block that was under way
     /// is dropped. The rows of `left`, each run of them from its number in the block on, go to their places behind the last
@@ -407,7 +595,7 @@ impl Units {
         bound: BoundLayers<'_>,
         seats: &SeatRoom,
         (runs, left): (&[BlockRun], &[(usize, LeftRows)]),
-        (embeddings, width): (&[f32], CodeWidth),
+        (first, width): (FirstRows<'_>, CodeWidth),
     ) -> io::Result<()> {
         self.walk = None;
         let walk = Walk {
@@ -415,7 +603,7 @@ impl Units {
             dead: vec![false; runs.len()],
             layer: 0,
         };
-        if embeddings.len() != walk.rows() * STREAM_WORDS || runs.len() > BLOCK_RUNS {
+        if first.rows() != walk.rows() || runs.len() > BLOCK_RUNS {
             return Err(refused("a block of other rows than its embeddings"));
         }
         let kind = BlockKind {
@@ -423,16 +611,24 @@ impl Units {
             kept: runs.iter().map(|run| run.kept).collect(),
             chooses: { runs.iter() }.any(|run| run.first + run.rows > NANO_CHOSEN_POSITIONS),
             width,
+            table: match first {
+                FirstRows::Tokens(_) => self.embeddings,
+                FirstRows::Given(_) => None,
+            },
         };
+        self.room.wide = walk.rows() > UNIT_ROWS;
+        if self.room.wide && !self.has_lone() {
+            return Err(refused("a wide block without its memory"));
+        }
         self.script(&kind, bound)?;
-        for rank in 0..PAIR_CARDS {
+        let berth = *self.room.berth();
+        for (rank, planes) in berth.planes.iter().enumerate() {
             // The programs of a block read the seat's two addresses of an entry alone.
             let entries = runs.iter().flat_map(|run| {
                 let [record, list] = seats.entry(rank, run.seat);
                 [record, list, 0, 0]
             });
             let entries = entries.flat_map(u64::to_le_bytes).collect::<Vec<_>>();
-            let planes = self.room.planes[rank];
             self.room.write(rank, planes.entries, &entries)?;
             let entry = |(run, place): (usize, usize)| {
                 seats.row_entry(rank, runs[run].seat, place, planes.scrap)
@@ -444,11 +640,11 @@ impl Units {
         let seen = { walk.places() }
             .map(|(_, place)| place + 1)
             .collect::<Vec<_>>();
-        self.ready(cards, team, &seen, &kind, embeddings)?;
+        self.ready(cards, team, &seen, &kind, &first)?;
         let (_, scripts) =
             { self.scripts.as_mut() }.ok_or_else(|| refused("a block without its scripts"))?;
         let shares = shares(seen.len(), width);
-        let cards = scripts.iter_mut().zip(&self.room.own).zip(shares);
+        let cards = scripts.iter_mut().zip(&berth.own).zip(shares);
         for (rank, ((script, own), share)) in cards.enumerate() {
             script.set(|row| seen[row])?;
             script.keep(|run, kept| match kept {
@@ -526,8 +722,11 @@ impl Units {
         }
         self.scripts = Some((kind, scripts));
         outcome?;
-        let took = [began, Instant::now()];
-        self.clock.note(load, part.start, took, &middles);
+        // Nobody waits for a wide block, and none of its parts is foretold.
+        if load.rows <= UNIT_ROWS {
+            let took = [began, Instant::now()];
+            self.clock.note(load, part.start, took, &middles);
+        }
         walk.layer = part.end;
         self.walk = Some(walk);
         Ok(part.end == layers.len())
@@ -573,38 +772,49 @@ impl Units {
         team: &Team,
         seen: &[usize],
         kind: &BlockKind,
-        embeddings: &[f32],
+        first: &FirstRows<'_>,
     ) -> io::Result<()> {
         let rows = seen.len();
         let counted = |count: &dyn Fn(usize) -> usize| {
             let counts = seen.iter().map(|&visible| count(visible) as u32);
             counts.flat_map(u32::to_le_bytes).collect::<Vec<_>>()
         };
-        if let Some(choice) = self.room.choice.filter(|_| kind.chooses) {
+        let berth = *self.room.berth();
+        if let Some(choice) = berth.choice.filter(|_| kind.chooses) {
             self.room
                 .write(1, choice.visible, &counted(&|visible| visible))?;
         } else {
-            for rank in 0..PAIR_CARDS {
+            for (rank, planes) in berth.planes.iter().enumerate() {
                 let counts = counted(&|visible| slice_positions(visible, rank, PAIR_CARDS));
+                self.room.write(rank, planes.counts, &counts)?;
+            }
+        }
+        let HostPlanes { fault, tokens, .. } = HostPlanes::of().0;
+        match first {
+            FirstRows::Tokens(ids) => {
+                let ids = ids.iter().flat_map(|id| id.to_le_bytes());
                 self.room
-                    .write(rank, self.room.planes[rank].counts, &counts)?;
+                    .host
+                    .buffer
+                    .write(tokens, &ids.collect::<Vec<_>>())?;
+            }
+            FirstRows::Given(embeddings) => {
+                let chunk = SENT_ROWS * STREAM_WORDS;
+                let mut parts = Vec::with_capacity(rows.div_ceil(SENT_ROWS) + 1);
+                let shares = shares(rows, kind.width);
+                for ((card, own), rows) in cards.iter_mut().zip(&berth.own).zip(shares) {
+                    let words = &embeddings[rows.start * STREAM_WORDS..rows.end * STREAM_WORDS];
+                    if !words.is_empty() {
+                        let places = card.scratch_parts(own.embedded, words.len(), chunk)?;
+                        parts.extend(places.into_iter().zip(words.chunks(chunk)));
+                    }
+                }
+                hand_out(team, parts.into_iter(), |_, (mut part, rows)| {
+                    part.write(0, rows).ok()
+                })
+                .ok_or_else(|| refused("a block's embeddings did not reach their card"))?;
             }
         }
-        let chunk = SENT_ROWS * STREAM_WORDS;
-        let mut parts = Vec::with_capacity(rows.div_ceil(SENT_ROWS) + 1);
-        let shares = shares(rows, kind.width);
-        for ((card, own), rows) in cards.iter_mut().zip(&self.room.own).zip(shares) {
-            let words = &embeddings[rows.start * STREAM_WORDS..rows.end * STREAM_WORDS];
-            if !words.is_empty() {
-                let places = card.scratch_parts(own.update, words.len(), chunk)?;
-                parts.extend(places.into_iter().zip(words.chunks(chunk)));
-            }
-        }
-        hand_out(team, parts.into_iter(), |_, (mut part, rows)| {
-            part.write(0, rows).ok()
-        })
-        .ok_or_else(|| refused("a block's embeddings did not reach their card"))?;
-        let fault = HostPlanes::of().0.fault;
         self.room.host.buffer.write(fault, &vec![0; rows * 4])?;
         self.room.signals.raise()?;
         let scripts = self.scripts.iter().flat_map(|(_, scripts)| scripts);
@@ -626,6 +836,7 @@ impl Units {
         let planes = HostPlanes::of().0;
         let rows = walk.rows();
         let shares = shares(rows, width);
+        let berth = *self.room.berth();
         for (id, layer) in (first..).zip(layers) {
             self.told(id, BlockEvent::Landed, &shares)?;
             middles.push(Instant::now());
@@ -651,14 +862,15 @@ impl Units {
                         .ok_or_else(|| refused("a row without its exponents"))?;
                     for (rank, card) in cards.iter_mut().enumerate() {
                         let heads = self.room.heads[rank].clone();
-                        let rates = HeadPlanes::stepped(&heads, UNIT_ROWS).rates;
+                        let planes = &berth.planes[rank];
+                        let rates = planes.stepped(&heads).rates;
                         // The strengths behind a row's exponents are the card's to write, later.
                         let mut words = vec![0.; rows * rates.stride];
                         let rows = words.chunks_exact_mut(rates.stride);
                         for (row, exponents) in rows.zip(&exponents) {
                             row[..heads.len()].copy_from_slice(&exponents[heads.clone()]);
                         }
-                        let to = self.room.planes[rank].heads + (rates.first * 4) as u64;
+                        let to = planes.heads + (rates.first * 4) as u64;
                         card.write_scratch(to, &words)?;
                     }
                 }
@@ -686,7 +898,7 @@ impl Units {
                 });
                 let (weights, order) =
                     routed.ok_or_else(|| refused("a row without its experts"))?;
-                for rank in 0..PAIR_CARDS {
+                for (rank, planes) in berth.planes.iter().enumerate() {
                     let bank = layer
                         .banks
                         .get(rank)
@@ -696,8 +908,7 @@ impl Units {
                     let bytes = words
                         .flat_map(|word| word.to_le_bytes())
                         .collect::<Vec<_>>();
-                    self.room
-                        .write(rank, self.room.planes[rank].table, &bytes)?;
+                    self.room.write(rank, planes.table, &bytes)?;
                 }
                 self.lower(id, BlockEvent::Routed)?;
             }
@@ -711,7 +922,7 @@ impl Units {
     /// The normalized rows the recurrent layer reads that stands now.
     fn normed(&self, shares: &[Range<usize>; PAIR_CARDS]) -> io::Result<Vec<f32>> {
         let mut all = Vec::new();
-        for ((card, own), rows) in self.room.cards.iter().zip(&self.room.own).zip(shares) {
+        for ((card, own), rows) in self.room.cards.iter().zip(&self.room.usual.own).zip(shares) {
             let at = card.offset(own.read)?;
             all.extend(card.buffer.read_f32(at, rows.len() * STREAM_WORDS)?);
         }

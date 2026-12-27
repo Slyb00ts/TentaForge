@@ -31,6 +31,7 @@ use tenta_execution_artifact::{
     NANO_MTP_TENSORS, NEMOCHONK_EXPERTS, NanoMtpHead, nano_mtp_tensor_name,
 };
 use tenta_numerics::nano_cache::{mtp_row, read_mtp};
+use tenta_pool_runtime::head_drafts::AHEAD_ROWS;
 use tenta_quant::coarse_rows;
 use tenta_reference::gguf::ReferenceGguf;
 use tenta_schedule::nemochonk::{expert_route, mtp_hidden, routed_output};
@@ -81,14 +82,24 @@ fn widened(halves: &[u8]) -> Vec<f32> {
 }
 
 /// The definition of the attention over a ring: the sums, the peaks and the masses of the sixteen heads.
-fn attended(query: &[f32], keys: &[Vec<f32>], values: &[Vec<f32>]) -> (Vec<f32>, Vec<f32>) {
+fn attended(
+    query: &[f32],
+    keys: &[Vec<f32>],
+    values: &[Vec<f32>],
+    own: usize,
+) -> (Vec<f32>, Vec<f32>) {
+    let ahead = |place: usize| (place + NANO_CHOSEN_POSITIONS - own - 1) % NANO_CHOSEN_POSITIONS;
     let (mut sums, mut marks) = (Vec::new(), Vec::new());
     for query in query.chunks(COLUMNS) {
-        let chain = |key: &Vec<f32>| {
+        let chain = |(place, key): (usize, &Vec<f32>)| {
+            if ahead(place) < AHEAD_ROWS {
+                return -1e30;
+            }
             let both = query.iter().zip(key);
             both.fold(0_f32, |sum, (q, k)| q.mul_add(*k, sum)) * 0.0625
         };
-        let (shares, peak_and_mass) = shares(&keys.iter().map(chain).collect::<Vec<_>>());
+        let (shares, peak_and_mass) =
+            shares(&keys.iter().enumerate().map(chain).collect::<Vec<_>>());
         marks.extend(peak_and_mass);
         let mut row = vec![0_f32; COLUMNS];
         for (values, shares) in values.chunks(NANO_SUM_RUN).zip(shares.chunks(NANO_SUM_RUN)) {
@@ -106,11 +117,14 @@ fn attended(query: &[f32], keys: &[Vec<f32>], values: &[Vec<f32>]) -> (Vec<f32>,
 }
 
 /// A ring takes the halves of its rows, and a row over the places it sees has the bits of the definition, alone and beside
-/// rows of other rings that are filled further or less.
+/// rows of other rings that are filled further or less. It does not see the [`AHEAD_ROWS`] places after its own, where a draft that
+/// was not taken has left its rows.
 #[test]
 #[ignore = "runs on a card"]
 fn a_rings_programs_have_the_bits_of_the_host() {
     const FILLED: [usize; 9] = [1, 2, 63, 64, 65, 129, 1000, 2047, 2048];
+    /// The place each row takes; the last one's ring has gone round.
+    const OWN: [usize; 9] = [0, 1, 62, 63, 64, 128, 999, 2046, 2045];
     let mut runner = runner();
     let mut noise = Noise(0x51ed);
     let rings = plane(&runner, FILLED.len() * RING_BYTES);
@@ -163,7 +177,7 @@ fn a_rings_programs_have_the_bits_of_the_host() {
         let turned = plane(&runner, rows * QUERY_WORDS * 4);
         let entries = case
             .iter()
-            .flat_map(|&seat| head_entry(0, ring(seat), 0).unwrap());
+            .flat_map(|&seat| head_entry(0, ring(seat), OWN[seat]).unwrap());
         let entries = on_card(&runner, &entries.collect::<Vec<_>>());
         let counts = case
             .iter()
@@ -200,7 +214,7 @@ fn a_rings_programs_have_the_bits_of_the_host() {
         for (row, &seat) in case.iter().enumerate() {
             let query = &queries[seat * QUERY_WORDS..][..QUERY_WORDS];
             let [keys, values] = &held[seat];
-            let host = attended(query, keys, values);
+            let host = attended(query, keys, values, OWN[seat]);
             let what = format!("row {row} of {case:?} over {} places", FILLED[seat]);
             same(&what, &peaks[row * 2 * HEADS..][..2 * HEADS], &host.1);
             same(&what, &sums[row * QUERY_WORDS..][..QUERY_WORDS], &host.0);
@@ -530,7 +544,12 @@ impl Definition<'_> {
             let (keys, values) = &mut *kept;
             keys.push(halved(&Self::times(&key, row)));
             values.push(halved(&Self::times(&value, row)));
-            let heads = folded(&[attended(&Self::times(&query, row), keys, values)]);
+            let heads = folded(&[attended(
+                &Self::times(&query, row),
+                keys,
+                values,
+                keys.len() - 1,
+            )]);
             Ok::<[f32; STREAM_WORDS], &str>(Self::times(&output, &heads).try_into().unwrap())
         };
         let file = self.file;

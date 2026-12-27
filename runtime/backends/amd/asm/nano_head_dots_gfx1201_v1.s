@@ -16,6 +16,7 @@
         s_add_u32 s6, s6, s17
         s_addc_u32 s7, s7, 0
         s_load_dwordx2 s[12:13], s[6:7], 0x8
+        s_load_dword s20, s[6:7], 0x10
         s_lshl_b32 s17, s16, s15
         s_sub_u32 s17, ttmp9, s17
         s_lshl_b32 s17, s17, 6
@@ -1372,6 +1373,49 @@
         v_mul_f32 v37, 0x3d800000, v37
         v_mul_f32 v38, 0x3d800000, v38
         v_mul_f32 v39, 0x3d800000, v39
+        v_mov_b32 v4, 0xf149f2ca
+        s_sub_u32 s21, 2047, s20
+        v_add_nc_u32 v3, s21, v1
+        v_and_b32 v3, 2047, v3
+        v_cmp_gt_u32 vcc_lo, 8, v3
+        v_cndmask_b32 v8, v8, v4, vcc_lo
+        v_cndmask_b32 v9, v9, v4, vcc_lo
+        v_cndmask_b32 v10, v10, v4, vcc_lo
+        v_cndmask_b32 v11, v11, v4, vcc_lo
+        v_cndmask_b32 v12, v12, v4, vcc_lo
+        v_cndmask_b32 v13, v13, v4, vcc_lo
+        v_cndmask_b32 v14, v14, v4, vcc_lo
+        v_cndmask_b32 v15, v15, v4, vcc_lo
+        v_cndmask_b32 v16, v16, v4, vcc_lo
+        v_cndmask_b32 v17, v17, v4, vcc_lo
+        v_cndmask_b32 v18, v18, v4, vcc_lo
+        v_cndmask_b32 v19, v19, v4, vcc_lo
+        v_cndmask_b32 v20, v20, v4, vcc_lo
+        v_cndmask_b32 v21, v21, v4, vcc_lo
+        v_cndmask_b32 v22, v22, v4, vcc_lo
+        v_cndmask_b32 v23, v23, v4, vcc_lo
+        s_sub_u32 s21, 2079, s20
+        s_wait_alu 0xfffe
+        v_add_nc_u32 v3, s21, v1
+        v_and_b32 v3, 2047, v3
+        v_cmp_gt_u32 vcc_lo, 8, v3
+        s_wait_alu 0xfffd
+        v_cndmask_b32 v24, v24, v4, vcc_lo
+        v_cndmask_b32 v25, v25, v4, vcc_lo
+        v_cndmask_b32 v26, v26, v4, vcc_lo
+        v_cndmask_b32 v27, v27, v4, vcc_lo
+        v_cndmask_b32 v28, v28, v4, vcc_lo
+        v_cndmask_b32 v29, v29, v4, vcc_lo
+        v_cndmask_b32 v30, v30, v4, vcc_lo
+        v_cndmask_b32 v31, v31, v4, vcc_lo
+        v_cndmask_b32 v32, v32, v4, vcc_lo
+        v_cndmask_b32 v33, v33, v4, vcc_lo
+        v_cndmask_b32 v34, v34, v4, vcc_lo
+        v_cndmask_b32 v35, v35, v4, vcc_lo
+        v_cndmask_b32 v36, v36, v4, vcc_lo
+        v_cndmask_b32 v37, v37, v4, vcc_lo
+        v_cndmask_b32 v38, v38, v4, vcc_lo
+        v_cndmask_b32 v39, v39, v4, vcc_lo
         v_lshlrev_b32 v1, 6, v1
         global_store_dwordx4 v1, v[8:11], s[10:11] offset:0
         global_store_dwordx4 v1, v[12:15], s[10:11] offset:16
