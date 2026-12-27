@@ -20,10 +20,10 @@
 
 use super::{
     KernelInput, KernelOutput, KernelSet, MetalBinding, MetalDispatch, MetalError, MetalPipeline,
-    at_least, fixed_threads, words,
+    at_least, fixed_threads, gemma4_post_norm_threads, words,
 };
 use crate::placement::{TOKEN_INT8_NATIVE_TOKENS, token_int8_code_bytes};
-use crate::shape::Q4kRunsShape;
+use crate::shape::{Q4kRunsShape, RmsNormShape};
 
 /// The Metal source of the token-int8 kernels, compiled after [`super::MPP_SOURCE`] (its MPP headers, `nan_max` and
 /// `nan_simd_max`) and [`super::KERNEL_SOURCE`] (`q4k_half`).
@@ -64,6 +64,14 @@ const VECTOR_SIMD_GROUPS: usize = 2;
 /// `TI8_QUANTIZE_THREADS` of the source: one threadgroup a token.
 const QUANTIZE_THREADS: usize = 256;
 
+/// `TI8_NORM_COLUMNS` of the source: the widest row [`KernelSet::token_int8_post_norm`] takes.
+const POST_NORM_COLUMNS: u32 = 8192;
+/// `TI8_NORM_HELD` of the source: the columns a thread of that launch holds.
+const POST_NORM_HELD: usize = 16;
+
+/// `TI8_GATE_THREADS` of the source: a run a SIMD group, so the sigmoid gate takes rows of at most 256 columns each.
+const GATE_THREADS: usize = 512;
+
 /// The token-int8 pipelines, built with the matrix-unit library.
 pub(super) struct TokenInt8Pipelines {
     quantize: MetalPipeline,
@@ -73,6 +81,10 @@ pub(super) struct TokenInt8Pipelines {
     gemm: Vec<MetalPipeline>,
     /// `token_int8_q4k_native_<S>`, by [`NATIVE_GROUPS`].
     native: Vec<MetalPipeline>,
+    sigmoid_gate: MetalPipeline,
+    post_norm: MetalPipeline,
+    silu_peaks: MetalPipeline,
+    quantize_peaked: MetalPipeline,
 }
 
 impl TokenInt8Pipelines {
@@ -98,6 +110,10 @@ impl TokenInt8Pipelines {
                 .iter()
                 .map(|groups| pipeline(&format!("token_int8_q4k_native_{groups}")))
                 .collect::<Result<_, _>>()?,
+            sigmoid_gate: pipeline("token_int8_sigmoid_gate")?,
+            post_norm: pipeline("token_int8_post_norm")?,
+            silu_peaks: pipeline("token_int8_silu_peaks")?,
+            quantize_peaked: pipeline("token_int8_quantize_peaked")?,
         })
     }
 }
@@ -173,6 +189,25 @@ fn refuse(kernel: &'static str, reason: String) -> MetalError {
     MetalError::InvalidShape { kernel, reason }
 }
 
+/// `TI8_SPREAD_RUNS` of the source: the runs a threadgroup of the spread launches takes, one a SIMD group.
+const SPREAD_RUNS: usize = 8;
+
+/// The bytes of `tokens` rows of `columns` floats, whole runs of 256.
+fn token_int8_float_bytes(
+    kernel: &'static str,
+    (tokens, columns): (u32, u32),
+) -> Result<usize, MetalError> {
+    if tokens == 0 || columns == 0 || !columns.is_multiple_of(256) {
+        return Err(refuse(
+            kernel,
+            format!("{tokens} rows of {columns} columns"),
+        ));
+    }
+    (tokens as usize)
+        .checked_mul(columns as usize * 4)
+        .ok_or_else(|| refuse(kernel, format!("{tokens} x {columns} overflows")))
+}
+
 impl KernelSet {
     /// **Whether the token-int8 kernels serve on this device**: they compile with the matrix-unit library.
     #[must_use]
@@ -200,23 +235,16 @@ impl KernelSet {
     ) -> Result<MetalDispatch<'a>, MetalError> {
         const KERNEL: &str = "token_int8_quantize";
         let pipelines = self.token_int8_pipelines(KERNEL)?;
-        if tokens == 0 {
-            return Err(refuse(KERNEL, "no tokens".to_owned()));
-        }
-        if columns == 0 || !columns.is_multiple_of(256) {
-            return Err(refuse(
-                KERNEL,
-                format!("{columns} columns are not whole runs of 256"),
-            ));
-        }
-        let count = (tokens as usize)
-            .checked_mul(columns as usize)
-            .ok_or_else(|| refuse(KERNEL, format!("{tokens} x {columns} overflows")))?;
-        at_least("input", input.byte_len(), count * 4)?;
-        let code_bytes = token_int8_code_bytes(tokens as usize, columns as usize);
-        at_least("codes", codes.byte_len(), code_bytes)?;
-        at_least("run_sums", run_sums.byte_len(), count / 256 * 4)?;
-        at_least("scales", scales.byte_len(), tokens as usize * 4)?;
+        let params = Self::token_int8_rows(
+            KERNEL,
+            (tokens, columns),
+            (codes.byte_len(), run_sums.byte_len(), scales.byte_len()),
+        )?;
+        at_least(
+            "input",
+            input.byte_len(),
+            tokens as usize * columns as usize * 4,
+        )?;
         Ok(MetalDispatch::checked(
             &pipelines.quantize,
             vec![
@@ -224,10 +252,238 @@ impl KernelSet {
                 codes.bind(),
                 run_sums.bind(),
                 scales.bind(),
-                MetalBinding::Inline(words(&[tokens, columns, u32::from(code_bytes > count)])),
+                MetalBinding::Inline(words(&params)),
             ],
             [tokens as usize, 1, 1],
             [fixed_threads(&pipelines.quantize, QUANTIZE_THREADS)?, 1, 1],
+        ))
+    }
+
+    /// **What a quantiser of `tokens` rows of `columns` writes**, held to its buffers: its parameter words
+    /// (`TokenInt8QuantizeParams`).
+    fn token_int8_rows(
+        kernel: &'static str,
+        (tokens, columns): (u32, u32),
+        (codes, run_sums, scales): (usize, usize, usize),
+    ) -> Result<[u32; 3], MetalError> {
+        if tokens == 0 {
+            return Err(refuse(kernel, "no tokens".to_owned()));
+        }
+        if columns == 0 || !columns.is_multiple_of(256) {
+            return Err(refuse(
+                kernel,
+                format!("{columns} columns are not whole runs of 256"),
+            ));
+        }
+        let count = (tokens as usize)
+            .checked_mul(columns as usize)
+            .ok_or_else(|| refuse(kernel, format!("{tokens} x {columns} overflows")))?;
+        let code_bytes = token_int8_code_bytes(tokens as usize, columns as usize);
+        at_least("codes", codes, code_bytes)?;
+        at_least("run_sums", run_sums, count / 256 * 4)?;
+        at_least("scales", scales, tokens as usize * 4)?;
+        Ok([tokens, columns, u32::from(code_bytes > count)])
+    }
+
+    /// **Whether [`Self::token_int8_post_norm`] takes rows of `columns`**: whole runs, no wider than it holds.
+    #[must_use]
+    pub fn token_int8_post_norm_serves(&self, columns: u32) -> bool {
+        let threads = gemma4_post_norm_threads(columns);
+        columns.is_multiple_of(256)
+            && (1..=POST_NORM_COLUMNS).contains(&columns)
+            && columns as usize <= threads * POST_NORM_HELD
+            && self.mpp.as_ref().is_some_and(|mpp| {
+                mpp.token_int8.post_norm.max_threads_per_threadgroup() >= threads
+            })
+    }
+
+    /// **[`Self::gemma4_post_norm_f32`] with a next norm, and [`Self::token_int8_quantize`] of that norm, in one launch**
+    /// (`token_int8_post_norm`): `sum = h + rms(x) * weight`, then the codes, run sums and scales of
+    /// `rms(sum) * next_weight` (its epsilon `next.1`), the bits the two give in turn. The norm's floats are not written.
+    #[allow(clippy::too_many_arguments)]
+    pub fn token_int8_post_norm<'a, W: KernelInput<'a>>(
+        &'a self,
+        shape: RmsNormShape,
+        x: impl KernelInput<'a>,
+        weight: impl KernelInput<'a>,
+        h: impl KernelInput<'a>,
+        sum: impl KernelOutput<'a>,
+        (next_weight, next_epsilon): (W, f32),
+        codes: impl KernelOutput<'a>,
+        run_sums: impl KernelOutput<'a>,
+        scales: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        const KERNEL: &str = "token_int8_post_norm";
+        let pipelines = self.token_int8_pipelines(KERNEL)?;
+        let columns = shape.columns();
+        if shape.input_stride() != columns || !self.token_int8_post_norm_serves(columns) {
+            return Err(refuse(KERNEL, format!("rows of {columns} columns")));
+        }
+        at_least("x", x.byte_len(), shape.matrix_bytes())?;
+        at_least("weight", weight.byte_len(), shape.weight_bytes())?;
+        at_least("h", h.byte_len(), shape.matrix_bytes())?;
+        at_least("sum", sum.byte_len(), shape.matrix_bytes())?;
+        at_least("next weight", next_weight.byte_len(), shape.weight_bytes())?;
+        let [tokens, columns, split] = Self::token_int8_rows(
+            KERNEL,
+            (shape.rows(), columns),
+            (codes.byte_len(), run_sums.byte_len(), scales.byte_len()),
+        )?;
+        let threads = gemma4_post_norm_threads(columns);
+        Ok(MetalDispatch::checked(
+            &pipelines.post_norm,
+            vec![
+                x.bind(),
+                weight.bind(),
+                h.bind(),
+                sum.bind(),
+                next_weight.bind(),
+                codes.bind(),
+                run_sums.bind(),
+                scales.bind(),
+                MetalBinding::Inline(words(&[
+                    tokens,
+                    columns,
+                    split,
+                    shape.epsilon().to_bits(),
+                    next_epsilon.to_bits(),
+                ])),
+            ],
+            [tokens as usize, 1, 1],
+            [fixed_threads(&pipelines.post_norm, threads)?, 1, 1],
+        ))
+    }
+
+    /// **Whether [`Self::token_int8_sigmoid_gate`] takes rows of `columns`**: whole runs, no more than its SIMD groups.
+    #[must_use]
+    pub fn token_int8_sigmoid_gate_serves(&self, columns: u32) -> bool {
+        columns.is_multiple_of(256)
+            && (1..=GATE_THREADS / 32).contains(&(columns as usize / 256))
+            && self.mpp.as_ref().is_some_and(|mpp| {
+                mpp.token_int8.sigmoid_gate.max_threads_per_threadgroup() >= GATE_THREADS
+            })
+    }
+
+    /// **[`Self::sigmoid_gate_f32`] and [`Self::token_int8_quantize`] of its rows in one launch**
+    /// (`token_int8_sigmoid_gate`): the codes, run sums and scales of `values / (1 + e^(-gate))`, the bits the two give in
+    /// turn. The gated floats are not written.
+    pub fn token_int8_sigmoid_gate<'a>(
+        &'a self,
+        (tokens, columns): (u32, u32),
+        gate: impl KernelInput<'a>,
+        values: impl KernelInput<'a>,
+        codes: impl KernelOutput<'a>,
+        run_sums: impl KernelOutput<'a>,
+        scales: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        const KERNEL: &str = "token_int8_sigmoid_gate";
+        let pipelines = self.token_int8_pipelines(KERNEL)?;
+        let params = Self::token_int8_rows(
+            KERNEL,
+            (tokens, columns),
+            (codes.byte_len(), run_sums.byte_len(), scales.byte_len()),
+        )?;
+        if !self.token_int8_sigmoid_gate_serves(columns) {
+            return Err(refuse(KERNEL, format!("rows of {columns} columns")));
+        }
+        let bytes = token_int8_float_bytes(KERNEL, (tokens, columns))?;
+        at_least("gate", gate.byte_len(), bytes)?;
+        at_least("values", values.byte_len(), bytes)?;
+        Ok(MetalDispatch::checked(
+            &pipelines.sigmoid_gate,
+            vec![
+                gate.bind(),
+                values.bind(),
+                codes.bind(),
+                run_sums.bind(),
+                scales.bind(),
+                MetalBinding::Inline(words(&params)),
+            ],
+            [tokens as usize, 1, 1],
+            [fixed_threads(&pipelines.sigmoid_gate, GATE_THREADS)?, 1, 1],
+        ))
+    }
+
+    /// **`gemma4_silu_gate_f32` with every run's largest magnitude** (`token_int8_silu_peaks`): `values = silu(x) * other`,
+    /// the gate's bits, and `peaks` (`f32`, `tokens x columns / 256`), which [`Self::token_int8_quantize_peaked`] reads.
+    pub fn token_int8_silu_peaks<'a>(
+        &'a self,
+        (tokens, columns): (u32, u32),
+        x: impl KernelInput<'a>,
+        other: impl KernelInput<'a>,
+        values: impl KernelOutput<'a>,
+        peaks: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        const KERNEL: &str = "token_int8_silu_peaks";
+        let pipelines = self.token_int8_pipelines(KERNEL)?;
+        let bytes = token_int8_float_bytes(KERNEL, (tokens, columns))?;
+        at_least("gate", x.byte_len(), bytes)?;
+        at_least("other", other.byte_len(), bytes)?;
+        at_least("values", values.byte_len(), bytes)?;
+        at_least("peaks", peaks.byte_len(), bytes / 256)?;
+        Ok(MetalDispatch::checked(
+            &pipelines.silu_peaks,
+            vec![
+                x.bind(),
+                other.bind(),
+                values.bind(),
+                peaks.bind(),
+                MetalBinding::Inline(words(&[tokens, columns, 0])),
+            ],
+            [
+                (columns as usize / 256).div_ceil(SPREAD_RUNS),
+                tokens as usize,
+                1,
+            ],
+            [
+                fixed_threads(&pipelines.silu_peaks, SPREAD_RUNS * 32)?,
+                1,
+                1,
+            ],
+        ))
+    }
+
+    /// **[`Self::token_int8_quantize`] of rows whose runs' largest magnitudes a launch before left in `peaks`**
+    /// ([`Self::token_int8_silu_peaks`]): the same codes, sums and scales, a row spread over many threadgroups.
+    pub fn token_int8_quantize_peaked<'a>(
+        &'a self,
+        (tokens, columns): (u32, u32),
+        input: impl KernelInput<'a>,
+        peaks: impl KernelInput<'a>,
+        codes: impl KernelOutput<'a>,
+        run_sums: impl KernelOutput<'a>,
+        scales: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        const KERNEL: &str = "token_int8_quantize_peaked";
+        let pipelines = self.token_int8_pipelines(KERNEL)?;
+        let params = Self::token_int8_rows(
+            KERNEL,
+            (tokens, columns),
+            (codes.byte_len(), run_sums.byte_len(), scales.byte_len()),
+        )?;
+        let bytes = token_int8_float_bytes(KERNEL, (tokens, columns))?;
+        at_least("input", input.byte_len(), bytes)?;
+        at_least("peaks", peaks.byte_len(), bytes / 256)?;
+        Ok(MetalDispatch::checked(
+            &pipelines.quantize_peaked,
+            vec![
+                input.bind(),
+                peaks.bind(),
+                codes.bind(),
+                run_sums.bind(),
+                scales.bind(),
+                MetalBinding::Inline(words(&params)),
+            ],
+            [
+                (columns as usize / 256).div_ceil(SPREAD_RUNS),
+                tokens as usize,
+                1,
+            ],
+            [
+                fixed_threads(&pipelines.quantize_peaked, SPREAD_RUNS * 32)?,
+                1,
+                1,
+            ],
         ))
     }
 

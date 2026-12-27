@@ -2788,7 +2788,8 @@ pub(crate) fn pass_cost(
 /// (the 2026-11-11 depth sweep); a routed-stream target (Qwen4-35B-A3B) has none, so its round gate prices every round
 /// (8 clients drafted 410 t/s against 435 off under the hybrid's forced row). NVIDIA's is Muse Glimmer's on one card of
 /// a measured target (`tenta_backend_nvidia::plugin::MUSE_GLIMMER_DFLASH_VERIFY`, the GB10's of 2026-12-19), beside its
-/// round cost ([`dflash_verify_cost`]).
+/// round cost ([`dflash_verify_cost`]). The Apple GPU's is Muse Glimmer's lone request alone
+/// (`tenta_backend_apple_gpu::dspine::muse_glimmer_dflash_verify_rows`).
 pub(crate) fn dflash_verify_rows(
     backend: Backend,
     ranks: usize,
@@ -2805,6 +2806,8 @@ pub(crate) fn dflash_verify_rows(
         Backend::Nvidia => {
             nvidia_dflash_verify(shape, compute_capability, ranks).map(|(rows, _)| rows)
         }
+        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+        Backend::AppleGpu => apple_dspine::muse_glimmer_dflash_verify_rows(shape),
         _ => None,
     }
 }
@@ -11964,6 +11967,15 @@ mod pass_rules_tests {
             dflash.pass_cost, None,
             "a DFlash drafter reads no round cost"
         );
+        // Muse Glimmer's drafter reads its lone request's width and no cost: a line over the rows holds no step
+        let muse = apple_dspine::muse_glimmer_30b_shape();
+        let (muse, _) = compose_pass_rules(
+            Backend::AppleGpu,
+            hybrid(&muse, DrafterTable::DFlash { devices: 1 }),
+            fixed(),
+        );
+        assert_eq!(muse.drafter_verify_rows, Some([8, 0, 0, 0, 0, 0, 0, 0]));
+        assert_eq!(muse.pass_cost, None);
         // a plain DFlash drafter reads the Apple GPU's table only beside a target of layer kinds (Gemma 4)
         let (plain, _) = compose_pass_rules(
             Backend::AppleGpu,

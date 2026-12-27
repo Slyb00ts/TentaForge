@@ -268,6 +268,8 @@ pub(crate) struct DenseEngine {
     /// group's input is quantised already (its scratch is the W8A8 road's slots, [`Self::i8_slots`]).
     token_int8: Option<Box<token_int8::TokenInt8Planes>>,
     token_int8_ready: std::cell::Cell<bool>,
+    /// The launch before a group's first product wrote the group's codes itself (`product_reads_codes`).
+    token_int8_given: std::cell::Cell<bool>,
     /// **Whether the set being encoded holds no INT8 scratch** (a DFlash draft pass's own set, whose head is the
     /// target's): its products take neither INT8 road, whose codes live in the target pass's slots ([`Self::i8_slots`]),
     /// and run the exact road; a drafter's activations are each backend's speed choice (ADR-0050 amendment of
@@ -662,6 +664,7 @@ impl DenseEngine {
             i8_slots: std::cell::Cell::new((0, 0, 0)),
             token_int8: None,
             token_int8_ready: std::cell::Cell::new(false),
+            token_int8_given: std::cell::Cell::new(false),
             no_int8_scratch: std::cell::Cell::new(false),
             pending: vec![None; seats_total],
             picks: Some(picks),
@@ -2200,6 +2203,7 @@ impl DenseEngine {
         self.half_given.set(false);
         self.i8_ready.set(false);
         self.token_int8_ready.set(false);
+        self.token_int8_given.set(false);
         self.rows_mode = verify || runs.len() > 1;
         self.one_row_pass = !verify && count == 1;
         let rows = narrow(count, "tokens")?;

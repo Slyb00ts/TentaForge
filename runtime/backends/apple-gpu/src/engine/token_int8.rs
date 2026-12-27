@@ -145,6 +145,16 @@ impl DenseEngine {
         Ok(())
     }
 
+    /// **Whether a product of `plane` reads the pass's codes** ([`Self::encode_token_int8_product`]): the launch that writes
+    /// its input may then write the codes in place of the floats and set `token_int8_given`.
+    pub(super) fn product_reads_codes(&self, plane: Plane) -> bool {
+        !self.no_int8_scratch.get()
+            && self
+                .token_int8
+                .as_ref()
+                .is_some_and(|planes| planes.shape_of(plane).is_some())
+    }
+
     /// **The per-token INT8 product of `plane`** where the road runs and reads it: the group's input quantised once
     /// (its first product clears what an earlier group quantised), then the product over the codes. `false` where the
     /// road does not read the plane (the caller then encodes another product).
@@ -159,9 +169,9 @@ impl DenseEngine {
         output: usize,
         convert: bool,
     ) -> AppleResult<bool> {
-        // a group's first product clears what an earlier group quantised
+        // a group's first product drops what an earlier group quantised, and takes the codes the launch before it wrote
         if convert {
-            self.token_int8_ready.set(false);
+            self.token_int8_ready.set(self.token_int8_given.take());
         }
         let Some(shape) = self
             .token_int8

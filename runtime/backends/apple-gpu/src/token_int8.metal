@@ -89,12 +89,64 @@ struct TokenInt8QuantizeParams {
 
 constant uint TI8_QUANTIZE_THREADS = 256;
 
-// **A token's row quantised** (`quantize_token_int8`): one threadgroup of 256 a token. The row's largest magnitude is
-// taken first (a NaN kept), then each SIMD group codes whole runs, a lane eight values, and sums a run's codes exactly.
+// **A row's scale off its largest magnitude** (a NaN kept).
+static inline float ti8_scale(float amax) {
+    const float raw = precise::divide(amax, 127.0f);
+    return isnan(raw) ? raw : ti8_round_to_half(max(raw, TI8_SCALE_FLOOR));
+}
+
+// **The largest of every thread's `peak`** (a NaN kept), told to every thread of `simd_groups` SIMD groups.
+static inline float ti8_group_peak(float peak, threadgroup float *peaks, uint lane, uint simd_group, uint simd_groups) {
+    peak = nan_simd_max(peak);
+    if (lane == 0) {
+        peaks[simd_group] = peak;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float amax = peaks[0];
+    for (uint g = 1; g < simd_groups; ++g) {
+        amax = nan_max(amax, peaks[g]);
+    }
+    return amax;
+}
+
+static inline int4 ti8_codes(float4 v, float s) {
+    return int4(ti8_code(v.x, s), ti8_code(v.y, s), ti8_code(v.z, s), ti8_code(v.w, s));
+}
+
+// **A SIMD group stores run `b` of a token's codes**, a lane its eight (`c0`, `c1`), and the run's exact sum.
 //
 // **The split codes** (`params.split`): two rows a token of `max(c, 0)` and `max(-c, 0)`, each chunk of 64 in the order
 // of a `Q4_K` block's nibbles (byte `j` holds codes `j` and `j + 32`), so the units multiply the file's own bytes. A lane
 // and the one 32 codes on hold sixteen neighbours of that order between them: one writes the first row, one the second.
+static inline void ti8_store_run(int4 c0, int4 c1, uint b, uint lane, uint token, device char *codes, device int *run_sums,
+                                 constant TokenInt8QuantizeParams &params) {
+    const uint columns = params.columns;
+    device char4 *out = (device char4 *)(codes + ulong(token) * columns + b * TI8_RUN + lane * 8);
+    out[0] = char4(c0);
+    out[1] = char4(c1);
+    if (params.split != 0) {
+        const char4 near0 = char4(simd_shuffle_xor(c0, ushort(4)));
+        const char4 near1 = char4(simd_shuffle_xor(c1, ushort(4)));
+        const bool second = (lane & 4u) != 0;
+        const char4 low0 = second ? near0 : char4(c0), high0 = second ? char4(c0) : near0;
+        const char4 low1 = second ? near1 : char4(c1), high1 = second ? char4(c1) : near1;
+        char4 four[4] = {char4(low0.x, high0.x, low0.y, high0.y), char4(low0.z, high0.z, low0.w, high0.w),
+                         char4(low1.x, high1.x, low1.y, high1.y), char4(low1.z, high1.z, low1.w, high1.w)};
+        device uchar4 *signs = (device uchar4 *)(codes + ulong(params.tokens) * columns +
+                                                 (2 * ulong(token) + (second ? 1 : 0)) * columns + b * TI8_RUN +
+                                                 64 * (lane / 8) + 16 * (lane % 4));
+        _Pragma("unroll") for (uint i = 0; i < 4; ++i) {
+            signs[i] = uchar4(max(second ? -four[i] : four[i], char4(0)));
+        }
+    }
+    const int total = simd_sum(c0.x + c0.y + c0.z + c0.w + c1.x + c1.y + c1.z + c1.w);
+    if (lane == 0) {
+        run_sums[ulong(token) * (columns / TI8_RUN) + b] = total;
+    }
+}
+
+// **A token's row quantised** (`quantize_token_int8`): one threadgroup of 256 a token. The row's largest magnitude is
+// taken first (a NaN kept), then each SIMD group codes whole runs (`ti8_store_run`).
 kernel void token_int8_quantize(device const float *input [[buffer(0)]],
                                 device char *codes [[buffer(1)]],
                                 device int *run_sums [[buffer(2)]],
@@ -115,46 +167,210 @@ kernel void token_int8_quantize(device const float *input [[buffer(0)]],
         const float4 v = *(device const float4 *)(row + at);
         peak = nan_max(nan_max(peak, abs(v.x)), nan_max(abs(v.y), nan_max(abs(v.z), abs(v.w))));
     }
-    peak = nan_simd_max(peak);
-    if (lane == 0) {
-        peaks[simd_group] = peak;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float amax = peaks[0];
-    for (uint g = 1; g < TI8_QUANTIZE_THREADS / 32; ++g) {
-        amax = nan_max(amax, peaks[g]);
-    }
-    const float raw = precise::divide(amax, 127.0f);
-    const float s = isnan(raw) ? raw : ti8_round_to_half(max(raw, TI8_SCALE_FLOOR));
+    const float s = ti8_scale(ti8_group_peak(peak, peaks, lane, simd_group, TI8_QUANTIZE_THREADS / 32));
     const uint runs = columns / TI8_RUN;
     for (uint b = simd_group; b < runs; b += TI8_QUANTIZE_THREADS / 32) {
-        const uint at = b * TI8_RUN + lane * 8;
-        const float4 low = *(device const float4 *)(row + at);
-        const float4 high = *(device const float4 *)(row + at + 4);
-        const int4 c0 = int4(ti8_code(low.x, s), ti8_code(low.y, s), ti8_code(low.z, s), ti8_code(low.w, s));
-        const int4 c1 = int4(ti8_code(high.x, s), ti8_code(high.y, s), ti8_code(high.z, s), ti8_code(high.w, s));
-        device char4 *out = (device char4 *)(codes + ulong(token) * columns + at);
-        out[0] = char4(c0);
-        out[1] = char4(c1);
-        if (params.split != 0) {
-            const char4 near0 = char4(simd_shuffle_xor(c0, ushort(4)));
-            const char4 near1 = char4(simd_shuffle_xor(c1, ushort(4)));
-            const bool second = (lane & 4u) != 0;
-            const char4 low0 = second ? near0 : char4(c0), high0 = second ? char4(c0) : near0;
-            const char4 low1 = second ? near1 : char4(c1), high1 = second ? char4(c1) : near1;
-            char4 four[4] = {char4(low0.x, high0.x, low0.y, high0.y), char4(low0.z, high0.z, low0.w, high0.w),
-                             char4(low1.x, high1.x, low1.y, high1.y), char4(low1.z, high1.z, low1.w, high1.w)};
-            device uchar4 *signs = (device uchar4 *)(codes + ulong(params.tokens) * columns +
-                                                     (2 * ulong(token) + (second ? 1 : 0)) * columns + b * TI8_RUN +
-                                                     64 * (lane / 8) + 16 * (lane % 4));
-            _Pragma("unroll") for (uint i = 0; i < 4; ++i) {
-                signs[i] = uchar4(max(second ? -four[i] : four[i], char4(0)));
-            }
+        device const float4 *at = (device const float4 *)(row + b * TI8_RUN + lane * 8);
+        ti8_store_run(ti8_codes(at[0], s), ti8_codes(at[1], s), b, lane, token, codes, run_sums, params);
+    }
+    if (thread_index == 0) {
+        scales[token] = s;
+    }
+}
+
+// The threads of a sigmoid gate's threadgroup, sixteen SIMD groups of a run each: the widest row it takes is 4,096.
+constant uint TI8_GATE_THREADS = 512;
+
+// **`sigmoid_gate_f32` and the quantiser of its rows in one launch**: `values / (1 + e^(-gate))`, then
+// `token_int8_quantize`, each code, sum and scale the bits those two give in turn. The gated floats have no other reader
+// and are not written: a thread holds its eight between the row's largest magnitude and the codes.
+kernel void token_int8_sigmoid_gate(device const float *gate [[buffer(0)]],
+                                    device const float *values [[buffer(1)]],
+                                    device char *codes [[buffer(2)]],
+                                    device int *run_sums [[buffer(3)]],
+                                    device float *scales [[buffer(4)]],
+                                    constant TokenInt8QuantizeParams &params [[buffer(5)]],
+                                    uint token [[threadgroup_position_in_grid]],
+                                    uint thread_index [[thread_index_in_threadgroup]],
+                                    uint lane [[thread_index_in_simdgroup]],
+                                    uint simd_group [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float peaks[TI8_GATE_THREADS / 32];
+    if (token >= params.tokens) {
+        return;
+    }
+    const bool holds = simd_group < params.columns / TI8_RUN;
+    float4 held[2] = {float4(0.0f), float4(0.0f)};
+    float peak = 0.0f;
+    if (holds) {
+        const ulong at = ulong(token) * params.columns + simd_group * TI8_RUN + lane * 8;
+        _Pragma("unroll") for (uint j = 0; j < 2; ++j) {
+            const float4 g = *(device const float4 *)(gate + at + 4 * j);
+            const float4 v = *(device const float4 *)(values + at + 4 * j) * (1.0f / (1.0f + exp(-g)));
+            held[j] = v;
+            peak = nan_max(nan_max(peak, abs(v.x)), nan_max(abs(v.y), nan_max(abs(v.z), abs(v.w))));
         }
-        const int total = simd_sum(c0.x + c0.y + c0.z + c0.w + c1.x + c1.y + c1.z + c1.w);
-        if (lane == 0) {
-            run_sums[ulong(token) * runs + b] = total;
+    }
+    const float s = ti8_scale(ti8_group_peak(peak, peaks, lane, simd_group, TI8_GATE_THREADS / 32));
+    if (holds) {
+        ti8_store_run(ti8_codes(held[0], s), ti8_codes(held[1], s), simd_group, lane, token, codes, run_sums, params);
+    }
+    if (thread_index == 0) {
+        scales[token] = s;
+    }
+}
+
+// The runs a threadgroup of the two launches below takes, one a SIMD group: a row spreads over many threadgroups, where
+// `token_int8_quantize`'s one a token leaves most of the device idle under a pass of few rows.
+constant uint TI8_SPREAD_RUNS = 8;
+
+// **`gemma4_silu_gate_f32` with the largest magnitude of every run beside its values** (a NaN kept): `values` the gate's
+// own bits, `peaks[token * runs + b]`.
+kernel void token_int8_silu_peaks(device const float *gate [[buffer(0)]],
+                                  device const float *other [[buffer(1)]],
+                                  device float *values [[buffer(2)]],
+                                  device float *peaks [[buffer(3)]],
+                                  constant TokenInt8QuantizeParams &params [[buffer(4)]],
+                                  uint2 group [[threadgroup_position_in_grid]],
+                                  uint lane [[thread_index_in_simdgroup]],
+                                  uint simd_group [[simdgroup_index_in_threadgroup]]) {
+    const uint runs = params.columns / TI8_RUN;
+    const uint b = group.x * TI8_SPREAD_RUNS + simd_group;
+    if (b >= runs || group.y >= params.tokens) {
+        return;
+    }
+    const ulong at = ulong(group.y) * params.columns + b * TI8_RUN + lane * 8;
+    float peak = 0.0f;
+    _Pragma("unroll") for (uint j = 0; j < 2; ++j) {
+        const float4 x = *(device const float4 *)(gate + at + 4 * j);
+        const float4 v = x / (1.0f + exp(-2.0f * (0.5f * x))) * *(device const float4 *)(other + at + 4 * j);
+        *(device float4 *)(values + at + 4 * j) = v;
+        peak = nan_max(nan_max(peak, abs(v.x)), nan_max(abs(v.y), nan_max(abs(v.z), abs(v.w))));
+    }
+    peak = nan_simd_max(peak);
+    if (lane == 0) {
+        peaks[ulong(group.y) * runs + b] = peak;
+    }
+}
+
+// **`token_int8_quantize` of rows whose runs' largest magnitudes are known** (`token_int8_silu_peaks`): the same scale,
+// codes and sums.
+kernel void token_int8_quantize_peaked(device const float *input [[buffer(0)]],
+                                       device const float *peaks [[buffer(1)]],
+                                       device char *codes [[buffer(2)]],
+                                       device int *run_sums [[buffer(3)]],
+                                       device float *scales [[buffer(4)]],
+                                       constant TokenInt8QuantizeParams &params [[buffer(5)]],
+                                       uint2 group [[threadgroup_position_in_grid]],
+                                       uint lane [[thread_index_in_simdgroup]],
+                                       uint simd_group [[simdgroup_index_in_threadgroup]]) {
+    const uint runs = params.columns / TI8_RUN;
+    const uint b = group.x * TI8_SPREAD_RUNS + simd_group;
+    if (b >= runs || group.y >= params.tokens) {
+        return;
+    }
+    device const float *own = peaks + ulong(group.y) * runs;
+    float peak = 0.0f;
+    for (uint at = lane; at < runs; at += 32) {
+        peak = nan_max(peak, own[at]);
+    }
+    const float s = ti8_scale(nan_simd_max(peak));
+    device const float4 *at = (device const float4 *)(input + ulong(group.y) * params.columns + b * TI8_RUN + lane * 8);
+    ti8_store_run(ti8_codes(at[0], s), ti8_codes(at[1], s), b, lane, group.y, codes, run_sums, params);
+    if (b == 0 && lane == 0) {
+        scales[group.y] = s;
+    }
+}
+
+struct TokenInt8PostNormParams {
+    // the quantiser's words, in its order
+    TokenInt8QuantizeParams rows;
+    float epsilon;
+    float next_epsilon;
+};
+
+// The columns a thread of `token_int8_post_norm` holds, and the widest row it takes at 512 threads.
+constant uint TI8_NORM_HELD = 16;
+constant uint TI8_NORM_COLUMNS = 8192;
+
+// **`gemma4_post_norm_next_f32` and the quantiser of its norm in one launch**: `h += rms(x) * w` into `sum_out`, the next
+// norm of that sum, and that norm's codes, every value and code the bits the two give in turn (a thread takes the same
+// columns in the same order, the squares are summed over the same threads). The norm's floats have no other reader and
+// are not written: its codes go through the threadgroup's memory into the order of the runs.
+kernel void token_int8_post_norm(device const float *x [[buffer(0)]],
+                                 device const float *weight [[buffer(1)]],
+                                 device const float *h [[buffer(2)]],
+                                 device float *sum_out [[buffer(3)]],
+                                 device const float *next_weight [[buffer(4)]],
+                                 device char *codes [[buffer(5)]],
+                                 device int *run_sums [[buffer(6)]],
+                                 device float *scales [[buffer(7)]],
+                                 constant TokenInt8PostNormParams &params [[buffer(8)]],
+                                 uint token [[threadgroup_position_in_grid]],
+                                 uint thread_index [[thread_index_in_threadgroup]],
+                                 uint threads [[threads_per_threadgroup]],
+                                 uint lane [[thread_index_in_simdgroup]],
+                                 uint simd_group [[simdgroup_index_in_threadgroup]],
+                                 uint simd_groups [[simdgroups_per_threadgroup]]) {
+    threadgroup float partial[32];
+    threadgroup char4 coded[TI8_NORM_COLUMNS / 4];
+    if (token >= params.rows.tokens) {
+        return;
+    }
+    const uint columns = params.rows.columns;
+    const ulong base = ulong(token) * columns;
+    float xs[TI8_NORM_HELD];
+    float hs[TI8_NORM_HELD];
+    float ws[TI8_NORM_HELD];
+    float ns[TI8_NORM_HELD];
+    float sum = 0.0f;
+    _Pragma("unroll") for (uint i = 0; i < TI8_NORM_HELD; ++i) {
+        const uint column = thread_index + i * threads;
+        if (column < columns) {
+            xs[i] = x[base + column];
+            hs[i] = h[base + column];
+            ws[i] = weight[column];
+            ns[i] = next_weight[column];
         }
+    }
+    _Pragma("unroll") for (uint i = 0; i < TI8_NORM_HELD; ++i) {
+        if (thread_index + i * threads < columns) {
+            sum += xs[i] * xs[i];
+        }
+    }
+    const float inverse = gemma4_row_inverse(sum, partial, lane, simd_group, simd_groups, columns, params.epsilon);
+    float next_sum = 0.0f;
+    _Pragma("unroll") for (uint i = 0; i < TI8_NORM_HELD; ++i) {
+        const uint column = thread_index + i * threads;
+        if (column < columns) {
+            const float norm = xs[i] * inverse * ws[i];
+            const float value = gemma4_added(hs[i], norm);
+            sum_out[base + column] = value;
+            hs[i] = value;
+            next_sum += value * value;
+        }
+    }
+    const float next_inverse =
+        gemma4_row_inverse(next_sum, partial, lane, simd_group, simd_groups, columns, params.next_epsilon);
+    float peak = 0.0f;
+    _Pragma("unroll") for (uint i = 0; i < TI8_NORM_HELD; ++i) {
+        if (thread_index + i * threads < columns) {
+            hs[i] = hs[i] * next_inverse * ns[i];
+            peak = nan_max(peak, abs(hs[i]));
+        }
+    }
+    const float s = ti8_scale(ti8_group_peak(peak, partial, lane, simd_group, simd_groups));
+    threadgroup char *own = (threadgroup char *)coded;
+    _Pragma("unroll") for (uint i = 0; i < TI8_NORM_HELD; ++i) {
+        const uint column = thread_index + i * threads;
+        if (column < columns) {
+            own[column] = char(ti8_code(hs[i], s));
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint runs = columns / TI8_RUN;
+    for (uint b = simd_group; b < runs; b += simd_groups) {
+        const uint at = b * (TI8_RUN / 4) + lane * 2;
+        ti8_store_run(int4(coded[at]), int4(coded[at + 1]), b, lane, token, codes, run_sums, params.rows);
     }
     if (thread_index == 0) {
         scales[token] = s;

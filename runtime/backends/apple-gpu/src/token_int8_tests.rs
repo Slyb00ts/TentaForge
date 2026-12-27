@@ -30,9 +30,9 @@ use tenta_quant::{
 
 use crate::device::{MetalBuffer, MetalDevice};
 use crate::device_tests::open;
-use crate::kernels::{KernelSet, TokenInt8Kernel};
+use crate::kernels::{GateActivation, GateOutput, KernelSet, TokenInt8Kernel};
 use crate::placement::token_int8_code_bytes;
-use crate::shape::Q4kRunsShape;
+use crate::shape::{ElementwiseShape, GateShape, Q4kRunsShape, RmsNormShape};
 
 macro_rules! open {
     () => {
@@ -379,6 +379,388 @@ fn the_quantiser_answers_the_definition() {
                     "{columns} columns, token {token}: run {b}'s sum"
                 );
             }
+        }
+    }
+}
+
+/// Buffers for the quantiser's three answers over `tokens` rows of `columns`, filled with what no answer holds.
+fn quantized(device: &MetalDevice, tokens: usize, columns: usize) -> Quantized {
+    Quantized {
+        codes: filled(device, &vec![0x5a; token_int8_code_bytes(tokens, columns)]),
+        sums: filled(device, &vec![0x5a; tokens * columns / 256 * 4]),
+        scales: filled(device, &vec![0x5a; tokens * 4]),
+    }
+}
+
+/// The first answer of `got` that is not `want`'s: a code, a run sum or a scale (a NaN's payload aside).
+fn assert_quantized(
+    got: &Quantized,
+    want: &Quantized,
+    (tokens, columns): (usize, usize),
+    what: &str,
+) {
+    let bytes = token_int8_code_bytes(tokens, columns);
+    let (a, b) = (
+        &got.codes.as_bytes()[..bytes],
+        &want.codes.as_bytes()[..bytes],
+    );
+    assert_eq!(
+        a.iter().zip(b).position(|(a, b)| a != b),
+        None,
+        "{what}: a code"
+    );
+    let runs = tokens * columns / 256;
+    assert_eq!(
+        words_of(&got.sums, runs),
+        words_of(&want.sums, runs),
+        "{what}: a run sum"
+    );
+    for (a, b) in words_of(&got.scales, tokens)
+        .into_iter()
+        .zip(words_of(&want.scales, tokens))
+    {
+        assert!(
+            same(a, f32::from_bits(b)),
+            "{what}: scale {a:#010x} where {b:#010x}"
+        );
+    }
+}
+
+/// **A sigmoid gate that quantises its rows itself answers the gate and the quantiser in turn**, bit for bit, over random
+/// rows and the quantiser's edge rows, on passes that keep split codes and passes that keep none; a row wider than its
+/// threads take is refused.
+#[test]
+#[ignore = "opens the Metal device"]
+fn a_sigmoid_gate_that_quantises_answers_the_two_launches() {
+    let opened = open!();
+    let (device, kernels) = (&opened.device, &opened.kernels);
+    let mut numbers = Numbers(0x51ab_1e5e_ed00_0021);
+    for columns in [256_usize, 2048, 3072, 4096] {
+        assert!(kernels.token_int8_sigmoid_gate_serves(columns as u32));
+        let mut rows = edge_rows(&mut numbers, columns);
+        let random = activations(&mut numbers, 5, columns);
+        rows.extend(random.chunks(columns).map(<[f32]>::to_vec));
+        for tokens in [1_usize, 2, 5, 8, 9, rows.len()] {
+            let taken = rows[rows.len() - tokens..].concat();
+            let size = (tokens as u32, columns as u32);
+            // the edge rows once as the gate's input and once as what it gates
+            let other = activations(&mut numbers, tokens, columns);
+            for (gate, values) in [(&taken, &other), (&other, &taken)] {
+                let gate = filled(device, &floats_bytes(gate));
+                let mut values = filled(device, &floats_bytes(values));
+                let mut got = quantized(device, tokens, columns);
+                device
+                    .run(&[kernels
+                        .token_int8_sigmoid_gate(
+                            size,
+                            &gate,
+                            &values,
+                            &mut got.codes,
+                            &mut got.sums,
+                            &mut got.scales,
+                        )
+                        .expect("one launch")])
+                    .expect("ran");
+                let shape = GateShape::new(size.0, size.1, size.1).expect("a shape");
+                device
+                    .run(&[kernels
+                        .sigmoid_gate_f32(shape, &gate, &mut values)
+                        .expect("the gate")])
+                    .expect("ran");
+                let mut want = quantized(device, tokens, columns);
+                device
+                    .run(&[kernels
+                        .token_int8_quantize(
+                            size,
+                            &values,
+                            &mut want.codes,
+                            &mut want.sums,
+                            &mut want.scales,
+                        )
+                        .expect("the quantiser")])
+                    .expect("ran");
+                assert_quantized(
+                    &got,
+                    &want,
+                    (tokens, columns),
+                    &format!("{tokens} rows of {columns}"),
+                );
+            }
+        }
+    }
+    assert!(!kernels.token_int8_sigmoid_gate_serves(4352));
+    assert!(!kernels.token_int8_sigmoid_gate_serves(4000));
+}
+
+/// **A SiLU gate that leaves its runs' largest magnitudes, and the quantiser that reads them, answer the gate and the
+/// quantiser in turn**, bit for bit, the gated values included, on passes with split codes and without.
+#[test]
+#[ignore = "opens the Metal device"]
+fn a_gate_that_leaves_its_peaks_answers_the_two_launches() {
+    let opened = open!();
+    let (device, kernels) = (&opened.device, &opened.kernels);
+    let mut numbers = Numbers(0x51ab_1e5e_ed00_0024);
+    for columns in [256_usize, 2048, 6656, 19_968] {
+        let mut rows = edge_rows(&mut numbers, columns);
+        let random = activations(&mut numbers, 5, columns);
+        rows.extend(random.chunks(columns).map(<[f32]>::to_vec));
+        for tokens in [1_usize, 2, 5, 8, 9, rows.len()] {
+            let taken = rows[rows.len() - tokens..].concat();
+            let other = activations(&mut numbers, tokens, columns);
+            let size = (tokens as u32, columns as u32);
+            for (x, y) in [(&taken, &other), (&other, &taken)] {
+                let (x, y) = (
+                    filled(device, &floats_bytes(x)),
+                    filled(device, &floats_bytes(y)),
+                );
+                let mut values = filled(device, &vec![0; tokens * columns * 4]);
+                let mut peaks = filled(device, &vec![0x5a; tokens * columns / 64]);
+                let mut got = quantized(device, tokens, columns);
+                device
+                    .run(&[kernels
+                        .token_int8_silu_peaks(size, &x, &y, &mut values, &mut peaks)
+                        .expect("the gate")])
+                    .expect("ran");
+                device
+                    .run(&[kernels
+                        .token_int8_quantize_peaked(
+                            size,
+                            &values,
+                            &peaks,
+                            &mut got.codes,
+                            &mut got.sums,
+                            &mut got.scales,
+                        )
+                        .expect("the quantiser")])
+                    .expect("ran");
+                let mut gated = filled(device, &vec![0; tokens * columns * 4]);
+                let elements = ElementwiseShape::new(size.0 * size.1).expect("a shape");
+                device
+                    .run(&[kernels
+                        .gemma4_gate_f32(
+                            GateActivation::Silu,
+                            elements,
+                            None,
+                            &x,
+                            &y,
+                            GateOutput::Float::<&mut MetalBuffer>(&mut gated),
+                        )
+                        .expect("the gate")])
+                    .expect("ran");
+                let mut want = quantized(device, tokens, columns);
+                device
+                    .run(&[kernels
+                        .token_int8_quantize(
+                            size,
+                            &gated,
+                            &mut want.codes,
+                            &mut want.sums,
+                            &mut want.scales,
+                        )
+                        .expect("the quantiser")])
+                    .expect("ran");
+                let what = format!("{tokens} rows of {columns}");
+                assert_quantized(&got, &want, (tokens, columns), &what);
+                for (a, b) in words_of(&values, tokens * columns)
+                    .into_iter()
+                    .zip(words_of(&gated, tokens * columns))
+                {
+                    assert!(same(a, f32::from_bits(b)), "{what}: a gated value");
+                }
+            }
+        }
+    }
+}
+
+/// **A post norm that quantises the next norm itself answers the two launches in turn**, bit for bit, the residual sum
+/// included, at a width of each thread count and on passes with split codes and without; a row wider than it holds is
+/// refused.
+#[test]
+#[ignore = "opens the Metal device"]
+fn a_post_norm_that_quantises_answers_the_two_launches() {
+    let opened = open!();
+    let (device, kernels) = (&opened.device, &opened.kernels);
+    let mut numbers = Numbers(0x51ab_1e5e_ed00_0022);
+    for columns in [256_usize, 2560, 4096, 6656, 8192] {
+        assert!(kernels.token_int8_post_norm_serves(columns as u32));
+        let mut rows = edge_rows(&mut numbers, columns);
+        let random = activations(&mut numbers, 5, columns);
+        rows.extend(random.chunks(columns).map(<[f32]>::to_vec));
+        let mut weight = |spread: f32| -> MetalBuffer {
+            let own: Vec<f32> = (0..columns)
+                .map(|_| 1.0 + numbers.signed_unit() * spread)
+                .collect();
+            filled(device, &floats_bytes(&own))
+        };
+        let (post, next) = (weight(0.9), weight(3.0));
+        for tokens in [1_usize, 2, 5, 8, 9, rows.len()] {
+            let taken = rows[rows.len() - tokens..].concat();
+            let other = activations(&mut numbers, tokens, columns);
+            for (x, h) in [(&taken, &other), (&other, &taken)] {
+                let (x, h) = (
+                    filled(device, &floats_bytes(x)),
+                    filled(device, &floats_bytes(h)),
+                );
+                let shape =
+                    RmsNormShape::new(tokens as u32, columns as u32, 1e-8).expect("a shape");
+                let mut got = quantized(device, tokens, columns);
+                let mut got_sum = filled(device, &vec![0; tokens * columns * 4]);
+                device
+                    .run(&[kernels
+                        .token_int8_post_norm(
+                            shape,
+                            &x,
+                            &post,
+                            &h,
+                            &mut got_sum,
+                            (&next, 1e-5),
+                            &mut got.codes,
+                            &mut got.sums,
+                            &mut got.scales,
+                        )
+                        .expect("one launch")])
+                    .expect("ran");
+                let mut want_sum = filled(device, &vec![0; tokens * columns * 4]);
+                let mut normed = filled(device, &vec![0; tokens * columns * 4]);
+                device
+                    .run(&[kernels
+                        .gemma4_post_norm_f32(
+                            shape,
+                            &x,
+                            &post,
+                            &h,
+                            &mut want_sum,
+                            None,
+                            Some((&next, &mut normed, 1e-5)),
+                            None::<&mut MetalBuffer>,
+                        )
+                        .expect("the norms")])
+                    .expect("ran");
+                let mut want = quantized(device, tokens, columns);
+                device
+                    .run(&[kernels
+                        .token_int8_quantize(
+                            (tokens as u32, columns as u32),
+                            &normed,
+                            &mut want.codes,
+                            &mut want.sums,
+                            &mut want.scales,
+                        )
+                        .expect("the quantiser")])
+                    .expect("ran");
+                let what = format!("{tokens} rows of {columns}");
+                assert_quantized(&got, &want, (tokens, columns), &what);
+                for (a, b) in words_of(&got_sum, tokens * columns)
+                    .into_iter()
+                    .zip(words_of(&want_sum, tokens * columns))
+                {
+                    assert!(same(a, f32::from_bits(b)), "{what}: the sum");
+                }
+            }
+        }
+    }
+    assert!(!kernels.token_int8_post_norm_serves(8448));
+    assert!(!kernels.token_int8_post_norm_serves(6600));
+}
+
+/// **Diagnostic, not a gate result: the launches that quantise what they write beside the ones they replace** (M5 Max):
+/// us at 1 to 512 rows of Muse Glimmer's widths, sixteen of each in one command buffer, the best of eight. Run alone.
+#[test]
+#[ignore = "opens the Metal device; diagnostic timing"]
+fn token_int8_joined_speed() {
+    let opened = open!();
+    let (device, kernels) = (&opened.device, &opened.kernels);
+    let mut numbers = Numbers(0x51ab_1e5e_ed00_0023);
+    for tokens in [1_usize, 2, 4, 8, 16, 512] {
+        for (what, columns) in [
+            ("norm", 6656_usize),
+            ("sigmoid gate", 4096),
+            ("silu gate", 19_968),
+        ] {
+            let size = (tokens as u32, columns as u32);
+            let shape = RmsNormShape::new(size.0, size.1, 1e-8).expect("a shape");
+            let elements = ElementwiseShape::new(size.0 * size.1).expect("a shape");
+            let gate = GateShape::new(size.0, size.1, size.1).expect("a shape");
+            let mut make = || {
+                filled(
+                    device,
+                    &floats_bytes(&activations(&mut numbers, tokens, columns)),
+                )
+            };
+            let (x, y, weight) = (make(), make(), make());
+            let mut outs: Vec<(Quantized, MetalBuffer, MetalBuffer)> = (0..16)
+                .map(|_| (quantized(device, tokens, columns), make(), make()))
+                .collect();
+            let mut time = |joined: bool| {
+                let seconds = best_seconds(8, || {
+                    let mut batch = Vec::new();
+                    for (q, a, b) in &mut outs {
+                        let Quantized {
+                            codes,
+                            sums,
+                            scales,
+                        } = q;
+                        match (what, joined) {
+                            ("norm", true) => batch.push(kernels.token_int8_post_norm(
+                                shape,
+                                &x,
+                                &weight,
+                                &y,
+                                a,
+                                (&weight, 1e-5),
+                                codes,
+                                sums,
+                                scales,
+                            )),
+                            ("sigmoid gate", true) => batch.push(
+                                kernels.token_int8_sigmoid_gate(size, &x, &y, codes, sums, scales),
+                            ),
+                            ("silu gate", true) => {
+                                batch.push(kernels.token_int8_silu_peaks(size, &x, &y, a, b));
+                                batch.push(kernels.token_int8_quantize_peaked(
+                                    size, &y, &weight, codes, sums, scales,
+                                ));
+                            }
+                            _ => {
+                                batch.push(match what {
+                                    "norm" => kernels.gemma4_post_norm_f32(
+                                        shape,
+                                        &x,
+                                        &weight,
+                                        &y,
+                                        a,
+                                        None,
+                                        Some((&weight, b, 1e-5)),
+                                        None::<&mut MetalBuffer>,
+                                    ),
+                                    "silu gate" => kernels.gemma4_gate_f32(
+                                        GateActivation::Silu,
+                                        elements,
+                                        None,
+                                        &x,
+                                        &y,
+                                        GateOutput::Float(b),
+                                    ),
+                                    _ => kernels.sigmoid_gate_f32(gate, &x, b),
+                                });
+                                batch.push(
+                                    kernels.token_int8_quantize(size, &y, codes, sums, scales),
+                                );
+                            }
+                        }
+                    }
+                    let batch: Vec<_> = batch
+                        .into_iter()
+                        .collect::<Result<_, _>>()
+                        .expect("the launches");
+                    device.run(&batch).expect("ran").gpu_seconds / 16.0
+                });
+                seconds * 1e6
+            };
+            // the first run warms the card
+            let _ = time(false);
+            let (apart, joined) = (time(false), time(true));
+            eprintln!("{tokens} rows, {what} of {columns}: {apart:.1} us -> {joined:.1}");
         }
     }
 }

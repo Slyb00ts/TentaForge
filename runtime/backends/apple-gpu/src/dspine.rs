@@ -67,6 +67,44 @@ pub const fn dflash_block_verify_rows() -> [usize; DSPINE_VERIFY_SEATS] {
     [8, 0, 0, 0, 0, 0, 0, 0]
 }
 
+/// **The verify rows Muse Glimmer's DFlash 2 drafter gives a request's run beside `n` live requests** (entry `n - 1`,
+/// zero the serving policy's own share; TF-P02-142, 2026-12-27): a lone request's run fills the native tile of its
+/// per-token INT8 products and stops there (`TOKEN_INT8_NATIVE_TOKENS`). On one M5 Max a verify of 2, 4 and 8 rows takes
+/// 36.8, 38.6 and 39.8 ms and one of 9 rows, the first of the wider tile, 48.1; a run of 16 pays that back only where
+/// more than four drafts of five are kept. The adaptive length prices rows on one straight line, so it does not see the
+/// step (`evidence/TF-P02-142/apple-glimmer-verify-width-20261227.md`). Entries from two live requests on are not
+/// stated: their runs share one pass, past that tile at any width. `None` for another model's shape.
+#[must_use]
+pub fn muse_glimmer_dflash_verify_rows(
+    shape: &tenta_device::plugin::repr::ModelShapeRepr,
+) -> Option<[usize; DSPINE_VERIFY_SEATS]> {
+    crate::placement::takes_token_int8(shape).then_some([
+        *crate::placement::TOKEN_INT8_NATIVE_TOKENS.end() as usize,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    ])
+}
+
+/// **Muse Glimmer 30B's wire shape** as its block states it (`tenta_execution_artifact::muse_glimmer_30b_block`): the
+/// shape [`muse_glimmer_dflash_verify_rows`] answers for, which the host's tests compose a served Muse's rules from.
+///
+/// # Panics
+///
+/// Where the 30B block states no shape, which its own crate's tests rule out.
+#[must_use]
+pub fn muse_glimmer_30b_shape() -> tenta_device::plugin::repr::ModelShapeRepr {
+    crate::placement::shape_repr(
+        &tenta_execution_artifact::muse_glimmer_30b_block()
+            .model_shape()
+            .expect("the 30B block states its shape"),
+    )
+}
+
 /// **What each kind of pass costs on the M5 Max** (ADR-0069 step 6, slice S6-1d, and the coordinator's ruling after it:
 /// one source, no twins; `tenta_execution_artifact::pass_cost::PassCostRow`, each part stated where it was fitted and
 /// absent otherwise): the prompt and step parts and the call are not fitted (the hold prices a prompt by what ran), and
@@ -848,5 +886,20 @@ mod tests {
         assert_eq!(rows, [12, 8, 8, 8, 8, 8, 8, 8]);
         assert_eq!(rows[DSPINE_VERIFY_SEATS - 1] * DSPINE_VERIFY_SEATS, 64);
         assert!(rows.iter().all(|rows| (2..=16).contains(rows)));
+    }
+
+    /// **A lone Muse Glimmer run fills the native INT8 tile and stops there**, and no other request's width is stated.
+    #[test]
+    fn a_lone_muse_glimmer_run_ends_with_the_native_tile() {
+        let muse = muse_glimmer_30b_shape();
+        assert_eq!(
+            muse_glimmer_dflash_verify_rows(&muse),
+            Some([8, 0, 0, 0, 0, 0, 0, 0])
+        );
+        let other = tenta_device::plugin::repr::ModelShapeRepr {
+            kv_layout: tenta_device::plugin::repr::KvLayoutRepr::NONE,
+            ..muse
+        };
+        assert_eq!(muse_glimmer_dflash_verify_rows(&other), None);
     }
 }

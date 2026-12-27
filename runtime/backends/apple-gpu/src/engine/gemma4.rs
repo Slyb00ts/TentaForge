@@ -993,6 +993,7 @@ impl DenseEngine {
         self.half_given.set(false);
         self.i8_ready.set(false);
         self.token_int8_ready.set(false);
+        self.token_int8_given.set(false);
         // (a pass of several seats marked a prompt's, decode rows riding it or not, takes the prompt's tiles)
         self.rows_mode = verify || (runs.len() > 1 && !self.prompt_rows);
         self.one_row_pass = !verify && count == 1;
@@ -1885,7 +1886,25 @@ impl DenseEngine {
                 if layer.attention_gate.is_some() {
                     let queries = narrow(query_heads as usize * head_usize, "queries")?;
                     let gated = crate::shape::GateShape::new(n_rows, queries, queries)?;
-                    if this.arena_product_reads_half(layer.output, n_rows) {
+                    if this.product_reads_codes(layer.output)
+                        && kernels.token_int8_sigmoid_gate_serves(queries)
+                    {
+                        // the codes in place of the gated floats, which have no other reader
+                        let (codes, scales, sums) = this.i8_slots.get();
+                        batch.encode(move |set| {
+                            let ([gate, values], [codes, sums, scales]) =
+                                set.slots([activated, attended], [codes, sums, scales])?;
+                            kernels.token_int8_sigmoid_gate(
+                                (n_rows, queries),
+                                gate,
+                                values,
+                                codes,
+                                sums,
+                                scales,
+                            )
+                        })?;
+                        this.token_int8_given.set(true);
+                    } else if this.arena_product_reads_half(layer.output, n_rows) {
                         batch.encode(move |set| {
                             let ([gate], [values, copy]) =
                                 set.slots([activated], [attended, half_slot])?;
@@ -1917,27 +1936,58 @@ impl DenseEngine {
                 let post_shape =
                     RmsNormShape::new(n_rows, narrow(hidden, "width")?, program.post_epsilon)?;
                 macro_rules! post_norm {
-                    ($weight:expr, $scale:expr, $next:expr, $reader:expr) => {{
+                    ($weight:expr, $scale:expr, $next:expr, $reader:expr) => {
+                        post_norm!($weight, $scale, $next, $reader, true)
+                    };
+                    // (`$stays`: the product that reads the next norm is this pass segment's own, so its codes may stand
+                    // for the floats; a cut pass keeps the floats alone)
+                    ($weight:expr, $scale:expr, $next:expr, $reader:expr, $stays:expr) => {{
                         let weight: &MetalBuffer = $weight;
                         let scale: Option<f32> = $scale;
                         let next: Option<&MetalBuffer> = $next;
                         let given = $reader
                             .is_some_and(|plane| this.arena_product_reads_half(plane, n_rows));
                         let (sum_from, sum_to) = (hidden_slot, spare_slot);
-                        batch.encode(move |set| {
-                            let ([input, stream], [sum, output, copy]) =
-                                set.slots([projected, sum_from], [sum_to, normed, half_slot])?;
-                            kernels.gemma4_post_norm_f32(
-                                post_shape,
-                                input,
-                                weight,
-                                stream,
-                                sum,
-                                scale,
-                                next.map(|next| (next, output, epsilon)),
-                                given.then_some(copy),
-                            )
-                        })?;
+                        let coded = next.filter(|_| {
+                            $stays
+                                && scale.is_none()
+                                && $reader.is_some_and(|plane| this.product_reads_codes(plane))
+                                && kernels.token_int8_post_norm_serves(post_shape.columns())
+                        });
+                        if let Some(next) = coded {
+                            let (codes, scales, sums) = this.i8_slots.get();
+                            batch.encode(move |set| {
+                                let ([input, stream], [sum, codes, sums, scales]) = set
+                                    .slots([projected, sum_from], [sum_to, codes, sums, scales])?;
+                                kernels.token_int8_post_norm(
+                                    post_shape,
+                                    input,
+                                    weight,
+                                    stream,
+                                    sum,
+                                    (next, epsilon),
+                                    codes,
+                                    sums,
+                                    scales,
+                                )
+                            })?;
+                            this.token_int8_given.set(true);
+                        } else {
+                            batch.encode(move |set| {
+                                let ([input, stream], [sum, output, copy]) =
+                                    set.slots([projected, sum_from], [sum_to, normed, half_slot])?;
+                                kernels.gemma4_post_norm_f32(
+                                    post_shape,
+                                    input,
+                                    weight,
+                                    stream,
+                                    sum,
+                                    scale,
+                                    next.map(|next| (next, output, epsilon)),
+                                    given.then_some(copy),
+                                )
+                            })?;
+                        }
                         if given {
                             this.half_given.set(true);
                         }
@@ -2022,17 +2072,42 @@ impl DenseEngine {
                 let gated = ElementwiseShape::new(narrow(layer.feed_forward * n, "gated")?)?;
                 let activation = program.activation;
                 let given = this.arena_product_reads_half(layer.down, n_rows);
-                // where the down product reads a half copy, the gate writes only that: its floats have no reader
-                batch.encode(move |set| {
-                    let ([gate, up], [output, copy]) =
-                        set.slots([gate, up], [activated, half_slot])?;
-                    let written = if given {
-                        GateOutput::Half(copy)
-                    } else {
-                        GateOutput::Float(output)
-                    };
-                    kernels.gemma4_gate_f32(activation, gated, None, gate, up, written)
-                })?;
+                if activation == GateActivation::Silu && this.product_reads_codes(layer.down) {
+                    // the gate finds every run's largest value, so the quantiser spreads each row over the device; no
+                    // product of this road reads the half copy, whose place holds them
+                    let columns = narrow(layer.feed_forward, "gated")?;
+                    batch.encode(move |set| {
+                        let ([gate, up], [values, peaks]) =
+                            set.slots([gate, up], [activated, half_slot])?;
+                        kernels.token_int8_silu_peaks((n_rows, columns), gate, up, values, peaks)
+                    })?;
+                    let (codes, scales, sums) = this.i8_slots.get();
+                    batch.encode(move |set| {
+                        let ([values, peaks], [codes, sums, scales]) =
+                            set.slots([activated, half_slot], [codes, sums, scales])?;
+                        kernels.token_int8_quantize_peaked(
+                            (n_rows, columns),
+                            values,
+                            peaks,
+                            codes,
+                            sums,
+                            scales,
+                        )
+                    })?;
+                    this.token_int8_given.set(true);
+                } else {
+                    // where the down product reads a half copy, the gate writes only that: its floats have no reader
+                    batch.encode(move |set| {
+                        let ([gate, up], [output, copy]) =
+                            set.slots([gate, up], [activated, half_slot])?;
+                        let written = if given {
+                            GateOutput::Half(copy)
+                        } else {
+                            GateOutput::Float(output)
+                        };
+                        kernels.gemma4_gate_f32(activation, gated, None, gate, up, written)
+                    })?;
+                }
                 if given {
                     this.half_given.set(true);
                     this.floats_absent.set(true);
@@ -2066,7 +2141,8 @@ impl DenseEngine {
                         &layer.post_feed_forward_norm,
                         layer.output_scale,
                         next_norm,
-                        next_query
+                        next_query,
+                        index + 1 < to
                     );
                     capture!(2, hidden_slot);
                     tap!();
