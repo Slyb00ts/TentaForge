@@ -1944,10 +1944,14 @@ impl GemmShape {
 /// `rows` of `columns` ggml `block_q4_K`, row-major, every block one affine run. Made only by [`Self::admit`], which
 /// reads the plane through the shared load rule `tenta_quant::q4_k_plane_runs`: the kernels read a run's `(ws, wm)` off
 /// its block's first sub-block, which only an admitted plane makes the run's.
+///
+/// **Its order** is the file's until [`Self::lay`] puts the plane in tiles of sixteen rows, the order `token_int8.metal`'s
+/// `Ti8Row<true>` reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Q4kRunsShape {
     rows: u32,
     columns: u32,
+    laid: bool,
 }
 
 impl Q4kRunsShape {
@@ -1976,7 +1980,59 @@ impl Q4kRunsShape {
             "token_int8_product",
             &[rows, columns / K_QUANT_ELEMENTS as u32],
         )?;
-        Ok(Self { rows, columns })
+        Ok(Self {
+            rows,
+            columns,
+            laid: false,
+        })
+    }
+
+    /// The rows of a laid plane's tile (`TI8_LAID_ROWS` of the source).
+    pub const LAID_ROWS: usize = 16;
+
+    /// **The bytes of one tile of the laid order**, the sixteen rows' own bytes of the file's.
+    pub const fn tile_bytes(self) -> usize {
+        Self::LAID_ROWS * self.runs() as usize * Q4_K_BLOCK_BYTES
+    }
+
+    /// The plane's shape once each of its tiles went through [`Self::lay_tile`]; `None` where it is not whole tiles.
+    pub const fn laid(self) -> Option<Self> {
+        if !(self.rows as usize).is_multiple_of(Self::LAID_ROWS) {
+            return None;
+        }
+        Some(Self { laid: true, ..self })
+    }
+
+    /// Whether the plane lies in tiles.
+    pub const fn is_laid(self) -> bool {
+        self.laid
+    }
+
+    /// **Lays one tile in place**: its runs one behind another, a run the headers of its sixteen rows, eight bytes each
+    /// (`d` and `dmin` as the file has them, the row's scale, its minimum, two zeros), and then their code bytes in row
+    /// order. What is left at the tile's end is what repeated the scale and the minimum, and nothing reads it. `held` is
+    /// the caller's scratch.
+    pub fn lay_tile(tile: &mut [u8], held: &mut Vec<u8>) {
+        const CODES: usize = Q4_K_BLOCK_BYTES - 16;
+        held.clear();
+        held.extend_from_slice(tile);
+        let runs = tile.len() / (Self::LAID_ROWS * Q4_K_BLOCK_BYTES);
+        for (at, block) in held.as_chunks::<Q4_K_BLOCK_BYTES>().0.iter().enumerate() {
+            let (row, run) = (at / runs, at % runs);
+            let run = &mut tile[run * (Self::LAID_ROWS + 1) * CODES..];
+            run[(row + 1) * CODES..][..CODES].copy_from_slice(&block[16..]);
+            let head = [
+                block[0],
+                block[1],
+                block[2],
+                block[3],
+                block[4] & 63,
+                block[8] & 63,
+                0,
+                0,
+            ];
+            run[row * 8..][..8].copy_from_slice(&head);
+        }
     }
 
     pub const fn rows(self) -> u32 {

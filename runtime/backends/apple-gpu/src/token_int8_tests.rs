@@ -282,6 +282,24 @@ fn product(
     words_of(&output, tokens * rows)
 }
 
+/// **The plane in each order the products read**: the file's, and where it is whole tiles the laid one, its tiles through
+/// [`Q4kRunsShape::lay_tile`].
+fn both_orders(
+    device: &MetalDevice,
+    plane: &[u8],
+    shape: Q4kRunsShape,
+) -> Vec<(Q4kRunsShape, MetalBuffer)> {
+    let mut orders = vec![(shape, filled(device, plane))];
+    if let Some(laid) = shape.laid() {
+        let (mut plane, mut held) = (plane.to_vec(), Vec::new());
+        for tile in plane.chunks_exact_mut(shape.tile_bytes()) {
+            Q4kRunsShape::lay_tile(tile, &mut held);
+        }
+        orders.push((laid, filled(device, &plane)));
+    }
+    orders
+}
+
 /// **The definition's product**, its rows cut over the host's threads (each row's outputs are its own).
 fn oracle(plane: &[u8], rows: usize, columns: usize, x: &[f32]) -> Vec<f32> {
     let tokens = x.len() / columns;
@@ -831,60 +849,105 @@ fn the_product_answers_the_definition_on_every_kernel() {
                 .map(move |&lanes| TokenInt8Kernel::Vector { tokens, lanes })
         })
         .chain(
-            [(16, 16), (32, 16), (32, 32), (64, 64), (128, 64)]
-                .map(|(tokens, rows)| TokenInt8Kernel::Matrix { tokens, rows }),
+            [
+                (16, 16),
+                (32, 16),
+                (32, 32),
+                (64, 16),
+                (64, 32),
+                (64, 64),
+                (128, 64),
+            ]
+            .map(|(tokens, rows)| TokenInt8Kernel::Matrix { tokens, rows }),
         )
         .collect();
-    for (rows, columns) in [(1_usize, 256_usize), (7, 512), (64, 1024), (100, 2048)] {
+    for (rows, columns) in [
+        (1_usize, 256_usize),
+        (7, 512),
+        (64, 1024),
+        (80, 2048),
+        (100, 2048),
+    ] {
         let plane = one_run_plane(&mut numbers, rows, columns);
         let shape = Q4kRunsShape::admit(&plane, rows as u32, columns as u32).expect("admitted");
-        let weights = filled(&opened.device, &plane);
         let mut x: Vec<f32> = edge_rows(&mut numbers, columns).concat();
         x.extend(activations(&mut numbers, 11, columns));
         let tokens = x.len() / columns;
         let want = oracle(&plane, rows, columns, &x);
         let input = quantize(pair, &x, columns);
-        for &kernel in &kernels {
-            let got = product(pair, Some(kernel), shape, &weights, &input, tokens);
-            assert_product(&got, &want, &format!("{rows}x{columns} on {kernel:?}"));
-        }
-        // the native tiles take a pass of two to eight tokens: every token of `x`, in passes of each such length
-        for groups in [2_u32, 4] {
-            let kernel = TokenInt8Kernel::Native { groups };
-            for pass in 2..=8_usize {
-                for first in (0..tokens - 1).step_by(pass) {
-                    let count = pass.min(tokens - first);
-                    if count < 2 {
-                        continue;
+        for (shape, weights) in both_orders(&opened.device, &plane, shape) {
+            for &kernel in &kernels {
+                let got = product(pair, Some(kernel), shape, &weights, &input, tokens);
+                assert_product(&got, &want, &format!("{rows}x{columns} on {kernel:?}"));
+            }
+            // the native tiles take a pass of two to eight tokens: every token of `x`, in passes of each such length
+            for groups in [2_u32, 4] {
+                let kernel = TokenInt8Kernel::Native { groups };
+                for pass in 2..=8_usize {
+                    for first in (0..tokens - 1).step_by(pass) {
+                        let count = pass.min(tokens - first);
+                        if count < 2 {
+                            continue;
+                        }
+                        let of = first * columns..(first + count) * columns;
+                        let input = quantize(pair, &x[of], columns);
+                        let got = product(pair, Some(kernel), shape, &weights, &input, count);
+                        assert_product(
+                            &got,
+                            &want[first * rows..(first + count) * rows],
+                            &format!("{rows}x{columns}, {count} tokens from {first} on {kernel:?}"),
+                        );
                     }
-                    let of = first * columns..(first + count) * columns;
-                    let input = quantize(pair, &x[of], columns);
-                    let got = product(pair, Some(kernel), shape, &weights, &input, count);
-                    assert_product(
-                        &got,
-                        &want[first * rows..(first + count) * rows],
-                        &format!("{rows}x{columns}, {count} tokens from {first} on {kernel:?}"),
+                }
+                for refused in [1_u32, 9] {
+                    let mut output = filled(&opened.device, &vec![0; tokens * rows * 4]);
+                    assert!(
+                        opened
+                            .kernels
+                            .token_int8_product_on(
+                                kernel,
+                                shape,
+                                refused,
+                                (&weights, &input.codes, &input.sums, &input.scales),
+                                &mut output,
+                            )
+                            .is_err(),
+                        "{refused} tokens"
                     );
                 }
             }
-            for refused in [1_u32, 9] {
-                let mut output = filled(&opened.device, &vec![0; tokens * rows * 4]);
-                assert!(
-                    opened
-                        .kernels
-                        .token_int8_product_on(
-                            kernel,
-                            shape,
-                            refused,
-                            (&weights, &input.codes, &input.sums, &input.scales),
-                            &mut output,
-                        )
-                        .is_err(),
-                    "{refused} tokens"
-                );
-            }
         }
     }
+}
+
+/// **A laid tile holds every run where `token_int8.metal` reads it**, its header the terms' own words, and a plane of a
+/// broken tile is not laid.
+#[test]
+fn a_laid_tile_holds_every_run_and_its_header() {
+    let mut numbers = Numbers(0x51ab_1e5e_ed00_0032);
+    let (rows, runs) = (Q4kRunsShape::LAID_ROWS, 3_usize);
+    let plane = one_run_plane(&mut numbers, rows, runs * 256);
+    let shape = Q4kRunsShape::admit(&plane, rows as u32, runs as u32 * 256).expect("admitted");
+    assert_eq!(shape.tile_bytes(), plane.len());
+    let mut tile = plane.clone();
+    Q4kRunsShape::lay_tile(&mut tile, &mut vec![7; 9]);
+    for row in 0..rows {
+        for run in 0..runs {
+            let block = &plane[(row * runs + run) * Q4_K_BLOCK_BYTES..][..Q4_K_BLOCK_BYTES];
+            let laid = &tile[run * (rows + 1) * 128..];
+            assert_eq!(
+                laid[(row + 1) * 128..][..128],
+                block[16..],
+                "row {row}, run {run}"
+            );
+            let head = &laid[row * 8..][..8];
+            assert_eq!(head[..4], block[..4], "row {row}, run {run}");
+            assert_eq!(head[4..], [block[4] & 63, block[8] & 63, 0, 0]);
+        }
+    }
+    assert!(shape.laid().is_some_and(Q4kRunsShape::is_laid) && !shape.is_laid());
+    let broken = Q4kRunsShape::admit(&plane[runs * Q4_K_BLOCK_BYTES..], 15, runs as u32 * 256);
+    assert!(broken.expect("admitted").laid().is_none());
 }
 
 /// **A plane that is not one run, or not of its shape, is refused by name before any dispatch.**
@@ -917,42 +980,43 @@ fn a_tokens_bits_are_the_same_alone_and_in_every_batch() {
     for (columns, rows) in [(6656_usize, 256_usize), (4096, 6656)] {
         let plane = one_run_plane(&mut numbers, rows, columns);
         let shape = Q4kRunsShape::admit(&plane, rows as u32, columns as u32).expect("admitted");
-        let weights = filled(&opened.device, &plane);
         let x = activations(&mut numbers, 512, columns);
         let want = oracle(&plane, rows, columns, &x);
-        let alone: Vec<Vec<u32>> = [0_usize, 1, 6, 15, 36, 511]
-            .iter()
-            .map(|&token| {
-                let row = &x[token * columns..(token + 1) * columns];
-                let input = quantize(pair, row, columns);
-                product(pair, None, shape, &weights, &input, 1)
-            })
-            .collect();
-        for (at, &token) in [0_usize, 1, 6, 15, 36, 511].iter().enumerate() {
-            assert_product(
-                &alone[at],
-                &want[token * rows..(token + 1) * rows],
-                &format!("{columns}->{rows} token {token} alone"),
-            );
-        }
-        for batch in [2_usize, 7, 16, 37, 512] {
-            let input = quantize(pair, &x[..batch * columns], columns);
-            let got = product(pair, None, shape, &weights, &input, batch);
-            assert_product(
-                &got,
-                &want[..batch * rows],
-                &format!(
-                    "{columns}->{rows}, {batch} tokens on {:?}",
-                    TokenInt8Kernel::of(shape, batch as u32)
-                ),
-            );
+        for (shape, weights) in both_orders(&opened.device, &plane, shape) {
+            let alone: Vec<Vec<u32>> = [0_usize, 1, 6, 15, 36, 511]
+                .iter()
+                .map(|&token| {
+                    let row = &x[token * columns..(token + 1) * columns];
+                    let input = quantize(pair, row, columns);
+                    product(pair, None, shape, &weights, &input, 1)
+                })
+                .collect();
             for (at, &token) in [0_usize, 1, 6, 15, 36, 511].iter().enumerate() {
-                if token < batch {
-                    assert_eq!(
-                        got[token * rows..(token + 1) * rows],
-                        alone[at][..],
-                        "{columns}->{rows}: token {token} in a batch of {batch}"
-                    );
+                assert_product(
+                    &alone[at],
+                    &want[token * rows..(token + 1) * rows],
+                    &format!("{columns}->{rows} token {token} alone"),
+                );
+            }
+            for batch in [2_usize, 7, 16, 37, 512] {
+                let input = quantize(pair, &x[..batch * columns], columns);
+                let got = product(pair, None, shape, &weights, &input, batch);
+                assert_product(
+                    &got,
+                    &want[..batch * rows],
+                    &format!(
+                        "{columns}->{rows}, {batch} tokens on {:?}",
+                        TokenInt8Kernel::of(shape, batch as u32)
+                    ),
+                );
+                for (at, &token) in [0_usize, 1, 6, 15, 36, 511].iter().enumerate() {
+                    if token < batch {
+                        assert_eq!(
+                            got[token * rows..(token + 1) * rows],
+                            alone[at][..],
+                            "{columns}->{rows}: token {token} in a batch of {batch}"
+                        );
+                    }
                 }
             }
         }
@@ -982,21 +1046,22 @@ fn muse_glimmers_shapes_answer_the_definition() {
         let (columns, rows) = (*columns, *rows);
         let plane = one_run_plane(&mut numbers, rows, columns);
         let shape = Q4kRunsShape::admit(&plane, rows as u32, columns as u32).expect("admitted");
-        let weights = filled(&opened.device, &plane);
         let most = if rows > 100_000 { 64 } else { 512 };
         let x = activations(&mut numbers, most, columns);
         let want = oracle(&plane, rows, columns, &x);
-        for tokens in [1_usize, 2, 16, 40, 64, 512] {
-            if tokens > most {
-                continue;
+        for (shape, weights) in both_orders(&opened.device, &plane, shape) {
+            for tokens in [1_usize, 2, 3, 8, 16, 40, 64, 512] {
+                if tokens > most {
+                    continue;
+                }
+                let input = quantize(pair, &x[..tokens * columns], columns);
+                let got = product(pair, None, shape, &weights, &input, tokens);
+                assert_product(
+                    &got,
+                    &want[..tokens * rows],
+                    &format!("{name} {columns}->{rows}, {tokens} tokens"),
+                );
             }
-            let input = quantize(pair, &x[..tokens * columns], columns);
-            let got = product(pair, None, shape, &weights, &input, tokens);
-            assert_product(
-                &got,
-                &want[..tokens * rows],
-                &format!("{name} {columns}->{rows}, {tokens} tokens"),
-            );
         }
     }
 }
@@ -1075,21 +1140,22 @@ fn muse_glimmers_real_planes_answer_the_definition() {
         let plane = read_tensor(path, &tensors, name);
         let shape = Q4kRunsShape::admit(&plane, rows as u32, columns as u32)
             .unwrap_or_else(|error| panic!("{name}: {error:?}"));
-        let weights = filled(&opened.device, &plane);
         let most = if rows > 100_000 { 64 } else { 512 };
         let x = activations(&mut numbers, most, columns);
         let want = oracle(&plane, rows, columns, &x);
-        for tokens in [1_usize, 2, 16, 40, 64, 512] {
-            if tokens > most {
-                continue;
+        for (shape, weights) in both_orders(&opened.device, &plane, shape) {
+            for tokens in [1_usize, 2, 16, 40, 64, 512] {
+                if tokens > most {
+                    continue;
+                }
+                let input = quantize(pair, &x[..tokens * columns], columns);
+                let got = product(pair, None, shape, &weights, &input, tokens);
+                assert_product(
+                    &got,
+                    &want[..tokens * rows],
+                    &format!("{name}, {tokens} tokens"),
+                );
             }
-            let input = quantize(pair, &x[..tokens * columns], columns);
-            let got = product(pair, None, shape, &weights, &input, tokens);
-            assert_product(
-                &got,
-                &want[..tokens * rows],
-                &format!("{name}, {tokens} tokens"),
-            );
         }
         eprintln!(
             "{name} ({columns} -> {rows}): equal at 1, 2, 16, 40, 64{} tokens",
@@ -1411,6 +1477,68 @@ fn token_int8_kernel_grid() {
                 line += &format!(" mat{bm}x{bn} {ms:.4} |");
             }
             eprintln!("{line}");
+        }
+    }
+}
+
+/// **Diagnostic, not a gate result: a product over a plane in the file's order and over the laid one**, us, the kernel
+/// [`TokenInt8Kernel::of`] names for each, the two orders in turns (M5 Max, random one-run planes rotated past the cache,
+/// the best of eight runs), every answer of the two compared. Run alone.
+#[test]
+#[ignore = "opens the Metal device; diagnostic timing"]
+fn token_int8_order_speed() {
+    let opened = open!();
+    let (device, kernels) = (&opened.device, &opened.kernels);
+    let mut numbers = Numbers(0x51ab_1e5e_ed00_0033);
+    for (name, columns, rows) in &MUSE_GLIMMER_SHAPES[..5] {
+        let (columns, rows) = (*columns, *rows);
+        let plane = one_run_plane(&mut numbers, rows, columns);
+        let shape = Q4kRunsShape::admit(&plane, rows as u32, columns as u32).expect("admitted");
+        let copies = (1_usize << 30).div_ceil(plane.len()).clamp(2, 64);
+        let planes: Vec<_> = (0..copies)
+            .map(|_| both_orders(device, &plane, shape))
+            .collect();
+        for tokens in [1_usize, 2, 3, 4, 8, 16, 32, 64, 128, 256, 512] {
+            let x = activations(&mut numbers, tokens, columns);
+            let input = quantize((device, kernels), &x, columns);
+            let mut outputs: Vec<MetalBuffer> = (0..copies)
+                .map(|_| filled(device, &vec![0; tokens * rows * 4]))
+                .collect();
+            let mut best = [f64::MAX; 2];
+            let mut answers = [Vec::new(), Vec::new()];
+            for _ in 0..8 {
+                for order in 0..2 {
+                    let batch: Vec<_> = planes
+                        .iter()
+                        .zip(outputs.iter_mut())
+                        .map(|(plane, output)| {
+                            let (shape, weights) = &plane[order];
+                            kernels
+                                .token_int8_product(
+                                    *shape,
+                                    tokens as u32,
+                                    weights,
+                                    &input.codes,
+                                    &input.sums,
+                                    &input.scales,
+                                    output,
+                                )
+                                .expect("the product")
+                        })
+                        .collect();
+                    best[order] = best[order].min(per_dispatch(device, &batch));
+                    drop(batch);
+                    answers[order] = words_of(&outputs[0], tokens * rows);
+                }
+            }
+            assert!(answers[0] == answers[1], "{name}, {tokens} tokens");
+            eprintln!(
+                "ORDER {name:14} {tokens:>3} tokens: {:8.1} -> {:8.1} us, {:+.1} %, {:?}",
+                best[0] * 1e6,
+                best[1] * 1e6,
+                (best[1] / best[0] - 1.0) * 100.0,
+                TokenInt8Kernel::of(planes[0][1].0, tokens as u32)
+            );
         }
     }
 }

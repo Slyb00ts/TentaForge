@@ -1202,6 +1202,20 @@ mod imp {
             }
         }
 
+        /// **Lays the per-token INT8 road's planes in the order its products read fastest**, once the engine is cut
+        /// (`DenseEngine::lay_token_int8`); nothing on another engine or where the road does not run.
+        pub(crate) fn lay_token_int8(
+            &mut self,
+            arena: &mut tenta_pool_runtime::weights::StreamArena<PlatformBuffer>,
+        ) -> crate::refusal::AppleResult<()> {
+            match self {
+                Self::Dense(engine) if engine.token_int8_runs() => {
+                    engine.lay_token_int8(arena.resident_mut().bytes_mut())
+                }
+                _ => Ok(()),
+            }
+        }
+
         /// Group 22 belongs to the device. NemoChonk Nano verifies on every seat where its passes run on the device alone,
         /// and none under the exact plan, whose recurrence stores every row it runs.
         /// Engines that do not size lanes keep the role absent.
@@ -4444,6 +4458,13 @@ mod imp {
             &mut self,
             _on: bool,
             _arena: &tenta_pool_runtime::weights::StreamArena<PlatformBuffer>,
+        ) -> crate::refusal::AppleResult<()> {
+            match *self {}
+        }
+
+        pub(crate) fn lay_token_int8(
+            &mut self,
+            _arena: &mut tenta_pool_runtime::weights::StreamArena<PlatformBuffer>,
         ) -> crate::refusal::AppleResult<()> {
             match *self {}
         }

@@ -8,8 +8,9 @@
 //! for Muse Glimmer): [`KernelSet::token_int8_quantize`] answers `quantize_token_int8`'s codes, run sums and scale, and
 //! [`KernelSet::token_int8_product`] answers `q4_k_runs_int8_product`, bit for bit, at any token count and in any
 //! batch: a run's integer dot is exact in any order, and every kernel runs the one `fma` chain over the runs in K order
-//! (`token_int8_tests` holds both). The plane is read where the file lays it (row-major 144-byte `block_q4_K`), admitted
-//! once by [`Q4kRunsShape::admit`] over the shared load rule.
+//! (`token_int8_tests` holds both). The plane is admitted once by [`Q4kRunsShape::admit`] over the shared load rule and read
+//! where the file lays it (row-major 144-byte `block_q4_K`) or in the tiles [`Q4kRunsShape::lay_tile`] made of it: every
+//! kernel is built for both orders (`_laid`).
 //!
 //! **Which kernel.** One token runs the vector product (`token_int8_q4k_vec_t<TB>_l<lanes>`, a weight row's lanes
 //! reading its blocks where they lie and summing each run's dot exactly in `f32`); more run the matrix units
@@ -35,9 +36,17 @@ const VECTOR_TOKEN_TILES: [u32; 4] = [1, 2, 4, 8];
 /// The lanes a weight row of the vector product takes: 8 (eight a run) or 32 (eight a run, four runs a step).
 const VECTOR_ROW_LANES: [u32; 2] = [8, 32];
 
-/// The tiles of the matrix units (`token_int8_q4k_gemm_<BM>_<BN>`): tokens by weight rows. The 16-, 32- and 32-row
-/// tiles of 16 and 32 tokens read the next run's codes while a run's product runs; the 64-row prompt tiles do not.
-const MATRIX_TILES: [(u32, u32); 5] = [(16, 16), (32, 16), (32, 32), (64, 64), (128, 64)];
+/// The tiles of the matrix units (`token_int8_q4k_gemm_<BM>_<BN>`): tokens by weight rows. The tiles of
+/// 16 and 32 rows read the next run's codes while a run's product runs; the 64-row prompt tiles do not.
+const MATRIX_TILES: [(u32, u32); 7] = [
+    (16, 16),
+    (32, 16),
+    (32, 32),
+    (64, 16),
+    (64, 32),
+    (64, 64),
+    (128, 64),
+];
 
 /// The weight rows of a native tile (`TI8_NATIVE_ROWS` of the source).
 const NATIVE_ROWS: usize = 16;
@@ -51,6 +60,10 @@ const NARROW_ROWS: u32 = 1024;
 /// A plane past the narrow ones of at most this many rows is short: its one-token product takes 8 lanes a row (a row
 /// a lane group fills the device there), and its vector product runs to 3 tokens.
 const SHORT_ROWS: u32 = 4096;
+
+/// A laid plane of at most this many runs over all its tiles of sixteen rows is light (Muse Glimmer's q, gate and o
+/// hold 6,656, its feed-forward planes 32,448): its passes of 9 to 64 tokens take tiles of fewer rows.
+const LIGHT_PLANE_RUNS: u32 = 16_384;
 
 /// A plane of at least this many rows is a head: its few-token products take the 32-token tile.
 const HEAD_ROWS: u32 = 100_000;
@@ -72,19 +85,55 @@ const POST_NORM_HELD: usize = 16;
 /// `TI8_GATE_THREADS` of the source: a run a SIMD group, so the sigmoid gate takes rows of at most 256 columns each.
 const GATE_THREADS: usize = 512;
 
-/// The token-int8 pipelines, built with the matrix-unit library.
-pub(super) struct TokenInt8Pipelines {
-    quantize: MetalPipeline,
+/// The product's pipelines over planes of one order.
+struct ProductPipelines {
     /// `token_int8_q4k_vec_t<TB>_l<lanes>`, by [`VECTOR_TOKEN_TILES`] then [`VECTOR_ROW_LANES`].
     vector: Vec<MetalPipeline>,
     /// `token_int8_q4k_gemm_<BM>_<BN>`, by [`MATRIX_TILES`].
     gemm: Vec<MetalPipeline>,
     /// `token_int8_q4k_native_<S>`, by [`NATIVE_GROUPS`].
     native: Vec<MetalPipeline>,
+}
+
+/// The token-int8 pipelines, built with the matrix-unit library.
+pub(super) struct TokenInt8Pipelines {
+    quantize: MetalPipeline,
+    /// The product over planes as the file lays them, and over laid ones ([`Q4kRunsShape::is_laid`]).
+    filed: ProductPipelines,
+    laid: ProductPipelines,
     sigmoid_gate: MetalPipeline,
     post_norm: MetalPipeline,
     silu_peaks: MetalPipeline,
     quantize_peaked: MetalPipeline,
+}
+
+impl ProductPipelines {
+    fn build(
+        pipeline: &impl Fn(&str) -> Result<MetalPipeline, MetalError>,
+        order: &str,
+    ) -> Result<Self, MetalError> {
+        Ok(Self {
+            vector: VECTOR_TOKEN_TILES
+                .iter()
+                .flat_map(|tokens| {
+                    VECTOR_ROW_LANES
+                        .iter()
+                        .map(move |lanes| format!("token_int8_q4k_vec_t{tokens}_l{lanes}{order}"))
+                })
+                .map(|name| pipeline(&name))
+                .collect::<Result<_, _>>()?,
+            gemm: MATRIX_TILES
+                .iter()
+                .map(|(tokens, rows)| {
+                    pipeline(&format!("token_int8_q4k_gemm_{tokens}_{rows}{order}"))
+                })
+                .collect::<Result<_, _>>()?,
+            native: NATIVE_GROUPS
+                .iter()
+                .map(|groups| pipeline(&format!("token_int8_q4k_native_{groups}{order}")))
+                .collect::<Result<_, _>>()?,
+        })
+    }
 }
 
 impl TokenInt8Pipelines {
@@ -93,23 +142,8 @@ impl TokenInt8Pipelines {
     ) -> Result<Self, MetalError> {
         Ok(Self {
             quantize: pipeline("token_int8_quantize")?,
-            vector: VECTOR_TOKEN_TILES
-                .iter()
-                .flat_map(|tokens| {
-                    VECTOR_ROW_LANES
-                        .iter()
-                        .map(move |lanes| format!("token_int8_q4k_vec_t{tokens}_l{lanes}"))
-                })
-                .map(|name| pipeline(&name))
-                .collect::<Result<_, _>>()?,
-            gemm: MATRIX_TILES
-                .iter()
-                .map(|(tokens, rows)| pipeline(&format!("token_int8_q4k_gemm_{tokens}_{rows}")))
-                .collect::<Result<_, _>>()?,
-            native: NATIVE_GROUPS
-                .iter()
-                .map(|groups| pipeline(&format!("token_int8_q4k_native_{groups}")))
-                .collect::<Result<_, _>>()?,
+            filed: ProductPipelines::build(&pipeline, "")?,
+            laid: ProductPipelines::build(&pipeline, "_laid")?,
             sigmoid_gate: pipeline("token_int8_sigmoid_gate")?,
             post_norm: pipeline("token_int8_post_norm")?,
             silu_peaks: pipeline("token_int8_silu_peaks")?,
@@ -145,6 +179,13 @@ impl TokenInt8Kernel {
     ///   0.212, down 0.196 and 0.300, the head 1.57 and 1.68), over two SIMD groups where a row is short, else four;
     /// - to 16 tokens the 16 x 16 tile, the head the 32 x 16 tile; to 32 the 32 x 32 tile; to 64 the 64 x 64 tile (the
     ///   head 32 x 32: 2.71 against 3.01), and past 64 the 128 x 64 tile.
+    ///
+    /// A laid plane has its own row of choices (`token_int8_tests::token_int8_order_speed` and one grid of its tiles,
+    /// 2026-12-27, M5 Max, diagnostic, sustained, compilers beside it, us in the file's order and laid): the native tile
+    /// from two tokens on (at 8: q 39.6 and 36.2, k 20.4 and 17.7, o 39.6 and 36.0, ffn 176 and 149, down 196 and 181);
+    /// past 8 the narrow and the light planes on tiles of fewer rows, whose next run is read ahead (at 64: q 82 and 78,
+    /// k 51 and 44, o 67 and 57; on the file order's tiles they lose 15 to 35 %), and the 64 x 64 tile for every
+    /// longer pass (at 512: ffn 1,566 and 1,518, down 1,777 and 1,643).
     #[must_use]
     pub fn of(shape: Q4kRunsShape, tokens: u32) -> Self {
         let rows = shape.rows();
@@ -160,7 +201,18 @@ impl TokenInt8Kernel {
         let short = !narrow && rows <= SHORT_ROWS;
         let head = rows >= HEAD_ROWS;
         let native = |groups: u32| Self::Native { groups };
-        if tokens <= 1 {
+        if shape.is_laid() && tokens > *TOKEN_INT8_NATIVE_TOKENS.end() {
+            let light = shape.rows() / 16 * (shape.columns() / 256) <= LIGHT_PLANE_RUNS;
+            match tokens {
+                _ if narrow => matrix(64, 16),
+                0..=16 if light => matrix(32, 16),
+                17..=32 if short => matrix(32, 16),
+                0..=16 => matrix(16, 16),
+                17..=32 => matrix(32, 32),
+                33..=64 if light => matrix(64, 32),
+                _ => matrix(64, 64),
+            }
+        } else if tokens <= 1 {
             vector(if short { 8 } else { 32 })
         } else if narrow {
             match tokens {
@@ -169,10 +221,11 @@ impl TokenInt8Kernel {
                 9..=16 => matrix(32, 16),
                 _ => matrix(32, 32),
             }
-        } else if tokens == 2 && shape.columns() < 2 * rows {
+        } else if tokens == 2 && !shape.is_laid() && shape.columns() < 2 * rows {
             vector(8)
         } else {
             match tokens {
+                0..=8 if shape.is_laid() => native(if short { 2 } else { 4 }),
                 0..=8 => native(if shape.columns() <= FEW_COLUMNS { 2 } else { 4 }),
                 9..=16 if head => matrix(32, 16),
                 9..=16 => matrix(16, 16),
@@ -527,6 +580,11 @@ impl KernelSet {
     ) -> Result<MetalDispatch<'a>, MetalError> {
         const KERNEL: &str = "token_int8_product";
         let pipelines = self.token_int8_pipelines(KERNEL)?;
+        let products = if shape.is_laid() {
+            &pipelines.laid
+        } else {
+            &pipelines.filed
+        };
         if tokens == 0 {
             return Err(refuse(KERNEL, "no tokens".to_owned()));
         }
@@ -561,15 +619,26 @@ impl KernelSet {
                             format!("no vector kernel of {tile} tokens and {lanes} lanes a row"),
                         )
                     })?;
-                let rows_a_group = VECTOR_SIMD_GROUPS * 32 / lanes as usize;
+                // a laid plane's threadgroup takes a tile whole
+                let (rows_a_group, threads) = if shape.is_laid() {
+                    (
+                        Q4kRunsShape::LAID_ROWS,
+                        Q4kRunsShape::LAID_ROWS * lanes as usize,
+                    )
+                } else {
+                    (
+                        VECTOR_SIMD_GROUPS * 32 / lanes as usize,
+                        VECTOR_SIMD_GROUPS * 32,
+                    )
+                };
                 (
-                    &pipelines.vector[at.0 * VECTOR_ROW_LANES.len() + at.1],
+                    &products.vector[at.0 * VECTOR_ROW_LANES.len() + at.1],
                     [
                         rows.div_ceil(rows_a_group),
                         (tokens as usize).div_ceil(tile as usize),
                         1,
                     ],
-                    VECTOR_SIMD_GROUPS * 32,
+                    threads,
                 )
             }
             TokenInt8Kernel::Matrix {
@@ -586,7 +655,7 @@ impl KernelSet {
                         )
                     })?;
                 (
-                    &pipelines.gemm[at],
+                    &products.gemm[at],
                     [
                         rows.div_ceil(tile_rows as usize),
                         (tokens as usize).div_ceil(tile as usize),
@@ -607,7 +676,7 @@ impl KernelSet {
                         )
                     })?;
                 (
-                    &pipelines.native[at],
+                    &products.native[at],
                     [rows.div_ceil(NATIVE_ROWS), 1, 1],
                     groups as usize * 32,
                 )

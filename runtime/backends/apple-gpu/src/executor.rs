@@ -2076,7 +2076,7 @@ impl AppleBackend {
         if let Some(ack) = self.load_acks.get_mut(&load.0.raw) {
             ack.state = LoadState::Poisoned;
         }
-        let model = match session.seal_any()? {
+        let mut model = match session.seal_any()? {
             model_load::Sealed::Model(model) => model,
             model_load::Sealed::Drafter(mut drafter) => {
                 drafter.lay_expert_banks()?;
@@ -2103,7 +2103,7 @@ impl AppleBackend {
             .get(&workspace_raw)
             .map(|record| record.policy)
             .ok_or(AppleRefusal::UnknownHandle(AppleHandleKind::Model))?;
-        let engine = {
+        let mut engine = {
             let record = self
                 .devices
                 .get(&model.device)
@@ -2119,6 +2119,8 @@ impl AppleBackend {
             };
             cut_engine(&record.device, &model, &policy, fit, workspace_raw)?
         };
+        // before anything reads the arena through the engine, or is lent it
+        engine.engine.lay_token_int8(&mut model.arena)?;
         let (raw, generation) = self.raw();
         if let Some(record) = self.workspaces.get_mut(&workspace_raw) {
             record.model = Some(raw);

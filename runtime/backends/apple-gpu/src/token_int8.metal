@@ -80,6 +80,42 @@ static inline float2 ti8_header_terms(uint4 head) {
     return float2(d * float(head.y & 63u), -(dmin * float(head.z & 63u)));
 }
 
+// **A plane's two orders.** The file's: rows of 144-byte blocks, a run's header and then its 128 code bytes. Laid (the
+// host's `lay_token_int8`, once a load): tiles of sixteen rows, each a run after a run; a run is its sixteen rows' headers,
+// eight bytes each (`d` and `dmin`, then the row's one scale and one minimum), and then their code bytes, one row behind
+// another: seventeen lines of 128 bytes. The bytes that repeated the scale and the minimum are left behind the tile,
+// unread. A threadgroup of a tile then reads one stream, 136 bytes a row's run where the file's order reads 144.
+constant uint TI8_LAID_ROWS = 16;
+constant uint TI8_CODE_BYTES = 128;
+constant uint TI8_LAID_RUN_BYTES = (TI8_LAID_ROWS + 1) * TI8_CODE_BYTES;
+
+template <bool LAID>
+struct Ti8Row {
+    device const uchar *codes;
+    device const uchar *head;
+
+    static Ti8Row of(device const uchar *weights, uint row, uint runs) {
+        if (LAID) {
+            device const uchar *tile = weights + ulong(row / TI8_LAID_ROWS) * runs * (TI8_LAID_ROWS * TI8_BLOCK_BYTES);
+            const uint own = row % TI8_LAID_ROWS;
+            return Ti8Row{tile + (own + 1) * TI8_CODE_BYTES, tile + own * 8};
+        }
+        device const uchar *first = weights + ulong(row) * runs * TI8_BLOCK_BYTES;
+        return Ti8Row{first + 16, first};
+    }
+    // the 128 code bytes of run `b`
+    device const uchar *codes_of(uint b) const {
+        return codes + b * (LAID ? TI8_LAID_RUN_BYTES : TI8_BLOCK_BYTES);
+    }
+    uint4 head_of(uint b) const {
+        if (LAID) {
+            const uint2 own = *(device const uint2 *)(head + b * TI8_LAID_RUN_BYTES);
+            return uint4(own.x, own.y, own.y >> 8, 0u);
+        }
+        return uint4(*(device const packed_uint4 *)(head + b * TI8_BLOCK_BYTES));
+    }
+};
+
 struct TokenInt8QuantizeParams {
     uint tokens;
     uint columns;
@@ -415,7 +451,7 @@ struct TokenInt8ProductParams {
     uint columns;
 };
 
-// The SIMD groups of a vector product's threadgroup.
+// The SIMD groups of a vector product's threadgroup over the file's order; a laid plane's takes a tile of rows whole.
 constant uint TI8_VEC_SIMD_GROUPS = 2;
 
 // **The few-row vector product** (one token, two or three, or up to eight over a narrow plane): `8 G` lanes a weight row, eight lanes
@@ -427,7 +463,7 @@ constant uint TI8_VEC_SIMD_GROUPS = 2;
 // (exact integers) over its eight lanes, and every lane of the row then runs the chain over the step's runs in K order, each run's dot and terms read
 // from its eight lanes' first. `TB` tokens a threadgroup: the weights are read once for all of them. A token's output
 // is the same chain whatever `TB` and `G` are.
-template <uint TB, uint G>
+template <uint TB, uint G, bool LAID>
 kernel void token_int8_q4k_vec(device const uchar *weights [[buffer(0)]],
                                device const char *codes [[buffer(1)]],
                                device const int *run_sums [[buffer(2)]],
@@ -440,7 +476,8 @@ kernel void token_int8_q4k_vec(device const uchar *weights [[buffer(0)]],
     constexpr uint ROW_LANES = 8 * G;
     constexpr uint SIMD_ROWS = 32 / ROW_LANES;
     const uint runs = params.columns / TI8_RUN;
-    const uint wanted = (group.x * TI8_VEC_SIMD_GROUPS + simd_group) * SIMD_ROWS + lane / ROW_LANES;
+    constexpr uint GROUP_ROWS = LAID ? TI8_LAID_ROWS : TI8_VEC_SIMD_GROUPS * SIMD_ROWS;
+    const uint wanted = group.x * GROUP_ROWS + simd_group * SIMD_ROWS + lane / ROW_LANES;
     // a lane past the plane reads its last row and writes nothing: its row's shuffles stay whole
     const uint row = min(wanted, params.rows - 1);
     const uint part = (lane % ROW_LANES) / 8;
@@ -448,10 +485,9 @@ kernel void token_int8_q4k_vec(device const uchar *weights [[buffer(0)]],
     const uint piece = lane % 8;
     const uint first_token = group.y * TB;
     const uint count = min(TB, params.tokens - first_token);
-    device const uchar *plane = weights + ulong(row) * runs * TI8_BLOCK_BYTES;
+    const Ti8Row<LAID> own = Ti8Row<LAID>::of(weights, row, runs);
     // a lane's 16 bytes are half `piece % 2` of chunk `piece / 2`: low codes there, high ones 32 on
     const uint code_at = 64 * (piece / 2) + 16 * (piece % 2);
-    const uint byte_at = 16 + 16 * piece;
     float acc[TB];
     _Pragma("unroll") for (uint t = 0; t < TB; ++t) {
         acc[t] = 0.0f;
@@ -459,9 +495,8 @@ kernel void token_int8_q4k_vec(device const uchar *weights [[buffer(0)]],
     for (uint b0 = 0; b0 < runs; b0 += G) {
         // a part past the last run reads the last run and is left out of the chain
         const uint b = min(b0 + part, runs - 1);
-        device const uchar *block = plane + b * TI8_BLOCK_BYTES;
-        const float2 terms = ti8_header_terms(uint4(*(device const packed_uint4 *)block));
-        const uint4 q = uint4(*(device const packed_uint4 *)(block + byte_at));
+        const float2 terms = ti8_header_terms(own.head_of(b));
+        const uint4 q = uint4(*(device const packed_uint4 *)(own.codes_of(b) + 16 * piece));
         Ti8WordNibbles nibbles[4];
         _Pragma("unroll") for (uint i = 0; i < 4; ++i) {
             nibbles[i] = ti8_word_nibbles(q[i]);
@@ -507,16 +542,18 @@ kernel void token_int8_q4k_vec(device const uchar *weights [[buffer(0)]],
     }
 }
 
-#define TI8_VEC(name, tb, g)                                                                                \
-    template [[host_name(name)]] kernel void token_int8_q4k_vec<tb, g>(                                     \
+#define TI8_VEC(name, tb, g, laid)                                                                          \
+    template [[host_name(name)]] kernel void token_int8_q4k_vec<tb, g, laid>(                                     \
         device const uchar *weights [[buffer(0)]], device const char *codes [[buffer(1)]],                  \
         device const int *run_sums [[buffer(2)]], device const float *scales [[buffer(3)]],                 \
         device float *output [[buffer(4)]], constant TokenInt8ProductParams &params [[buffer(5)]],          \
         uint2 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],              \
         uint simd_group [[simdgroup_index_in_threadgroup]]);
 #define TI8_VEC_WIDTHS(tb)                                                                                  \
-    TI8_VEC("token_int8_q4k_vec_t" #tb "_l8", tb, 1)                                                        \
-    TI8_VEC("token_int8_q4k_vec_t" #tb "_l32", tb, 4)
+    TI8_VEC("token_int8_q4k_vec_t" #tb "_l8", tb, 1, false)                                                 \
+    TI8_VEC("token_int8_q4k_vec_t" #tb "_l32", tb, 4, false)                                                \
+    TI8_VEC("token_int8_q4k_vec_t" #tb "_l8_laid", tb, 1, true)                                             \
+    TI8_VEC("token_int8_q4k_vec_t" #tb "_l32_laid", tb, 4, true)
 TI8_VEC_WIDTHS(1)
 TI8_VEC_WIDTHS(2)
 TI8_VEC_WIDTHS(4)
@@ -530,7 +567,7 @@ constant uint TI8_STAGED_STRIDE = TI8_RUN + 16;
 // codes are staged as int8 (a nibble plane split by two masks, four codes an operation), the
 // tokens' codes read as a tensor from device memory, and one `matmul2d` of K = 256 writes the run's exact `int32` dots;
 // each element then takes its two `fma`s of the chain.
-template <uint BM, uint BN, bool PREFETCH>
+template <uint BM, uint BN, bool PREFETCH, bool LAID>
 kernel void token_int8_q4k_gemm(device const uchar *weights [[buffer(0)]],
                                 device const char *act [[buffer(1)]],
                                 device const int *run_sums [[buffer(2)]],
@@ -578,23 +615,22 @@ kernel void token_int8_q4k_gemm(device const uchar *weights [[buffer(0)]],
     // wait) each run's are read as it is staged. A row past the plane reads the last row; its outputs are never written.
     constexpr uint ITEMS = BN * 8 / THREADS;
     const uint piece = thread_index % 8;
-    device const uchar *from[ITEMS];
+    Ti8Row<LAID> from[ITEMS];
     uint4 held[ITEMS];
     uint4 head[ITEMS];
     _Pragma("unroll") for (uint i = 0; i < ITEMS; ++i) {
         const uint row = min(first_row + (thread_index + i * THREADS) / 8, params.rows - 1);
-        from[i] = weights + ulong(row) * runs * TI8_BLOCK_BYTES;
-        held[i] = PREFETCH ? *(device const uint4 *)(from[i] + 16 + 16 * piece) : uint4(0);
-        head[i] = PREFETCH && piece == 0 ? *(device const uint4 *)from[i] : uint4(0);
+        from[i] = Ti8Row<LAID>::of(weights, row, runs);
+        held[i] = PREFETCH ? *(device const uint4 *)(from[i].codes_of(0) + 16 * piece) : uint4(0);
+        head[i] = PREFETCH && piece == 0 ? from[i].head_of(0) : uint4(0);
     }
     for (uint b = 0; b < runs; ++b) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (!PREFETCH) {
             _Pragma("unroll") for (uint i = 0; i < ITEMS; ++i) {
-                device const uchar *block = from[i] + b * TI8_BLOCK_BYTES;
-                held[i] = *(device const uint4 *)(block + 16 + 16 * piece);
+                held[i] = *(device const uint4 *)(from[i].codes_of(b) + 16 * piece);
                 if (piece == 0) {
-                    head[i] = *(device const uint4 *)block;
+                    head[i] = from[i].head_of(b);
                 }
             }
         }
@@ -613,10 +649,9 @@ kernel void token_int8_q4k_gemm(device const uchar *weights [[buffer(0)]],
         }
         if (PREFETCH && b + 1 < runs) {
             _Pragma("unroll") for (uint i = 0; i < ITEMS; ++i) {
-                device const uchar *block = from[i] + (b + 1) * TI8_BLOCK_BYTES;
-                held[i] = *(device const uint4 *)(block + 16 + 16 * piece);
+                held[i] = *(device const uint4 *)(from[i].codes_of(b + 1) + 16 * piece);
                 if (piece == 0) {
-                    head[i] = *(device const uint4 *)block;
+                    head[i] = from[i].head_of(b + 1);
                 }
             }
         }
@@ -639,15 +674,20 @@ kernel void token_int8_q4k_gemm(device const uchar *weights [[buffer(0)]],
     }
 }
 
-#define TI8_GEMM(name, bm, bn, prefetch)                                                                    \
-    template [[host_name(name)]] kernel void token_int8_q4k_gemm<bm, bn, prefetch>(                                       \
+#define TI8_GEMM_AS(name, bm, bn, prefetch, laid)                                                              \
+    template [[host_name(name)]] kernel void token_int8_q4k_gemm<bm, bn, prefetch, laid>(                                       \
         device const uchar *weights [[buffer(0)]], device const char *act [[buffer(1)]],                    \
         device const int *run_sums [[buffer(2)]], device const float *scales [[buffer(3)]],                 \
         device float *output [[buffer(4)]], constant TokenInt8ProductParams &params [[buffer(5)]],          \
         uint2 tile [[threadgroup_position_in_grid]], uint thread_index [[thread_index_in_threadgroup]]);
+#define TI8_GEMM(name, bm, bn, prefetch)                                                                    \
+    TI8_GEMM_AS(name, bm, bn, prefetch, false)                                                              \
+    TI8_GEMM_AS(name "_laid", bm, bn, prefetch, true)
 TI8_GEMM("token_int8_q4k_gemm_16_16", 16, 16, true)
 TI8_GEMM("token_int8_q4k_gemm_32_16", 32, 16, true)
 TI8_GEMM("token_int8_q4k_gemm_32_32", 32, 32, true)
+TI8_GEMM("token_int8_q4k_gemm_64_16", 64, 16, true)
+TI8_GEMM("token_int8_q4k_gemm_64_32", 64, 32, true)
 TI8_GEMM("token_int8_q4k_gemm_64_64", 64, 64, false)
 TI8_GEMM("token_int8_q4k_gemm_128_64", 128, 64, false)
 
@@ -661,7 +701,7 @@ TI8_GEMM("token_int8_q4k_gemm_128_64", 128, 64, false)
 constant uint TI8_NATIVE_TOKENS = 8;
 constant uint TI8_NATIVE_ROWS = 16;
 
-template <uint S>
+template <uint S, bool LAID>
 kernel void token_int8_q4k_native(device const uchar *weights [[buffer(0)]],
                                   device const uchar *act [[buffer(1)]],
                                   device const int *run_sums [[buffer(2)]],
@@ -684,7 +724,11 @@ kernel void token_int8_q4k_native(device const uchar *weights [[buffer(0)]],
 
     const uint first_row = tile * BN;
     const uint runs = params.columns / TI8_RUN;
-    const uint nibbles = runs * 2 * TI8_BLOCK_BYTES;
+    static_assert(BN == TI8_LAID_ROWS, "a native tile is a laid plane's");
+    // the plane's 4-bit rows as the units read them: the file's own, or a laid tile's, a row a run
+    const uint nibbles = LAID ? TI8_RUN : runs * 2 * TI8_BLOCK_BYTES;
+    const uint nibble_rows = LAID ? (BN + 1) * runs : params.rows;
+    const ulong plane_at = LAID ? ulong(tile) * runs * (BN * TI8_BLOCK_BYTES) : 0;
     constexpr auto descriptor =
         matmul2d_descriptor(BM, BN, TI8_RUN, false, true, false, matmul2d_descriptor::mode::multiply);
     matmul2d<descriptor, execution_simdgroup> op;
@@ -693,7 +737,7 @@ kernel void token_int8_q4k_native(device const uchar *weights [[buffer(0)]],
         dextents<int32_t, 2>(int32_t(params.columns), int32_t(2 * params.tokens)),
         array<int32_t, 2>{1, int32_t(params.columns)});
     tensor<device uint4b_format, dextents<int32_t, 2>, tensor_inline> plane(
-        (device uchar *)weights, dextents<int32_t, 2>(int32_t(nibbles), int32_t(params.rows)),
+        (device uchar *)weights + plane_at, dextents<int32_t, 2>(int32_t(nibbles), int32_t(nibble_rows)),
         array<int32_t, 2>{1, int32_t(nibbles)});
     auto a0 = split_codes.slice(0, 0);
     auto w0 = plane.slice(0, 0);
@@ -712,15 +756,14 @@ kernel void token_int8_q4k_native(device const uchar *weights [[buffer(0)]],
         // a side past the last run reads the last one and is left out of the chain
         const uint b = min(turn + side, runs - 1);
         auto a = split_codes.slice(int32_t(b * TI8_RUN), 0);
-        auto w = plane.slice(int32_t(b * 2 * TI8_BLOCK_BYTES + 32), int32_t(first_row));
+        auto w = plane.slice(LAID ? 0 : int32_t(b * 2 * TI8_BLOCK_BYTES + 32), int32_t(LAID ? b * (BN + 1) + 1 : first_row));
         op.run(a, w, sums);
         _Pragma("unroll") for (uint e = 0; e < CAP; ++e) {
             dots[now][side][answer_of[e]] = sums[e];
         }
         if (lane < BN) {
             const uint row = min(first_row + lane, params.rows - 1);
-            device const uchar *block = weights + (ulong(row) * runs + b) * TI8_BLOCK_BYTES;
-            run_terms[now][side][lane] = ti8_header_terms(uint4(*(device const packed_uint4 *)block));
+            run_terms[now][side][lane] = ti8_header_terms(Ti8Row<LAID>::of(weights, row, runs).head_of(b));
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         _Pragma("unroll") for (uint i = 0; i < OWN; ++i) {
@@ -748,12 +791,14 @@ kernel void token_int8_q4k_native(device const uchar *weights [[buffer(0)]],
     }
 }
 
-#define TI8_NATIVE(name, s)                                                                                 \
-    template [[host_name(name)]] kernel void token_int8_q4k_native<s>(                                      \
+#define TI8_NATIVE(name, s, laid)                                                                           \
+    template [[host_name(name)]] kernel void token_int8_q4k_native<s, laid>(                                      \
         device const uchar *weights [[buffer(0)]], device const uchar *act [[buffer(1)]],                   \
         device const int *run_sums [[buffer(2)]], device const float *scales [[buffer(3)]],                 \
         device float *output [[buffer(4)]], constant TokenInt8ProductParams &params [[buffer(5)]],          \
         uint tile [[threadgroup_position_in_grid]], uint side [[simdgroup_index_in_threadgroup]],           \
         uint lane [[thread_index_in_simdgroup]], uint thread_index [[thread_index_in_threadgroup]]);
-TI8_NATIVE("token_int8_q4k_native_2", 2)
-TI8_NATIVE("token_int8_q4k_native_4", 4)
+TI8_NATIVE("token_int8_q4k_native_2", 2, false)
+TI8_NATIVE("token_int8_q4k_native_4", 4, false)
+TI8_NATIVE("token_int8_q4k_native_2_laid", 2, true)
+TI8_NATIVE("token_int8_q4k_native_4_laid", 4, true)

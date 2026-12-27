@@ -88,6 +88,8 @@ struct Image {
     metadata: ResidentMetadata,
     weights: HostWeights,
     constants: Vec<u8>,
+    /// Muse Glimmer's per-token INT8 planes once the first engine over this image laid them ([`load`]).
+    laid: OnceLock<crate::engine::TokenInt8Planes>,
 }
 
 /// **Page-aligned host memory a device reads in place** (`newBufferWithBytesNoCopy`, [`MetalDevice::wrap_mapped`]): the
@@ -202,6 +204,7 @@ impl Image {
             metadata,
             weights,
             constants,
+            laid: OnceLock::new(),
         })
     }
 
@@ -253,6 +256,13 @@ impl Image {
 
     /// Muse Glimmer's image, as [`Self::get`].
     fn glimmer() -> Option<&'static Self> {
+        static IMAGE: OnceLock<Option<Image>> = OnceLock::new();
+        Self::kept(&IMAGE, MODEL_GLIMMER)
+    }
+
+    /// Muse Glimmer's image in the file's order, which the exact road reads ([`load_exact`]): an image of its own, for
+    /// [`load`] lays [`Self::glimmer`]'s planes.
+    fn glimmer_as_filed() -> Option<&'static Self> {
         static IMAGE: OnceLock<Option<Image>> = OnceLock::new();
         Self::kept(&IMAGE, MODEL_GLIMMER)
     }
@@ -310,7 +320,34 @@ fn load(
     seats: usize,
     window: usize,
 ) -> (DenseEngine, MetalBuffer) {
-    let mut engine = DenseEngine::new(
+    let (mut engine, mut weights) = load_exact(device, image, seats, window);
+    // Muse Glimmer's serving default: the per-token INT8 road, its planes laid as a seal lays them, once an image
+    if image.metadata.muse_glimmer.is_some() {
+        if let Some(planes) = image.laid.get() {
+            engine.take_token_int8(planes.clone());
+        } else {
+            engine
+                .set_token_int8(true, &arena(&weights))
+                .expect("the per-token INT8 road");
+            engine
+                .lay_token_int8(weights.as_bytes_mut())
+                .expect("the planes laid");
+            let planes = engine.token_int8_as_laid().expect("the road runs");
+            assert!(image.laid.set(planes).is_ok(), "laid once");
+        }
+    }
+    (engine, weights)
+}
+
+/// [`load`] without Muse Glimmer's INT8 road: its exact products, which read the planes as the file lays them
+/// ([`Image::glimmer_as_filed`]).
+fn load_exact(
+    device: &MetalDevice,
+    image: &Image,
+    seats: usize,
+    window: usize,
+) -> (DenseEngine, MetalBuffer) {
+    let engine = DenseEngine::new(
         device,
         &image.metadata,
         &image.constants,
@@ -320,12 +357,6 @@ fn load(
     )
     .expect("the engine");
     let weights = image.weights.on(device);
-    // Muse Glimmer's serving default: the per-token INT8 road (the exact road's test turns it off)
-    if image.metadata.muse_glimmer.is_some() {
-        engine
-            .set_token_int8(true, &arena(&weights))
-            .expect("the per-token INT8 road");
-    }
     (engine, weights)
 }
 
@@ -4344,6 +4375,25 @@ fn muse_glimmer_answers_the_int8_oracles_goldens() {
     glimmer_answers_the_goldens("int4-q4_k-int8-half-kv", true);
 }
 
+/// Muse Glimmer's image and engine on the per-token INT8 road where `int8`, else on the exact road.
+fn load_glimmer(
+    device: &MetalDevice,
+    int8: bool,
+    window: usize,
+) -> Option<(&'static Image, DenseEngine, MetalBuffer)> {
+    let image = if int8 {
+        Image::glimmer()
+    } else {
+        Image::glimmer_as_filed()
+    }?;
+    let (engine, weights) = if int8 {
+        load(device, image, 1, window)
+    } else {
+        load_exact(device, image, 1, window)
+    };
+    Some((image, engine, weights))
+}
+
 /// The top-two gap (the golden's or the device's own) under which the INT8 road's greedy token may differ from the
 /// golden's.
 const INT8_TIE: f32 = 1.0;
@@ -4380,18 +4430,14 @@ fn muse_glimmer_decode_step_split() {
             &["sigmoid_gate", "gemma4_gate_f32", "scale_in_place"],
         ),
     ];
-    let Some(image) = Image::glimmer() else {
-        return;
-    };
     let Opened { device, .. } = &open!();
     for int8 in [false, true] {
         let rounds: &[(&str, &[&str])] = if int8 { &families } else { &families[..1] };
-        let (mut engine, weights) =
-            load(device, image, 1, 1_024 + 2 * (rounds.len() + 1) * STEPS + 2);
+        let window = 1_024 + 2 * (rounds.len() + 1) * STEPS + 2;
+        let Some((_, mut engine, weights)) = load_glimmer(device, int8, window) else {
+            return;
+        };
         let arena = arena(&weights);
-        engine
-            .set_token_int8(int8, &arena)
-            .expect("the road asked for");
         engine
             .step_from(device, &arena, 0, 0, &prompt(9, 1_024), PASS, Pick::Nothing)
             .expect("the prompt");
@@ -4440,17 +4486,13 @@ fn muse_glimmer_decode_step_split() {
 #[test]
 #[ignore = "opens the Metal device"]
 fn muse_glimmer_int8_road_holds_the_quality_guard() {
-    let Some(image) = Image::glimmer() else {
-        return;
-    };
     let Opened { device, .. } = &open!();
     let mut means = Vec::new();
     for (name, int8) in [("exact", false), ("int8", true)] {
-        let (mut engine, weights) = load(device, image, 1, 1_024);
+        let Some((_, mut engine, weights)) = load_glimmer(device, int8, 1_024) else {
+            return;
+        };
         let arena = arena(&weights);
-        engine
-            .set_token_int8(int8, &arena)
-            .expect("the road asked for");
         let mut nll = Vec::new();
         for text in QUALITY_TEXTS {
             engine.set_prompt_rows(true);
@@ -4505,17 +4547,13 @@ fn muse_glimmer_int8_road_holds_the_quality_guard() {
 
 /// Meta's file against `release`'s goldens, on the per-token INT8 road where `int8`, else the exact road.
 fn glimmer_answers_the_goldens(release: &str, int8: bool) {
-    let Some(image) = Image::glimmer() else {
-        return;
-    };
     let Opened { device, .. } = &open!();
     let window = (ORACLE_SYSTEM.len() + 32 + ORACLE_STEPS + 1).next_multiple_of(1_024);
     let tie = if int8 { INT8_TIE } else { 2.0 * BOUND };
-    let (mut engine, weights) = load(device, image, 1, window);
+    let Some((_, mut engine, weights)) = load_glimmer(device, int8, window) else {
+        return;
+    };
     let arena = arena(&weights);
-    engine
-        .set_token_int8(int8, &arena)
-        .expect("the road asked for");
     assert_eq!(engine.token_int8_runs(), int8);
     let (mut worst, mut ties, mut differing) = (0.0_f32, 0_usize, Vec::new());
     for (prompt, turn) in ORACLE_TURNS.iter().enumerate() {

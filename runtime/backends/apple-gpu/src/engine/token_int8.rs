@@ -16,6 +16,13 @@
 //! run and refuses the road, naming the plane, its row and block. A run of layers streamed from disk, a device without
 //! the matrix units and a model with no `Q4_K` planes refuse it too; nothing changes then.
 //!
+//! **The layers' planes are laid in tiles once the engine is cut** ([`DenseEngine::lay_token_int8`],
+//! [`Q4kRunsShape::lay_tile`]), in place in the sealed arena: a threadgroup then reads one stream of weights and 136
+//! bytes a run where the file's order takes 144, at 2 to 8 rows about a tenth of a verify, no bit moved
+//! (`evidence/TF-P02-142/apple-glimmer-laid-planes-20261227.md`). The head keeps the file's order: the drafter reads it
+//! by the ordinary `Q4_K` products, and so may no other reader of a laid plane ([`DenseEngine::weights`]'s callers ask
+//! [`DenseEngine::laid_token_int8`]).
+//!
 //! **Its scratch is the W8A8 road's three roles** (`gemma4::I8_ROLES`): the codes, the scales (one a token) and the run
 //! sums, priced and kept for a Muse Glimmer load (`placement::gemma4_pass_scratch_buffers`).
 
@@ -26,6 +33,7 @@ use crate::shape::Q4kRunsShape;
 use tenta_schedule::plane::Plane;
 
 /// **The planes the road reads**, each admitted as one-run rows, by their offset in the arena.
+#[derive(Clone)]
 pub(crate) struct TokenInt8Planes {
     shapes: Vec<(u64, Q4kRunsShape)>,
     /// The widest input a product reads: the scratch's codes and run sums are cut for it.
@@ -153,6 +161,81 @@ impl DenseEngine {
                 .token_int8
                 .as_ref()
                 .is_some_and(|planes| planes.shape_of(plane).is_some())
+    }
+
+    /// The road's planes, as they lie now: what a second engine over the same arena takes ([`Self::take_token_int8`]).
+    #[cfg(test)]
+    pub(crate) fn token_int8_as_laid(&self) -> Option<TokenInt8Planes> {
+        self.token_int8.as_deref().cloned()
+    }
+
+    /// Runs the road over an arena another engine of the same program admitted and laid.
+    #[cfg(test)]
+    pub(crate) fn take_token_int8(&mut self, planes: TokenInt8Planes) {
+        self.token_int8 = Some(Box::new(planes));
+    }
+
+    /// Whether `plane` lies in tiles, which the per-token INT8 products alone read.
+    pub(super) fn laid_token_int8(&self, plane: Plane) -> bool {
+        self.token_int8
+            .as_ref()
+            .and_then(|planes| planes.shape_of(plane))
+            .is_some_and(Q4kRunsShape::is_laid)
+    }
+
+    /// **Lays the road's planes in tiles**, in place in `arena`, the resident arena the engine was cut from: every plane
+    /// but the head, on several threads. Nothing where the road does not run or its planes lie so already; a plane that
+    /// is not whole tiles keeps the file's order. To be called before the first pass, by the arena's one owner.
+    ///
+    /// # Errors
+    ///
+    /// A plane past the arena, with no plane laid.
+    pub(crate) fn lay_token_int8(&mut self, arena: &mut [u8]) -> AppleResult<()> {
+        let head = match &self.program {
+            EngineProgram::Gemma4(program) => program.head_plane().offset,
+            EngineProgram::Dense(_) => return Ok(()),
+        };
+        let base = self.weights_base;
+        let Some(planes) = self.token_int8.as_mut() else {
+            return Ok(());
+        };
+        let mut tiles: Vec<&mut [u8]> = Vec::new();
+        let mut shapes = planes.shapes.clone();
+        let (mut rest, mut at) = (arena, 0_usize);
+        for (offset, shape) in &mut shapes {
+            let Some(laid) = shape.laid().filter(|_| *offset != head && !shape.is_laid()) else {
+                continue;
+            };
+            let from = usize::try_from(*offset)
+                .ok()
+                .and_then(|offset| offset.checked_add(base))
+                .and_then(|from| from.checked_sub(at))
+                .ok_or(AppleRefusal::OutOfRange)?;
+            let (_, behind) = rest
+                .split_at_mut_checked(from)
+                .ok_or(AppleRefusal::OutOfRange)?;
+            let (plane, behind) = behind
+                .split_at_mut_checked(shape.weight_bytes())
+                .ok_or(AppleRefusal::OutOfRange)?;
+            tiles.extend(plane.chunks_exact_mut(shape.tile_bytes()));
+            at += from + shape.weight_bytes();
+            rest = behind;
+            *shape = laid;
+        }
+        let threads = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+        let per = tiles.len().div_ceil(threads.clamp(1, 16)).max(1);
+        std::thread::scope(|scope| {
+            for own in tiles.chunks_mut(per) {
+                scope.spawn(move || {
+                    let mut held = Vec::new();
+                    for tile in own {
+                        Q4kRunsShape::lay_tile(tile, &mut held);
+                    }
+                });
+            }
+        });
+        planes.shapes = shapes;
+        Ok(())
     }
 
     /// **The per-token INT8 product of `plane`** where the road runs and reads it: the group's input quantised once

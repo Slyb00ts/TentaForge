@@ -37,6 +37,8 @@ pub(crate) mod gemma4;
 pub(crate) mod picks;
 mod seat_image;
 mod token_int8;
+#[cfg(test)]
+pub(crate) use token_int8::TokenInt8Planes;
 mod transfer;
 
 use crate::pass_scratch::PassScratch;
@@ -942,6 +944,12 @@ impl DenseEngine {
                         self.half_ready.set(false);
                     }
                     return Ok(());
+                }
+                if self.laid_token_int8(plane) {
+                    return Err(AppleRefusal::NotComputed(
+                        "a product other than the per-token INT8 one reads a plane laid in its tiles"
+                            .to_owned(),
+                    ));
                 }
                 if int8_scratch
                     && self
