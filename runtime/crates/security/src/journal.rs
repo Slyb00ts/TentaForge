@@ -339,6 +339,18 @@ impl FileAuthorityLedger {
     }
 }
 
+impl Drop for FileAuthorityLedger {
+    /// Unlocks before the file closes. The lock belongs to the open file, not to this descriptor of it: a child process
+    /// another thread is starting holds a copy of every descriptor until it runs its program, and a close alone leaves the
+    /// ledger owned until then. Nothing is left to write here: every append and the header are flushed before their call
+    /// returns.
+    fn drop(&mut self) {
+        if let Some(lock) = &self.lock {
+            let _ = fs2::FileExt::unlock(lock);
+        }
+    }
+}
+
 impl AuthorityLedger for FileAuthorityLedger {
     fn acquire_exclusive(&mut self) -> SecurityResult<()> {
         if self.lock.is_some() {
@@ -1195,6 +1207,36 @@ mod tests {
         assert!(result.is_err());
         let _ = std::fs::remove_file(&ledger_path);
         let _ = std::fs::remove_file(&header_path);
+    }
+
+    /// **A ledger let go can be owned again at once, a copy of its descriptor open elsewhere or not.** The copy stands for the
+    /// one a child process holds between its start and its program.
+    ///
+    /// **Mutation.** Drop the unlock from `FileAuthorityLedger`'s drop: the second owner is refused.
+    #[test]
+    #[cfg(unix)]
+    fn a_ledger_let_go_is_free_though_a_child_holds_its_descriptor() {
+        let ledger_path = std::env::temp_dir().join(format!(
+            "tenta-security-let-go-{}.ledger",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&ledger_path);
+        let mut first = FileAuthorityLedger::at(&ledger_path);
+        first.acquire_exclusive().expect("the first owner");
+        let the_childs = first
+            .lock
+            .as_ref()
+            .expect("an owned ledger's lock")
+            .try_clone()
+            .expect("a copy of the descriptor");
+        let mut second = FileAuthorityLedger::at(&ledger_path);
+        assert!(second.acquire_exclusive().is_err(), "owned twice");
+        drop(first);
+        second
+            .acquire_exclusive()
+            .expect("a ledger let go was still owned");
+        drop(the_childs);
+        let _ = std::fs::remove_file(&ledger_path);
     }
 
     #[test]

@@ -17491,7 +17491,7 @@ fn a_restarted_engine_reads_nothing_a_previous_run_left_and_deletes_it() {
 /// both write, neither publishes over the other, and dropping one deletes its own bodies and leaves
 /// the other's.
 ///
-/// **Mutation.** Drop the `try_lock_exclusive` from `SealedMedium::hold`: the first world opens a
+/// **Mutation.** Drop the `try_lock_exclusive` from `SealedMedium::lock`: the first world opens a
 /// directory another process holds, and this fails. **Mutation.** Drop the writer identity from
 /// `name_of`: the two runtimes publish over each other's names and the file count fails.
 #[test]
@@ -17521,6 +17521,7 @@ fn a_directory_is_one_processs_and_its_runtimes_share_it() {
         directory.join("prefix-00000000000000ff").exists(),
         "a refused runtime deleted the other process's file"
     );
+    fs2::FileExt::unlock(&other_process).expect("the other process lets go");
     drop(other_process);
 
     let mut first = disk_only_world(&directory, 8, crate::execute::PrefixSharing::Disabled);

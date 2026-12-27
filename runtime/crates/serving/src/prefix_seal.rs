@@ -896,10 +896,19 @@ impl PrefixKeyRing {
 /// delete this process's bodies from under it without either being told.
 #[derive(Debug)]
 struct HeldDirectory {
-    /// Held for its lock. Closing it releases the lock.
-    _lock: std::fs::File,
+    /// Held for its lock, released by the drop.
+    lock: std::fs::File,
     /// Prefix-tier names found and deleted when this process first opened the directory.
     purged: usize,
+}
+
+impl Drop for HeldDirectory {
+    /// Unlocks before the file closes. The lock belongs to the open file, not to this descriptor of it: a child process
+    /// another thread is starting holds a copy of every descriptor until it runs its program, and a close alone leaves
+    /// the directory locked until then.
+    fn drop(&mut self) {
+        let _ = fs2::FileExt::unlock(&self.lock);
+    }
 }
 
 /// **Deletes what earlier runs left of ephemeral prefix tiers under `root`** (the review of 61a57bea9, its Low 2: since each
@@ -1125,29 +1134,12 @@ impl SealedMedium {
                 directory.display()
             )
         })?;
-        Ok(HeldDirectory {
-            _lock: lock,
-            purged: 0,
-        })
+        Ok(HeldDirectory { lock, purged: 0 })
     }
 
     /// Locks `directory` for this process and deletes what a previous run left.
     fn hold(directory: &Path) -> Result<HeldDirectory, String> {
-        let lock_path = directory.join(PREFIX_LOCK_NAME);
-        let lock = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&lock_path)
-            .map_err(|error| format!("{} cannot be opened: {error}", lock_path.display()))?;
-        fs2::FileExt::try_lock_exclusive(&lock).map_err(|error| {
-            format!(
-                "{} cannot be locked for this process ({error}): another process holds it, or the \
-                 filesystem does not lock; give each server its own directory",
-                directory.display()
-            )
-        })?;
+        let mut held = Self::lock(directory)?;
         let (purged, unremoved) = Self::purge(directory, PREFIX_NAME_PREFIX).ok_or_else(|| {
             format!(
                 "{} cannot be listed to delete what an earlier run left",
@@ -1165,10 +1157,8 @@ impl SealedMedium {
                 directory.display()
             ));
         }
-        Ok(HeldDirectory {
-            _lock: lock,
-            purged,
-        })
+        held.purged = purged;
+        Ok(held)
     }
 
     /// Deletes every entry of `directory` whose name starts with `prefix` and is a name a prefix tier
@@ -2006,6 +1996,25 @@ mod tests {
         ] {
             assert!(!is_a_prefix_tier_name(theirs), "{theirs}");
         }
+    }
+
+    /// **A directory let go is free at once, a copy of its descriptor open elsewhere or not.** The copy stands for the one a
+    /// child process holds between its start and its program: other tests start children beside
+    /// this one, and a tier opened again in that moment was refused its own directory.
+    ///
+    /// **Mutation.** Drop the unlock from `HeldDirectory`'s drop: the second hold is refused.
+    #[test]
+    fn a_directory_let_go_is_free_though_a_child_holds_its_descriptor() {
+        let directory =
+            std::env::temp_dir().join(format!("tenta-let-go-test-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).expect("the directory");
+        let held = SealedMedium::hold(&directory).expect("the first hold");
+        let the_childs = held.lock.try_clone().expect("a copy of the descriptor");
+        assert!(SealedMedium::hold(&directory).is_err(), "held twice");
+        drop(held);
+        SealedMedium::hold(&directory).expect("a directory let go was still locked");
+        drop(the_childs);
+        let _ = std::fs::remove_dir_all(&directory);
     }
 
     /// **A key that has issued every nonce refuses instead of wrapping.**
