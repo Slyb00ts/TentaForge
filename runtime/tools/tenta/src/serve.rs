@@ -6438,6 +6438,7 @@ impl ServingHost {
             )?;
             if let Some(room) = &device_room {
                 assembly.runtime.join_device_room(room);
+                assembly.runtime.name_in_device_room(&name);
             }
             if paired {
                 println!("tenta vision_tower attached=true model={name}");

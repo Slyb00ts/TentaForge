@@ -28,7 +28,8 @@ pub const WANT_STANDS: Duration = Duration::from_secs(2);
 /// **How long a model's want may be silent and still be the same episode**: a waiting request says its want again at
 /// every refused attempt (10 ms to a second apart), so a want said within this of the model's last one is the same
 /// request still waiting; one said after a longer silence is another wait (the first was seated or left). What a
-/// giver bounds an irreversible give by: one dropped idle seat a want-episode ([`RoomSeat::others_want_episode`]).
+/// giver bounds an irreversible give by: one dropped idle seat a want-episode ([`RoomSeat::others_want_episode`]), the
+/// next only once the last had a move's patience to cure it.
 pub const WANT_EPISODE_GAP: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Default)]
@@ -58,6 +59,10 @@ struct State {
     /// succeeds, or the held seat's chunk fits; another seat of the model is not the landing), and spent once
     /// [`RoomSeat::give_on_its_way`]'s patience passes.
     given: BTreeMap<u64, Given>,
+    /// What each model is called ([`RoomSeat::called`]).
+    names: BTreeMap<u64, String>,
+    /// How often each model committed a step or a chunk ([`RoomSeat::progressed`]).
+    progress: BTreeMap<u64, u64>,
     /// **How many times a model of this device gave room the others can take** ([`RoomSeat::note_give`]): a model
     /// whose request waits for room reads it to ask again as soon as a give lands ([`RoomSeat::gives`]).
     gives: u64,
@@ -228,6 +233,54 @@ impl RoomSeat {
         } else {
             state.live.insert(self.owner, flows);
         }
+    }
+
+    /// **This model committed a step or a chunk**: a request of another model that waits for its room waits on.
+    pub fn progressed(&self) {
+        let mut state = lock(&self.room.state);
+        let count = state.progress.entry(self.owner).or_default();
+        *count = count.wrapping_add(1);
+    }
+
+    /// **What this model is called** in the line of a request that waited for it.
+    pub fn called(&self, name: &str) {
+        let mut state = lock(&self.room.state);
+        state.names.insert(self.owner, name.to_owned());
+    }
+
+    /// The other models that offer something or have a flow open, each with what: `large(an-idle-context)`.
+    #[must_use]
+    pub fn others_offering(&self) -> String {
+        let state = lock(&self.room.state);
+        let others = state
+            .offers
+            .iter()
+            .filter(|(owner, _)| **owner != self.owner);
+        let words = others.filter_map(|(owner, offer)| {
+            let what = match offer {
+                Some(u64::MAX) => "a-live-seat-to-spill",
+                Some(_) => "an-idle-context",
+                None if state.live.contains_key(owner) => "a-request-in-flight",
+                None => return None,
+            };
+            let name = state.names.get(owner);
+            Some(format!(
+                "{}({what})",
+                name.map_or("unnamed", String::as_str)
+            ))
+        });
+        words.collect::<Vec<_>>().join(",")
+    }
+
+    /// How often the other models of the device committed something so far.
+    #[must_use]
+    pub fn others_progress(&self) -> u64 {
+        let state = lock(&self.room.state);
+        let others = state
+            .progress
+            .iter()
+            .filter(|(owner, _)| **owner != self.owner);
+        others.fold(0, |sum, (_, count)| sum.wrapping_add(*count))
     }
 
     /// Whether another model of the device has a flow open.
@@ -546,6 +599,8 @@ impl Drop for RoomSeat {
         state.writing.remove(&self.owner);
         state.landing.remove(&self.owner);
         state.live.remove(&self.owner);
+        state.names.remove(&self.owner);
+        state.progress.remove(&self.owner);
     }
 }
 

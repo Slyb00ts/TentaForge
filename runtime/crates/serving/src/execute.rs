@@ -23235,8 +23235,14 @@ pub struct ExecutorFlowRuntime {
     /// ([`Self::move_idle_seat_whole`]), so one line is said a seat and reason.
     seat_export_said: RefCell<std::collections::BTreeMap<u32, &'static str>>,
     /// **The want-episode an idle seat was last dropped whole for** ([`Self::drop_idle_seat`],
-    /// [`crate::device_room::RoomSeat::others_want_episode`]): no second seat goes for the same wait.
-    last_drop: std::cell::Cell<Option<u64>>,
+    /// [`crate::device_room::RoomSeat::others_want_episode`]) and when: no second seat goes for the same wait until that
+    /// one had [`ROOM_MOVE_PATIENCE`] to cure it.
+    last_drop: std::cell::Cell<Option<(u64, std::time::Instant)>>,
+    /// **What this model last gave of its cache for a step short of a record** ([`Self::room_for_a_shortfall`]): when, the bytes
+    /// the record was short of, and what the model had committed by then ([`Self::commits`]).
+    record_given: std::cell::Cell<Option<(std::time::Instant, u64, u64)>>,
+    /// The steps and chunks this model committed ([`FlowRuntime::note_progress`]).
+    commits: std::cell::Cell<u64>,
     /// **The seats whose last spill for another model gave no room, with what they stood at then**
     /// ([`Self::spill_gave_nothing`]).
     spills_answered_zero: RefCell<std::collections::BTreeMap<u32, ZeroSpill>>,
@@ -23899,7 +23905,7 @@ struct SeatResidency {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SwapRecord {
     /// The parked-prefix handle the seat's region is held under in the executor's store; `None`
-    /// once the copy is known lost.
+    /// once the copy is known lost, and for a prompt of which nothing was written.
     handle: Option<u64>,
     /// How many positions the seat stood at: what it holds again when it comes back.
     positions: usize,
@@ -24038,6 +24044,8 @@ impl ExecutorFlowRuntime {
             seat_wait_since: std::cell::Cell::new(None),
             seat_export_said: RefCell::new(std::collections::BTreeMap::new()),
             last_drop: std::cell::Cell::new(None),
+            record_given: std::cell::Cell::new(None),
+            commits: std::cell::Cell::new(0),
             spills_answered_zero: RefCell::new(std::collections::BTreeMap::new()),
             zero_spill_episode: RefCell::new(std::collections::BTreeMap::new()),
             ring_seats: RefCell::new(std::collections::HashSet::new()),
@@ -27537,10 +27545,11 @@ impl ExecutorFlowRuntime {
     /// | own step | bytes | any | the cache arm, then idle seats moved or parked | - | `a_step_short_of_a_record_takes_no_idle_seat_by_the_block_arm` (its bytes case) |
     /// | one shortage, two roads | state, ring | any | one seat | one entry | `one_shortage_gives_one_seat_whichever_road_answers_it` |
     /// | another model | bytes | on the grid | moved (R1) before any spill | - | `a_seat_no_move_took_is_dropped_though_the_backend_images_seats` |
-    /// | another model | bytes | off the grid | spilled (R2), then dropped once a wait where its spill gave nothing (R4), all before a live seat is spilled | - | `another_models_idle_seat_gives_before_a_live_seat_is_touched`, `another_models_wait_takes_one_idle_seat_whatever_the_devices_free_memory_does` |
+    /// | another model | bytes | off the grid | spilled (R2), then dropped once a wait where its spill gave nothing (R4; the next one a move patience later), all before a live seat is spilled | - | `another_models_idle_seat_gives_before_a_live_seat_is_touched`, `another_models_wait_takes_one_idle_seat_whatever_the_devices_free_memory_does` |
     /// | another model | bytes | engine busy | kept | - | `a_seat_no_move_took_is_dropped_though_the_backend_images_seats` |
-    /// | another model | state, ring | off the grid | dropped, no spill asked, one a wait | - | `a_want_for_a_record_takes_one_idle_seat_and_asks_no_spill` |
+    /// | another model | state, ring | off the grid | dropped, no spill asked, one a wait and move patience | - | `a_want_for_a_record_takes_one_idle_seat_and_asks_no_spill` |
     /// | another model | any | the anchor oldest | the next idle seat | - | `with_the_anchor_oldest_the_next_idle_seat_is_dropped` |
+    /// | another model | any | the anchor alone, no move, spill or cut takes it | offered to nobody | - | `an_anchor_nothing_takes_is_offered_to_nobody` |
     /// | another model | any | a slot reused after a remembered refusal | asked again | - | `a_slots_remembered_refusal_goes_when_its_context_changes` |
     /// | any | - | owed, then seated again | part of no give | removed | `a_seat_owed_its_retire_that_a_new_request_takes_is_part_of_no_give` |
     /// | any | - | moving for a record, its model idle | collected and retired by the serve round while rounds run (with nothing open or queued anywhere the round ends and it is collected at the next request anywhere: the record matters only when someone wants it) | owed, then removed | UNTESTED (the serve loop has no seam) |
@@ -28019,6 +28028,14 @@ impl ExecutorFlowRuntime {
             for spill in spills.values_mut() {
                 spill.asked = spill.asked.checked_sub(by).unwrap_or(spill.asked);
             }
+        }
+        if let Some((episode, at)) = self.last_drop.get() {
+            let at = at.checked_sub(by).unwrap_or(at);
+            self.last_drop.set(Some((episode, at)));
+        }
+        if let Some((at, bytes, commits)) = self.record_given.get() {
+            let at = at.checked_sub(by).unwrap_or(at);
+            self.record_given.set(Some((at, bytes, commits)));
         }
         if let Ok(mut gives) = self.cache_gives.try_borrow_mut() {
             for give in gives.values_mut() {
@@ -31644,6 +31661,13 @@ impl ExecutorFlowRuntime {
         }
     }
 
+    /// **What this model is called** to the device's others ([`crate::device_room::RoomSeat::called`]).
+    pub fn name_in_device_room(&self, name: &str) {
+        if let Some(room) = &self.device_room {
+            room.called(name);
+        }
+    }
+
     /// **How many gives the device this model shares a budget with has seen** ([`crate::device_room::RoomSeat::gives`]),
     /// zero with no shared device: what a serve loop compares to ask a waiting request again as soon as room was given.
     #[must_use]
@@ -31784,7 +31808,7 @@ impl ExecutorFlowRuntime {
                     .try_borrow()
                     .is_ok_and(|executor| executor.moves_asynchronously());
                 if asynchronous {
-                    // **R4, the last rung: ONE dropped seat a want-episode** (the reviews of 8b1bf21ec and
+                    // **R4, the last rung: ONE dropped seat a want-episode and patience** (the reviews of 8b1bf21ec and
                     // 671c25c4b: each drop woke the waiter, which was refused again and asked for the next seat;
                     // then a bound read from the device's free bytes was reset by any other seat's growth). The
                     // drop counts no give, and no further seat goes for the same wait
@@ -31819,14 +31843,24 @@ impl ExecutorFlowRuntime {
                                 refused == seat && !self.refusal_may_pass(*seat, why)
                             })
                     });
+                    // **and the next one, where the wait still stands past the patience of the last**: four prompts of
+                    // a small model stood three minutes beside a large idle one that had dropped one seat for their
+                    // wait and went on offering the rest (one RTX 3090, 2026-12-27)
+                    let now = self.room_now();
+                    let may_drop = |episode: u64| {
+                        self.last_drop.get().is_none_or(|(last, at)| {
+                            last != episode
+                                || now.saturating_duration_since(at) >= ROOM_MOVE_PATIENCE
+                        })
+                    };
                     match (droppable, episode) {
-                        (Some(seat), Some(episode)) if self.last_drop.get() != Some(episode) => {
+                        (Some(seat), Some(episode)) if may_drop(episode) => {
                             let held = self
                                 .executor
                                 .try_borrow()
                                 .map_or(0, |executor| executor.held_blocks_now(seat));
                             self.drop_idle_seat(seat)?;
-                            self.last_drop.set(Some(episode));
+                            self.last_drop.set(Some((episode, now)));
                             // the driver retires the dropped seat at this boundary, so its record comes back
                             // (`give_records_back`); the waiting request finds it at its own timed retry
                             self.records_wanted.set(true);
@@ -32027,6 +32061,9 @@ impl ExecutorFlowRuntime {
         let Some(room) = &self.device_room else {
             return;
         };
+        let kept = self
+            .anchor_nothing_takes()
+            .map(|anchor| anchor.get() as usize);
         let (Ok(residency), Ok(active)) = (self.residency.try_borrow(), self.active.try_borrow())
         else {
             return;
@@ -32035,6 +32072,7 @@ impl ExecutorFlowRuntime {
             .iter()
             .enumerate()
             .filter(|(index, _)| !active.get(*index).copied().unwrap_or(false))
+            .filter(|(index, held)| held.is_some() && Some(*index) != kept)
             .filter_map(|(_, held)| held.as_ref().map(|held| held.stamp))
             .min();
         // **and the oldest cached prefix no request holds** (the Mac's broker run of 2026-11-16: a model whose idle room
@@ -32060,6 +32098,21 @@ impl ExecutorFlowRuntime {
                 .is_ok_and(|executor| executor.spills_seats());
         let oldest = oldest.or(live.then_some(u64::MAX));
         room.offer(oldest);
+    }
+
+    /// **The anchor seat, where nothing it holds can be given**: its move was refused for good, no spill and no cut takes
+    /// from it, and it is never dropped. It is offered to nobody: a request of another model waits for what is offered.
+    fn anchor_nothing_takes(&self) -> Option<RequestSlotId> {
+        let anchor = {
+            let executor = self.executor.try_borrow().ok()?;
+            (!executor.spills_seats() && !executor.seats_rewind())
+                .then(|| executor.anchor_seat())
+                .flatten()?
+        };
+        let said = self.seat_export_said.try_borrow().ok()?;
+        let why = said.get(&anchor.get())?;
+        // (a tier that declines or a hold below may answer otherwise at the next ask, as the ladder reads them)
+        (refused_for_good(why) && !matches!(*why, "tier-declines" | "held-below")).then_some(anchor)
     }
 
     /// The idle seats holding a residency, other than `except`, **least recently used first**: the
@@ -34149,8 +34202,22 @@ impl ExecutorFlowRuntime {
         // kept); one a standing want. The cache arm below is for the ask after it
         let records = short.is_some_and(|short| short.records);
         let lane = short.is_some_and(|short| short.lane);
+        // **a give that left the same record as short as it was cured nothing** (2026-12-27, one RTX 3090: four prompts short
+        // of a ring that no room could make were given a cached prefix every ten seconds, each time at the end of a wait of
+        // ten, so the first of them ended after 51): the next one goes once the last had its patience to cure the step, and
+        // the road does not say again that room is coming
+        let in_vain = self
+            .record_given
+            .get()
+            .filter(|_| records && ticket.is_none())
+            .filter(|&(_, bytes, commits)| {
+                commits == self.commits.get() && short.is_some_and(|short| short.bytes >= bytes)
+            })
+            .map(|(at, ..)| at);
         // a give of this model's own still on its way: the road answers that room is coming, never `Nothing`
         let mut record_coming = false;
+        // (an idle seat goes at every boundary until none is left, so its gives end by themselves and each is room coming)
+        let mut seat_gave = false;
         // **a prompt seen once goes before an idle seat** (the ladder's leftover): where cached prefixes of prompts nobody
         // came back for, settled a minute, alone make the shortfall, they are given back first and the idle seats keep
         // their conversations; once a shortfall, as the cache arm below is
@@ -34169,7 +34236,10 @@ impl ExecutorFlowRuntime {
                 .own_idle_seat_for_a_record(slot, lane)
                 .unwrap_or(OwnGive::Nothing)
             {
-                OwnGive::Gave => gave = true,
+                OwnGive::Gave => {
+                    gave = true;
+                    seat_gave = true;
+                }
                 OwnGive::Coming => record_coming = true,
                 OwnGive::Nothing => {}
             }
@@ -34187,8 +34257,15 @@ impl ExecutorFlowRuntime {
         let spent = match ticket {
             Some(ticket) => coming > 0 && self.seat_given_for.get() == Some(ticket),
             None => {
-                ask.cache_given
-                    && (records || !self.cache_gives_again(slot, (held, left.unwrap_or(0)), coming))
+                let again = if records {
+                    coming == 0
+                        && in_vain.is_some_and(|at| {
+                            now.saturating_duration_since(at) >= ROOM_MOVE_PATIENCE
+                        })
+                } else {
+                    self.cache_gives_again(slot, (held, left.unwrap_or(0)), coming)
+                };
+                ask.cache_given && !again
             }
         };
         if !gave
@@ -34237,14 +34314,24 @@ impl ExecutorFlowRuntime {
             }
         }
         self.busy_ask.set(Some(ask));
+        if let Some(short) = short.filter(|_| gave && !seat_gave && records && ticket.is_none()) {
+            self.record_given
+                .set(Some((now, short.bytes, self.commits.get())));
+        }
         // **the rule is the device's, not the model's** (the review of c7cb7cf4b): under one byte budget another
         // model's request in flight frees room for this one when it ends
         let device = self
             .device_room
             .as_ref()
             .is_some_and(|room| room.others_offer() || room.others_live());
-        if gave || record_coming || self.demotions_coming() > 0 || self.imports_moving() || device {
+        if (gave && (in_vain.is_none() || seat_gave))
+            || record_coming
+            || self.demotions_coming() > 0
+            || self.imports_moving()
+        {
             (BusyRoom::MayCome, gave)
+        } else if device {
+            (BusyRoom::Offered, gave)
         } else {
             (BusyRoom::Nothing, gave)
         }
@@ -35118,13 +35205,30 @@ impl FlowRuntime for ExecutorFlowRuntime {
             return BusyRoom::MayCome;
         }
         match self.room_for_a_shortfall(slot, None, short).0 {
-            BusyRoom::Nothing if moving => BusyRoom::MayCome,
+            BusyRoom::Nothing | BusyRoom::Offered if moving => BusyRoom::MayCome,
             room => room,
         }
     }
 
     fn note_gap_left(&self, left: Option<std::time::Duration>) {
         self.gap_left.set(left);
+    }
+
+    fn note_progress(&self) {
+        self.commits.set(self.commits.get().wrapping_add(1));
+        if let Some(room) = &self.device_room {
+            room.progressed();
+        }
+    }
+
+    fn others_offering(&self) -> String {
+        let room = self.device_room.as_ref();
+        room.map_or_else(String::new, crate::device_room::RoomSeat::others_offering)
+    }
+
+    fn others_progress(&self) -> u64 {
+        let room = self.device_room.as_ref();
+        room.map_or(0, crate::device_room::RoomSeat::others_progress)
     }
 
     fn note_prompts_writing(&self, writing: bool) {
@@ -35395,7 +35499,12 @@ impl FlowRuntime for ExecutorFlowRuntime {
                         subject: "the executor",
                         reason: "was running a step when a seat was swapped out".to_owned(),
                     })?;
-            let mut swapped = executor.swap_out_seat(slot, positions, handle)?;
+            // (a prompt nothing of is written yet has no image: its blocks and promise go back, and it comes back empty)
+            let mut swapped = if positions == 0 {
+                executor.release_seat(slot).map(|()| true)?
+            } else {
+                executor.swap_out_seat(slot, positions, handle)?
+            };
             // **a live seat's swap goes before an idle ring park** (ADR-0069 amendment of 2026-12-06): the store's
             // least recently used ring parks are given back until the swap lands or none is left
             // (one give-back that did not help ends it, as for a park: a refusal no room cures drains nothing)
@@ -35434,7 +35543,7 @@ impl FlowRuntime for ExecutorFlowRuntime {
         self.set_swap_record(
             slot,
             Some(SwapRecord {
-                handle: Some(handle),
+                handle: (positions > 0).then_some(handle),
                 positions,
                 growing,
             }),
@@ -35450,8 +35559,11 @@ impl FlowRuntime for ExecutorFlowRuntime {
         let Some(record) = self.swap_record(slot) else {
             return Ok(crate::ports::SwapIn::Lost);
         };
-        let Some(handle) = record.handle else {
-            return Ok(crate::ports::SwapIn::Lost);
+        // (a prompt of which nothing was written left no copy)
+        let handle = match record.handle {
+            Some(handle) => handle,
+            None if record.positions == 0 => 0,
+            None => return Ok(crate::ports::SwapIn::Lost),
         };
         let (_, ceiling) = record.growing;
         // **Its promise first, with room for the seats beside it to top up once**: asked as one larger promise, then cut back
@@ -35480,7 +35592,12 @@ impl FlowRuntime for ExecutorFlowRuntime {
             let _released = executor.reserve_seat(slot, 0);
             return Err(refusal);
         }
-        let restored = match executor.swap_in_seat(slot, handle, record.positions) {
+        let restored = if record.positions == 0 {
+            Ok(Some(0))
+        } else {
+            executor.swap_in_seat(slot, handle, record.positions)
+        };
+        let restored = match restored {
             Ok(restored) => restored,
             Err(refusal) => {
                 let _released = executor.release_seat(slot);

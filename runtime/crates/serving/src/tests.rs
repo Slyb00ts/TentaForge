@@ -5684,7 +5684,9 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
     }
 
     fn parked_prefix_capacity(&self) -> usize {
-        usize::from(self.parks)
+        // (a figure of whole-window copies on the block grid: a store of seats parked where they stand answers none, though
+        // it parks them, as NVIDIA's does for a model whose state is folded)
+        usize::from(self.parks && self.rewinds)
     }
 
     fn last_park_short_of_room(&self) -> bool {
@@ -28982,6 +28984,52 @@ fn a_step_short_of_a_record_gives_an_idle_seat_by_the_ladder() {
     );
 }
 
+/// **A give that leaves a record as short as it was does not begin the wait again** (2026-12-27, one RTX 3090: a prompt beside an
+/// idle model was short of a ring no room could make; its own model gave a cached prefix every ten seconds, each one said "room
+/// may come", and a wait of ten seconds ended after 51): the first give says so, those behind it do not, two seconds apart, until
+/// the model commits something.
+///
+/// **Mutations.** Say room may come at every give: a second one is read. Give once a want: the second prefix stays.
+#[test]
+fn a_give_that_cures_nothing_does_not_begin_the_wait_again() {
+    use crate::ports::{BusyRoom, FlowRuntime};
+    let room = crate::device_room::DeviceRoom::new();
+    let steps = ScriptedSteps::new(vec![0; 64])
+        .sharing_blocks()
+        .budgeted(100_000);
+    let mut world = ConcurrentWorld::over(steps).expect("a world");
+    world.runtime.join_device_room(&room);
+    let other = room.join();
+    other.offer(Some(1));
+    run_one(&mut world, &long_generation()).expect("the first request is answered");
+    run_one(&mut world, &unrelated_generation()).expect("the second request is answered");
+    world.seat(&generation()).expect("seated");
+    let slot = world.serving.in_flight_slots()[0].1;
+    {
+        let mut steps = world.steps.borrow_mut();
+        steps.busy_short_bytes = Some(64);
+        steps.busy_short_records = true;
+    }
+    // (what the road answered, and whether a prefix or an idle seat went for it)
+    let ask = |world: &ConcurrentWorld| {
+        let given = || {
+            let steps = world.steps.borrow();
+            steps.share_calls.len() + steps.seat_log.len()
+        };
+        let before = given();
+        let answer = world.runtime.room_for_a_busy_step(slot);
+        (answer, given() > before)
+    };
+    let first = ask(&world);
+    assert_eq!(first, (BusyRoom::MayCome, true), "the first give");
+    let rest = ask(&world);
+    assert_eq!(rest, (BusyRoom::Offered, false), "it has its two seconds");
+    let patience = crate::execute::ROOM_MOVE_PATIENCE;
+    world.runtime.age_demotions_for_test(patience);
+    let second = ask(&world);
+    assert_eq!(second, (BusyRoom::Offered, true), "cured nothing");
+}
+
 /// **A verify refused for the room of its rows is given the seats of requests that are over, one a boundary, and cached prefixes
 /// once none is left; behind a request that waits for room it is given nothing** (two R9700s, NemoChonk Nano, 2026-12-26: 16
 /// clients behind a load of 32 wrote 1,079 tokens a second where a fresh server wrote 1,407).
@@ -29923,6 +29971,8 @@ fn seats_that_all_wait_end_one_by_one_the_most_recently_admitted_first() {
 fn of_half_written_prompts_that_all_wait_the_oldest_wins() {
     let steps = ScriptedSteps::new(Vec::new()).holding(vec![vec![0, 1, 6]; 4]);
     let mut world = ConcurrentWorld::over(steps).expect("a four-seat world");
+    // (a server that swaps no seat out: the plan gives its models no store)
+    world.runtime = world.runtime.swapping_seats(false);
     world
         .serving
         .set_lone_busy_patience(std::time::Duration::from_millis(60));
@@ -29962,9 +30012,175 @@ fn of_half_written_prompts_that_all_wait_the_oldest_wins() {
             "{request:?} ended otherwise: {refusal:?}"
         );
     }
+    // (no store for a swapped seat: no prompt gives way, and each ends as it always did)
+    assert_eq!(world.serving.preemption_counts().preempted, 0);
     let ended: Vec<_> = ended.iter().map(|(request, _)| *request).collect();
     let youngest_first: Vec<_> = seated[1..].iter().rev().copied().collect();
     assert_eq!(ended, youngest_first, "not the last seated first");
+}
+
+/// **Prompts that wait on each other give way one by one and are all answered** (one RTX 3090, 2026-12-27: six seated
+/// prompts of 2K tokens each lacked the same 249 blocks, nothing decoded, and two were refused `429`): six prompts of one
+/// length, and every chunk is refused while more than one of them holds blocks, for the whole run. The last admitted goes
+/// out first, none comes back before one it gave way to is done, none goes out more than [`GIVES_WAY_AT_MOST`] times, a
+/// newcomer is not seated while one is out, and all six answer what they answer with room to spare: with nothing of the
+/// prompts written and with a chunk of each, for a
+/// model whose seats rewind and for one whose state is folded.
+///
+/// **Mutation.** Bring a prompt back while the others still wait (`stays_out` answering false): one is out and in again.
+/// Count a seat that is out among those that wait behind one (`youngest_waiting`): the second never gives way. Bring all of
+/// them back once one is done (`the_others_stay_out` left out): the last admitted goes out five times.
+#[test]
+fn prompts_that_wait_on_each_other_give_way_and_are_all_answered() {
+    const SEATS: usize = 6;
+    let run = |started: bool, folded: bool, short: bool| {
+        let shape = |steps: ScriptedSteps| {
+            let steps = steps.budgeted(10_000);
+            if folded { steps.not_rewinding() } else { steps }
+        };
+        // (one seat stands free, for a newcomer that asks while a prompt is out)
+        let mut world = swapping_world(SEATS + 1, shape, false);
+        world.serving.set_prefill_slice(std::time::Duration::ZERO);
+        let patience = std::time::Duration::from_millis(160);
+        world.serving.set_lone_busy_patience(patience);
+        let seated: Vec<_> = (0..SEATS)
+            .map(|_| world.seat(&long_generation()).expect("seated"))
+            .collect();
+        let mut turns = 0;
+        while started && world.serving.prompt_positions_written() < SEATS as u64 {
+            world.advance().expect("a turn");
+            turns += 1;
+            assert!(turns < 500, "the prompts were never begun");
+        }
+        let mut answers = Vec::new();
+        let mut done_before = 0;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while world.serving.in_flight() > 0 {
+            assert!(std::time::Instant::now() < deadline, "the prompts stood");
+            let progress = world.serving.seat_progress();
+            let holding = progress.iter().filter(|seat| !seat.swapped).count();
+            let crowded = short && holding > 1;
+            world.steps.borrow_mut().short_prefills_of = if crowded {
+                (0..SEATS as u32).collect()
+            } else {
+                Default::default()
+            };
+            // the blocks of the one that gave way are the seated prompts', not a newcomer's
+            if world.serving.swapped_out() > 0 {
+                let newcomer = world.seat(&long_generation());
+                assert!(
+                    matches!(newcomer, Err(ServingRefusal::KvPoolExhausted { .. })),
+                    "a newcomer beside a prompt that gave way: {newcomer:?}"
+                );
+            }
+            let resumed = world.serving.preemption_counts().resumed;
+            if world.advance().expect("a turn") == Turn::Idle {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            answers.extend(world.serving.take_answers());
+            let written = progress.iter().filter(|seat| !seat.prefilling).count();
+            let done = written + answers.len();
+            if world.serving.preemption_counts().resumed > resumed {
+                assert!(done > 0, "one came back among prompts that all stand");
+                done_before += 1;
+            }
+        }
+        answers.extend(world.serving.take_answers());
+        let failures = world.serving.take_failures();
+        assert!(failures.is_empty(), "{failures:?}");
+        let counts = world.serving.preemption_counts();
+        assert_eq!(counts.preempted, counts.resumed);
+        if short {
+            assert!(counts.preempted >= SEATS as u64 - 1, "{counts:?}");
+            assert!(counts.preempted <= 2 * SEATS as u64, "{counts:?}");
+            assert!(done_before > 0);
+            assert_eq!(answers[0].request(), seated[0], "not the oldest first");
+        } else {
+            assert_eq!(counts.preempted, 0);
+        }
+        let mut texts: Vec<_> = answers
+            .iter()
+            .map(|answer| (answer.request().get(), answer.text().to_owned()))
+            .collect();
+        texts.sort();
+        assert_eq!(texts.len(), SEATS);
+        texts
+    };
+    for started in [false, true] {
+        for folded in [false, true] {
+            assert_eq!(
+                run(started, folded, true),
+                run(started, folded, false),
+                "started {started} folded {folded}"
+            );
+        }
+    }
+}
+
+/// **A wait only another model of the device could end has an end** (one RTX 3090, 2026-12-27: four prompts of a small model
+/// stood three minutes, "room may come" at every retry, because an idle large model went on offering contexts it gave no
+/// more): a prompt whose every chunk is refused ends by name after ten seconds' worth of its patience where the other model
+/// only offers, and waits on for as long as that model gets on.
+///
+/// **Mutation.** Answer `MayCome` for another model's offer: the prompt is still seated at the deadline. Leave
+/// `others_progress` out of the patience: the second prompt ends.
+#[test]
+fn a_wait_only_another_model_could_end_has_an_end() {
+    const PATIENCE: std::time::Duration = std::time::Duration::from_millis(40);
+    let stand = |gets_on: bool, live: bool| {
+        let room = crate::device_room::DeviceRoom::new();
+        let mut steps = ScriptedSteps::new(vec![0, 1, 6]);
+        steps.short_prefills = usize::MAX;
+        let mut world = ConcurrentWorld::over(steps).expect("a world");
+        world.runtime.join_device_room(&room);
+        let other = room.join();
+        other.offer((!live).then_some(1));
+        other.live(usize::from(live));
+        other.called("large");
+        let offers = crate::ports::FlowRuntime::others_offering(&world.runtime);
+        let what = if live {
+            "a-request-in-flight"
+        } else {
+            "an-idle-context"
+        };
+        assert_eq!(offers, format!("large({what})"));
+        world.serving.set_lone_busy_patience(PATIENCE);
+        world.seat(&generation()).expect("seated");
+        let began = std::time::Instant::now();
+        while world.serving.in_flight() > 0 && began.elapsed() < 40 * PATIENCE {
+            if gets_on {
+                other.progressed();
+            }
+            if world.advance().expect("a turn") == Turn::Idle {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+        let failures = world.serving.take_failures();
+        // (an ended request holds nothing: its promise is given back and its seat takes the next request)
+        if !failures.is_empty() {
+            let given_back = world.steps.borrow().reservations.last().copied();
+            assert_eq!(given_back, Some((0, 0)));
+            world.steps.borrow_mut().short_prefills = 0;
+            run_one(&mut world, &generation()).expect("the next request");
+        }
+        (failures, began.elapsed())
+    };
+    for live in [false, true] {
+        let (failures, took) = stand(false, live);
+        let ended = [ServingRefusal::KvPoolDrainBound {
+            waited_secs: 0,
+            expected_secs: None,
+        }];
+        let named = failures.iter().zip(&ended).all(|((_, refusal), ended)| {
+            std::mem::discriminant(refusal) == std::mem::discriminant(ended)
+        });
+        assert!(failures.len() == 1 && named, "live {live}: {failures:?}");
+        assert!(took >= 5 * PATIENCE, "ended after {took:?}");
+        assert!(
+            stand(true, live).0.is_empty(),
+            "live {live}: ended beside progress"
+        );
+    }
 }
 
 /// **A chunk that commits ends its seat's wait** (the review of c7cb7cf4b: only a step cleared it, so a long prompt
@@ -32482,9 +32698,12 @@ fn another_models_idle_seat_gives_before_a_live_seat_is_touched() {
 
 /// **With the anchor the least recently used idle seat, the next idle seat is the one dropped** (the review of
 /// c63fc0918: the anchor was a veto on the first seat, so nothing was ever given, the want stood and the spills were
-/// asked again every two seconds with three droppable seats standing).
+/// asked again every two seconds with three droppable seats standing). The one after it goes once the wait outlived the
+/// last by a move's patience (one RTX 3090, 2026-12-27: a model gave one seat for a wait and offered the others for three
+/// minutes), and the anchor never.
 ///
-/// **Mutation.** Take the least recently used seat and give nothing where it is the anchor: no seat is dropped.
+/// **Mutation.** Take the least recently used seat and give nothing where it is the anchor: no seat is dropped. Drop one
+/// seat a wait whatever its age: the second stands.
 #[test]
 fn with_the_anchor_oldest_the_next_idle_seat_is_dropped() {
     let room = crate::device_room::DeviceRoom::new();
@@ -32517,13 +32736,67 @@ fn with_the_anchor_oldest_the_next_idle_seat_is_dropped() {
         world.runtime.give_room_to_the_device().expect("asked"),
         "nothing was given with droppable seats standing"
     );
-    let steps = world.steps.borrow();
-    let dropped: Vec<u32> = steps.seat_log[before..]
-        .iter()
-        .filter(|(word, _, positions)| *word == "truncate" && *positions == 0)
-        .map(|(_, slot, _)| *slot)
-        .collect();
-    assert_eq!(dropped, vec![1], "the anchor was dropped, or no seat was");
+    let dropped = || -> Vec<u32> {
+        world.steps.borrow().seat_log[before..]
+            .iter()
+            .filter(|(word, _, positions)| *word == "truncate" && *positions == 0)
+            .map(|(_, slot, _)| *slot)
+            .collect()
+    };
+    assert_eq!(dropped(), vec![1], "the anchor was dropped, or no seat was");
+    // the want said again at once drops no second seat; a patience later it does, and the anchor stays whatever comes
+    for (aged, gone) in [(0, vec![1]), (2, vec![1, 2]), (2, vec![1, 2])] {
+        world
+            .runtime
+            .age_demotions_for_test(std::time::Duration::from_secs(aged));
+        short.want_bytes(Some(300 << 20));
+        let _ = world.runtime.give_room_to_the_device().expect("asked");
+        assert_eq!(dropped(), gone);
+    }
+}
+
+/// **An anchor nothing takes is offered to nobody** (one RTX 3090, 2026-12-27: a model offered its idle seats for three
+/// minutes and gave none): two idle seats of a model that neither rewinds nor spills, seat 0 its anchor, and no seat image.
+/// Both stand on offer until the other model wants room; the other seat is dropped, the anchor's move is refused for good,
+/// and nothing is offered any more. A new context on the anchor is offered again.
+///
+/// **Mutation.** Offer every idle seat: the anchor stands on offer for good.
+#[test]
+fn an_anchor_nothing_takes_is_offered_to_nobody() {
+    let room = crate::device_room::DeviceRoom::new();
+    let mut steps = ScriptedSteps::new(Vec::new())
+        .holding(vec![vec![0; 64]; 2])
+        .sharing_blocks()
+        .budgeted(100_000)
+        .without_seat_images();
+    steps.rewinds = false;
+    steps.moves_async = true;
+    steps.anchor = Some(0);
+    let mut world = tiered_world(steps, crate::prefix_tiers::TierBudgets::memory(1 << 20));
+    world.runtime.join_device_room(&room);
+    let note = |slot: u32| {
+        world.runtime.note_seat_residency(
+            tenta_executor::slot::RequestSlotId::new(slot),
+            crate::fixture::tenant(),
+            crate::fixture::context_id(),
+            vec![1, 2, 3 + slot],
+        );
+    };
+    note(0);
+    note(1);
+    let short = room.join();
+    let _ = world.runtime.give_room_to_the_device().expect("asked");
+    assert!(short.others_offer(), "two idle contexts are no offer");
+    short.want_bytes(None);
+    assert!(world.runtime.give_room_to_the_device().expect("asked"));
+    short.want_bytes(None);
+    let _ = world.runtime.give_room_to_the_device().expect("asked");
+    assert!(!short.others_offer(), "the anchor nothing takes is offered");
+    // (nobody wants room any more: a context new on the anchor is on offer until its move is refused too)
+    short.want(false);
+    note(0);
+    let _ = world.runtime.give_room_to_the_device().expect("asked");
+    assert!(short.others_offer(), "a new context is no offer");
 }
 
 /// **Past the idle seats, a spill for another model takes the least recently used live seat first** (AMD's order of

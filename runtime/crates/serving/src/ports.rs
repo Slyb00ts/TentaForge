@@ -595,9 +595,12 @@ pub enum BusyRoom {
     /// The refusal was not for want of room (its reason record names no memory): only the drain's hard bound ends the
     /// wait.
     NotForRoom,
-    /// Room may come: a move, a spill or an import is on its way, an idle seat was just taken back, or another model of
-    /// the device has a request in flight or an idle context to give.
+    /// Room is on its way: a move, a spill or an import, or something of this model given just now.
     MayCome,
+    /// **Only another model of the device could free a block**: it has a request in flight or an idle context to give, and
+    /// nothing says it will. The wait has a longer patience than [`Self::Nothing`]'s, begun again whenever that model gets
+    /// on ([`FlowRuntime::others_progress`]).
+    Offered,
     /// Nothing this host knows of on the device can free a block.
     Nothing,
 }
@@ -971,6 +974,21 @@ pub trait FlowRuntime {
     /// blocks is taken back. The default knows of nothing that could free a block.
     fn room_for_a_busy_step(&self, _slot: RequestSlotId) -> BusyRoom {
         BusyRoom::Nothing
+    }
+
+    /// **A seat of this driver committed a step or a chunk**, said for the device's other models ([`Self::others_progress`]).
+    fn note_progress(&self) {}
+
+    /// **How often the device's other models committed something so far**: a wait on them ([`BusyRoom::Offered`]) begins
+    /// again when it moves.
+    fn others_progress(&self) -> u64 {
+        0
+    }
+
+    /// **The device's other models that offer room or have a request in flight**, by name and what each offers, for the line
+    /// of a request that waited for them and got none. Empty where there is none.
+    fn others_offering(&self) -> String {
+        String::new()
     }
 
     /// **Whether a seated request still has prompt to write** (the driver's word before [`Self::move_tiers`]): the
