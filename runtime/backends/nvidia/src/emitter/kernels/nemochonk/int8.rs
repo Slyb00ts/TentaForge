@@ -52,6 +52,7 @@
 use super::super::mxfp4_gemm_s8::{decode_paired, int8_tables, mask_sources, scale_factor};
 use crate::emitter::{EmitError, KernelBuilder, PtxKernel, Reg, RegClass};
 use crate::kernel::{ArgKind, LaunchConfig, Target};
+pub use boxes::{Int8Box, int8_boxed, int8_boxes};
 use grids::Grids;
 pub use spans::{int8_spans, int8_spans_grid};
 use std::cell::Cell;
@@ -63,6 +64,7 @@ pub use walk::coarse::{
 pub use weights::Int8Weights;
 
 mod activate;
+mod boxes;
 mod columns;
 mod grids;
 mod nibbles;
@@ -117,6 +119,9 @@ pub enum Int8Form {
     /// before it copies them, which is faster where the launch is one tile of tokens. A `tall` block has two groups of warps
     /// over [`SPAN`] rows, all of which one scale stands for where they are activated into rows of [`Int8Codes::Eight`].
     Dense { tiles: u32, ahead: bool, tall: bool },
+    /// The same for a long block of a prompt, 192 tokens over [`SPAN`] rows, whose stages come as boxes of tensor maps
+    /// ([`int8_boxed`]).
+    Boxes,
     /// Picked matrices of a bank, each over the tokens that picked it. Its blocks over rows of [`Int8Codes::Eight`] are tall
     /// and `8 tiles` tokens wide ([`Int8Weights::picked`]). The few rows of a decode pass that pick the same matrix fill one
     /// `mma`, whatever `tiles` says.
@@ -218,7 +223,13 @@ impl Int8Matrix {
     /// Blocks of rows that a block of a launch multiplies one after the other.
     const fn rounds(self, columns: u32) -> u32 {
         let spans = match (self.form, self.codes) {
-            (Int8Form::Dense { .. } | Int8Form::Lone { .. } | Int8Form::Walk { .. }, _) => {
+            (
+                Int8Form::Dense { .. }
+                | Int8Form::Boxes
+                | Int8Form::Lone { .. }
+                | Int8Form::Walk { .. },
+                _,
+            ) => {
                 return 1;
             }
             (Int8Form::Routed { .. }, Int8Codes::Eight) => LONG,
@@ -232,7 +243,7 @@ impl Int8Matrix {
     /// a load of a tile's codes serves twice the rows, and a scheduler whose warp waits for its own results has another one.
     const fn groups(self) -> u32 {
         match self.form {
-            Int8Form::Dense { tall: true, .. } => 2,
+            Int8Form::Dense { tall: true, .. } | Int8Form::Boxes => 2,
             Int8Form::Routed { .. } if matches!(self.codes, Int8Codes::Eight) => 2,
             _ => 1,
         }
@@ -259,6 +270,7 @@ impl Int8Matrix {
             (Int8Form::Dense { tiles, .. }, _) | (Int8Form::Routed { tiles }, Int8Codes::Eight) => {
                 tiles
             }
+            (Int8Form::Boxes, _) => boxes::TILES,
             (Int8Form::Routed { .. }, Int8Codes::Sixteen)
             | (Int8Form::Lone { .. } | Int8Form::Walk { .. }, _) => 1,
         }
@@ -392,7 +404,8 @@ pub const fn int8_dense_tokens(matrix: Int8Matrix, tokens: usize) -> usize {
     tokens.next_multiple_of(matrix.tokens() as usize)
 }
 
-/// The launch of a dense program over `rows` and `tokens`. `None` for a matrix of fewer than sixteen rows, or for one
+/// The launch of a dense program over `rows` and `tokens`. `None` for a matrix of fewer than sixteen rows, or 128 where the
+/// stages are boxes, or for one
 /// whose activations do not fill a row of codes.
 #[must_use]
 pub fn int8_dense_grid(
@@ -400,7 +413,12 @@ pub fn int8_dense_grid(
     out: Int8Out,
     [rows, tokens]: [u32; 2],
 ) -> Option<LaunchConfig> {
-    if !out.holds(rows) || !matches!(matrix.form, Int8Form::Dense { .. }) {
+    let least = match matrix.form {
+        Int8Form::Dense { .. } => ROWS,
+        Int8Form::Boxes => SPAN,
+        _ => return None,
+    };
+    if !out.holds(rows) {
         return None;
     }
     let grid = [
@@ -408,7 +426,7 @@ pub fn int8_dense_grid(
         rows.div_ceil(matrix.height()),
         1,
     ];
-    (rows >= ROWS && tokens > 0 && tokens <= i32::MAX as u32 && grid[1] <= MOST_BLOCKS).then_some(
+    (rows >= least && tokens > 0 && tokens <= i32::MAX as u32 && grid[1] <= MOST_BLOCKS).then_some(
         LaunchConfig {
             grid,
             block: [32, matrix.warps(), 1],
@@ -1001,7 +1019,7 @@ impl Lane {
     /// The place in a launch over one matrix, or over matrices of one shape.
     fn read(k: &mut KernelBuilder, form: Int8Form, warps: u32) -> Result<Self, EmitError> {
         let axis = match form {
-            Int8Form::Dense { .. } => "y",
+            Int8Form::Dense { .. } | Int8Form::Boxes => "y",
             Int8Form::Routed { .. } | Int8Form::Lone { .. } | Int8Form::Walk { .. } => "x",
         };
         let rows = k.ld_param("rows")?;
@@ -1944,6 +1962,9 @@ pub fn int8_product(
     if let Int8Form::Walk { .. } = matrix.form {
         return walk::program(target, matrix, columns, out);
     }
+    if let Int8Form::Boxes = matrix.form {
+        return boxes::program(target, matrix, columns, out);
+    }
     let Int8Matrix {
         weights: own,
         form,
@@ -1987,6 +2008,7 @@ pub fn int8_product(
         Int8Form::Routed { .. } => {
             format!("nano_int{bits}_{}_routed_{}", own.name(), matrix.tokens())
         }
+        Int8Form::Boxes => return Err(EmitError::BadOperand("boxes are a program of their own")),
         Int8Form::Lone { parts } | Int8Form::Walk { parts, .. } => {
             format!("nano_int{bits}_{}_row_{parts}", own.name())
         }
@@ -2018,7 +2040,7 @@ pub fn int8_product(
     }
     let ahead = match form {
         Int8Form::Dense { ahead, .. } => ahead,
-        Int8Form::Routed { .. } | Int8Form::Walk { .. } => false,
+        Int8Form::Routed { .. } | Int8Form::Walk { .. } | Int8Form::Boxes => false,
         Int8Form::Lone { .. } => target == Target::Sm121a,
     };
     let read = int8_row_bytes(columns as usize) as u32;

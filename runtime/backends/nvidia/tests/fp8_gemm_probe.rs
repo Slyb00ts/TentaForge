@@ -372,7 +372,15 @@ fn the_tensor_map_fp8_tile_against_the_wide_one() {
         let xd = upload(&card, &codes(most * k));
         let xs = upload(&card, &scales(most, 0.37));
         let map = card
-            .encode_tensor_map_2d(&xd, k as u64, most as u64, k as u64, 128, 128, 3)
+            .encode_tensor_map_2d(
+                &xd.view(0, xd.len()).unwrap(),
+                k as u64,
+                most as u64,
+                k as u64,
+                128,
+                128,
+                3,
+            )
             .expect("the activation map");
         let xm = upload(&card, &map);
         let out = card.alloc(most * n * 4).expect("out");

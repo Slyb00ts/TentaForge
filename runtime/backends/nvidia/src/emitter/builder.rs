@@ -146,6 +146,7 @@ pub struct KernelBuilder {
     min_ctas: u32,
     static_shared_bytes: u32,
     max_dynamic_shared_bytes: u32,
+    shared_align: u32,
     max_local_bytes: u32,
     max_registers: Option<u32>,
     exact_block: Option<[u32; 3]>,
@@ -179,6 +180,7 @@ impl KernelBuilder {
             min_ctas: 0,
             static_shared_bytes: 0,
             max_dynamic_shared_bytes: 0,
+            shared_align: 16,
             max_local_bytes: 0,
             max_registers: None,
             exact_block: None,
@@ -215,6 +217,12 @@ impl KernelBuilder {
     pub fn shared(&mut self, static_bytes: u32, max_dynamic_bytes: u32) -> &mut Self {
         self.static_shared_bytes = static_bytes;
         self.max_dynamic_shared_bytes = max_dynamic_bytes;
+        self
+    }
+
+    /// Aligns the shared memory to more than the 16 bytes of a piece: a swizzled box of a tensor map asks for 128.
+    pub fn shared_align(&mut self, bytes: u32) -> &mut Self {
+        self.shared_align = bytes;
         self
     }
 
@@ -273,7 +281,7 @@ impl KernelBuilder {
         Reg { class, index }
     }
 
-    /// Loads parameter `name` into a new register (`B32` for 32-bit kinds, `B64` otherwise).
+    /// Loads parameter `name` into a new register (`B32` for 32-bit kinds, `B64` otherwise), or of a map its address.
     ///
     /// # Errors
     /// [`EmitError::UnknownParam`].
@@ -288,6 +296,11 @@ impl KernelBuilder {
             ArgKind::U32 => (RegClass::B32, "u32"),
             ArgKind::F32 => (RegClass::F32, "f32"),
             ArgKind::U64 | ArgKind::Ptr => (RegClass::B64, "u64"),
+            ArgKind::Map => {
+                let r = self.reg(RegClass::B64);
+                self.line(format!("cvta.param.u64 {r}, {name};"));
+                return Ok(r);
+            }
         };
         let r = self.reg(class);
         self.line(format!("ld.param.{ty} {r}, [{name}];"));
@@ -373,12 +386,16 @@ impl KernelBuilder {
         let _ = writeln!(t, ".address_size 64\n");
         if self.static_shared_bytes == 0 && self.max_dynamic_shared_bytes > 0 {
             // dynamic shared memory (past the 48 KB a static array may take): the launch names its size
-            let _ = writeln!(t, ".extern .shared .align 16 .b8 smem[];\n");
+            let align = self.shared_align;
+            let _ = writeln!(t, ".extern .shared .align {align} .b8 smem[];\n");
         }
         let _ = write!(t, ".visible .entry {}(", self.name);
         for (i, p) in self.params.iter().enumerate() {
             let sep = if i == 0 { "" } else { "," };
             let _ = write!(t, "{sep}\n    .param {} {}", p.kind.ptx_type(), p.name);
+            if p.kind == ArgKind::Map {
+                let _ = write!(t, "[{}]", p.kind.size());
+            }
         }
         let _ = writeln!(t, "\n)");
         let _ = writeln!(t, ".maxntid {}, 1, 1", self.max_threads);
@@ -395,8 +412,8 @@ impl KernelBuilder {
         if self.static_shared_bytes > 0 {
             let _ = writeln!(
                 t,
-                "    .shared .align 16 .b8 smem[{}];",
-                self.static_shared_bytes
+                "    .shared .align {} .b8 smem[{}];",
+                self.shared_align, self.static_shared_bytes
             );
         }
         for l in &self.body {

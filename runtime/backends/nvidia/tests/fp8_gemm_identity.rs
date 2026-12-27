@@ -91,8 +91,9 @@ fn both_fp8_tiles_answer_a_row_the_same_bytes() {
     // the tensor-map tile reads its activation codes over a map of them (`Buffers::f8c_maps`' encoding)
     let mapped = load(&card, q8_gemm::fp8_gemm_tiled_wide_tma(t, 3));
     let map_of = |codes: &DeviceBuffer, k: usize, rows: usize| -> DeviceBuffer {
+        let codes = codes.view(0, k * rows).expect("the codes");
         let map = card
-            .encode_tensor_map_2d(codes, k as u64, rows as u64, k as u64, 128, 128, 3)
+            .encode_tensor_map_2d(&codes, k as u64, rows as u64, k as u64, 128, 128, 3)
             .expect("the activation map");
         upload(&card, &map)
     };
@@ -322,8 +323,9 @@ fn a_map_written_again_in_place_is_read_as_written() {
         .expect("the map's bytes");
     for round in 0..24 {
         let which = round % 3;
+        let codes = inputs[which].view(0, k * m).expect("the codes");
         let map = card
-            .encode_tensor_map_2d(&inputs[which], k as u64, m as u64, k as u64, 128, 128, 3)
+            .encode_tensor_map_2d(&codes, k as u64, m as u64, k as u64, 128, 128, 3)
             .expect("the map");
         assert_eq!(map.len(), q8_gemm::FP8_TENSOR_MAP_BYTES);
         held.write(&map).expect("the map written in place");

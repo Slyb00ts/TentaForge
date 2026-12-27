@@ -168,6 +168,8 @@ pub enum Arg<'a> {
     U64(u64),
     Ptr(&'a DeviceBuffer),
     View(&'a DeviceView<'a>),
+    /// A tensor map, handed over whole ([`Card::encode_tensor_map_2d`]).
+    Map(&'a [u8; 128]),
 }
 
 /// `CUmemAllocationProp`: a pinned device allocation on one card (the virtual-memory API's physical memory).
@@ -1441,14 +1443,14 @@ impl Card {
     /// **A tensor map** (`CUtensorMap`, 128 bytes) over a two-dimensional `u8` tensor in device memory: `inner_bytes`
     /// contiguous bytes a row, `rows` rows `row_stride_bytes` apart, copied in boxes of `box_inner` bytes by `box_rows`
     /// rows, with the shared-memory swizzle `swizzle` (0 none, 1 32 B, 2 64 B, 3 128 B). The map is what
-    /// `cp.async.bulk.tensor` reads: upload it to device memory and pass its address.
+    /// `cp.async.bulk.tensor` reads: pass it as [`Arg::Map`], or upload it to device memory and pass its address.
     ///
     /// # Errors
-    /// A driver refusal (a misaligned address or stride, a box past the limits).
+    /// Rows past the end of the view, or a driver refusal (a misaligned address or stride, a box past the limits).
     #[allow(clippy::too_many_arguments)]
     pub fn encode_tensor_map_2d(
         &self,
-        address: &DeviceBuffer,
+        view: &DeviceView<'_>,
         inner_bytes: u64,
         rows: u64,
         row_stride_bytes: u64,
@@ -1458,6 +1460,16 @@ impl Card {
     ) -> Result<[u8; 128], DriverError> {
         #[repr(C, align(64))]
         struct Map([u8; 128]);
+        let end = rows.checked_sub(1).and_then(|above| {
+            let last = above.checked_mul(row_stride_bytes)?;
+            last.checked_add(inner_bytes)
+        });
+        if end.is_none_or(|end| end > view.len() as u64) {
+            return Err(refusal(
+                "cuTensorMapEncodeTiled",
+                "the rows pass the end of the view",
+            ));
+        }
         self.bind()?;
         let mut map = Map([0; 128]);
         let dims = [inner_bytes, rows];
@@ -1471,7 +1483,7 @@ impl Card {
                 std::ptr::addr_of_mut!(map).cast(),
                 0,
                 2,
-                address.pointer,
+                view.address(),
                 dims.as_ptr(),
                 strides.as_ptr(),
                 boxes.as_ptr(),
@@ -2798,7 +2810,7 @@ impl Function {
                 .store(shared_bytes, std::sync::atomic::Ordering::Relaxed);
         }
         let timed = crate::driver::profile::start(self, stream)?;
-        // One 8-byte slot per argument; a 4-byte value sits in its slot's first four bytes.
+        // One 8-byte slot per argument; a 4-byte value sits in its slot's first four bytes, and a map lies in its own.
         let mut slots: Vec<u64> = args
             .iter()
             .map(|arg| match arg {
@@ -2806,11 +2818,17 @@ impl Function {
                 Arg::U64(value) => *value,
                 Arg::Ptr(buffer) => buffer.pointer,
                 Arg::View(view) => view.address(),
+                Arg::Map(_) => 0,
             })
             .collect();
         let mut pointers: Vec<*mut c_void> = slots
             .iter_mut()
-            .map(|slot| (slot as *mut u64).cast())
+            .zip(args)
+            .map(|(slot, arg)| match arg {
+                // the driver copies the parameters while it queues the launch and writes none of them
+                Arg::Map(map) => map.as_ptr().cast_mut().cast(),
+                _ => (slot as *mut u64).cast(),
+            })
             .collect();
         let handle = stream.map_or_else(|| default_lane(card), |stream| stream.handle);
         // SAFETY: each pointer names a live slot that holds its argument (a u32 is little-endian
@@ -2866,11 +2884,17 @@ impl Function {
                 Arg::U64(value) => *value,
                 Arg::Ptr(buffer) => buffer.pointer,
                 Arg::View(view) => view.address(),
+                Arg::Map(_) => 0,
             })
             .collect();
         let mut pointers: Vec<*mut c_void> = slots
             .iter_mut()
-            .map(|slot| (slot as *mut u64).cast())
+            .zip(args)
+            .map(|(slot, arg)| match arg {
+                // the driver copies the parameters while it queues the launch and writes none of them
+                Arg::Map(map) => map.as_ptr().cast_mut().cast(),
+                _ => (slot as *mut u64).cast(),
+            })
             .collect();
         // SAFETY: as `launch`: each pointer names a live slot holding its argument; function, stream and context live.
         card.driver.check("cuLaunchCooperativeKernel", unsafe {

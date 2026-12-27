@@ -208,6 +208,7 @@ impl LoadedKernel {
                 (Arg::U32(_), ArgKind::U32 | ArgKind::F32)
                     | (Arg::U64(_), ArgKind::U64 | ArgKind::Ptr)
                     | (Arg::Ptr(_) | Arg::View(_), ArgKind::Ptr)
+                    | (Arg::Map(_), ArgKind::Map)
             );
             if !fits {
                 return Err(ModuleRefusal::ArgumentKind {

@@ -14,7 +14,7 @@ use super::target::Target;
 /// never enter it.
 pub const JIT_OPTIONS_VERSION: u32 = 1;
 
-/// The type of one kernel parameter. Every kind is naturally aligned to its own size.
+/// The type of one kernel parameter. Every kind but a map is naturally aligned to its own size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArgKind {
     U32,
@@ -22,6 +22,8 @@ pub enum ArgKind {
     U64,
     /// A device pointer (`u64` in the parameter space).
     Ptr,
+    /// A tensor map (`CUtensorMap`), 128 bytes that a kernel reads where the launch put them.
+    Map,
 }
 
 impl ArgKind {
@@ -30,6 +32,16 @@ impl ArgKind {
         match self {
             Self::U32 | Self::F32 => 4,
             Self::U64 | Self::Ptr => 8,
+            Self::Map => 128,
+        }
+    }
+
+    /// Its alignment in the parameter space.
+    #[must_use]
+    pub const fn align(self) -> u32 {
+        match self {
+            Self::Map => 64,
+            _ => self.size(),
         }
     }
 
@@ -40,6 +52,7 @@ impl ArgKind {
             Self::U32 => ".u32",
             Self::F32 => ".f32",
             Self::U64 | Self::Ptr => ".u64",
+            Self::Map => ".align 64 .b8",
         }
     }
 
@@ -49,6 +62,7 @@ impl ArgKind {
             Self::F32 => 2,
             Self::U64 => 3,
             Self::Ptr => 4,
+            Self::Map => 5,
         }
     }
 }
@@ -108,14 +122,14 @@ impl PtxKernelDescriptor {
         }
     }
 
-    /// Byte offset of every kernarg and the total size, each field aligned to its own size.
+    /// Byte offset of every kernarg and the total size, each field at its own alignment.
     #[must_use]
     pub fn layout(&self) -> (Vec<u32>, u32) {
         let mut offsets = Vec::with_capacity(self.args.len());
         let mut at = 0u32;
         for arg in &self.args {
             let size = arg.kind.size();
-            at = at.div_ceil(size) * size;
+            at = at.next_multiple_of(arg.kind.align());
             offsets.push(at);
             at += size;
         }

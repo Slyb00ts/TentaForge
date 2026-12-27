@@ -4175,7 +4175,7 @@ impl Engine {
                 .map(|k| -> R<(u32, DeviceBuffer)> {
                     let map = card
                         .encode_tensor_map_2d(
-                            &f8c,
+                            &f8c.view(0, f8c.len()).map_err(fail)?,
                             u64::from(k),
                             rows as u64,
                             u64::from(k),

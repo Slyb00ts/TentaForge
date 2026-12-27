@@ -178,6 +178,170 @@ fn a_dense_row_has_the_same_bits_alone_and_in_every_tile() {
     }
 }
 
+/// The tensor maps of the tile of boxes over a matrix of `[rows, columns]` and so many tokens.
+fn box_maps(
+    bench: &Bench,
+    [bank, input]: [&crate::driver::DeviceView<'_>; 2],
+    [n, k, count]: [usize; 3],
+) -> [[u8; 128]; 3] {
+    let scales = input.part(k, count * int8_row_bytes(k) - k).unwrap();
+    let views = [bank, input, &scales].into_iter().zip([n, count, count]);
+    let maps = int8_boxes(k as u32).into_iter().zip(views);
+    let maps: Vec<_> = maps
+        .map(|(own, (view, rows))| {
+            let [inner, stride] = [own.inner, own.stride].map(u64::from);
+            let map = bench.card.encode_tensor_map_2d(
+                view,
+                inner,
+                rows as u64,
+                stride,
+                own.width,
+                own.rows,
+                own.swizzle,
+            );
+            map.unwrap()
+        })
+        .collect();
+    maps.try_into().unwrap()
+}
+
+/// Every matrix of a prompt that the card copies with one scale a span, `[rows, columns]` and what is stored of it, and some
+/// whose last box of rows begins inside the one before.
+const SPANNED: [([usize; 2], Int8Out); 12] = [
+    ([9216, 3072], Int8Out::Activated),
+    ([3072, 9216], Int8Out::Plain),
+    ([3072, 3072], Int8Out::Halves),
+    ([1536, 3072], Int8Out::Activated),
+    ([3072, 1536], Int8Out::Plain),
+    ([768, 3072], Int8Out::Plain),
+    ([3072, 768], Int8Out::Plain),
+    ([4096, 3072], Int8Out::Plain),
+    ([3072, 4096], Int8Out::Plain),
+    ([224, 256], Int8Out::Plain),
+    ([130, 1536], Int8Out::Halves),
+    ([128, 512], Int8Out::Activated),
+];
+
+#[test]
+#[ignore = "opens card 0"]
+fn a_tile_of_boxes_has_the_other_tiles_bits() {
+    let mut bench = Bench::open();
+    if !int8_boxed(bench.target, Int8Weights::Spans, 24) {
+        eprintln!("this card has no tile of boxes");
+        return;
+    }
+    let other = |out| dense((Int8Weights::Spans, out), 8, false);
+    for ([n, k], out) in SPANNED {
+        let stored = bench.noise.matrix(Int8Weights::Spans, [n, k]);
+        let bank = bench.buffer(&stored);
+        let most = 600;
+        let mut x = bench.noise.row(most * k);
+        // a row of zeros and a row with no number, which no other row may know
+        x[5 * k..6 * k].fill(0.);
+        x[300 * k + 40] = f32::NAN;
+        let step = int8_row_bytes(k);
+        let mut rows = coded(&x, k);
+        rows.resize(rows.len() + 192 * step, 0xff);
+        let input = bench.buffer(&rows);
+        let line = out.line(Int8Codes::Eight, n);
+        let [own, today] = [BOXES, other(out)].map(|matrix| {
+            let kernel = int8_product(bench.target, matrix, k as u32, out).unwrap();
+            (matrix, bench.load(&kernel))
+        });
+        let run = |(matrix, module): &(Int8Matrix, Arc<LoadedKernel>), first, count: usize| {
+            let grid = int8_dense_grid(*matrix, out, [n as u32, count as u32]).unwrap();
+            let reads = int8_dense_tokens(*matrix, count);
+            let rows = input.view(first * step, reads * step).unwrap();
+            let boxed = matrix.form == Int8Form::Boxes;
+            let whole = bank.view(0, bank.len()).unwrap();
+            let maps = boxed.then(|| box_maps(&bench, [&whole, &rows], [n, k, count]));
+            bench.answer(count * line, |to| {
+                let mut args = vec![
+                    Arg::Ptr(&bank),
+                    Arg::View(&rows),
+                    Arg::View(to),
+                    Arg::U32(n as u32),
+                    Arg::U32(count as u32),
+                ];
+                args.extend(maps.iter().flatten().map(Arg::Map));
+                module.launch(&grid, &args, None).unwrap();
+            })
+        };
+        let right = run(&today, 0, most);
+        for (first, count) in [(0, most), (0, 1), (7, 192), (100, 257), (3, 576), (599, 1)] {
+            let answer = run(&own, first, count);
+            let wrong = answer
+                .chunks_exact(line)
+                .zip(right[first * line..].chunks_exact(line))
+                .position(|(a, b)| a != b);
+            assert_eq!(
+                wrong, None,
+                "[{n}, {k}] {out:?} {count} tokens from {first}"
+            );
+        }
+        eprintln!("[{n}, {k}] {out:?}: equal");
+    }
+}
+
+/// A diagnostic, never a gate result: the tile of boxes beside today's over the blocks of a long prompt, kernel time alone.
+#[test]
+#[ignore = "opens card 0"]
+fn boxes_are_timed_beside_the_tile_of_lanes() {
+    let mut bench = Bench::open();
+    let most = 2048;
+    for ([n, k], out) in SPANNED.into_iter().filter(|([n, _], _)| *n >= 768) {
+        let stored = bench.noise.matrix(Int8Weights::Spans, [n, k]);
+        let bank = bench.buffer(&stored);
+        let step = int8_row_bytes(k);
+        let few = coded(&bench.noise.row(256 * k), k);
+        let input = bench.buffer(&few.repeat((most + 192) / 256 + 1));
+        let to = bench
+            .card
+            .alloc(most * out.line(Int8Codes::Eight, n))
+            .unwrap();
+        let lanes = dense((Int8Weights::Spans, out), 24, false);
+        let programs = [lanes, BOXES].map(|matrix| {
+            let kernel = int8_product(bench.target, matrix, k as u32, out).unwrap();
+            (matrix, bench.load(&kernel))
+        });
+        for tokens in [2048usize, 1024, 400, 257] {
+            let ms = |(matrix, module): &(Int8Matrix, Arc<LoadedKernel>)| {
+                let grid = int8_dense_grid(*matrix, out, [n as u32, tokens as u32]).unwrap();
+                let reads = int8_dense_tokens(*matrix, tokens);
+                let rows = input.view(0, reads * step).unwrap();
+                let whole = bank.view(0, bank.len()).unwrap();
+                let boxed = matrix.form == Int8Form::Boxes;
+                let maps = boxed.then(|| box_maps(&bench, [&whole, &rows], [n, k, tokens]));
+                time(&bench, 40, &|_| {
+                    let mut args = vec![
+                        Arg::Ptr(&bank),
+                        Arg::View(&rows),
+                        Arg::Ptr(&to),
+                        Arg::U32(n as u32),
+                        Arg::U32(tokens as u32),
+                    ];
+                    args.extend(maps.iter().flatten().map(Arg::Map));
+                    module.launch(&grid, &args, None).unwrap();
+                })
+            };
+            let rounds: Vec<_> = (0..3)
+                .map(|_| [ms(&programs[0]), ms(&programs[1])])
+                .collect();
+            let [lanes, boxes] = [0, 1].map(|i| {
+                let mut own: Vec<_> = rounds.iter().map(|round| round[i]).collect();
+                own.sort_by(f64::total_cmp);
+                own[1]
+            });
+            eprintln!(
+                "[{n}, {k}] {out:?} over {tokens}: lanes {lanes:.4} ms, boxes {boxes:.4} ms, {:+.1} %, {} and {} registers",
+                100. * (boxes / lanes - 1.),
+                programs[0].1.attributes().registers,
+                programs[1].1.attributes().registers
+            );
+        }
+    }
+}
+
 #[test]
 #[ignore = "opens card 0"]
 fn a_decode_row_has_the_shared_definitions_bits_alone_and_among_31_others() {

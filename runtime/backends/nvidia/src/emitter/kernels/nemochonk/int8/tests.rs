@@ -368,7 +368,7 @@ fn every_program_runs_on_the_matrix_unit_without_local_memory() {
                     Int8Form::Dense { ahead, .. } => ahead,
                     Int8Form::Routed { .. } => matrix.codes == Int8Codes::Eight,
                     Int8Form::Lone { .. } => target == Target::Sm121a,
-                    Int8Form::Walk { .. } => false,
+                    Int8Form::Walk { .. } | Int8Form::Boxes => false,
                 };
                 assert_eq!(text.contains("prefetch.global.L2"), asks, "{matrix:?}");
             }
@@ -388,6 +388,65 @@ fn every_program_runs_on_the_matrix_unit_without_local_memory() {
             assert!(program.is_err());
         }
     }
+}
+
+/// The tile whose stages are boxes.
+const BOXES: Int8Matrix = Int8Matrix {
+    weights: Int8Weights::Spans,
+    form: Int8Form::Boxes,
+    codes: Int8Codes::Eight,
+};
+
+#[test]
+fn a_tile_of_boxes_is_the_newest_cards_alone_and_reads_whole_rows() {
+    for (out, columns) in [
+        (Int8Out::Plain, 768),
+        (Int8Out::Halves, 9216),
+        (Int8Out::Activated, 3072),
+    ] {
+        for target in [Target::Sm86, Target::Sm89] {
+            assert!(int8_product(target, BOXES, columns, out).is_err());
+            assert!(!int8_boxed(target, Int8Weights::Spans, 24));
+        }
+        let kernel = int8_product(Target::Sm121a, BOXES, columns, out).unwrap();
+        let bounds = kernel.descriptor.bounds;
+        assert_eq!(bounds.max_local_bytes, 0);
+        let shared = [bounds.static_shared_bytes, bounds.max_dynamic_shared_bytes];
+        assert_eq!(shared, BOXES.shared(columns, out));
+        assert!(shared[0] + shared[1] <= 96 << 10, "{shared:?}");
+        let text = kernel.image.text();
+        assert!(text.contains(".extern .shared .align 128 .b8 smem[]"));
+        assert!(text.contains(".param .align 64 .b8 code_map[128]"));
+        assert!(text.contains("cvta.param.u64"));
+        // three views and two words, then the maps at the next multiple of 64
+        let (places, bytes) = kernel.descriptor.layout();
+        assert_eq!(places, [0, 8, 16, 24, 28, 64, 192, 320]);
+        assert_eq!(bytes, 448);
+        // a stage of each parity on the way at first, one more a turn
+        let copies = text.matches("cp.async.bulk.tensor.2d").count();
+        assert_eq!(copies, 3 * 3);
+    }
+    for weights in ALL {
+        assert!(!int8_boxed(Target::Sm121a, weights, 24));
+        let of = Int8Matrix { weights, ..BOXES };
+        assert!(int8_product(Target::Sm121a, of, 3072, Int8Out::Plain).is_err());
+    }
+    assert!(int8_boxed(Target::Sm121a, Int8Weights::Spans, 24));
+    assert!(!int8_boxed(Target::Sm121a, Int8Weights::Spans, 16));
+    let wide = Int8Matrix {
+        codes: Int8Codes::Sixteen,
+        ..BOXES
+    };
+    assert!(int8_product(Target::Sm121a, wide, 3072, Int8Out::Plain).is_err());
+    // the last box of rows begins inside the one before
+    let grid = |rows, tokens| int8_dense_grid(BOXES, Int8Out::Plain, [rows, tokens]);
+    assert_eq!(grid(224, 193).unwrap().grid, [2, 2, 1]);
+    assert_eq!(grid(9216, 2048).unwrap().grid, [11, 72, 1]);
+    assert!(grid(127, 4).is_none() && grid(128, 0).is_none());
+    let [weights, codes, scales] = int8_boxes(3072);
+    assert_eq!([weights.inner, weights.stride], [3264; 2]);
+    assert_eq!([codes.inner, codes.stride], [3072, 3456]);
+    assert_eq!([scales.inner, scales.stride, scales.width], [384, 3456, 16]);
 }
 
 #[test]

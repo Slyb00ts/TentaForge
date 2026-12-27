@@ -40,8 +40,8 @@ use crate::emitter::kernels::nano_prefill::{
 };
 use crate::emitter::kernels::nemochonk::block::{MOST_RUNS, MOST_TOKENS};
 use crate::emitter::kernels::nemochonk::int8::{
-    Int8Codes, Int8Form, Int8Matrix, Int8Out, Int8Weights, int8_dense_grid, int8_lone_grid,
-    int8_product, int8_rows, int8_rows_grid, int8_views,
+    Int8Box, Int8Codes, Int8Form, Int8Matrix, Int8Out, Int8Weights, int8_boxed, int8_boxes,
+    int8_dense_grid, int8_lone_grid, int8_product, int8_rows, int8_rows_grid, int8_views,
 };
 use crate::emitter::kernels::nemochonk::join::NANO_JOINED;
 use crate::emitter::kernels::nemochonk::residual::{
@@ -195,7 +195,8 @@ const fn entries(codes: Int8Codes) -> &'static [(u32, bool)] {
 
 /// The dense form of an entry of [`entries`] for `weights` and what is stored. Where the entry is wider than their widest
 /// tile, its blocks are several. A wide tile of rows that take little shared memory is tall too, and any that activates its
-/// rows into a prompt's codes. The programs of decode rows read ahead on the GB10 alone: the asks are a tenth to a
+/// rows into a prompt's codes. The long tile of a prompt takes its stages as boxes where the card and the weights have that
+/// program ([`int8_boxed`]). The programs of decode rows read ahead on the GB10 alone: the asks are a tenth to a
 /// half of a launch of theirs on the RTX 3090, whose memory answers the copies as fast without them.
 const fn dense_form(
     target: Target,
@@ -206,6 +207,9 @@ const fn dense_form(
     let whole = tiles <= widest;
     let asks = matches!((codes, target), (Int8Codes::Eight, _) | (_, Target::Sm121a));
     let tiles = if whole { tiles } else { widest };
+    if !one && matches!(codes, Int8Codes::Eight) && int8_boxed(target, weights, tiles) {
+        return Int8Form::Boxes;
+    }
     let small = matches!(
         weights,
         Int8Weights::Q8_0 | Int8Weights::Mxfp4 | Int8Weights::Spans
@@ -548,6 +552,18 @@ pub(super) fn lone_program(
     })
 }
 
+/// The tensor map of one kind of box of a program over so many rows of a view. What a box holds past them is zeros.
+fn box_map(
+    card: &Card,
+    view: &DeviceView<'_>,
+    own: &Int8Box,
+    rows: u32,
+) -> Result<[u8; 128], EngineError> {
+    let [inner, stride, rows] = [own.inner, own.stride, rows].map(u64::from);
+    card.encode_tensor_map_2d(view, inner, rows, stride, own.width, own.rows, own.swizzle)
+        .map_err(|e| EngineError(e.to_string()))
+}
+
 /// Tokens that a tile of an entry of [`entries`] reads.
 const fn tile_tokens(codes: Int8Codes, entry: usize) -> usize {
     let rows = 8 * entries(codes)[entry].0 as usize;
@@ -871,6 +887,8 @@ struct Job<'a> {
     further: Vec<(DeviceView<'a>, DeviceView<'a>, [u32; 2])>,
     /// The word behind them.
     turns: Option<u32>,
+    /// The tensor maps of a program whose stages are boxes.
+    maps: Vec<[u8; 128]>,
 }
 
 /// Matrices that read one input block and write consecutive planes.
@@ -992,6 +1010,7 @@ impl<'a> Planes<'a> {
                     table: None,
                     further: Vec::new(),
                     turns: launch.turns,
+                    maps: Vec::new(),
                 });
                 continue;
             }
@@ -1023,6 +1042,7 @@ impl<'a> Planes<'a> {
                     table: None,
                     further: Vec::new(),
                     turns: None,
+                    maps: Vec::new(),
                 });
                 continue;
             }
@@ -1039,6 +1059,7 @@ impl<'a> Planes<'a> {
                 table: None,
                 further: Vec::new(),
                 turns: None,
+                maps: Vec::new(),
             };
             if let Some(CodedPrograms { tiles }) = programs {
                 let from = codes.as_ref().ok_or_else(invalid)?;
@@ -1055,6 +1076,16 @@ impl<'a> Planes<'a> {
                 let table = matrix.table.as_ref().filter(|_| form.weights.tabled());
                 job.table = table.map(LaneTable::view).transpose()?;
                 job.reads = Reads::Codes;
+                if matches!(form.form, Int8Form::Boxes) {
+                    let scales = from.part(row, line * tokens - row)?;
+                    let views = [&job.weights, from, &scales];
+                    let rows = [matrix.rows, count, count];
+                    for (map, (view, rows)) in
+                        int8_boxes(columns).iter().zip(views.into_iter().zip(rows))
+                    {
+                        job.maps.push(box_map(scratch.card(), view, map, rows)?);
+                    }
+                }
             } else if let (Some(from), Some(program)) = (&halves, &matrix.halves) {
                 let views = [&job.weights, from, &job.output].map(DeviceView::len);
                 job.launch = nano_router_rows_grid(tokens, views).ok_or_else(invalid)?;
@@ -1193,6 +1224,7 @@ impl<'a> Planes<'a> {
                 args.extend(words.map(Arg::U32));
             }
             args.extend(job.turns.map(Arg::U32));
+            args.extend(job.maps.iter().map(Arg::Map));
             job.program
                 .launch(&job.launch, &args, stream)
                 .map_err(|e| EngineError(e.to_string()))?;

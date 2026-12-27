@@ -335,10 +335,24 @@ mod real {
         b.write(&b_host)?;
         let blocks = 4 * (n / 128);
         let out = card.alloc(blocks * 128 * 4)?;
-        let map_a =
-            card.encode_tensor_map_2d(&a, k_bytes as u64, n as u64, k_bytes as u64, 128, 128, 0)?;
-        let map_b =
-            card.encode_tensor_map_2d(&b, k_bytes as u64, m as u64, k_bytes as u64, 128, 64, 0)?;
+        let map_a = card.encode_tensor_map_2d(
+            &a.view(0, a.len())?,
+            k_bytes as u64,
+            n as u64,
+            k_bytes as u64,
+            128,
+            128,
+            0,
+        )?;
+        let map_b = card.encode_tensor_map_2d(
+            &b.view(0, b.len())?,
+            k_bytes as u64,
+            m as u64,
+            k_bytes as u64,
+            128,
+            64,
+            0,
+        )?;
         let ta = card.alloc(128)?;
         ta.write(&map_a)?;
         let tb = card.alloc(128)?;
