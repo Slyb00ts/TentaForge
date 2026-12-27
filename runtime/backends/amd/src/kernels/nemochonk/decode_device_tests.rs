@@ -226,6 +226,8 @@ pub(super) fn coded(file: &str, seats: usize, positions: usize) -> NemochonkTarg
 /// its answer comes from the exact output matrix, so the two lie near each other and are not the same bits. In a long
 /// context two experts or positions can be so nearly equal that the last bit decides between them. That moves a single
 /// answer far, as it does between any two orders of the exact products, so the bound there is the median's.
+/// Behind a few tokens nothing is that near. There the distance is the block's streams and attention in BF16, which a step
+/// keeps in FP32: 1e-7 nats without them, up to 3.8e-3 with them. The median's bound is as wide for the same reason.
 fn steps_are_near_wide_blocks(file: &str) {
     let mut target = coded(file, 2, 2600);
     target.wide_dots(true);
@@ -246,7 +248,7 @@ fn steps_are_near_wide_blocks(file: &str) {
             let distance = apart(&block, &row);
             eprintln!("coded steps: position {}: {distance:.2e} nats", start + i);
             assert!(
-                start > 14 || distance.abs() < 1e-4,
+                start > 14 || distance.abs() < 1e-2,
                 "position {}: {distance}",
                 start + i
             );
@@ -255,7 +257,7 @@ fn steps_are_near_wide_blocks(file: &str) {
     }
     distances.sort_by(f64::total_cmp);
     let median = distances[distances.len() / 2];
-    assert!(median < 1e-3, "the median distance is {median}");
+    assert!(median < 1e-2, "the median distance is {median}");
 }
 
 #[test]

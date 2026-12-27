@@ -327,16 +327,21 @@ impl Clock {
         })
     }
     /// The layers from `layer` on that a block runs in the time that is left, one at the least. `answers` says that the rows
-    /// of the call follow its last layer.
+    /// of the call follow its last layer. A part that counts on a borrowed figure ends a layer early, for the figure may be
+    /// short.
     fn reach(&self, load: Load, layer: usize, left: Option<Duration>, answers: bool) -> usize {
         let Some(left) = left.filter(|_| load.rows <= UNIT_ROWS) else {
             return NANO.layers;
         };
         let lead = self.known(load, |class| class.lead).unwrap_or_default();
         let mut left = left.saturating_sub(lead + Self::SPARE);
+        let (size, depth) = Self::class(load);
+        let own = &self.classes[size * Self::DEPTHS + depth].layers;
+        let mut borrows = false;
         let mut end = layer;
         while end < NANO.layers {
             let took = self.known(load, |class| class.layers[end]);
+            let borrowed = took.is_some() && own[end].is_zero();
             let mut took = took.unwrap_or(Self::UNKNOWN);
             if answers && end + 1 == NANO.layers {
                 took += self.answer;
@@ -345,9 +350,10 @@ impl Clock {
                 Some(left) => left,
                 None => break,
             };
+            borrows |= borrowed;
             end += 1;
         }
-        end.max(layer + 1)
+        (end - usize::from(borrows)).max(layer + 1)
     }
     fn timed(known: &mut Duration, took: Duration) {
         *known = took.max(known.saturating_sub(known.saturating_sub(took) / 4));
@@ -964,10 +970,10 @@ mod tests {
             NANO.layers
         );
         assert_eq!(clock.reach(whole, last, Some(ms(0)), true), NANO.layers);
-        // Fewer rows have the figures of the next class that is known, until they have their own.
-        assert_eq!(clock.reach(of(1, 1), 0, Some(ms(100)), false), 17);
+        // Fewer rows have the figures of the next class that is known, until they have their own, and end a layer early on them.
+        assert_eq!(clock.reach(of(1, 1), 0, Some(ms(100)), false), 16);
         clock.note(of(1, 1), 4, [began, began + ms(2)], &[began + ms(1)]);
-        assert_eq!(clock.reach(of(1, 1), 4, Some(ms(10)), false), 6);
+        assert_eq!(clock.reach(of(1, 1), 4, Some(ms(10)), false), 5);
     }
 
     /// The parts of a prompt keep their own figures, so the next prompt's first part is not foretold by this one's last.
