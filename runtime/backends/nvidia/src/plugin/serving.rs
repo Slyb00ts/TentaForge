@@ -67,8 +67,8 @@ use crate::plugin::model_load::DraftShape;
 use crate::plugin::seats::{NvidiaSeatPool, RoomRun};
 use pool_views::room_constants;
 use tenta_device::plugin::repr::{
-    BatchedStepRepr, GreedyPickRepr, PlacementReportRepr, PrefixHoldingRepr, PrefixShareRepr,
-    STEP_PAYLOAD_HEADER_BYTES, STEP_PAYLOAD_MAGIC, STEP_PAYLOAD_SEAT_HEADER_BYTES,
+    BatchedStepRepr, DraftProposalRepr, GreedyPickRepr, PlacementReportRepr, PrefixHoldingRepr,
+    PrefixShareRepr, STEP_PAYLOAD_HEADER_BYTES, STEP_PAYLOAD_MAGIC, STEP_PAYLOAD_SEAT_HEADER_BYTES,
     STEP_PAYLOAD_SEAT_MAGIC, STEP_PAYLOAD_SEAT_OFFSET, STEP_PAYLOAD_SEAT_RESERVED_OFFSET,
     SampledPickRepr, SamplingParamsRepr, SeatAcquireRepr, SeatCapacityRepr, SeatReservationRepr,
     SeatSupplyRepr, SnapshotStoreRepr, WorkspacePolicyRepr,
@@ -554,6 +554,35 @@ pub(crate) trait StepEngine {
         _picks: &[(u32, tenta_device::plugin::repr::SamplingParamsRepr)],
     ) -> Result<Option<Vec<[u32; 4]>>, EngineError> {
         Ok(None)
+    }
+    /// **The speculative pick of each listed row of the last step** (ABI 46 group 42), judged on the card without the rows
+    /// crossing; `None` for an engine that judges none there (the caller then judges the rows it read).
+    ///
+    /// # Errors
+    /// A row outside the limits or a driver refusal.
+    fn speculative_picks(
+        &mut self,
+        _picks: &[crate::sampled_picker::JudgedRow],
+    ) -> Result<Option<Vec<tenta_device::plugin::repr::SpeculativePickRepr>>, EngineError> {
+        Ok(None)
+    }
+    /// **The draw `seat` drafts under from now on** (ABI 46): the position its next draft is judged from and its first
+    /// proposal's parameters, `None` greedily. Nothing for a drafter that proposes its greedy tokens whatever the draw.
+    fn draft_under(
+        &mut self,
+        _seat: usize,
+        _draw: Option<(usize, tenta_device::plugin::repr::SamplingParamsRepr)>,
+    ) {
+    }
+    /// **`tokens`, `seat`'s draft from `position` after `anchor`, as the records `draft_sampled` answers** (the count
+    /// written): by default each the point mass on its token.
+    fn drawn_drafts(
+        &self,
+        walk: (usize, usize, u32),
+        tokens: &[u32],
+        out: &mut [tenta_device::plugin::repr::DraftProposalRepr],
+    ) -> usize {
+        tenta_pool_runtime::selector::DrawnDrafts::default().answer(walk, tokens, out)
     }
     /// The logits of the listed rows (ascending) of the last decode step, row `wanted[j]` into `into[j]`; by default a
     /// row at a time through [`Self::logits`].
@@ -6214,6 +6243,35 @@ impl<E: StepEngine> ServedModel<E> {
         last_token: u32,
         out: &mut [u32],
     ) -> NvidiaResult<u64> {
+        let drafted = self.drafted((slot, last_token), out.len(), None)?;
+        for (destination, token) in out.iter_mut().zip(&drafted) {
+            *destination = *token;
+        }
+        Ok(drafted.len().min(out.len()) as u64)
+    }
+
+    /// **`draft_sampled`** (ABI 46, group 42): [`Self::draft`] under a draw, `params` its first proposal's; each proposal
+    /// answered with what it was drawn from, one of a drafter that draws none as the point mass on its token.
+    pub(crate) fn draft_sampled(
+        &mut self,
+        slot: u32,
+        last_token: u32,
+        params: &SamplingParamsRepr,
+        out: &mut [DraftProposalRepr],
+    ) -> NvidiaResult<u64> {
+        let drafted = self.drafted((slot, last_token), out.len(), Some(*params))?;
+        let seat = index(slot)?;
+        let walk = (seat, self.seats.held(seat), last_token);
+        Ok(self.engine.drawn_drafts(walk, &drafted, out) as u64)
+    }
+
+    /// Up to `most` proposals for a seat after its last token, under the draw of the first.
+    fn drafted(
+        &mut self,
+        (slot, last_token): (u32, u32),
+        most: usize,
+        draw: Option<SamplingParamsRepr>,
+    ) -> NvidiaResult<Vec<u32>> {
         let seat = index(slot)?;
         self.seats.admit(seat)?;
         self.not_pending(seat)?;
@@ -6222,11 +6280,11 @@ impl<E: StepEngine> ServedModel<E> {
         }
         let held = self.seats.held(seat);
         if !self.engine.dflash_can_draft(seat, held) {
-            return Ok(0);
+            return Ok(Vec::new());
         }
         // a chained pass on the card: a draft would wait for it, so no seat drafts beside it
         if self.chained.is_live() {
-            return Ok(0);
+            return Ok(Vec::new());
         }
         // One draft is a pass of its own over the drafter's weights and the target's head (about 35 ms against a step
         // of 77), so with several seats live the steps already share the weights and a draft per seat costs more than
@@ -6242,24 +6300,21 @@ impl<E: StepEngine> ServedModel<E> {
                 .count()
                 > DRAFT_SEAT_LIMIT
         {
-            return Ok(0);
+            return Ok(Vec::new());
         }
-        let want = out.len().min(self.engine.dflash_block());
+        let want = most.min(self.engine.dflash_block());
         if want == 0 {
-            return Ok(0);
+            return Ok(Vec::new());
         }
         let positions: Vec<usize> = (0..self.seats.seats())
             .map(|other| self.seats.held(other))
             .collect();
         self.make_ring_room([seat])?;
-        let drafted = self
-            .engine
+        self.engine
+            .draft_under(seat, draw.map(|params| (held, params)));
+        self.engine
             .dflash_draft(slot, last_token, want, &positions)
-            .map_err(engine_failed("engine-dflash-draft"))?;
-        for (destination, token) in out.iter_mut().zip(&drafted) {
-            *destination = *token;
-        }
-        Ok(drafted.len().min(out.len()) as u64)
+            .map_err(engine_failed("engine-dflash-draft"))
     }
 
     // ---- groups 28 and 29: prefix handles and their snapshots -----------------------------------------
@@ -17612,6 +17667,91 @@ mod tests {
                     "a kind past two"
                 );
             }
+        }
+    }
+
+    /// **`verify_speculative` judges each drafted token of a run of kind `3` by its own proposal**
+    /// (`SpeculativePickRepr::of_row` of the row before it), the run's last row a plain draw, beside runs of every other kind;
+    /// the drafter is told the judged tokens, so the seat's next draft runs with the others'.
+    ///
+    /// **Mutation caught:** a proposal handed to another run or row, the last row judged, the counter not moved on by the
+    /// row, or the judged tokens not told.
+    #[test]
+    fn a_speculative_verify_judges_the_rows_a_plain_verify_answers() {
+        use tenta_device::plugin::repr::SpeculativePickRepr;
+        let runs = || {
+            [
+                run_in(0, 5, &[1, 2, 3, 4]),
+                run_in(1, 5, &[6, 1]),
+                run_in(2, 5, &[3, 2, 5]),
+            ]
+        };
+        let prepare = || {
+            let mut served = served(3, 12, 16);
+            let row = served.row_bytes();
+            for slot in [0, 1, 2] {
+                served
+                    .execute_payload(true, &payload(slot, 0, &[1, 2, 3, 4, 5]), row)
+                    .expect("a prompt");
+            }
+            served
+        };
+        let mut plain = prepare();
+        let row = plain.row_bytes();
+        let all = plain.verify_rows(&runs(), 9 * row).expect("a plain verify");
+        let rows: Vec<&[f32]> = all.chunks(VOCABULARY).collect();
+        let params = [sampling(11, 0), sampling(12, 3), sampling(13, 1)];
+        // a token drawn from two candidates, else the point mass on it
+        let proposal = |token: u32, at: usize| {
+            let mut record = DraftProposalRepr::point(token);
+            if at.is_multiple_of(2) {
+                record.count = 2;
+                record.ids[1] = (token + 1) % VOCABULARY as u32;
+                record.scores[1] = -0.5;
+            }
+            record
+        };
+        for kinds in [[3u8, 0, 3], [3, 3, 3], [1, 3, 2], [0, 2, 3]] {
+            let mut served = prepare();
+            let (mut proposals, mut judged, mut carried) = (Vec::new(), Vec::new(), 0);
+            let mut at = 0;
+            for ((run, kind), entry) in runs().iter().zip(kinds).zip(&params) {
+                for index in 0..run.tokens.len() {
+                    let next = run.tokens.get(index + 1).map(|token| proposal(*token, at));
+                    if kind == 3 {
+                        proposals.extend(next);
+                        judged.push(SpeculativePickRepr::of_row(
+                            rows[at],
+                            &entry.at_row(index as u64),
+                            next.as_ref(),
+                        ));
+                    }
+                    carried += usize::from(kind == 0);
+                    at += 1;
+                }
+            }
+            let answer = served
+                .verify_speculative(&runs(), &kinds, &params, &proposals, carried * row)
+                .expect("a speculative verify");
+            assert_eq!(answer.speculative, judged, "kinds {kinds:?}");
+            assert_eq!(answer.rows.len(), carried * VOCABULARY, "kinds {kinds:?}");
+            let mut told = judged.iter().map(|pick| pick.token);
+            for ((run, kind), (seat, _, _, picks)) in
+                runs().iter().zip(kinds).zip(&served.engine.expected)
+            {
+                assert_eq!(*seat, run.slot as usize);
+                if kind == 3 {
+                    let tokens: Vec<u32> = told.by_ref().take(run.tokens.len()).collect();
+                    assert_eq!(picks.as_deref(), Some(&tokens[..]), "kinds {kinds:?}");
+                }
+            }
+            proposals.pop();
+            assert!(
+                prepare()
+                    .verify_speculative(&runs(), &kinds, &params, &proposals, carried * row)
+                    .is_err(),
+                "a proposal a drafted token"
+            );
         }
     }
 

@@ -3471,9 +3471,8 @@ impl Selector {
         Ok((indices, values))
     }
 
-    /// **[`Self::walk`] with each request under its draw** (ABI 46): a request with a draw takes,
-    /// at each row, the candidate `DraftProposalRepr::drawn` draws from the row's sixteen scores
-    /// under the draw moved to the row, and answers the row's record; one without walks greedily.
+    /// **[`Self::walk`] with each request under its draw** (ABI 46): the shared walk
+    /// ([`tenta_pool_runtime::selector::walk_paths_drawn`]) over the pass's candidates.
     fn walk_drawn(
         &self,
         requests: &[DraftRequest],
@@ -3481,16 +3480,13 @@ impl Selector {
         vocabulary: u32,
         draws: &[Option<tenta_device::plugin::repr::SamplingParamsRepr>],
     ) -> io::Result<crate::kernels::drafter::DrawnProposals> {
-        use tenta_device::plugin::repr::DraftProposalRepr;
         let rows = requests.len() * want;
         let (indices, values) = self.candidates(rows, vocabulary)?;
         let hidden = self.hidden.read_f32(0, rows * self.rank)?;
         let anchors: Vec<u32> = requests.iter().map(|request| request.anchor).collect();
-        let mut records: Vec<Option<Vec<DraftProposalRepr>>> =
-            draws.iter().map(|draw| draw.map(|_| Vec::new())).collect();
-        records.resize(requests.len(), None);
-        let paths = tenta_pool_runtime::selector::walk_paths_choosing(
+        Ok(tenta_pool_runtime::selector::walk_paths_drawn(
             &anchors,
+            draws,
             want,
             self.rank,
             (&indices, &values),
@@ -3499,22 +3495,7 @@ impl Selector {
                 &self.tables[self.predecessor.clone()],
                 &self.tables[self.successor.clone()],
             ),
-            &mut |slot, proposal, candidates, scores| {
-                if let Some(draw) = draws.get(slot).copied().flatten() {
-                    let record = DraftProposalRepr::drawn(
-                        candidates,
-                        scores,
-                        &draw.at_row(proposal as u64),
-                    )?;
-                    if let Some(Some(list)) = records.get_mut(slot) {
-                        list.push(record);
-                    }
-                    return Some(record.token);
-                }
-                tenta_pool_runtime::selector::greedy_choice(candidates, scores)
-            },
-        );
-        Ok((paths, records))
+        ))
     }
 
     /// **The greedy path from each request's anchor** (the reference's `CandidateSelector.select`

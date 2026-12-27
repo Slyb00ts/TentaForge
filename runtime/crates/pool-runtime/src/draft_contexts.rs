@@ -2892,6 +2892,12 @@ impl DraftContexts {
         DraftPlan { answers, drafting }
     }
 
+    /// **The draft kept for `seat`'s ask is dropped** (one drawn under another request's draw,
+    /// [`crate::selector::DrawnDrafts::stands`]).
+    pub fn drop_kept(&mut self, seat: usize) {
+        put(&mut self.kept, seat, None);
+    }
+
     /// **A draft pass's proposals placed**: each drafted seat's answers its ask in `requests` where it asked, and is kept for
     /// its own ask otherwise.
     pub fn drafted(

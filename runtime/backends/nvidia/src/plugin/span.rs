@@ -2819,6 +2819,42 @@ impl StepEngine for NvidiaResidentEngine {
         }
     }
 
+    fn speculative_picks(
+        &mut self,
+        picks: &[crate::sampled_picker::JudgedRow],
+    ) -> Result<Option<Vec<tenta_device::plugin::repr::SpeculativePickRepr>>, EngineError> {
+        match self {
+            Self::Dense(engine) => StepEngine::speculative_picks(&mut **engine, picks),
+            Self::DenseGroup(group) => group.engine.speculative_picks(picks),
+            _ => Ok(None),
+        }
+    }
+
+    fn draft_under(
+        &mut self,
+        seat: usize,
+        draw: Option<(usize, tenta_device::plugin::repr::SamplingParamsRepr)>,
+    ) {
+        match self {
+            Self::Dense(engine) => engine.layered_draft_under(seat, draw),
+            Self::DenseGroup(group) => group.engine.layered_draft_under(seat, draw),
+            _ => {}
+        }
+    }
+
+    fn drawn_drafts(
+        &self,
+        walk: (usize, usize, u32),
+        tokens: &[u32],
+        out: &mut [tenta_device::plugin::repr::DraftProposalRepr],
+    ) -> usize {
+        match self {
+            Self::Dense(engine) => engine.layered_drawn(walk, tokens, out),
+            Self::DenseGroup(group) => group.engine.layered_drawn(walk, tokens, out),
+            _ => tenta_pool_runtime::selector::DrawnDrafts::default().answer(walk, tokens, out),
+        }
+    }
+
     fn logits_rows_into(
         &mut self,
         wanted: &[usize],

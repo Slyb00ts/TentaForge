@@ -190,6 +190,30 @@ impl StepEngine for DenseEngine {
         Self::sampled_picks(self, picks).map(Some)
     }
 
+    fn speculative_picks(
+        &mut self,
+        picks: &[crate::sampled_picker::JudgedRow],
+    ) -> Result<Option<Vec<tenta_device::plugin::repr::SpeculativePickRepr>>, EngineError> {
+        Self::speculative_picks(self, picks)
+    }
+
+    fn draft_under(
+        &mut self,
+        seat: usize,
+        draw: Option<(usize, tenta_device::plugin::repr::SamplingParamsRepr)>,
+    ) {
+        self.layered_draft_under(seat, draw);
+    }
+
+    fn drawn_drafts(
+        &self,
+        walk: (usize, usize, u32),
+        tokens: &[u32],
+        out: &mut [tenta_device::plugin::repr::DraftProposalRepr],
+    ) -> usize {
+        self.layered_drawn(walk, tokens, out)
+    }
+
     fn kv_e4m3(&self) -> bool {
         Self::kv_e4m3(self)
     }

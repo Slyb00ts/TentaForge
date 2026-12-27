@@ -298,7 +298,7 @@ const PINNED_GROUPS: [&str; 39] = [
     "step-side-rows",
     "speech-patches",
 ];
-const PINNED_PREDICATE_BITS: &str = "0x1dfff9bffeffbf403";
+const PINNED_PREDICATE_BITS: &str = "0x1dfffbbffeffbf403";
 
 #[test]
 fn the_declaration_is_memory_and_copy_with_memory_caps_and_identity_only() {
@@ -343,6 +343,7 @@ fn the_declaration_is_memory_and_copy_with_memory_caps_and_identity_only() {
         .with(CapabilityPredicate::ChainedGreedy)
         .with(CapabilityPredicate::ChainedSampled)
         .with(CapabilityPredicate::SampledRows)
+        .with(CapabilityPredicate::SpeculativeSampling)
         .with(CapabilityPredicate::SampledSoftCap)
         .with(CapabilityPredicate::SeatImage)
         .with(CapabilityPredicate::OneBudgetPool)

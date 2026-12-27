@@ -687,6 +687,38 @@ impl TensorGroup<DenseEngine> {
         self.head()?.sampled_picks(picks)
     }
 
+    /// The speculative picks of the listed rows of the last step, rank zero's ([`DenseEngine::speculative_picks`]).
+    ///
+    /// # Errors
+    /// A fenced group, or what [`DenseEngine::speculative_picks`] refuses.
+    pub(crate) fn speculative_picks(
+        &self,
+        picks: &[crate::sampled_picker::JudgedRow],
+    ) -> R<Option<Vec<tenta_device::plugin::repr::SpeculativePickRepr>>> {
+        self.head()?.speculative_picks(picks)
+    }
+
+    /// The draw `seat` drafts under from now on, on every rank ([`DenseEngine::layered_draft_under`]): the ranks plan alike.
+    pub(crate) fn layered_draft_under(
+        &mut self,
+        seat: usize,
+        draw: Option<(usize, tenta_device::plugin::repr::SamplingParamsRepr)>,
+    ) {
+        self.every_drafter(|rank| rank.layered_draft_under(seat, draw));
+    }
+
+    /// `tokens` as the records of `draft_sampled`, rank zero's ([`DenseEngine::layered_drawn`]).
+    pub(crate) fn layered_drawn(
+        &self,
+        walk: (usize, usize, u32),
+        tokens: &[u32],
+        out: &mut [tenta_device::plugin::repr::DraftProposalRepr],
+    ) -> usize {
+        self.ranks
+            .first()
+            .map_or(0, |rank| rank.layered_drawn(walk, tokens, out))
+    }
+
     /// **Attaches the dense program's DFlash drafter split over the ranks**: every rank its share
     /// ([`DenseEngine::attach_layered_drafter`], `DrafterShare` of its rank), each checked to divide before any rank's
     /// drafter is given up; a refusal leaves every old drafter in place.

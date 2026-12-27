@@ -3099,6 +3099,7 @@ pub(crate) fn compose_pass_rules(
         draft_rounds: draft_rounds(backend, &facts, compute_capability),
         late_probes: late_probes(backend, facts.shape),
         drafts_by_lookup: drafts_by_lookup(backend, facts.shape.gdp[0] != 0),
+        draws_drafts: draws_drafts(backend, facts.shape),
         tail_balance: tail_balance(backend, &facts, compute_capability),
     };
     (rules, line)
@@ -3183,6 +3184,15 @@ pub(crate) const fn drafts_by_lookup(backend: Backend, nano: bool) -> bool {
         Backend::Amd => !nano,
         _ => true,
     }
+}
+
+/// **Whether a sampled request's drafts are drawn and judged by rejection sampling on `backend`**
+/// ([`tenta_serving::concurrent::BackendRules::draws_drafts`]): AMD's every model (the owner, 2026-11-11), and Muse Glimmer
+/// elsewhere. Counted at T = 0.7 on one M5 Max against the walk by equality
+/// (`evidence/TF-P02-142/a-tree-of-drafts-on-paper-20261226.md`), a round of Muse Glimmer keeps 11 to 20 % more tokens;
+/// Qwen4-35B-A3B gains 3 %, Nano 2 % and Gemma 4 1 %, so they keep that walk.
+fn draws_drafts(backend: Backend, shape: &tenta_serving::plugin::ModelShapeRepr) -> bool {
+    backend == Backend::Amd || tenta_serving::execute::is_muse_glimmer(shape)
 }
 
 /// **Whether a lone request held plain probes again late** ([`tenta_serving::concurrent::BackendRules::late_probes`]):
@@ -10988,6 +10998,10 @@ mod pass_rules_tests {
         let (rules, _) =
             compose_pass_rules(Backend::Nvidia, drafted(&muse, 1), figures(Some((12, 1))));
         assert_eq!(rules.drafter_verify_rows, Some(rows));
+        assert!(
+            rules.draws_drafts,
+            "its drafts are drawn and judged by rejection"
+        );
         assert_eq!(rules.pass_cost.and_then(|row| row.verify), Some(cost));
         let hybrid_27b = qwen38_27b();
         for (shape, cards, capability) in [
@@ -11239,7 +11253,7 @@ mod pass_rules_tests {
         assert!(narrowed > 1_000, "{narrowed} widths narrowed");
     }
 
-    /// **The CPU's row is today's** but for its decode gap: the qwen35-hybrid's mixed round unproven, said by name; no drafter table, whatever
+    /// **The CPU's row is today's** but for its decode gap and the drafts nobody draws: the qwen35-hybrid's mixed round unproven, said by name; no drafter table, whatever
     /// drafter is named (the CPU runs none).
     #[test]
     fn the_cpu_is_unproven_and_states_no_tables() {
@@ -11250,6 +11264,7 @@ mod pass_rules_tests {
             rules,
             BackendRules {
                 decode_gap: decode_gap(Backend::Cpu),
+                draws_drafts: false,
                 ..BackendRules::UNBATCHED
             }
         );
@@ -11268,6 +11283,7 @@ mod pass_rules_tests {
             rules,
             BackendRules {
                 decode_gap: decode_gap(Backend::Cpu),
+                draws_drafts: false,
                 ..BackendRules::UNBATCHED
             }
         );
@@ -11363,6 +11379,7 @@ mod pass_rules_tests {
                 draft_rounds: None,
                 late_probes: false,
                 drafts_by_lookup: true,
+                draws_drafts: false,
                 tail_balance: None,
             }
         );
@@ -11542,6 +11559,10 @@ mod pass_rules_tests {
             };
             let rules = compose_pass_rules(Backend::Nvidia, facts, figures).0;
             assert_eq!(rules.drafts_by_lookup, shape.gdp[0] == 0);
+            assert!(
+                !rules.draws_drafts,
+                "every other model keeps the walk by equality"
+            );
             rules.draft_break_even
         };
         let head = DrafterTable::PassAToken;

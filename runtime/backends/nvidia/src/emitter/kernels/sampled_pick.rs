@@ -110,43 +110,49 @@ const SMEM_BEFORE_COUNT: u32 = 352; // 8 x u32
 const SMEM_DRAWN: u32 = 384; // u32
 const SMEM_BYTES: u32 = 512;
 
-const NONE: &str = "0xffffffff";
+pub(super) const NONE: &str = "0xffffffff";
 
-struct Gen {
+pub(super) struct Gen {
     k: KernelBuilder,
     labels: u32,
 }
 
 impl Gen {
-    fn b32(&mut self) -> Reg {
+    pub(super) fn new(k: KernelBuilder) -> Self {
+        Self { k, labels: 0 }
+    }
+    pub(super) fn finish(self) -> Result<PtxKernel, EmitError> {
+        self.k.finish()
+    }
+    pub(super) fn b32(&mut self) -> Reg {
         self.k.reg(RegClass::B32)
     }
-    fn b64(&mut self) -> Reg {
+    pub(super) fn b64(&mut self) -> Reg {
         self.k.reg(RegClass::B64)
     }
-    fn f32(&mut self) -> Reg {
+    pub(super) fn f32(&mut self) -> Reg {
         self.k.reg(RegClass::F32)
     }
-    fn pred(&mut self) -> Reg {
+    pub(super) fn pred(&mut self) -> Reg {
         self.k.reg(RegClass::Pred)
     }
-    fn line(&mut self, text: impl Into<String>) {
+    pub(super) fn line(&mut self, text: impl Into<String>) {
         self.k.line(text);
     }
-    fn label_name(&mut self, stem: &str) -> String {
+    pub(super) fn label_name(&mut self, stem: &str) -> String {
         self.labels += 1;
         format!("{stem}_{}", self.labels)
     }
-    fn place(&mut self, name: &str) -> Result<(), EmitError> {
+    pub(super) fn place(&mut self, name: &str) -> Result<(), EmitError> {
         self.k.label(name)?;
         Ok(())
     }
 }
 
 /// The scratch registers one inlined weight computation uses, reused by every inlining.
-struct WeightRegs {
+pub(super) struct WeightRegs {
     d: Reg,
-    z: Reg,
+    pub(super) z: Reg,
     ok: Reg,
     n: Reg,
     f: Reg,
@@ -155,14 +161,14 @@ struct WeightRegs {
     e: Reg,
     pw: Reg,
     pr: Reg,
-    w: Reg,
+    pub(super) w: Reg,
     coefficients: [Reg; 5],
     peak: Reg,
     scale: Reg,
 }
 
 impl WeightRegs {
-    fn new(g: &mut Gen, peak: Reg, scale: Reg) -> Self {
+    pub(super) fn new(g: &mut Gen, peak: Reg, scale: Reg) -> Self {
         let regs = Self {
             d: g.f32(),
             z: g.f32(),
@@ -186,7 +192,7 @@ impl WeightRegs {
     }
 
     /// Emits `sampled_weight(value, peak, scale)` into `self.w`.
-    fn emit(&self, g: &mut Gen, value: Reg) {
+    pub(super) fn emit(&self, g: &mut Gen, value: Reg) {
         let Self {
             d,
             z,
@@ -348,7 +354,7 @@ fn warp_sum_u32(g: &mut Gen, value: Reg, other: Reg) {
 }
 
 /// `split_mix64` of `value` in place (`scratch` a free `b64`).
-fn split_mix(g: &mut Gen, value: Reg, scratch: Reg) {
+pub(super) fn split_mix(g: &mut Gen, value: Reg, scratch: Reg) {
     g.line(format!("shr.u64 {scratch}, {value}, 30;"));
     g.line(format!("xor.b64 {value}, {value}, {scratch};"));
     g.line(format!("mul.lo.u64 {value}, {value}, 0xbf58476d1ce4e5b9;"));
@@ -416,6 +422,132 @@ pub fn sampled_soft_cap_f32(target: Target) -> Result<PtxKernel, EmitError> {
     g.k.finish()
 }
 
+/// The peak of a row, the lowest index holding it, and whether the row has no token to answer.
+pub(super) struct PeakRegs {
+    pub(super) peak: Reg,
+    pub(super) first: Reg,
+    pub(super) none: Reg,
+}
+
+/// Emits the peak of the row at `row`, its first index, and a `NaN` or positive infinity anywhere (or nothing above negative
+/// infinity: `none`), every thread ending with the block's. Takes the first 128 bytes of shared memory.
+pub(super) fn emit_peak(
+    g: &mut Gen,
+    smem: Reg,
+    tid: Reg,
+    lane: Reg,
+    wid: Reg,
+    row: Reg,
+    width: Reg,
+) -> Result<PeakRegs, EmitError> {
+    let (a, i, more, v) = (g.b64(), g.b32(), g.pred(), g.f32());
+    let lanes = SAMPLED_DRAW_LANES;
+    let (best, best_i, bad) = (g.f32(), g.b32(), g.b32());
+    g.line(format!("mov.b32 {best}, 0fFF800000;"));
+    g.line(format!("mov.b32 {best_i}, {NONE};"));
+    g.line(format!("mov.u32 {bad}, 0;"));
+    g.line(format!("mov.u32 {i}, {tid};"));
+    let (scan, scanned) = (g.label_name("peak"), g.label_name("peaked"));
+    g.place(&scan)?;
+    g.line(format!("setp.ge.u32 {more}, {i}, {width};"));
+    g.line(format!("@{more} bra {scanned};"));
+    let (isnan, isinf, gt) = (g.pred(), g.pred(), g.pred());
+    g.line(format!("mad.wide.u32 {a}, {i}, 4, {row};"));
+    g.line(format!("ld.global.f32 {v}, [{a}];"));
+    g.line(format!("setp.nan.f32 {isnan}, {v}, {v};"));
+    g.line(format!("setp.eq.f32 {isinf}, {v}, 0f7F800000;"));
+    g.line(format!("or.pred {isnan}, {isnan}, {isinf};"));
+    g.line(format!("@{isnan} mov.u32 {bad}, 1;"));
+    g.line(format!("setp.gt.f32 {gt}, {v}, {best};"));
+    g.line(format!("@{gt} mov.b32 {best}, {v};"));
+    g.line(format!("@{gt} mov.u32 {best_i}, {i};"));
+    g.line(format!("add.u32 {i}, {i}, {lanes};"));
+    g.line(format!("bra {scan};"));
+    g.place(&scanned)?;
+    // Butterfly with the total order (larger value, then lower index); the bad flags fold by or.
+    let (ob, oi, obad, other, take, eq, lower) = (
+        g.b32(),
+        g.b32(),
+        g.b32(),
+        g.f32(),
+        g.pred(),
+        g.pred(),
+        g.pred(),
+    );
+    let fold = |g: &mut Gen, other_value: Reg, other_index: Reg, other_bad: Reg| {
+        g.line(format!("setp.gt.f32 {take}, {other_value}, {best};"));
+        g.line(format!("setp.eq.f32 {eq}, {other_value}, {best};"));
+        g.line(format!("setp.lt.u32 {lower}, {other_index}, {best_i};"));
+        g.line(format!("and.pred {eq}, {eq}, {lower};"));
+        g.line(format!("or.pred {take}, {take}, {eq};"));
+        g.line(format!("@{take} mov.b32 {best}, {other_value};"));
+        g.line(format!("@{take} mov.b32 {best_i}, {other_index};"));
+        g.line(format!("or.b32 {bad}, {bad}, {other_bad};"));
+    };
+    for offset in [16, 8, 4, 2, 1] {
+        g.line(format!(
+            "shfl.sync.bfly.b32 {ob}, {best}, {offset}, 0x1f, 0xffffffff;"
+        ));
+        g.line(format!(
+            "shfl.sync.bfly.b32 {oi}, {best_i}, {offset}, 0x1f, 0xffffffff;"
+        ));
+        g.line(format!(
+            "shfl.sync.bfly.b32 {obad}, {bad}, {offset}, 0x1f, 0xffffffff;"
+        ));
+        g.line(format!("mov.b32 {other}, {ob};"));
+        fold(g, other, oi, obad);
+    }
+    let (leader, sa, off) = (g.pred(), g.b64(), g.b32());
+    g.line(format!("setp.eq.u32 {leader}, {lane}, 0;"));
+    g.line(format!("shl.b32 {off}, {wid}, 4;"));
+    g.line(format!("cvt.u64.u32 {a}, {off};"));
+    g.line(format!("add.u64 {sa}, {smem}, {a};"));
+    g.line(format!(
+        "@{leader} st.shared.f32 [{sa}+{SMEM_PEAK}], {best};"
+    ));
+    g.line(format!(
+        "@{leader} st.shared.u32 [{sa}+{}], {best_i};",
+        SMEM_PEAK + 4
+    ));
+    g.line(format!(
+        "@{leader} st.shared.u32 [{sa}+{}], {bad};",
+        SMEM_PEAK + 8
+    ));
+    g.line("bar.sync 0;");
+    g.line(format!("mov.b32 {best}, 0fFF800000;"));
+    g.line(format!("mov.b32 {best_i}, {NONE};"));
+    g.line(format!("mov.u32 {bad}, 0;"));
+    for warp in 0..(lanes / 32) as u32 {
+        let at = SMEM_PEAK + warp * 16;
+        g.line(format!("ld.shared.f32 {other}, [{smem}+{at}];"));
+        g.line(format!("ld.shared.u32 {oi}, [{smem}+{}];", at + 4));
+        g.line(format!("ld.shared.u32 {obad}, [{smem}+{}];", at + 8));
+        fold(g, other, oi, obad);
+    }
+    let peak = best;
+    let first = best_i;
+    let (none, no_first) = (g.pred(), g.pred());
+    g.line(format!("setp.ne.u32 {none}, {bad}, 0;"));
+    g.line(format!("setp.eq.u32 {no_first}, {first}, {NONE};"));
+    g.line(format!("or.pred {none}, {none}, {no_first};"));
+    Ok(PeakRegs { peak, first, none })
+}
+
+/// Emits `target = ceil(total * mass / 2^24)`, in sixty-four bit words.
+pub(super) fn emit_target(g: &mut Gen, total: Reg, mass: Reg) -> Reg {
+    let (target_weight, high, low, mass64, hm, lm) =
+        (g.b64(), g.b64(), g.b64(), g.b64(), g.b64(), g.b64());
+    g.line(format!("shr.u64 {high}, {total}, 24;"));
+    g.line(format!("and.b64 {low}, {total}, 0xffffff;"));
+    g.line(format!("cvt.u64.u32 {mass64}, {mass};"));
+    g.line(format!("mul.lo.u64 {hm}, {high}, {mass64};"));
+    g.line(format!("mul.lo.u64 {lm}, {low}, {mass64};"));
+    g.line(format!("add.u64 {lm}, {lm}, 0xffffff;"));
+    g.line(format!("shr.u64 {lm}, {lm}, 24;"));
+    g.line(format!("add.u64 {target_weight}, {hm}, {lm};"));
+    target_weight
+}
+
 /// Builds `sampled_pick_f32`.
 ///
 /// # Errors
@@ -470,94 +602,7 @@ pub fn sampled_pick_f32(target: Target) -> Result<PtxKernel, EmitError> {
     let lanes = SAMPLED_DRAW_LANES;
 
     // ---- 1. Peak, its first index, and a NaN or positive infinity anywhere.
-    let (best, best_i, bad) = (g.f32(), g.b32(), g.b32());
-    g.line(format!("mov.b32 {best}, 0fFF800000;"));
-    g.line(format!("mov.b32 {best_i}, {NONE};"));
-    g.line(format!("mov.u32 {bad}, 0;"));
-    g.line(format!("mov.u32 {i}, {tid};"));
-    let (scan, scanned) = (g.label_name("peak"), g.label_name("peaked"));
-    g.place(&scan)?;
-    g.line(format!("setp.ge.u32 {more}, {i}, {width};"));
-    g.line(format!("@{more} bra {scanned};"));
-    let (isnan, isinf, gt) = (g.pred(), g.pred(), g.pred());
-    g.line(format!("mad.wide.u32 {a}, {i}, 4, {row};"));
-    g.line(format!("ld.global.f32 {v}, [{a}];"));
-    g.line(format!("setp.nan.f32 {isnan}, {v}, {v};"));
-    g.line(format!("setp.eq.f32 {isinf}, {v}, 0f7F800000;"));
-    g.line(format!("or.pred {isnan}, {isnan}, {isinf};"));
-    g.line(format!("@{isnan} mov.u32 {bad}, 1;"));
-    g.line(format!("setp.gt.f32 {gt}, {v}, {best};"));
-    g.line(format!("@{gt} mov.b32 {best}, {v};"));
-    g.line(format!("@{gt} mov.u32 {best_i}, {i};"));
-    g.line(format!("add.u32 {i}, {i}, {lanes};"));
-    g.line(format!("bra {scan};"));
-    g.place(&scanned)?;
-    // Butterfly with the total order (larger value, then lower index); the bad flags fold by or.
-    let (ob, oi, obad, other, take, eq, lower) = (
-        g.b32(),
-        g.b32(),
-        g.b32(),
-        g.f32(),
-        g.pred(),
-        g.pred(),
-        g.pred(),
-    );
-    let fold = |g: &mut Gen, other_value: Reg, other_index: Reg, other_bad: Reg| {
-        g.line(format!("setp.gt.f32 {take}, {other_value}, {best};"));
-        g.line(format!("setp.eq.f32 {eq}, {other_value}, {best};"));
-        g.line(format!("setp.lt.u32 {lower}, {other_index}, {best_i};"));
-        g.line(format!("and.pred {eq}, {eq}, {lower};"));
-        g.line(format!("or.pred {take}, {take}, {eq};"));
-        g.line(format!("@{take} mov.b32 {best}, {other_value};"));
-        g.line(format!("@{take} mov.b32 {best_i}, {other_index};"));
-        g.line(format!("or.b32 {bad}, {bad}, {other_bad};"));
-    };
-    for offset in [16, 8, 4, 2, 1] {
-        g.line(format!(
-            "shfl.sync.bfly.b32 {ob}, {best}, {offset}, 0x1f, 0xffffffff;"
-        ));
-        g.line(format!(
-            "shfl.sync.bfly.b32 {oi}, {best_i}, {offset}, 0x1f, 0xffffffff;"
-        ));
-        g.line(format!(
-            "shfl.sync.bfly.b32 {obad}, {bad}, {offset}, 0x1f, 0xffffffff;"
-        ));
-        g.line(format!("mov.b32 {other}, {ob};"));
-        fold(&mut g, other, oi, obad);
-    }
-    let (leader, sa, off) = (g.pred(), g.b64(), g.b32());
-    g.line(format!("setp.eq.u32 {leader}, {lane}, 0;"));
-    g.line(format!("shl.b32 {off}, {wid}, 4;"));
-    g.line(format!("cvt.u64.u32 {a}, {off};"));
-    g.line(format!("add.u64 {sa}, {smem}, {a};"));
-    g.line(format!(
-        "@{leader} st.shared.f32 [{sa}+{SMEM_PEAK}], {best};"
-    ));
-    g.line(format!(
-        "@{leader} st.shared.u32 [{sa}+{}], {best_i};",
-        SMEM_PEAK + 4
-    ));
-    g.line(format!(
-        "@{leader} st.shared.u32 [{sa}+{}], {bad};",
-        SMEM_PEAK + 8
-    ));
-    g.line("bar.sync 0;");
-    g.line(format!("mov.b32 {best}, 0fFF800000;"));
-    g.line(format!("mov.b32 {best_i}, {NONE};"));
-    g.line(format!("mov.u32 {bad}, 0;"));
-    for warp in 0..(lanes / 32) as u32 {
-        let at = SMEM_PEAK + warp * 16;
-        g.line(format!("ld.shared.f32 {other}, [{smem}+{at}];"));
-        g.line(format!("ld.shared.u32 {oi}, [{smem}+{}];", at + 4));
-        g.line(format!("ld.shared.u32 {obad}, [{smem}+{}];", at + 8));
-        fold(&mut g, other, oi, obad);
-    }
-    let peak = best;
-    let first = best_i;
-    let (none, no_first) = (g.pred(), g.pred());
-    g.line(format!("setp.ne.u32 {none}, {bad}, 0;"));
-    g.line(format!("setp.eq.u32 {no_first}, {first}, {NONE};"));
-    g.line(format!("or.pred {none}, {none}, {no_first};"));
+    let PeakRegs { peak, first, none } = emit_peak(&mut g, smem, tid, lane, wid, row, width)?;
     let (write, z0, none_token) = (g.pred(), g.b32(), g.b32());
     g.line(format!("and.pred {write}, {none}, {t0};"));
     g.line(format!("mov.u32 {z0}, 0;"));
@@ -599,6 +644,8 @@ pub fn sampled_pick_f32(target: Target) -> Result<PtxKernel, EmitError> {
         g.b64(),
         g.b32(),
     );
+    let (leader, sa, off) = (g.pred(), g.b64(), g.b32());
+    g.line(format!("setp.eq.u32 {leader}, {lane}, 0;"));
     let block_sums = |g: &mut Gen, sum: Reg, count: Reg, sum_at: u32, count_at: u32| {
         warp_sum_u64(g, sum, lo, hi, lo2, hi2, o64);
         warp_sum_u32(g, count, o32);
@@ -631,17 +678,7 @@ pub fn sampled_pick_f32(target: Target) -> Result<PtxKernel, EmitError> {
     block_sums(&mut g, sum, count, SMEM_SUM, SMEM_COUNT);
     let (total, candidates) = (sum, count);
 
-    // target = ceil(total * mass / 2^24), in sixty-four bit words.
-    let (target_weight, high, low, mass64, hm, lm) =
-        (g.b64(), g.b64(), g.b64(), g.b64(), g.b64(), g.b64());
-    g.line(format!("shr.u64 {high}, {total}, 24;"));
-    g.line(format!("and.b64 {low}, {total}, 0xffffff;"));
-    g.line(format!("cvt.u64.u32 {mass64}, {mass};"));
-    g.line(format!("mul.lo.u64 {hm}, {high}, {mass64};"));
-    g.line(format!("mul.lo.u64 {lm}, {low}, {mass64};"));
-    g.line(format!("add.u64 {lm}, {lm}, 0xffffff;"));
-    g.line(format!("shr.u64 {lm}, {lm}, 24;"));
-    g.line(format!("add.u64 {target_weight}, {hm}, {lm};"));
+    let target_weight = emit_target(&mut g, total, mass);
 
     // ---- 3. The rounds.
     let (round, refused, xr, eligible) = (g.b32(), g.b32(), g.f32(), g.b64());

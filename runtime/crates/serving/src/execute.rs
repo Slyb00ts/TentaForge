@@ -11939,6 +11939,9 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         self.tail_balance = rules.tail_balance;
         // without a drafter and without prompt lookup nothing proposes a run, so every round is a plain one on the chain
         self.verify_offered &= rules.drafts_by_lookup || self.drafter_attached;
+        if !rules.draws_drafts {
+            self.speculative_offered = Some(false);
+        }
     }
 
     /// **[`VERIFY_ROUND_CALLS`] where the backend verifies** (TF-P02-026, 128 clients): a verify
@@ -22115,6 +22118,15 @@ pub enum DraftJudge {
     /// The drafter's argmax proposals, kept only where they equal the request's own draws (the walk
     /// before ABI 46).
     Equality,
+}
+
+/// **Whether `shape` is Muse Glimmer's**, read off its layer kinds (`tenta_pool_runtime::layered_of`).
+#[must_use]
+pub fn is_muse_glimmer(shape: &tenta_device::plugin::repr::ModelShapeRepr) -> bool {
+    matches!(
+        tenta_pool_runtime::layered_of(shape),
+        Ok(Some(tenta_pool_runtime::LayeredShape::MuseGlimmer { .. }))
+    )
 }
 
 /// Whether the judge chosen at start ([`judge_drafts`]) is the equality walk.

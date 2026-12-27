@@ -4708,16 +4708,6 @@ impl RowAnswer<'_> {
     }
 }
 
-/// **A seat's last drawn walk** (ABI 46): the position and anchor its draft was made for, the
-/// generator counter of its first proposal, and its proposal records.
-#[derive(Clone, Debug, PartialEq)]
-pub struct DrawnRecords {
-    pub position: usize,
-    pub anchor: u32,
-    pub counter: u64,
-    pub records: Vec<tenta_device::plugin::repr::DraftProposalRepr>,
-}
-
 /// **The longest row `Program::F32SampledPick` draws from** (ABI 45 group 42): 256 threads, each
 /// scanning four of the drawn thread's 256-wide blocks.
 pub const SAMPLED_PICK_MOST_ELEMENTS: usize = 256 * 256 * 4;
@@ -10611,13 +10601,9 @@ pub struct ScheduleEngine {
     /// until the seat is cut to nothing (its next request), whatever the drafters still hold of them before their next
     /// pass forgets it (the review of 736e5e318).
     drafting_let_go: Vec<bool>,
-    /// **The draw each seat drafts under** (ABI 46 `draft_sampled`), its `position` the offset
-    /// from a device position to the generator counter of the proposal judged there; `None` drafts
-    /// greedily. Set by every drafting word for its seat.
-    draws: Vec<Option<tenta_device::plugin::repr::SamplingParamsRepr>>,
-    /// **The proposal records of each seat's last drawn walk**: the position and anchor it was made
-    /// for, the counter of its first proposal and the records, beside [`Self::prefetched`].
-    drawn: Vec<Option<DrawnRecords>>,
+    /// **The draw each seat drafts under** (ABI 46 `draft_sampled`, set by every drafting word for its seat) and what its
+    /// last walk was drawn from, beside [`Self::prefetched`].
+    drawn: tenta_pool_runtime::selector::DrawnDrafts,
     /// **No draft runs ahead of the verify passes** while set (ABI 46): a pass whose rows' tokens
     /// the host chooses (rejection sampling computed from rows that crossed) leaves selection words
     /// that are not its commits, and a draft run ahead from them would cut the drafter's context to
@@ -12741,8 +12727,7 @@ impl ScheduleEngine {
             drafted: Vec::new(),
             prefetched: Vec::new(),
             drafting_let_go: Vec::new(),
-            draws: Vec::new(),
-            drawn: Vec::new(),
+            drawn: tenta_pool_runtime::selector::DrawnDrafts::default(),
             ahead_off: false,
             ahead: None,
             ahead_record: None,
@@ -14857,32 +14842,16 @@ impl ScheduleEngine {
     ) -> io::Result<Vec<Vec<u32>>> {
         let draws: Vec<Option<tenta_device::plugin::repr::SamplingParamsRepr>> = requests
             .iter()
-            .map(|request| {
-                self.draws.get(request.seat).copied().flatten().map(|draw| {
-                    tenta_device::plugin::repr::SamplingParamsRepr {
-                        position: (request.position as u64).wrapping_add(draw.position),
-                        ..draw
-                    }
-                })
-            })
+            .map(|request| self.drawn.at(request.seat, request.position))
             .collect();
         let (tokens, records) = self
             .drafter
             .as_deref()
             .ok_or_else(|| refused(io::ErrorKind::Unsupported, "no drafter is attached"))?
             .read_drawn(requests, want, &draws)?;
-        if self.drawn.len() != self.seats() {
-            self.drawn = vec![None; self.seats()];
-        }
-        for ((request, draw), records) in requests.iter().zip(&draws).zip(records) {
-            if let Some(slot) = self.drawn.get_mut(request.seat) {
-                *slot = draw.zip(records).map(|(draw, records)| DrawnRecords {
-                    position: request.position,
-                    anchor: request.anchor,
-                    counter: draw.position,
-                    records,
-                });
-            }
+        for (request, records) in requests.iter().zip(records) {
+            let walk = (request.seat, request.position, request.anchor);
+            self.drawn.walked(walk, records);
         }
         Ok(tokens)
     }
@@ -14892,55 +14861,9 @@ impl ScheduleEngine {
         self.ahead_off = off;
     }
 
-    /// **Sets the draw `seat` drafts under** (ABI 46): `Some` with its `position` the offset from a
-    /// device position to the counter of the proposal judged there, `None` to draft greedily. A
-    /// draft made ahead under another draw is not served.
-    pub fn set_draw(
-        &mut self,
-        seat: usize,
-        draw: Option<tenta_device::plugin::repr::SamplingParamsRepr>,
-    ) {
-        if self.draws.len() != self.seats() {
-            self.draws = vec![None; self.seats()];
-        }
-        if let Some(slot) = self.draws.get_mut(seat) {
-            *slot = draw;
-        }
-    }
-
-    /// **The records of `seat`'s last drawn walk** made at `position` after `anchor` with its first
-    /// proposal at `counter`, or `None`.
-    #[must_use]
-    pub fn drawn_records(
-        &self,
-        seat: usize,
-        position: usize,
-        anchor: u32,
-        counter: u64,
-    ) -> Option<&[tenta_device::plugin::repr::DraftProposalRepr]> {
-        self.drawn
-            .get(seat)
-            .and_then(Option::as_ref)
-            .filter(|drawn| {
-                drawn.position == position && drawn.anchor == anchor && drawn.counter == counter
-            })
-            .map(|drawn| drawn.records.as_slice())
-    }
-
-    /// Whether a draft made ahead for `seat` at `position` after `anchor` was walked under the
-    /// draw the seat drafts under now (none for a greedy seat).
-    fn prefetch_drawn_alike(&self, seat: usize, position: usize, anchor: u32) -> bool {
-        match self.draws.get(seat).copied().flatten() {
-            None => self.drawn.get(seat).is_none_or(Option::is_none),
-            Some(draw) => self
-                .drawn_records(
-                    seat,
-                    position,
-                    anchor,
-                    (position as u64).wrapping_add(draw.position),
-                )
-                .is_some(),
-        }
+    /// **The draw each seat drafts under** (ABI 46), to set it before a drafting word and to read what a walk was drawn from.
+    pub const fn drawn_drafts(&mut self) -> &mut tenta_pool_runtime::selector::DrawnDrafts {
+        &mut self.drawn
     }
 
     /// **Points every step that follows at one seat's own region of the cache.**
@@ -25298,7 +25221,7 @@ impl ScheduleEngine {
             && token == anchor
             && prefetch_serves(tokens.len(), want, block)
             && self.can_draft(seat, position)
-            && self.prefetch_drawn_alike(seat, position, anchor)
+            && self.drawn.stands(seat, position, anchor)
         {
             return DraftAsk::Ready(tokens);
         }

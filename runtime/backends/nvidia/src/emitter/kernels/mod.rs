@@ -76,6 +76,7 @@ pub mod recurrence_runs;
 pub mod rms_norm;
 pub mod rotary;
 pub mod sampled_pick;
+pub mod speculative_pick;
 pub mod stream_ngram;
 pub mod stream_qsa;
 pub mod stream_residual;

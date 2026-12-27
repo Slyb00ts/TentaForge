@@ -769,6 +769,7 @@ pub(crate) fn muse_glimmer_step_buffer_sizes(
         sizes.extend(super::layered::lane_buffer_sizes(&at, stride(lane)?));
     }
     sizes.extend(DenseBuffers::sizes(&at, widths.vocabulary, stride(0)?));
+    sizes.push(crate::sampled_picker::SampledPicker::judge_bytes(rows) as u64);
     Some(sizes)
 }
 
@@ -1824,7 +1825,9 @@ impl DenseEngine {
                 )
             })
             .transpose()?;
-        let buffers = DenseBuffers::new(card, &limits, vocabulary, stride(0)?, &mut tails)?;
+        let mut buffers = DenseBuffers::new(card, &limits, vocabulary, stride(0)?, &mut tails)?;
+        // (its drafter's proposals are drawn, so its verify rows are judged on the card)
+        buffers.sampler.judging(card, target_of(card)?)?;
         // every buffer is cut and nothing is launched: the weights are written into `fill` before anything reads them
         let mut engine = Self::assemble(
             card,

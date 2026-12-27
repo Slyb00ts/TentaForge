@@ -50,6 +50,7 @@ use crate::engine::{
 use crate::kernel::Target;
 use crate::loader::{GgufFile, f32_values};
 use crate::row_staging::TableRuns;
+use crate::sampled_picker::JudgedRow;
 use crate::weight_fill::{EngineCut, Pull, WeightFill, WeightForm};
 use tenta_schedule::shared_kv::RowsRead;
 
@@ -2987,6 +2988,49 @@ impl DenseEngine {
         &self,
         picks: &[(u32, tenta_device::plugin::repr::SamplingParamsRepr)],
     ) -> R<Vec<[u32; 4]>> {
+        let held = picks
+            .iter()
+            .map(|(row, params)| Ok((self.drawn_row(*row)?, *params)))
+            .collect::<R<Vec<_>>>()?;
+        self.buffers.sampler.pick(
+            &self.stream,
+            &self.buffers.logits,
+            self.program.vocabulary(),
+            &held,
+        )
+    }
+
+    /// **The speculative pick of each listed row of the last step** (ABI 46 group 42), `(row, its parameters, the drafted
+    /// token after it)` each, judged on the card by `speculative_pick_f32` (`SampledPicker::pick_speculative`): the record
+    /// `SpeculativePickRepr::of_row` gives the row, bit for bit. `None` for a program whose drafts are not judged there.
+    ///
+    /// # Errors
+    /// As [`Self::sampled_picks`].
+    pub(crate) fn speculative_picks(
+        &self,
+        picks: &[JudgedRow],
+    ) -> R<Option<Vec<tenta_device::plugin::repr::SpeculativePickRepr>>> {
+        if !self.buffers.sampler.judges() {
+            return Ok(None);
+        }
+        let held = picks
+            .iter()
+            .map(|(row, params, proposal)| Ok((self.drawn_row(*row)?, *params, *proposal)))
+            .collect::<R<Vec<_>>>()?;
+        self.buffers
+            .sampler
+            .pick_speculative(
+                &self.stream,
+                &self.buffers.logits,
+                self.program.vocabulary(),
+                &held,
+            )
+            .map(Some)
+    }
+
+    /// The logits row that row `row` of the last step reads.
+    fn drawn_row(&self, row: u32) -> R<u32> {
+        let row = row as usize;
         let per = match self.read {
             RowsRead::Last => self.last_per_seat,
             RowsRead::Every => 1,
@@ -2996,30 +3040,20 @@ impl DenseEngine {
                 ));
             }
         };
-        let mut held = Vec::with_capacity(picks.len());
-        for (row, params) in picks {
-            let row = *row as usize;
-            let packed = (self.read == RowsRead::Last && !self.pass_groups.is_empty())
-                .then(|| layered::RunGroup::logit_row(&self.pass_groups, row));
-            let logit_row = match packed {
-                Some(found) => found,
-                None => (row % per == per - 1).then_some(row / per),
-            };
-            let Some(logit_row) =
-                logit_row.filter(|at| row < self.limits.max_rows && *at < self.logits_kept)
-            else {
-                return Err(EngineError(format!(
+        let packed = (self.read == RowsRead::Last && !self.pass_groups.is_empty())
+            .then(|| layered::RunGroup::logit_row(&self.pass_groups, row));
+        let logit_row = match packed {
+            Some(found) => found,
+            None => (row % per == per - 1).then_some(row / per),
+        };
+        logit_row
+            .filter(|at| row < self.limits.max_rows && *at < self.logits_kept)
+            .map(|at| at as u32)
+            .ok_or_else(|| {
+                EngineError(format!(
                     "row {row} has no logits to draw from (the last step carried {per} rows a seat)"
-                )));
-            };
-            held.push((logit_row as u32, *params));
-        }
-        self.buffers.sampler.pick(
-            &self.stream,
-            &self.buffers.logits,
-            self.program.vocabulary(),
-            &held,
-        )
+                ))
+            })
     }
 
     /// Queues the pick kernel over the first `rows` rows of the logits on the engine's stream, into the current pick

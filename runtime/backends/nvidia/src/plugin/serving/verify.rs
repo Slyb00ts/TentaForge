@@ -17,7 +17,9 @@
 
 use std::time::Instant;
 
-use tenta_device::plugin::repr::{GreedyPickRepr, SampledPickRepr, SamplingParamsRepr};
+use tenta_device::plugin::repr::{
+    DraftProposalRepr, GreedyPickRepr, SampledPickRepr, SamplingParamsRepr, SpeculativePickRepr,
+};
 
 use super::{ServedModel, StepEngine, engine_failed, index, malformed, position};
 use crate::engine::{
@@ -30,6 +32,14 @@ pub(crate) struct RunIn {
     pub slot: u32,
     pub first: u64,
     pub tokens: Vec<u32>,
+}
+
+/// **What a verify answers**: the rows of kind 0, then the picks of each other kind, each in run order.
+pub(crate) struct VerifyAnswer {
+    pub rows: Vec<f32>,
+    pub greedy: Vec<GreedyPickRepr>,
+    pub sampled: Vec<SampledPickRepr>,
+    pub speculative: Vec<SpeculativePickRepr>,
 }
 
 impl<E: StepEngine> ServedModel<E> {
@@ -80,7 +90,9 @@ impl<E: StepEngine> ServedModel<E> {
     ) -> NvidiaResult<Vec<f32>> {
         let kinds = vec![0u8; runs.len()];
         let params = vec![SamplingParamsRepr::default(); runs.len()];
-        Ok(self.verify_kinds(runs, &kinds, &params, output_bytes)?.0)
+        Ok(self
+            .verify_kinds(runs, &kinds, &params, &[], output_bytes)?
+            .rows)
     }
 
     /// **`verify_greedy`** (ABI 33, ADR-0063): [`Self::verify_rows`] with a flag a run. Every row of a run flagged `1`
@@ -97,8 +109,8 @@ impl<E: StepEngine> ServedModel<E> {
             return Err(malformed("one flag, zero or one, a run"));
         }
         let params = vec![SamplingParamsRepr::default(); runs.len()];
-        let (rows, picks, _) = self.verify_kinds(runs, flags, &params, output_bytes)?;
-        Ok((rows, picks))
+        let answer = self.verify_kinds(runs, flags, &params, &[], output_bytes)?;
+        Ok((answer.rows, answer.greedy))
     }
 
     /// **`verify_sampled`** (ABI 45, group 42): [`Self::verify_greedy`] with a kind a run. Every row of a run of kind
@@ -118,7 +130,34 @@ impl<E: StepEngine> ServedModel<E> {
         {
             return Err(malformed("one kind, zero to two, and one record a run"));
         }
-        self.verify_kinds(runs, kinds, params, output_bytes)
+        let answer = self.verify_kinds(runs, kinds, params, &[], output_bytes)?;
+        Ok((answer.rows, answer.greedy, answer.sampled))
+    }
+
+    /// **`verify_speculative`** (ABI 46, group 42): [`Self::verify_sampled`] with runs of kind `3`, whose rows each judge the token
+    /// after them by the next record of `proposals` (`SpeculativePickRepr::of_row`), a run's last row none.
+    pub(crate) fn verify_speculative(
+        &mut self,
+        runs: &[RunIn],
+        kinds: &[u8],
+        params: &[SamplingParamsRepr],
+        proposals: &[DraftProposalRepr],
+        output_bytes: usize,
+    ) -> NvidiaResult<VerifyAnswer> {
+        let judged = runs.iter().zip(kinds).filter(|(_, kind)| **kind == 3);
+        let owed: usize = judged
+            .map(|(run, _)| run.tokens.len().saturating_sub(1))
+            .sum();
+        if kinds.len() != runs.len()
+            || params.len() != runs.len()
+            || kinds.iter().any(|kind| *kind > 3)
+            || proposals.len() != owed
+        {
+            return Err(malformed(
+                "one kind, zero to three, one record a run and a proposal a drafted token",
+            ));
+        }
+        self.verify_kinds(runs, kinds, params, proposals, output_bytes)
     }
 
     fn verify_kinds(
@@ -126,8 +165,9 @@ impl<E: StepEngine> ServedModel<E> {
         runs: &[RunIn],
         kinds: &[u8],
         params: &[SamplingParamsRepr],
+        proposals: &[DraftProposalRepr],
         output_bytes: usize,
-    ) -> NvidiaResult<(Vec<f32>, Vec<GreedyPickRepr>, Vec<SampledPickRepr>)> {
+    ) -> NvidiaResult<VerifyAnswer> {
         if runs.is_empty() {
             return Err(NvidiaRefusal::Empty);
         }
@@ -155,6 +195,17 @@ impl<E: StepEngine> ServedModel<E> {
             .iter()
             .zip(params)
             .flat_map(|(run, entry)| (0..run.tokens.len() as u64).map(|row| entry.at_row(row)))
+            .collect();
+        // a run's judged rows take the next proposals, its last row none
+        let mut next_proposal = proposals.iter();
+        let row_proposals: Vec<Option<DraftProposalRepr>> = runs
+            .iter()
+            .zip(kinds)
+            .flat_map(|(run, kind)| {
+                let last = run.tokens.len().saturating_sub(1);
+                (0..run.tokens.len()).map(move |row| *kind == 3 && row < last)
+            })
+            .map(|judges| judges.then(|| next_proposal.next().copied()).flatten())
             .collect();
         let carried = row_flags.iter().filter(|flag| **flag == 0).count();
         let needed = self
@@ -333,8 +384,21 @@ impl<E: StepEngine> ServedModel<E> {
                     .sampled_picks(&drawn_rows)
                     .map_err(engine_failed("engine-sampled-picks"))?
             };
+            let judged_rows: Vec<(u32, SamplingParamsRepr, Option<DraftProposalRepr>)> = (0..total)
+                .filter(|at| row_flags[*at] == 3)
+                .map(|at| (at as u32, row_params[at], row_proposals[at]))
+                .collect();
+            let judged_on_card = if judged_rows.is_empty() {
+                None
+            } else {
+                served
+                    .engine
+                    .speculative_picks(&judged_rows)
+                    .map_err(engine_failed("engine-speculative-picks"))?
+            };
             let read_picked = (row_flags.contains(&1) && greedy_on_card.is_none())
-                || (!drawn_rows.is_empty() && sampled_on_card.is_none());
+                || (!drawn_rows.is_empty() && sampled_on_card.is_none())
+                || (!judged_rows.is_empty() && judged_on_card.is_none());
             let mut scratch = Vec::new();
             if !read_picked {
                 if !wanted.is_empty() {
@@ -381,6 +445,7 @@ impl<E: StepEngine> ServedModel<E> {
             };
             let mut records = Vec::new();
             let mut draws = Vec::new();
+            let mut judged = Vec::new();
             let (mut next_drawn, mut next_scratch) = (0, 0);
             for (at, flag) in row_flags.iter().enumerate() {
                 if *flag == 0 {
@@ -394,6 +459,16 @@ impl<E: StepEngine> ServedModel<E> {
                     records.push(match (&greedy_on_card, row) {
                         (Some(all), _) => record(all[at]),
                         (None, Some(row)) => GreedyPickRepr::of_row(row),
+                        (None, None) => return Err(malformed("a pick without its row")),
+                    });
+                } else if *flag == 3 {
+                    judged.push(match (&judged_on_card, row) {
+                        (Some(all), _) => all[judged.len()],
+                        (None, Some(row)) => SpeculativePickRepr::of_row(
+                            row,
+                            &row_params[at],
+                            row_proposals[at].as_ref(),
+                        ),
                         (None, None) => return Err(malformed("a pick without its row")),
                     });
                 } else {
@@ -413,7 +488,13 @@ impl<E: StepEngine> ServedModel<E> {
                     next_drawn += 1;
                 }
             }
-            Ok(((logits, records, draws), marks))
+            let answer = VerifyAnswer {
+                rows: logits,
+                greedy: records,
+                sampled: draws,
+                speculative: judged,
+            };
+            Ok((answer, marks))
         });
         let (answer, marks) = match answer {
             Ok(answer) => answer,
@@ -424,22 +505,31 @@ impl<E: StepEngine> ServedModel<E> {
                 return Err(error);
             }
         };
-        // **each run's next draft, as its greedy picks name it** (the shared plan's `expect_run`): the round's first ask
-        // drafts every such seat in one pass; a run of rows read or drawn names none
-        let mut greedy_at = 0;
+        // **each run's next draft, as its greedy or its judged picks name it** (the shared plan's `expect_run`: a refused
+        // token's row picks another): the round's first ask drafts every such seat in one pass; a run of rows read or drawn
+        // names none
+        // (a record with no candidate is no token: the shared walk stops at it and anchors nothing)
+        let mut greedy = answer.greedy.iter();
+        let mut judged = answer.speculative.iter();
         for (run, kind) in engine_runs.iter().zip(kinds) {
-            let picks = (*kind == 1).then(|| {
-                let picks: Vec<u32> = answer
-                    .1
-                    .iter()
-                    .skip(greedy_at)
-                    .take(run.tokens.len())
-                    // a record with no candidate is no token: the shared walk stops at it and anchors nothing
-                    .map(|record| record.chosen().unwrap_or(GreedyPickRepr::NONE_TOKEN))
-                    .collect();
-                greedy_at += run.tokens.len();
-                picks
-            });
+            let rows = run.tokens.len();
+            let picks: Option<Vec<u32>> = match *kind {
+                1 => Some(
+                    greedy
+                        .by_ref()
+                        .take(rows)
+                        .map(|record| record.chosen().unwrap_or(GreedyPickRepr::NONE_TOKEN))
+                        .collect(),
+                ),
+                3 => Some(
+                    judged
+                        .by_ref()
+                        .take(rows)
+                        .map(|record| record.token)
+                        .collect(),
+                ),
+                _ => None,
+            };
             self.engine.dflash_expect(
                 run.slot as usize,
                 run.first as usize,

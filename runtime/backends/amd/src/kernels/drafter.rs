@@ -21,10 +21,7 @@ use crate::submit::NativeContext;
 
 /// **A draft's proposals and, for each request walked under a draw, its proposal records**
 /// ([`Drafter::read_drawn`], ABI 46).
-pub type DrawnProposals = (
-    Vec<Vec<u32>>,
-    Vec<Option<Vec<tenta_device::plugin::repr::DraftProposalRepr>>>,
-);
+pub type DrawnProposals = tenta_pool_runtime::selector::DrawnPaths;
 
 /// **The drafter resident beside a target**, of either kind. It is held boxed wherever it lives, so
 /// the variants' sizes do not matter.

@@ -59,6 +59,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use tenta_device::plugin::repr::{DraftProposalRepr, SamplingParamsRepr};
 use tenta_execution_artifact::{
     DFlashEncoding, DFlashLayout, DFlashMatrix, DFlashShape, DFlashTable, DFlashVector,
 };
@@ -66,6 +67,7 @@ use tenta_pool_runtime::draft_contexts::{
     self, CONTEXT_EXTENT_BLOCKS, ContextAppend, DRAFT_BLOCK, DRAFT_REQUESTS, DraftContexts,
     DrafterBuffers, layered_shape, ring_bytes, ring_count,
 };
+use tenta_pool_runtime::selector::DrawnDrafts;
 
 use super::R;
 use super::gemma4::{Gemma4Part, HEAD_WINDOW_ALIGN};
@@ -857,6 +859,8 @@ pub(crate) struct LayeredDrafter {
     held: Option<usize>,
     /// **The appends that wait for the drafter's next use**, in the order they were planned.
     waiting: std::collections::VecDeque<WaitingAppend>,
+    /// **The draw each seat drafts under** and its last walk's records (ABI 46), of a drafter that selects its paths.
+    drawn: DrawnDrafts,
     /// **Whether the narrow pass being queued waits** ([`Self::before_pass`]: no seat of it asked a draft), and the slot the
     /// narrow passes pack into with its next free `f32` row and item byte.
     defer: bool,
@@ -1219,6 +1223,7 @@ impl LayeredDrafter {
             slot_stride,
             held: None,
             waiting: std::collections::VecDeque::new(),
+            drawn: DrawnDrafts::default(),
             defer: false,
             packing: None,
             verifying: HashMap::new(),
@@ -3022,8 +3027,14 @@ impl LayeredDrafter {
             table,
             mirror,
             let_go,
+            drawn,
             ..
         } = self;
+        for &(seat, position, anchor) in requests {
+            if !drawn.stands(seat, position, anchor) {
+                contexts.drop_kept(seat);
+            }
+        }
         plan_leaving_out(contexts, let_go, requests, want, &mut |at, bytes| {
             write_row((table, mirror), None, at, bytes)
         })
@@ -3472,11 +3483,17 @@ impl LayeredDrafter {
 
     /// **The selector's paths** of `want` proposals from each of `anchors` (the card waited for after
     /// [`Self::queue_selector`]): each proposal the candidate of its row whose logit and pairwise score with the token
-    /// before it (the codebooks') is largest (`tenta_pool_runtime::selector::walk_paths`, every backend's one walk).
+    /// before it (the codebooks') is largest, or, under the request's draw in `draws` (ABI 46), drawn from the row's sixteen
+    /// with its record beside it (`tenta_pool_runtime::selector::walk_paths_drawn`, every backend's one walk).
     ///
     /// # Errors
     /// A drafter with no selector, or a driver refusal.
-    pub(crate) fn walk(&self, anchors: &[u32], want: usize) -> R<Vec<Vec<u32>>> {
+    pub(crate) fn walk(
+        &self,
+        anchors: &[u32],
+        draws: &[Option<SamplingParamsRepr>],
+        want: usize,
+    ) -> R<tenta_pool_runtime::selector::DrawnPaths> {
         let selector = self
             .work
             .selector
@@ -3508,8 +3525,9 @@ impl LayeredDrafter {
             .iter()
             .map(|word| u32::from_le_bytes(*word))
             .collect();
-        Ok(tenta_pool_runtime::selector::walk_paths(
+        Ok(tenta_pool_runtime::selector::walk_paths_drawn(
             anchors,
+            draws,
             want,
             rank,
             (&indices, &values),
@@ -3951,6 +3969,33 @@ impl super::DenseEngine {
         Ok(drafter.plan(requests, want))
     }
 
+    /// **The draw `seat` drafts under from now on** (ABI 46), of a drafter that selects its paths; any other proposes its
+    /// greedy tokens whatever the draw.
+    pub(crate) fn layered_draft_under(
+        &mut self,
+        seat: usize,
+        draw: Option<(usize, SamplingParamsRepr)>,
+    ) {
+        if let Some(drafter) = self.layered_drafter_mut()
+            && drafter.shape.selector.is_some()
+        {
+            drafter.drawn.set(seat, draw);
+        }
+    }
+
+    /// **`tokens` as the records of `draft_sampled`** ([`DrawnDrafts::answer`]).
+    pub(crate) fn layered_drawn(
+        &self,
+        walk: (usize, usize, u32),
+        tokens: &[u32],
+        out: &mut [DraftProposalRepr],
+    ) -> usize {
+        match self.layered_drafter() {
+            Some(drafter) => drafter.drawn.answer(walk, tokens, out),
+            None => 0,
+        }
+    }
+
     /// The requests one draft pass carries at most ([`draft_pass_requests`] of the engine's pass rows).
     pub(crate) fn layered_draft_pass_requests(&self) -> usize {
         draft_pass_requests(self.limits.max_rows)
@@ -4176,6 +4221,12 @@ impl super::DenseEngine {
             if let Some(rank) = group {
                 rank.exchange.borrow().check()?;
             }
+            // (the ranks plan alike, so each keeps the draw its seats were walked under)
+            if let Some(drafter) = self.layered_drafter_mut() {
+                for &walk in drafting {
+                    drafter.drawn.walked(walk, None);
+                }
+            }
             return Ok(vec![Vec::new(); drafting.len()]);
         }
         drafter.compact(stream, drafting.len(), want)?;
@@ -4190,12 +4241,21 @@ impl super::DenseEngine {
             rank.exchange.borrow().check()?;
         }
         let anchors: Vec<u32> = drafting.iter().map(|&(_, _, anchor)| anchor).collect();
-        let answers = drafter.walk(&anchors, want)?;
+        let draws: Vec<_> = drafting
+            .iter()
+            .map(|&(seat, position, _)| drafter.drawn.at(seat, position))
+            .collect();
+        let (answers, records) = drafter.walk(&anchors, &draws, want)?;
         if crate::diagnostics::drafter_trace_on() {
             for (&(seat, position, anchor), proposals) in drafting.iter().zip(&answers) {
                 eprintln!(
                     "tenta drafter_draft seat={seat} position={position} anchor={anchor} want={want} proposals={proposals:?}"
                 );
+            }
+        }
+        if let Some(drafter) = self.layered_drafter_mut() {
+            for (&walk, records) in drafting.iter().zip(records) {
+                drafter.drawn.walked(walk, records);
             }
         }
         Ok(answers)

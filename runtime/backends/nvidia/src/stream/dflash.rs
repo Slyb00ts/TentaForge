@@ -393,6 +393,6 @@ impl NvidiaStreamEngine {
         drafter.queue_selector(stream, (normed, logits), read, self.shape.engine.vocabulary)?;
         stream.synchronize().map_err(fail)?;
         let anchors: Vec<u32> = drafting.iter().map(|&(_, _, anchor)| anchor).collect();
-        drafter.walk(&anchors, want)
+        Ok(drafter.walk(&anchors, &[], want)?.0)
     }
 }

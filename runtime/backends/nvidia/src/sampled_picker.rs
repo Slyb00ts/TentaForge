@@ -13,11 +13,19 @@ use crate::emitter::kernels::sampled_pick::{
     PARAMS_BYTES, SAMPLED_RECORD_BYTES, launch_config, params_record, sampled_pick_f32,
     sampled_soft_cap_f32, soft_cap_launch_config,
 };
+use crate::emitter::kernels::speculative_pick::{
+    PROPOSAL_BYTES, proposal_record, speculative_pick_f32,
+};
 use crate::engine::{EngineError, fail};
 use crate::kernel::Target;
-use tenta_device::plugin::repr::SamplingParamsRepr;
+use tenta_device::plugin::repr::{
+    DraftProposalRepr, SPECULATIVE_DRAWN, SampledPickRepr, SamplingParamsRepr, SpeculativePickRepr,
+};
 
 type R<T> = Result<T, EngineError>;
+
+/// **A row to judge**: the row, its parameters and the drafted token after it (none after a run's last row).
+pub(crate) type JudgedRow = (u32, SamplingParamsRepr, Option<DraftProposalRepr>);
 
 /// The sampled pick kernel and the buffers of its launches.
 pub(crate) struct SampledPicker {
@@ -31,6 +39,15 @@ pub(crate) struct SampledPicker {
     capacity: usize,
     /// Rows lent from the host (a tensor group's whole rows), allocated on the first use.
     lent: Option<DeviceBuffer>,
+    /// The pick that judges a drafted token, of a model whose drafter answers drawn proposals ([`Self::judging`]).
+    judge: Option<Judge>,
+}
+
+/// `speculative_pick_f32` and the proposals it judges.
+struct Judge {
+    function: Function,
+    _module: Arc<LoadedModule>,
+    proposals: DeviceBuffer,
 }
 
 impl SampledPicker {
@@ -52,7 +69,122 @@ impl SampledPicker {
             records: crate::engine::step_zeros(card, SAMPLED_RECORD_BYTES * capacity)?,
             capacity,
             lent: None,
+            judge: None,
         })
+    }
+
+    /// Whether the picker judges drafted tokens.
+    pub(crate) const fn judges(&self) -> bool {
+        self.judge.is_some()
+    }
+
+    /// The bytes [`Self::judging`] takes for `rows` rows.
+    pub(crate) const fn judge_bytes(rows: usize) -> usize {
+        PROPOSAL_BYTES * rows
+    }
+
+    /// **The picker judges drafted tokens too**: its kernel loaded and its proposals' room taken.
+    ///
+    /// # Errors
+    /// An emitter or driver refusal.
+    pub(crate) fn judging(&mut self, card: &Arc<Card>, target: Target) -> R<()> {
+        let kernel = speculative_pick_f32(target).map_err(fail)?;
+        let module = card.load_ptx(kernel.image.text()).map_err(fail)?;
+        self.judge = Some(Judge {
+            function: module.function(&kernel.descriptor.name).map_err(fail)?,
+            _module: module,
+            proposals: crate::engine::step_zeros(card, Self::judge_bytes(self.capacity))?,
+        });
+        Ok(())
+    }
+
+    /// **The speculative picks of the listed rows** (ABI 46), `(row, its parameters, the drafted token after it)` each, in order:
+    /// `SpeculativePickRepr::of_row` of the row, bit for bit. A row with no token after it, or a proposal the definition judges as
+    /// none, is the plain draw. Each row is named once.
+    ///
+    /// # Errors
+    /// As [`Self::pick`], or a picker that judges nothing.
+    pub(crate) fn pick_speculative(
+        &self,
+        stream: &Stream,
+        logits: &DeviceBuffer,
+        width: u32,
+        rows: &[JudgedRow],
+    ) -> R<Vec<SpeculativePickRepr>> {
+        let judge = self.judge.as_ref().ok_or("a picker that judges no draft")?;
+        let (mut plain, mut judged, mut proposals) = (Vec::new(), Vec::new(), Vec::new());
+        for (at, (row, params, proposal)) in rows.iter().enumerate() {
+            let record = proposal
+                .as_ref()
+                .and_then(|proposal| proposal_record(proposal, params, width as usize));
+            if let Some(record) = record {
+                judged.push((at, (*row, *params)));
+                proposals.extend(record);
+            } else {
+                plain.push((at, (*row, *params)));
+            }
+        }
+        let mut answers = vec![SpeculativePickRepr::default(); rows.len()];
+        let picks: Vec<_> = plain.iter().map(|(_, pick)| *pick).collect();
+        for ((at, _), [token, candidates, ..]) in
+            plain.iter().zip(self.pick(stream, logits, width, &picks)?)
+        {
+            let none = token == SampledPickRepr::NONE_TOKEN;
+            answers[*at] = SpeculativePickRepr {
+                token,
+                verdict: if none { u32::MAX } else { SPECULATIVE_DRAWN },
+                candidates,
+                reserved: 0,
+            };
+        }
+        let picks: Vec<_> = judged.iter().map(|(_, pick)| *pick).collect();
+        let draw = self.admitted(&picks)?;
+        let Some(launch) = launch_config(picks.len() as u32) else {
+            return Ok(answers);
+        };
+        self.params_of(&draw)?.write(&draw.params).map_err(fail)?;
+        judge
+            .proposals
+            .view(0, proposals.len())
+            .and_then(|room| room.write(&proposals))
+            .map_err(fail)?;
+        self.cap(stream, logits, width, &draw)?;
+        judge.function.launch(
+            launch.grid,
+            launch.block,
+            0,
+            &[
+                Arg::Ptr(logits),
+                Arg::Ptr(&self.params),
+                Arg::Ptr(&judge.proposals),
+                Arg::Ptr(&self.records),
+                Arg::U32(width),
+            ],
+            Some(stream),
+        )?;
+        for ((at, _), [token, verdict, candidates, reserved]) in
+            judged.iter().zip(self.waited(stream, picks.len())?)
+        {
+            answers[*at] = SpeculativePickRepr {
+                token,
+                verdict,
+                candidates,
+                reserved,
+            };
+        }
+        Ok(answers)
+    }
+
+    /// The first `count` records, the stream waited for.
+    fn waited(&self, stream: &Stream, count: usize) -> R<Vec<[u32; 4]>> {
+        stream.synchronize().map_err(fail)?;
+        let mut bytes = vec![0u8; SAMPLED_RECORD_BYTES * count];
+        self.records
+            .view(0, bytes.len())
+            .map_err(fail)?
+            .read(&mut bytes)
+            .map_err(fail)?;
+        Ok(record_words(&bytes))
     }
 
     /// **The sampled picks of whole rows lent from the host**, `rows[j]` under `params[j]`: the rows are copied to the
@@ -125,14 +257,7 @@ impl SampledPicker {
         }
         self.params_of(&draw)?.write(&draw.params).map_err(fail)?;
         self.queue(stream, logits, width, &draw)?;
-        stream.synchronize().map_err(fail)?;
-        let mut bytes = vec![0u8; SAMPLED_RECORD_BYTES * draw.rows.len()];
-        self.records
-            .view(0, bytes.len())
-            .map_err(fail)?
-            .read(&mut bytes)
-            .map_err(fail)?;
-        Ok(record_words(&bytes))
+        self.waited(stream, draw.rows.len())
     }
 
     /// **The launch that draws `picks`**, admitted before anything is written: its parameter records, for a caller that
@@ -227,6 +352,22 @@ impl SampledPicker {
         Ok(())
     }
 
+    /// Queues the soft-cap pass over `draw`'s rows where a record carries a cap.
+    fn cap(&self, stream: &Stream, logits: &DeviceBuffer, width: u32, draw: &DrawnRows) -> R<()> {
+        if draw.capped {
+            let launch =
+                soft_cap_launch_config(draw.rows.len() as u32, width).ok_or("soft-cap launch")?;
+            self.soft_cap.launch(
+                launch.grid,
+                launch.block,
+                0,
+                &[Arg::Ptr(logits), Arg::Ptr(&self.params), Arg::U32(width)],
+                Some(stream),
+            )?;
+        }
+        Ok(())
+    }
+
     /// **Queues `draw` on `stream`** over `logits` (rows of `width`), its parameter records written before it in the
     /// stream's order: the soft-cap pass where a record carries a cap, then the pick. Nothing is waited for.
     ///
@@ -237,16 +378,7 @@ impl SampledPicker {
         let Some(launch) = launch_config(rows) else {
             return Ok(());
         };
-        if draw.capped {
-            let cap_launch = soft_cap_launch_config(rows, width).ok_or("soft-cap launch")?;
-            self.soft_cap.launch(
-                cap_launch.grid,
-                cap_launch.block,
-                0,
-                &[Arg::Ptr(logits), Arg::Ptr(&self.params), Arg::U32(width)],
-                Some(stream),
-            )?;
-        }
+        self.cap(stream, logits, width, draw)?;
         self.function.launch(
             launch.grid,
             launch.block,

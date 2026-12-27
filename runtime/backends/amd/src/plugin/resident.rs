@@ -7628,7 +7628,7 @@ impl LoadedModel {
         }
         for stage in std::iter::once(&mut self.engine).chain(self.stages.iter_mut()) {
             if let ResidentEngine::Mixed(engine) = stage {
-                engine.set_draw(seat, None);
+                engine.drawn_drafts().set(seat, None);
             }
         }
         let answered = self.draft_word(slot, last_token, out);
@@ -7719,37 +7719,31 @@ impl LoadedModel {
             ));
         };
         let position = engine.folded_positions(crate::kernels::chunk::Seat::admitted(seat));
-        let offset = params.position.wrapping_sub(position as u64);
-        let draw = tenta_device::plugin::repr::SamplingParamsRepr {
-            position: offset,
-            ..*params
-        };
         // every card of a group: the card that walks a split drafter's draft is any of them
         for stage in std::iter::once(&mut self.engine).chain(self.stages.iter_mut()) {
             if let ResidentEngine::Mixed(engine) = stage {
-                engine.set_draw(seat, Some(draw));
+                engine.drawn_drafts().set(seat, Some((position, *params)));
             }
         }
         let mut tokens = vec![0_u32; out.len()];
         let answered = self.draft_word(slot, last_token, &mut tokens);
         crate::kernels::round_clock::mark("draft.exit", 0);
         let written = answered?;
-        let records = std::iter::once(&self.engine)
-            .chain(self.stages.iter())
+        let records = std::iter::once(&mut self.engine)
+            .chain(self.stages.iter_mut())
             .find_map(|stage| match stage {
                 ResidentEngine::Mixed(engine) => engine
-                    .drawn_records(seat, position, last_token, params.position)
+                    .drawn_drafts()
+                    .records(seat, position, last_token)
                     .map(<[_]>::to_vec),
                 _ => None,
-            });
+            })
+            .unwrap_or_default();
         for (index, (record, token)) in out.iter_mut().zip(&tokens).take(written).enumerate() {
-            let held = records
-                .as_ref()
-                .and_then(|records| records.get(index))
-                .filter(|held| held.token == *token)
-                .copied();
+            let held = records.get(index).filter(|held| held.token == *token);
             crate::diagnostics::note_draft(held.is_some());
             *record = held
+                .copied()
                 .unwrap_or_else(|| tenta_device::plugin::repr::DraftProposalRepr::point(*token));
         }
         Ok(written)

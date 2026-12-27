@@ -129,6 +129,9 @@ pub(crate) fn nvidia_capabilities(limits: DeviceLimits) -> DeviceCapabilities {
     // ABI 45 group 42 (ADR-0013 amendment of 2026-11-10): a step or a verify run answers its sampled pick
     // (`SampledPickRepr::of_row`), drawn on the card by `sampled_pick_f32` for the engine of one card.
     capabilities.sampled_rows = true;
+    // ABI 46: a verify run judges its drafted tokens by rejection sampling (`SpeculativePickRepr::of_row`), on the card by
+    // `speculative_pick_f32` for Muse Glimmer and over the rows read elsewhere, and Muse Glimmer's drafter answers drawn drafts.
+    capabilities.speculative_sampling = true;
     // ABI 71: a record's soft-cap (Gemma 4's 30) is applied to its row before the pick, on the card by
     // `sampled_soft_cap_f32` ahead of `sampled_pick_f32` (`tenta-soft-cap` v2, bit for bit) and on the host by `SampledPickRepr::of_row` where an engine draws none there.
     capabilities.sampled_soft_cap = true;

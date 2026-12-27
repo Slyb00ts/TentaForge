@@ -1763,6 +1763,10 @@ pub struct BackendRules {
     /// **Whether a request without an attached drafter drafts by prompt lookup**, on a backend that verifies: everywhere but
     /// where the served rates say that it loses.
     pub drafts_by_lookup: bool,
+    /// **Whether a sampled request's draft is drawn and judged by rejection sampling** (ABI 46) where the backend offers it:
+    /// only where a draft drawn from the drafter's scores is kept more often than the walk by equality keeps its first
+    /// choice. `false` keeps that walk.
+    pub draws_drafts: bool,
     /// **How a lone prompt's short last chunk is balanced against the chunk before it** ([`TailBalance`],
     /// [`balanced_tail_cut`]; ADR-0055 amendment of 2026-12-15): set by the composition root only for an engine whose
     /// prompt pass below [`TailBalance::floor_rows`] rows was measured bound by the weights' read and whose rows were held
@@ -1960,6 +1964,7 @@ impl BackendRules {
         drafter_ends_drafts: false,
         late_probes: false,
         drafts_by_lookup: true,
+        draws_drafts: true,
         tail_balance: None,
     };
 }

@@ -9,8 +9,10 @@
 //! proposal row, each of the row's [`SELECTOR_TOP_K`] candidates is scored by its logit plus
 //! `Σ_r pred[previous][r] · h[r] · succ[candidate][r]` over the two `BF16` codebooks `[vocabulary, rank]` and the row's
 //! hidden state of `rank` values; the chosen candidate is the next token and the next row's predecessor. The greedy
-//! walk ([`walk_paths`]) chooses by [`greedy_choice`]; a drawn walk (ABI 46) chooses each row by its own rule
-//! ([`walk_paths_choosing`]).
+//! walk ([`walk_paths`]) chooses by [`greedy_choice`]; a drawn walk (ABI 46, [`walk_paths_drawn`]) draws each row's
+//! proposal from its candidates' scores and answers what it was drawn from.
+
+use tenta_device::plugin::repr::{DraftProposalRepr, SamplingParamsRepr};
 
 /// **The candidates a proposal row offers the walk**: the selector's top sixteen (the published drafters' `top_k`).
 pub const SELECTOR_TOP_K: usize = 16;
@@ -36,6 +38,157 @@ pub fn walk_paths(
         (predecessor, successor),
         &mut |_, _, candidates, scores| greedy_choice(candidates, scores),
     )
+}
+
+/// **A drawn walk's paths and, for each request walked under a draw, the record of each of its proposals** (ABI 46).
+pub type DrawnPaths = (Vec<Vec<u32>>, Vec<Option<Vec<DraftProposalRepr>>>);
+
+/// **[`walk_paths`] with each request under its draw** (ABI 46): a request with a draw takes at each row the candidate
+/// [`DraftProposalRepr::drawn`] draws from the row's scores, under the draw moved to the row ([`SamplingParamsRepr::at_row`]),
+/// and answers the row's record; one without a draw, or past `draws`, walks greedily and answers none.
+///
+/// **The scores are drawn from as the walk made them**: no scale of the target's is laid over them. Counted for Muse Glimmer
+/// at T = 0.7 (one M5 Max, 1,968 rows, 2026-12-26): a draft drawn so is kept 0.734 of the time, and 0.449 with the scores
+/// under the model's own logit scale of 0.196.
+#[must_use]
+pub fn walk_paths_drawn(
+    anchors: &[u32],
+    draws: &[Option<SamplingParamsRepr>],
+    want: usize,
+    rank: usize,
+    candidates: (&[u32], &[f32]),
+    hidden: &[f32],
+    codebooks: (&[u8], &[u8]),
+) -> DrawnPaths {
+    let draw_of = |slot: usize| draws.get(slot).copied().flatten();
+    let mut records: Vec<Option<Vec<DraftProposalRepr>>> = (0..anchors.len())
+        .map(|slot| draw_of(slot).map(|_| Vec::with_capacity(want)))
+        .collect();
+    let paths = walk_paths_choosing(
+        anchors,
+        want,
+        rank,
+        candidates,
+        hidden,
+        codebooks,
+        &mut |slot, proposal, ids, scores| {
+            let Some(draw) = draw_of(slot) else {
+                return greedy_choice(ids, scores);
+            };
+            let record = DraftProposalRepr::drawn(ids, scores, &draw.at_row(proposal as u64))?;
+            if let Some(Some(list)) = records.get_mut(slot) {
+                list.push(record);
+            }
+            Some(record.token)
+        },
+    );
+    (paths, records)
+}
+
+/// **The draw each seat drafts under and what its last walk was made from** (ABI 46, `draft_sampled`), every backend's one
+/// book. A draft runs ahead of its seat's ask, at a position the seat has not told yet, so a seat's draw is kept as the
+/// counter's distance from the position; a draft walked under another draw than the seat's own now is never served.
+#[derive(Clone, Debug, Default)]
+pub struct DrawnDrafts {
+    /// A seat's draw, its `position` the counter of a proposal less the position it is judged at; `None` drafts greedily.
+    draws: Vec<Option<SamplingParamsRepr>>,
+    walks: Vec<Option<Walk>>,
+}
+
+/// A seat's last walk: where it began, the draw it was made under and its proposals' records.
+#[derive(Clone, Debug)]
+struct Walk {
+    position: usize,
+    anchor: u32,
+    draw: Option<SamplingParamsRepr>,
+    records: Vec<DraftProposalRepr>,
+}
+
+impl DrawnDrafts {
+    /// **`seat` drafts under `draw` from now on**: the position its next draft is judged from and the parameters of that
+    /// draft's first proposal; `None` drafts greedily.
+    pub fn set(&mut self, seat: usize, draw: Option<(usize, SamplingParamsRepr)>) {
+        let kept = draw.map(|(position, params)| SamplingParamsRepr {
+            position: params.position.wrapping_sub(position as u64),
+            ..params
+        });
+        put(&mut self.draws, seat, kept);
+    }
+
+    /// The parameters of the first proposal of a draft of `seat` judged from `position`.
+    #[must_use]
+    pub fn at(&self, seat: usize, position: usize) -> Option<SamplingParamsRepr> {
+        let draw = self.draws.get(seat).copied().flatten()?;
+        Some(draw.at_row(position as u64))
+    }
+
+    /// **`seat` was walked from `position` after `anchor`** under its draw, `records` a drawn walk's (none where another
+    /// card of a group walked).
+    pub fn walked(
+        &mut self,
+        (seat, position, anchor): (usize, usize, u32),
+        records: Option<Vec<DraftProposalRepr>>,
+    ) {
+        let walk = Walk {
+            position,
+            anchor,
+            draw: self.at(seat, position),
+            records: records.unwrap_or_default(),
+        };
+        put(&mut self.walks, seat, Some(walk));
+    }
+
+    /// **Whether a draft made ahead for `seat` from `position` after `anchor` stands under the draw it drafts under now**:
+    /// a seat never walked is one whose drafter proposes without a walk, so it stands for a greedy seat alone.
+    #[must_use]
+    pub fn stands(&self, seat: usize, position: usize, anchor: u32) -> bool {
+        let draw = self.at(seat, position);
+        match self.walks.get(seat).and_then(Option::as_ref) {
+            Some(walk) if walk.position == position && walk.anchor == anchor => walk.draw == draw,
+            _ => draw.is_none(),
+        }
+    }
+
+    /// **The records of `seat`'s last walk**, where it was drawn from `position` after `anchor` under the seat's draw.
+    #[must_use]
+    pub fn records(
+        &self,
+        seat: usize,
+        position: usize,
+        anchor: u32,
+    ) -> Option<&[DraftProposalRepr]> {
+        let walk = self.walks.get(seat)?.as_ref()?;
+        (walk.draw.is_some() && self.stands(seat, position, anchor)).then_some(&walk.records)
+    }
+
+    /// **`tokens` as the records a `draft_sampled` answers**: each its record of the seat's last walk, and a proposal made
+    /// without one the point mass on its token. `out` takes as many as it holds; the count written.
+    pub fn answer(
+        &self,
+        (seat, position, anchor): (usize, usize, u32),
+        tokens: &[u32],
+        out: &mut [DraftProposalRepr],
+    ) -> usize {
+        let records = self.records(seat, position, anchor).unwrap_or_default();
+        for (at, (record, token)) in out.iter_mut().zip(tokens).enumerate() {
+            *record = records
+                .get(at)
+                .filter(|held| held.token == *token)
+                .copied()
+                .unwrap_or_else(|| DraftProposalRepr::point(*token));
+        }
+        tokens.len().min(out.len())
+    }
+}
+
+/// `value` at `seat`, the list grown to it.
+fn put<T: Clone>(list: &mut Vec<Option<T>>, seat: usize, value: Option<T>) {
+    if list.len() <= seat {
+        list.resize(seat + 1, None);
+    }
+    if let Some(slot) = list.get_mut(seat) {
+        *slot = value;
+    }
 }
 
 /// **The greedy walk's choice among a row's candidates**: the first candidate of the largest score. **Neither a NaN nor
@@ -68,7 +221,7 @@ pub fn greedy_choice(candidates: &[u32], scores: &[f32]) -> Option<u32> {
 /// so their rows are read first, all at once; each candidate's sum still adds its rank terms one after another in rank
 /// order from `0.0` ([`candidate_scores`]), so every score is the bits the sequential walk gives.
 #[allow(clippy::type_complexity)]
-pub fn walk_paths_choosing(
+fn walk_paths_choosing(
     anchors: &[u32],
     want: usize,
     rank: usize,
@@ -171,6 +324,47 @@ fn candidate_scores(weighted: &[f32], codes: &[f32], values: &[f32]) -> [f32; SE
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **A draft is served only under the draw it was walked under**: a seat's draw follows its position, a draft made ahead
+    /// for it stands at that place alone, another request's draw or a greedy ask drops it, and a proposal without a record
+    /// is answered as the point mass on its token.
+    ///
+    /// **Mutation caught:** the counter kept as it came and not as its distance, the seed or the temperature not compared,
+    /// a drawn draft served to a greedy ask, or a greedy one to a drawn ask.
+    #[test]
+    fn a_draft_is_served_only_under_the_draw_it_was_walked_under() {
+        let draw = |seed, position| SamplingParamsRepr {
+            temperature: 0.7,
+            top_p: 1.0,
+            seed,
+            position,
+            ..SamplingParamsRepr::default()
+        };
+        let mut book = DrawnDrafts::default();
+        assert!(
+            book.stands(2, 40, 7),
+            "a seat nobody walked drafts greedily"
+        );
+        book.set(2, Some((40, draw(9, 1_040))));
+        assert_eq!(book.at(2, 43), Some(draw(9, 1_043)));
+        assert!(!book.stands(2, 40, 7), "no walk under the draw yet");
+        let record = DraftProposalRepr::drawn(&[5, 6], &[1.0, 1.0], &draw(9, 1_043)).unwrap();
+        book.walked((2, 43, 7), Some(vec![record]));
+        assert!(book.stands(2, 43, 7) && !book.stands(2, 44, 7) && !book.stands(2, 43, 8));
+        let mut out = [DraftProposalRepr::default(); 3];
+        assert_eq!(book.answer((2, 43, 7), &[record.token, 9], &mut out), 2);
+        assert_eq!(out[..2], [record, DraftProposalRepr::point(9)]);
+        for other in [draw(8, 1_043), draw(9, 1_044)] {
+            book.set(2, Some((43, other)));
+            assert!(!book.stands(2, 43, 7) && book.records(2, 43, 7).is_none());
+        }
+        book.set(2, None);
+        assert!(!book.stands(2, 43, 7), "a drawn draft is no greedy ask's");
+        book.walked((2, 43, 7), None);
+        assert!(book.stands(2, 43, 7) && book.records(2, 43, 7).is_none());
+        book.set(2, Some((43, draw(9, 1_043))));
+        assert!(!book.stands(2, 43, 7), "a greedy draft is no drawn ask's");
+    }
 
     /// A pseudo-random word of `seed` at `at` (splitmix64).
     fn pseudo(seed: u64, at: usize) -> u64 {
@@ -482,5 +676,97 @@ mod tests {
             codebooks,
         );
         assert_eq!(cut, vec![vec![whole[0][0]], Vec::new()]);
+    }
+
+    /// **A drawn walk's record holds what the row was drawn from, and the next row follows the drawn token**: three
+    /// requests, the second without a draw. Each drawn proposal is [`DraftProposalRepr::drawn`] of the scores the walk
+    /// gives behind the path's own tokens, under the draw of its own position; the undrawn request walks greedily; and
+    /// a cold draw is the greedy walk.
+    ///
+    /// **Mutations caught:** every row drawn at the first row's counter; the next row scored behind the greedy token; the
+    /// records of one request answered for another; a draw laid over a request that has none.
+    #[test]
+    fn a_drawn_walk_follows_its_own_draws_and_records_them() {
+        let (vocabulary, rank, want, anchors) = (64_usize, 8_usize, 5_usize, [3_u32, 11, 40]);
+        let value = |at: usize, salt: u64| (pseudo(salt, at) % 2001) as f32 / 1000.0 - 1.0;
+        let table = |salt: u64| {
+            let words: Vec<u16> = (0..vocabulary * rank)
+                .map(|at| bf16(value(at, salt)))
+                .collect();
+            bytes(&words)
+        };
+        let (predecessor, successor) = (table(1), table(2));
+        let codebooks = (&predecessor[..], &successor[..]);
+        let rows = anchors.len() * want;
+        let hidden: Vec<f32> = (0..rows * rank).map(|at| value(at, 3)).collect();
+        let values: Vec<f32> = (0..rows * SELECTOR_TOP_K).map(|at| value(at, 4)).collect();
+        // (a row's candidates are distinct, as a top list's are)
+        let indices: Vec<u32> = (0..rows)
+            .flat_map(|row| {
+                let first = pseudo(5, row) % vocabulary as u64;
+                (0..SELECTOR_TOP_K as u64).map(move |k| ((first + 3 * k) % 64) as u32)
+            })
+            .collect();
+        let greedy = walk_paths(
+            &anchors,
+            want,
+            rank,
+            (&indices, &values),
+            &hidden,
+            codebooks,
+        );
+        let mut strayed = 0;
+        for seed in 1..40_u64 {
+            let draw = SamplingParamsRepr {
+                temperature: 0.7,
+                top_p: 0.95,
+                seed,
+                position: 100 + seed,
+                ..SamplingParamsRepr::default()
+            };
+            let draws = [Some(draw), None, Some(draw)];
+            let (paths, records) = walk_paths_drawn(
+                &anchors,
+                &draws,
+                want,
+                rank,
+                (&indices, &values),
+                &hidden,
+                codebooks,
+            );
+            assert_eq!(paths[1], greedy[1], "a request without a draw");
+            assert!(records[1].is_none());
+            for slot in [0, 2] {
+                let list = records[slot].as_ref().expect("a drawn request's records");
+                assert_eq!((paths[slot].len(), list.len()), (want, want));
+                // the scores of each row behind the drawn path, read back through a walk forced onto it
+                let mut seen = Vec::new();
+                let path = &paths[slot];
+                let _ = walk_paths_choosing(
+                    &anchors,
+                    want,
+                    rank,
+                    (&indices, &values),
+                    &hidden,
+                    codebooks,
+                    &mut |at, proposal, ids, scores| {
+                        if at == slot {
+                            seen.push((ids.to_vec(), *scores));
+                        }
+                        path.get(proposal).copied()
+                    },
+                );
+                for (row, ((ids, scores), record)) in seen.iter().zip(list).enumerate() {
+                    let own = DraftProposalRepr::drawn(ids, scores, &draw.at_row(row as u64));
+                    assert_eq!(Some(*record), own, "seed {seed} slot {slot} row {row}");
+                    assert_eq!(record.token, path[row]);
+                }
+                strayed += usize::from(*path != greedy[slot]);
+            }
+        }
+        assert!(
+            strayed > 20,
+            "the draws hardly left the greedy path: {strayed}"
+        );
     }
 }
