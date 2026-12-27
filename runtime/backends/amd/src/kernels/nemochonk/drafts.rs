@@ -19,20 +19,22 @@
 
 use super::coarse::{COPY_BYTES, Vocabulary};
 use super::head::{
-    DOT_PLACES, HEAD_SCRIPTS, HeadBench, HeadForm, HeadLayer, HeadPlanes, MOST_ANSWERED, MOST_READ,
-    PASSES, READS, TURNS, WrittenPass,
+    BEHIND, BEHIND_ROWS, DOT_PLACES, HEAD_SCRIPTS, HeadBehind, HeadBench, HeadForm, HeadLayer,
+    HeadPlanes, MOST_ANSWERED, MOST_READ, PASSES, READS, TURNS, WrittenPass,
 };
 use super::host::StoredRowDecoder;
 use super::plan::{ONES, ProductMatrix, copied_quads};
 use super::price::mapped_bytes;
+use super::round::{StepAsk, StepToken};
 use super::rows::READ_BEHIND;
 use super::script::{Joint, Room, Script, finished};
 use super::seats::{BLOCK_POSITIONS, HeadHomes, SeatRoom};
 use super::sparse::NANO_CHOSEN_POSITIONS;
-use super::target::{EmbeddingRows, NemochonkTarget, PairCard};
+use super::target::{EmbeddingRows, NemochonkTarget, PairCard, StepAsked};
 use super::{NANO, PAIR_CARDS, STREAM_WORDS, WINDOW, refused};
 use crate::kernels::program::Dispatch;
-use crate::kernels::schedule::CHAIN_SOURCE_NONE;
+use crate::kernels::qwen::{DispatchRunner, SIDE_LANE, SubmittedPlan};
+use crate::kernels::schedule::{CHAIN_ROWS, CHAIN_SOURCE_NONE};
 use crate::kernels::selection::{PICK_RECORDS_OFFSET, SELECTION_PAGE_BYTES};
 use crate::memory::{ChargedAs, MemoryBuffer};
 use std::cmp::Reverse;
@@ -50,6 +52,9 @@ use tenta_tensor_parallel::partition::slice_positions;
 pub(crate) const DRAFTS: usize = TURNS;
 pub(crate) const HEAD_ROWS: usize = MOST_READ;
 pub(crate) const HEAD_SEATS: usize = MOST_ANSWERED;
+/// The most rows of a check that a draft behind it reads: the card finds its tokens in one page of picks, those of the rows it
+/// answers a second time.
+pub(crate) const ROWS_AHEAD: usize = CHAIN_ROWS - MOST_ANSWERED;
 
 /// The places the rows of prompts leave to those of rounds.
 pub(crate) const SPARE_READOUTS: usize = 256;
@@ -67,16 +72,29 @@ const TAKEN_ROWS: usize = 1 << 14;
 const fn copied_rows(rows: usize) -> usize {
     (rows / 4 * 3).next_multiple_of(TAKEN_ROWS)
 }
-/// The bytes the passes of a draft leave the host: a page of picks for each, and a word a row that is not zero behind a value
-/// that is no number.
-const LANDED_BYTES: usize = TURNS * SELECTION_PAGE_BYTES + PASSES * MOST_READ * 4;
+/// The pages of the picks: one for each pass of a draft, and one for the draft that is made behind a check.
+const PAGES: usize = TURNS + 1;
+/// The bytes the passes leave the host: the pages, and a word a row that is not zero behind a value that is no number.
+const LANDED_BYTES: usize = PAGES * SELECTION_PAGE_BYTES + PASSES * MOST_READ * 4;
 
-const fn page(turn: usize) -> usize {
-    turn * SELECTION_PAGE_BYTES
+/// Where the picks of a pass lie. One that answers nothing leaves none.
+const fn page(pass: usize) -> usize {
+    let page = match pass {
+        BEHIND => TURNS,
+        0..TURNS => pass,
+        _ => 0,
+    };
+    page * SELECTION_PAGE_BYTES
 }
 
 const fn faults(pass: usize) -> usize {
-    TURNS * SELECTION_PAGE_BYTES + pass * MOST_READ * 4
+    PAGES * SELECTION_PAGE_BYTES + pass * MOST_READ * 4
+}
+
+/// The bytes of the readouts of `seats` seats, and behind them the words of the picks of a check, which the first card leaves
+/// for the head.
+const fn readout_bytes(seats: usize) -> u64 {
+    (readout_places(seats) * READOUT_BYTES + CHAIN_ROWS * 4) as u64
 }
 
 /// The places nobody names, as runs in ascending order that do not touch.
@@ -237,6 +255,81 @@ pub(super) struct PassRow {
     pub(super) before: u64,
 }
 
+/// **A run of a check behind which the head drafts before anybody has read it.**
+pub(super) struct RunAhead {
+    seat: usize,
+    /// The place of its first row's pick.
+    pick: usize,
+    /// The position of its first row, and the token of each.
+    position: usize,
+    tokens: Vec<u32>,
+    /// Where each row leaves its readout.
+    readouts: Vec<u64>,
+}
+
+impl RunAhead {
+    /// The run of a seat at `position`, whose first pick is the `pick`th of its round. None where a row of it says less than the
+    /// head reads.
+    pub(super) fn of(run: &[StepAsked], position: usize, pick: usize) -> Option<Self> {
+        let mut own = Self {
+            seat: run.first()?.seat,
+            pick,
+            position,
+            tokens: Vec::with_capacity(run.len()),
+            readouts: Vec::with_capacity(run.len()),
+        };
+        for row in run {
+            let (StepToken::Given(token), Some(left)) = (row.token, row.left) else {
+                return None;
+            };
+            if matches!(row.ask, StepAsk::Row) {
+                return None;
+            }
+            own.tokens.push(token);
+            own.readouts.push(left.row(0));
+        }
+        Some(own).filter(|own| own.tokens.len() <= BEHIND_ROWS)
+    }
+}
+
+/// The rows of the pass behind the `runs` of a check, and what the card finds the answered ones by, which stand in front: a row a
+/// run, that of its last position until the card has put the one the target keeps in its place. The others are the rows behind
+/// each row of the runs, whose tokens the check picks.
+fn pass_behind(runs: &[RunAhead]) -> (Vec<PassRow>, Vec<HeadBehind<'_>>) {
+    let mut rows = Vec::new();
+    let mut found = Vec::with_capacity(runs.len());
+    for run in runs {
+        found.push(HeadBehind {
+            pick: run.pick,
+            position: run.position,
+            tokens: &run.tokens,
+            stored: runs.len() + rows.len(),
+        });
+        rows.extend(
+            run.readouts
+                .iter()
+                .enumerate()
+                .map(|(at, &before)| PassRow {
+                    seat: run.seat,
+                    position: run.position + 1 + at,
+                    token: Err(run.pick + at),
+                    before,
+                }),
+        );
+    }
+    let last = found.iter().zip(runs);
+    let last = last.map(|(found, run)| rows[found.stored - runs.len() + run.tokens.len() - 1]);
+    (last.chain(rows.iter().copied()).collect(), found)
+}
+
+/// The pass behind a check while it is on its way.
+struct Ahead {
+    ticket: SubmittedPlan,
+    /// The place of its script.
+    slot: usize,
+    seats: Vec<usize>,
+}
+
 /// The rows of a draft's first pass, and how many of them answer: the first ones. `order` are the runs by falling number of
 /// wanted tokens. Where nobody asks, the pass only stores.
 fn first_pass(runs: &[HeadRun<'_>], order: &[usize]) -> (Vec<PassRow>, usize) {
@@ -323,9 +416,14 @@ pub(super) struct HeadRoom {
     kept: MemoryBuffer,
     landed: MemoryBuffer,
     readouts: Joint,
+    /// Where the picks of a check lie behind them.
+    picked: u64,
     free: Arc<Mutex<Free>>,
     /// By the number of their records' place.
     scripts: Vec<Option<KeptPass>>,
+    /// The pass behind the last check, and what it came to once somebody has waited for it, by seat.
+    ahead: Option<Ahead>,
+    told: Vec<(usize, HeadTokens)>,
     clock: u64,
     /// The output matrix's copied rows and its coarse copy.
     _weights: Vec<MemoryBuffer>,
@@ -339,11 +437,10 @@ pub(super) fn head_bytes(
     copied: u64,
 ) -> io::Result<([u64; 2], u64)> {
     let Room { kept, scratch } = HeadPlanes::at(Room::default(), window).bytes;
+    let lane = DispatchRunner::chain_lane_allocations(DispatchRunner::kernarg_kind());
     let own = [kept, copied, (COPY_BYTES + READ_BEHIND) as u64];
-    let host = [
-        (readout_places(seats) * READOUT_BYTES) as u64,
-        LANDED_BYTES as u64,
-    ];
+    let own = [own.as_slice(), &lane].concat();
+    let host = [readout_bytes(seats), LANDED_BYTES as u64];
     let mapped = |parts: &[u64]| {
         parts.iter().try_fold(0, |sum, &part| {
             Ok::<_, io::Error>(sum + mapped_bytes(part)?)
@@ -469,6 +566,7 @@ impl HeadRoom {
         let last = last.ok_or_else(|| refused("a head on no card"))?;
         let layer = HeadLayer::of(head, image, last)?;
         let (weights, vocabulary) = vocabulary(cards, readout)?;
+        cards[last].runner.open_side_lane()?;
         let card = &cards[last];
         let (_, scratch) = head_bytes((seats, window), 0)?;
         if scratch > card.scratch_bytes() {
@@ -488,7 +586,7 @@ impl HeadRoom {
             kept.write((address - kept.va()) as usize, &bytes)?;
         }
         let places = readout_places(seats);
-        let readouts = card.runner.allocate((places * READOUT_BYTES) as u64)?;
+        let readouts = card.runner.allocate(readout_bytes(seats))?;
         let peer = cards[..last].first().map(|card| card.runner.context());
         Ok(Self {
             layer,
@@ -497,8 +595,11 @@ impl HeadRoom {
             kept,
             landed: card.runner.allocate(LANDED_BYTES as u64)?,
             readouts: Joint::of(readouts, peer)?,
+            picked: (places * READOUT_BYTES) as u64,
             free: Arc::new(Mutex::new(Free::all(places))),
             scripts: (0..HEAD_SCRIPTS).map(|_| None).collect(),
+            ahead: None,
+            told: Vec::new(),
             clock: 0,
             _weights: weights,
         })
@@ -506,6 +607,11 @@ impl HeadRoom {
 
     fn keep(&mut self, address: u64, bytes: &[u8]) -> io::Result<()> {
         self.kept.write((address - self.kept.va()) as usize, bytes)
+    }
+
+    /// Where the first card leaves the words of a check's picks.
+    pub(super) fn picked(&self) -> u64 {
+        self.readouts.buffer.va() + self.picked
     }
 
     /// Places for the readouts of up to `rows` rows, fewer where only `spare` others would be left.
@@ -539,7 +645,7 @@ impl HeadRoom {
         form: HeadForm,
         homes: HeadHomes,
         embedding: &EmbeddingRows,
-    ) -> io::Result<&mut Script> {
+    ) -> io::Result<usize> {
         self.clock += 1;
         let known = self
             .scripts
@@ -553,15 +659,18 @@ impl HeadRoom {
                 let slot = oldest.map_or(0, |(slot, _)| slot);
                 self.scripts[slot] = None;
                 let landed = self.landed.va();
+                let before = match form.pass {
+                    BEHIND => self.picked(),
+                    pass => landed + page(pass.saturating_sub(1)) as u64,
+                };
                 let WrittenPass { script, records } = HeadBench {
                     head: &self.layer,
                     planes: &self.planes,
                     embedding,
                     vocabulary: &self.vocabulary,
                     homes,
-                    // A pass that answers nothing leaves no picks.
-                    page: landed + page(form.pass.min(TURNS - 1)) as u64,
-                    before: landed + page(form.pass.min(TURNS).saturating_sub(1)) as u64,
+                    page: landed + page(form.pass) as u64,
+                    before,
                     fault: landed + faults(form.pass) as u64,
                     slot,
                     form,
@@ -581,6 +690,13 @@ impl HeadRoom {
         let own = self.scripts[slot].as_mut();
         let own = own.ok_or_else(|| refused("a pass of the head without its packets"))?;
         own.used = self.clock;
+        Ok(slot)
+    }
+
+    /// The packets that [`Self::scripted`] has put in a place.
+    fn script(&mut self, slot: usize) -> io::Result<&mut Script> {
+        let own = self.scripts.get_mut(slot).and_then(Option::as_mut);
+        let own = own.ok_or_else(|| refused("a pass of the head without its packets"))?;
         Ok(&mut own.script)
     }
 
@@ -670,8 +786,8 @@ impl HeadRoom {
         let mut plan = Vec::new();
         for (pass, rows) in (TURNS..).zip(rows.chunks(MOST_READ)) {
             self.ready(pass, seats, rows, 0)?;
-            let script = self.scripted(form_of(pass, rows, 0), homes, embedding)?;
-            plan.extend_from_slice(&script.plan);
+            let slot = self.scripted(form_of(pass, rows, 0), homes, embedding)?;
+            plan.extend_from_slice(&self.script(slot)?.plan);
         }
         if let Some(from) = carried {
             let mut copy = copied_quads(self.planes.carried, from, STREAM_WORDS / 4)?;
@@ -688,6 +804,85 @@ impl HeadRoom {
     /// Where the row lies that the last [`Self::store`] has kept.
     fn carried(&self) -> u64 {
         self.planes.carried
+    }
+
+    /// What a pass picked behind an answered row, and how sure it is of it. None behind a value that is no number.
+    fn pick(&self, pass: usize, row: usize) -> io::Result<Option<(u32, f32)>> {
+        let picked = page(pass) + PICK_RECORDS_OFFSET + row * 16;
+        let token = self.landed.read_u32_volatile(picked)?;
+        let fault = self.landed.read_u32_volatile(faults(pass) + row * 4)?;
+        if fault != 0 || token == GreedyPickRepr::NONE_TOKEN {
+            return Ok(None);
+        }
+        if token as usize >= NANO.vocabulary {
+            return Err(refused("the head picks a token outside the vocabulary"));
+        }
+        let share = f32::from_bits(self.landed.read_u32_volatile(picked + 12)?);
+        Ok(Some((token, share)))
+    }
+
+    /// Sends the pass behind the `runs` of a check that is on its way, whose picks and readouts are there once `signal` is
+    /// lowered.
+    fn goes_ahead(
+        &mut self,
+        card: &mut PairCard,
+        embedding: &EmbeddingRows,
+        seats: &mut SeatRoom,
+        runs: &[RunAhead],
+        signal: u64,
+    ) -> io::Result<()> {
+        let homes = seats
+            .view()
+            .ok_or_else(|| refused("a head without its rows"))?;
+        let (rows, found) = pass_behind(runs);
+        let answered = runs.len();
+        if answered > MOST_ANSWERED || rows.len() > answered + ROWS_AHEAD {
+            return Err(refused("a draft behind too many rows of a check"));
+        }
+        for row in &rows[answered..] {
+            seats.sees(row.seat, row.position)?;
+        }
+        self.told.clear();
+        self.ready(BEHIND, seats, &rows, answered)?;
+        let words = found.iter().flat_map(HeadBehind::words);
+        let words = words.flat_map(u32::to_le_bytes).collect::<Vec<_>>();
+        self.keep(self.planes.behind, &words)?;
+        let slot = self.scripted(form_of(BEHIND, &rows, answered), homes, embedding)?;
+        let script = self.script(slot)?;
+        script.set(|row| sight(&rows[..answered], row))?;
+        card.runner.gate_next(signal);
+        let sent = card.runner.submit_chained(&script.plan, SIDE_LANE);
+        if sent.is_err() {
+            card.runner.unlink();
+        }
+        self.ahead = Some(Ahead {
+            ticket: sent?,
+            slot,
+            seats: runs.iter().map(|run| run.seat).collect(),
+        });
+        Ok(())
+    }
+
+    /// Waits for the pass behind the last check, where one is on its way, and keeps what it came to.
+    fn rests(&mut self, card: &mut PairCard) -> io::Result<()> {
+        let Some(Ahead {
+            ticket,
+            slot,
+            seats,
+        }) = self.ahead.take()
+        else {
+            return Ok(());
+        };
+        let plan = &self.script(slot)?.plan;
+        finished(&mut card.runner, &ticket, plan, Some(SIDE_LANE))?;
+        for (row, seat) in seats.into_iter().enumerate() {
+            let picked = self.pick(BEHIND, row)?;
+            let sure = picked.filter(|&(_, share)| DraftChance::default().takes(share).verified);
+            let tokens = sure.map(|(token, _)| token).into_iter().collect();
+            let no_number = picked.is_none();
+            self.told.push((seat, HeadTokens { tokens, no_number }));
+        }
+        Ok(())
     }
 
     /// The tokens behind the last row of each run, for runs that [`Self::ordered`] took. The host reads the picks of a pass
@@ -715,25 +910,19 @@ impl HeadRoom {
         asking.retain(|&run| runs[run].wants > 0);
         for turn in 0..TURNS {
             self.ready(turn, seats, &rows, answered)?;
-            let script = self.scripted(form_of(turn, &rows, answered), homes, embedding)?;
+            let slot = self.scripted(form_of(turn, &rows, answered), homes, embedding)?;
+            let script = self.script(slot)?;
             script.set(|row| sight(&rows[..answered], row))?;
             let plan = &script.plan;
             let ticket = card.runner.submit_chained(plan, lane)?;
             finished(&mut card.runner, &ticket, plan, Some(lane))?;
             let mut on = Vec::with_capacity(asking.len());
             for (row, &run) in asking.iter().enumerate() {
-                let picked = page(turn) + PICK_RECORDS_OFFSET + row * 16;
-                let token = self.landed.read_u32_volatile(picked)?;
-                let fault = self.landed.read_u32_volatile(faults(turn) + row * 4)?;
                 let answer = &mut answers[run];
-                if fault != 0 || token == GreedyPickRepr::NONE_TOKEN {
+                let Some((token, share)) = self.pick(turn, row)? else {
                     answer.no_number = true;
                     continue;
-                }
-                if token as usize >= NANO.vocabulary {
-                    return Err(refused("the head picks a token outside the vocabulary"));
-                }
-                let share = f32::from_bits(self.landed.read_u32_volatile(picked + 12)?);
+                };
                 let step = runs[run].ends.then(|| chances[run].takes(share));
                 if step.is_none_or(|step| step.verified) {
                     answer.tokens.push(token);
@@ -814,6 +1003,45 @@ impl NemochonkTarget {
         self.head.as_ref()?.places(rows, spare)
     }
 
+    /// Sends the head's pass behind the runs of the check that has just gone out, where there are any.
+    pub(super) fn goes_ahead(&mut self, runs: &[RunAhead]) -> io::Result<()> {
+        let (Some(room), Some(card)) = (self.head.as_mut(), self.grid.cards_mut().last_mut())
+        else {
+            return Ok(());
+        };
+        if runs.is_empty() {
+            return Ok(());
+        }
+        let signal = self.steps.told();
+        room.goes_ahead(card, &self.embedding, &mut self.seats, runs, signal)
+    }
+
+    /// Waits for that pass: whoever uses the scratch of the last card next, or writes what a pass of the head reads, comes
+    /// behind it.
+    pub(super) fn rest(&mut self) {
+        if let (Some(room), Some(card)) = (self.head.as_mut(), self.grid.cards_mut().last_mut()) {
+            self.failed |= room.rests(card).is_err();
+        }
+    }
+
+    /// What the head proposes behind the runs of the last [`Self::verify`] that named their seats, by seat: a token, or none
+    /// where it was unsure. It is answered once.
+    ///
+    /// # Errors
+    ///
+    /// A card's failure, which ends the target.
+    pub(crate) fn drafted_ahead(&mut self) -> io::Result<Vec<(usize, HeadTokens)>> {
+        self.rest();
+        if self.failed {
+            return Err(refused("the target failed and has to be loaded again"));
+        }
+        let told = self
+            .head
+            .as_mut()
+            .map(|room| std::mem::take(&mut room.told));
+        Ok(told.unwrap_or_default())
+    }
+
     /// How sure the head was of the first row's pick in each pass of the last draft that ran `passes`, as bits.
     #[cfg(test)]
     pub(super) fn shares(&self, passes: usize) -> io::Result<Vec<u32>> {
@@ -826,6 +1054,19 @@ impl NemochonkTarget {
         (0..passes).map(share).collect()
     }
 
+    /// The picks of the first `rows` rows of a draft's first pass, or of the last one behind a check, and how sure the head was
+    /// of each, as bits.
+    #[cfg(test)]
+    pub(super) fn head_picks(&self, ahead: bool, rows: usize) -> io::Result<Vec<[u32; 2]>> {
+        let room = self.head.as_ref();
+        let room = room.ok_or_else(|| refused("a draft without a head"))?;
+        let first = page(if ahead { BEHIND } else { 0 }) + PICK_RECORDS_OFFSET;
+        let word = |at: usize| room.landed.read_u32_volatile(first + at);
+        (0..rows)
+            .map(|row| Ok([word(row * 16)?, word(row * 16 + 12)?]))
+            .collect()
+    }
+
     /// The tokens the head proposes behind the last row of each run, in the order of `runs`: fewer than it wants where the head is
     /// unsure, or where a row holds a value that is no number. The rows are stored at their positions, also of a run that wants
     /// none.
@@ -834,6 +1075,7 @@ impl NemochonkTarget {
     ///
     /// No head, runs it does not take, or positions past the blocks of their seat: refused with no effect. A card's failure ends the target.
     pub(crate) fn draft(&mut self, runs: &[HeadRun<'_>]) -> io::Result<Vec<HeadTokens>> {
+        self.rest();
         if self.failed {
             return Err(refused("the target failed and has to be loaded again"));
         }

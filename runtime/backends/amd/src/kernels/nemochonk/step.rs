@@ -10,7 +10,7 @@
 //! The bits are the host's own (`tenta_schedule::nemochonk::expert_route`, [`super::host::Decays`],
 //! [`super::host::IndexNorm`]) and those of a prompt block of one row. `step_device_tests` holds each program to them.
 
-use super::matrix::{CodeWidth, PART_WORDS, TILE_ROWS, low_high};
+use super::matrix::{CodeWidth, PART_WORDS, TILE_ROWS, clear_records, low_high};
 use super::plan::{DECAYS, HEAD_LANES, HEAD_UNIT, KEY_WORDS, Lines, tile_magic};
 use super::seats::CacheBlock;
 use super::{GATES, LATENT_WORDS, MOST_EXPERTS, PAIR_WORDS, STREAM_WORDS, refused};
@@ -359,17 +359,35 @@ pub(super) const MOST_RECORDS: usize = {
 pub(super) const RECORDS_BYTES: usize = MOST_RECORDS * PART_WORDS * 4;
 pub(super) const SLOTS_BYTES: usize = NEMOCHONK_EXPERTS * TILE_ROWS * 4;
 
+/// The records of the ups and of the downs of a gathering, those of no rows behind them among them, and its token tiles.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct GatheredCounts {
+    pub(super) ups: usize,
+    pub(super) downs: usize,
+    pub(super) tiles: usize,
+}
+
 impl StepGather {
-    pub(super) fn packet(&self) -> io::Result<Dispatch> {
-        let (records, tiles) = gathered(self.rows, self.count);
-        let width = CodeWidth::Int16;
+    pub(super) fn counts(&self) -> GatheredCounts {
+        let unit = CodeWidth::Int16.record_rows();
+        let (ups, tiles) = gathered(self.rows, self.count);
         let downs = gathered_downs(self.rows, self.count, self.down_rows);
+        GatheredCounts {
+            ups: clear_records(ups, PAIR_WORDS, unit),
+            downs: clear_records(downs, LATENT_WORDS, self.down_rows),
+            tiles,
+        }
+    }
+
+    pub(super) fn packet(&self) -> io::Result<Dispatch> {
+        let GatheredCounts { ups, downs, tiles } = self.counts();
+        let width = CodeWidth::Int16;
         if !(1..=MOST_STEP_ROWS).contains(&self.rows)
             || self.count == 0
             || self.first + self.count > NEMOCHONK_EXPERTS
             || tiles > NEMOCHONK_EXPERTS
             || ![width.record_rows(), width.turned_rows()].contains(&self.down_rows)
-            || downs > MOST_RECORDS
+            || ups.max(downs) > MOST_RECORDS
         {
             return Err(refused("the experts of no or too many rows, or of no card"));
         }
@@ -384,7 +402,7 @@ impl StepGather {
                 (0x20, self.records.slots),
                 (0x28, self.places),
                 (0x30, low_high(self.rows, self.first)?),
-                (0x38, low_high(self.count, records)?),
+                (0x38, low_high(self.count, ups)?),
                 (0x40, low_high(tiles, width.tile_bytes(PAIR_WORDS))?),
                 (0x48, low_high(self.down_rows.ilog2() as usize, downs)?),
             ],

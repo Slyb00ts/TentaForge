@@ -34,8 +34,9 @@
 
 use super::plan::{Lines, ProductMatrix, TileStorage, past, tile_magic};
 use super::refused;
+use super::script::clear_waves;
 use crate::kernels::program::{
-    Dispatch, NANO_INT8_TABLE_BYTES, NANO_LIVE_LIST, NANO_LIVE_SCALES, Program,
+    Dispatch, NANO_INT8_TABLE_BYTES, NANO_LIVE_LIST, NANO_LIVE_SCALES, NANO_PICKED_SEGMENT, Program,
 };
 use std::io;
 use std::ops::Range;
@@ -48,6 +49,9 @@ pub(super) const SPAN_COLUMNS: usize = 128;
 /// Token rows of a token tile, and the matrix rows of one wave.
 pub(super) const TILE_ROWS: usize = 16;
 const WAVE_ROWS: usize = 32;
+/// Token rows of a record of [`turned_products`] over codes of two bytes, and the matrix rows of one of its waves.
+const TURNED_ROWS: usize = 4;
+const TURNED_WAVE_ROWS: usize = 64;
 /// Blocks of one wave of the quantizer, and of one turn of a product.
 const QUANTIZED_BLOCKS: usize = 8;
 const TURN_BLOCKS: usize = 4;
@@ -91,7 +95,7 @@ impl CodeWidth {
     pub(super) const fn turned_rows(self) -> usize {
         match self {
             Self::Int8 => self.record_rows(),
-            Self::Int16 => 4,
+            Self::Int16 => TURNED_ROWS,
         }
     }
     const fn quantizer(self) -> Program {
@@ -529,6 +533,18 @@ pub(super) fn recorded_products(
     })
 }
 
+/// The records to launch in the place of `records` whose products over codes of two bytes have `rows` matrix rows each and up
+/// to `record_rows` token rows: as many, or a few more that hold no rows, by [`clear_waves`].
+pub(super) const fn clear_records(records: usize, rows: usize, record_rows: usize) -> usize {
+    let waves = rows
+        / if record_rows == TURNED_ROWS {
+            TURNED_WAVE_ROWS
+        } else {
+            WAVE_ROWS
+        };
+    clear_waves(records * waves).div_ceil(waves)
+}
+
 /// Bytes of the lists of an up product over so many token tiles.
 pub(super) const fn list_bytes(tiles: usize) -> usize {
     tiles * NANO_LIVE_LIST
@@ -566,7 +582,7 @@ pub(super) fn turned_products(
 ) -> io::Result<Dispatch> {
     let (program, together) = match tiles.width {
         CodeWidth::Int8 => (Program::NanoInt8Mxfp4Turned, 128),
-        CodeWidth::Int16 => (Program::NanoInt16Mxfp4Live, 64),
+        CodeWidth::Int16 => (Program::NanoInt16Mxfp4Live, TURNED_WAVE_ROWS),
     };
     let groups = matrix.rows / together;
     let workgroups = records.count * groups;
@@ -592,6 +608,54 @@ pub(super) fn turned_products(
             (0x28, low_high(0, matrix.columns / BLOCK_COLUMNS)?),
             (0x30, low_high(0, stride * 4)?),
             (0x38, lists.unwrap_or(0)),
+        ],
+    })
+}
+
+/// Whether [`picked_ups`] takes a matrix: an expert's up projection as the file has it.
+pub(super) const fn picks(matrix: &ProductMatrix) -> bool {
+    matrix.storage.code == 39
+        && matrix.rows == super::PAIR_WORDS
+        && matrix.columns == super::LATENT_WORDS
+        && matrix.stride() * WAVE_ROWS == NANO_PICKED_SEGMENT as usize
+}
+
+/// **The up products of a step's experts**, with the bits of [`recorded_products`] over codes of two bytes that leave
+/// activations. `tiles` hold each row of the step once, at its own number, and the record's token tiles are those of `slots`:
+/// sixteen numbers of rows each, or [`NO_ROW`]. With an address, `lists` is what [`listing`] would name.
+pub(super) fn picked_ups(
+    matrix: ProductMatrix,
+    tiles: TokenTiles,
+    output: u64,
+    records: Records,
+    (slots, lists): (u64, Option<u64>),
+) -> io::Result<Dispatch> {
+    let groups = matrix.rows / WAVE_ROWS;
+    let workgroups = records.count * groups;
+    if !picks(&matrix)
+        || tiles.width != CodeWidth::Int16
+        || tiles.columns != matrix.columns
+        || records.by_part
+        || workgroups == 0
+        || workgroups as u64 * groups as u64 > u64::from(u32::MAX)
+    {
+        return Err(refused("a launch of no up products by picked rows"));
+    }
+    let pitch = Leaves::Activated.pitch(matrix.rows, tiles.width);
+    Ok(Dispatch {
+        program: Program::NanoInt16Mxfp4Picked,
+        barrier: true,
+        workgroups: u32::try_from(workgroups).map_err(super::other)?,
+        arguments: vec![
+            (0x00, matrix.weights),
+            (0x08, tiles.address),
+            (0x10, output),
+            (0x18, records.address),
+            (0x20, groups as u64 | (tile_magic(groups) << 32)),
+            (0x28, low_high(0, matrix.columns / BLOCK_COLUMNS)?),
+            (0x30, low_high(matrix.stride(), pitch)?),
+            (0x38, lists.unwrap_or(0)),
+            (0x40, slots),
         ],
     })
 }

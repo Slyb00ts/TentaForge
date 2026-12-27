@@ -346,6 +346,7 @@ mod nano_delta;
 mod nano_expert_tiles;
 mod nano_grid_product;
 mod nano_head_join;
+mod nano_head_kept;
 mod nano_int16_iq1s;
 mod nano_int16_iq2s;
 mod nano_int16_iq2xs;
@@ -358,6 +359,7 @@ mod nano_int16_iq4xs;
 mod nano_int16_iq4xs_up;
 mod nano_int16_mxfp4;
 mod nano_int16_mxfp4_live;
+mod nano_int16_mxfp4_picked;
 mod nano_int16_mxfp4_up;
 mod nano_int16_q4k;
 mod nano_int16_q4k_up;
@@ -964,6 +966,7 @@ pub enum Instruction {
     NanoInt16Mxfp4UpProgram,
     NanoInt8Mxfp4TurnedProgram,
     NanoInt16Mxfp4LiveProgram,
+    NanoInt16Mxfp4PickedProgram,
     NanoInt16Q6kProgram,
     NanoInt16Q6kUpProgram,
     NanoInt16Iq3sProgram,
@@ -1016,6 +1019,7 @@ pub enum Instruction {
     /// The runs of a lone Nano row's attention, added up.
     NanoSparseJoinProgram,
     NanoHeadJoinProgram,
+    NanoHeadKeptProgram,
     NanoUnsureMixProgram,
     NanoUnsureDeltaProgram,
     NanoCoarseCodesProgram,
@@ -9762,6 +9766,10 @@ impl Emitter {
                 output.extend_from_slice(&nano_int16_mxfp4_live::program());
                 return Ok(());
             }
+            Instruction::NanoInt16Mxfp4PickedProgram => {
+                output.extend_from_slice(&nano_int16_mxfp4_picked::program());
+                return Ok(());
+            }
             Instruction::NanoInt16Q6kProgram => {
                 output.extend_from_slice(&nano_int16_q6k::program());
                 return Ok(());
@@ -9960,6 +9968,10 @@ impl Emitter {
             }
             Instruction::NanoHeadJoinProgram => {
                 output.extend_from_slice(&nano_head_join::program());
+                return Ok(());
+            }
+            Instruction::NanoHeadKeptProgram => {
+                output.extend_from_slice(&nano_head_kept::program());
                 return Ok(());
             }
             Instruction::NanoUnsureMixProgram => {
@@ -12354,6 +12366,9 @@ impl Emitter {
     pub fn emit_nano_int16_mxfp4_live(self) -> Result<NativeModule, EmitterError> {
         object::build_nano_int16_mxfp4_live(self)
     }
+    pub fn emit_nano_int16_mxfp4_picked(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_int16_mxfp4_picked(self)
+    }
     pub fn emit_nano_int16_q6k(self) -> Result<NativeModule, EmitterError> {
         object::build_nano_int16_q6k(self)
     }
@@ -12503,6 +12518,9 @@ impl Emitter {
     }
     pub fn emit_nano_head_join(self) -> Result<NativeModule, EmitterError> {
         object::build_nano_head_join(self)
+    }
+    pub fn emit_nano_head_kept(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_head_kept(self)
     }
     pub fn emit_nano_unsure_mix(self) -> Result<NativeModule, EmitterError> {
         object::build_nano_unsure_mix(self)
@@ -14539,6 +14557,9 @@ fn nano_int8_mxfp4_turned_program() -> [Instruction; 1] {
 fn nano_int16_mxfp4_live_program() -> [Instruction; 1] {
     [Instruction::NanoInt16Mxfp4LiveProgram]
 }
+fn nano_int16_mxfp4_picked_program() -> [Instruction; 1] {
+    [Instruction::NanoInt16Mxfp4PickedProgram]
+}
 fn nano_int16_q6k_program() -> [Instruction; 1] {
     [Instruction::NanoInt16Q6kProgram]
 }
@@ -14688,6 +14709,9 @@ fn nano_sparse_join_program() -> [Instruction; 1] {
 }
 fn nano_head_join_program() -> [Instruction; 1] {
     [Instruction::NanoHeadJoinProgram]
+}
+fn nano_head_kept_program() -> [Instruction; 1] {
+    [Instruction::NanoHeadKeptProgram]
 }
 fn nano_unsure_mix_program() -> [Instruction; 1] {
     [Instruction::NanoUnsureMixProgram]

@@ -243,7 +243,7 @@ fn drafted(
             call.extend_from_slice(rows);
             let next = asked.get(at + 1).map_or(UNSURE_ROWS + 1, Vec::len);
             if call.len() + next > UNSURE_ROWS {
-                answers.extend(picks(target.verify(&call).unwrap()));
+                answers.extend(picks(target.verify(&call, &[]).unwrap()));
                 call.clear();
             }
         }
@@ -528,6 +528,109 @@ fn a_seat_that_gives_blocks_or_leaves_drafts_on() {
     target.prompt_block(3, &own(5, 700), false).unwrap();
     target.load_seat(2, (LENGTH + 1, false), &places).unwrap();
     assert_eq!(told(&mut target, 2, &seats[1]), known, "away and back");
+}
+
+/// **A draft made behind a check before anybody has read it is the one made once the check is read**, to the bit of how sure the
+/// head is: behind proposals that are kept, refused ones and a row alone, of seats of which some are short, some choose their
+/// positions and some pass from one to the other.
+#[test]
+#[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf and its prediction head"]
+fn a_draft_behind_a_check_is_the_one_behind_its_answers() {
+    const ROUNDS: usize = 24;
+    let lengths = [700, 2030, 5000, 41, 1311];
+    let (mut target, _image) = with_head(lengths.len(), 8192);
+    let prompts = { lengths.iter().enumerate() }.map(|(seat, &length)| own(seat, length));
+    let mut seats = drafting(&mut target, &prompts.collect::<Vec<_>>());
+    let every = (0..seats.len()).collect::<Vec<_>>();
+    let mut proposed = vec![None::<u32>; seats.len()];
+    let (mut kept_whole, mut cut) = (0, 0);
+    for round in 0..ROUNDS {
+        // Every seat's next token has been read by the head, as a draft leaves it.
+        let runs = seats.iter().enumerate();
+        let runs = runs.map(|(seat, own)| run_of(seat, own, 1, true));
+        let runs = runs.collect::<Vec<_>>();
+        let first = target.draft(&runs).unwrap();
+        drop(runs);
+        if round == 0 {
+            proposed = first
+                .iter()
+                .map(|told| told.tokens.first().copied())
+                .collect();
+        }
+        let mut places = Vec::new();
+        let mut asked = Vec::new();
+        let mut tokens = Vec::new();
+        for (seat, own) in seats.iter().enumerate() {
+            lends(&mut target, seat, own.position + 1);
+            let guess = match (seat + round) % 4 {
+                0 => Some(17 + round as u32),
+                1 if seat > 2 => None,
+                _ => proposed[seat],
+            };
+            let run = [Some(own.next), guess].into_iter().flatten();
+            let run = run.collect::<Vec<_>>();
+            let left = target.readouts(run.len(), 0).unwrap();
+            asked.extend(run.iter().enumerate().map(|(at, &token)| StepAsked {
+                seat,
+                token: StepToken::Given(token),
+                ask: StepAsk::Greedy,
+                left: Some(left.left().part(at..at + 1)),
+            }));
+            places.push(left.each());
+            tokens.push(run);
+        }
+        let mut answers = picks(target.verify(&asked, &every).unwrap()).into_iter();
+        let mut stays = Vec::new();
+        for (seat, run) in tokens.iter().enumerate() {
+            let picks = answers.by_ref().take(run.len()).collect::<Vec<_>>();
+            let kept = 1 + run[1..]
+                .iter()
+                .zip(&picks)
+                .take_while(|(a, b)| a == b)
+                .count();
+            kept_whole += usize::from(kept == 2);
+            cut += usize::from(kept < run.len());
+            stays.push((seat, kept));
+            let own = &mut seats[seat];
+            let places = &places[seat];
+            // The rows of the run that stay but for its last pick, which stands behind them.
+            own.owed = (1..kept)
+                .map(|at| {
+                    (
+                        own.position + at,
+                        picks[at - 1],
+                        Some(places[at - 1].clone()),
+                    )
+                })
+                .collect();
+            (own.last, own.next) = (places[kept - 1].clone(), picks[kept - 1]);
+            own.position += kept;
+        }
+        target.keep(&stays).unwrap();
+        let mut told = target.drafted_ahead().unwrap();
+        told.sort_by_key(|&(seat, _)| seat);
+        // (a draft answers its runs in an order of its own)
+        let sorted = |target: &NemochonkTarget, ahead: bool| {
+            let mut bits = target.head_picks(ahead, seats.len()).unwrap();
+            bits.sort_unstable();
+            bits
+        };
+        let bits = sorted(&target, true);
+        let runs = seats.iter().enumerate();
+        let runs = runs.map(|(seat, own)| run_of(seat, own, 1, true));
+        let known = target.draft(&runs.collect::<Vec<_>>()).unwrap();
+        assert_eq!(bits, sorted(&target, false), "round {round}");
+        let known = known.into_iter().enumerate().collect::<Vec<_>>();
+        assert_eq!(told, known, "round {round}");
+        proposed = known
+            .iter()
+            .map(|(_, told)| told.tokens.first().copied())
+            .collect();
+        seats.iter_mut().for_each(|own| own.owed.clear());
+        assert!(target.drafted_ahead().unwrap().is_empty(), "told once");
+    }
+    println!("diagnostic: {kept_whole} proposals kept, {cut} refused");
+    assert!(kept_whole > 0 && cut > 0);
 }
 
 /// How many scripts a run with uneven depths builds, and what one costs the host.

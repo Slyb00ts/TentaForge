@@ -18,8 +18,8 @@ use super::rows::{
 };
 use super::seats::{CacheBlock, ENTRY_BYTES};
 use super::step::{
-    GatheredRecords, MOST_RECORDS, MOST_STEP_ROWS, RECORDS_BYTES, RoutedLists, SLOTS_BYTES,
-    StepGather, StepNorm, StepRates, StepRoute, StepStore, embedded, embeds, gathered,
+    GatheredCounts, GatheredRecords, MOST_RECORDS, MOST_STEP_ROWS, RECORDS_BYTES, RoutedLists,
+    SLOTS_BYTES, StepGather, StepNorm, StepRates, StepRoute, StepStore, embedded, embeds, gathered,
     gathered_downs,
 };
 use super::{GATES, LATENT_WORDS, PAIR_CARDS, PAIR_WORDS, STREAM_WORDS, own_experts};
@@ -321,9 +321,10 @@ fn the_rows_of_each_expert_lie_in_their_order() {
         let width = CodeWidth::Int16;
         let most = [width.record_rows(), width.turned_rows()];
         for ((first, count), down_rows) in banks.iter().flat_map(|&b| most.map(|rows| (b, rows))) {
-            let down_records = gathered_downs(rows, count, down_rows);
             // All experts on one card have more tiles than slots, or more records than places, for this many rows.
-            if gathered(rows, count).1 > NEMOCHONK_EXPERTS || down_records > MOST_RECORDS {
+            if gathered(rows, count).1 > NEMOCHONK_EXPERTS
+                || gathered_downs(rows, count, down_rows) > MOST_RECORDS
+            {
                 continue;
             }
             let own = (0..count).flat_map(|i| [(i as u64) << 20, ((i as u64) << 20) + 0x9_0000]);
@@ -348,7 +349,11 @@ fn the_rows_of_each_expert_lie_in_their_order() {
                 down_rows,
             };
             runner.submit(&[gather.packet().unwrap()]).unwrap();
-            let (records, tiles) = gathered(rows, count);
+            let GatheredCounts {
+                ups: up_records,
+                downs: down_records,
+                tiles,
+            } = gather.counts();
             let [ups, downs] =
                 [&ups, &downs].map(|of| words(&read(&mut runner, of, RECORDS_BYTES)));
             let slots = words(&read(&mut runner, &slots, SLOTS_BYTES));
@@ -383,11 +388,11 @@ fn the_rows_of_each_expert_lie_in_their_order() {
                 held.extend(its.iter().map(|&(_, row, _)| row as u32));
                 held.resize(held.len().next_multiple_of(TILE_ROWS), NO_ROW);
             }
-            assert!(held.len() <= tiles * TILE_ROWS && want[0].len() <= records * PART_WORDS);
+            assert!(held.len() <= tiles * TILE_ROWS && want[0].len() <= up_records * PART_WORDS);
             held.resize(tiles * TILE_ROWS, NO_TILE);
             assert_eq!(slots[..held.len()], held, "case {case}: slots");
             assert!(slots[held.len()..].iter().all(|&slot| slot == 0x7777_7777));
-            let all = [(&ups, records), (&downs, down_records)];
+            let all = [(&ups, up_records), (&downs, down_records)];
             for ((records_of, records), mut want) in all.into_iter().zip(want) {
                 let filled = want.len();
                 want.resize(records * PART_WORDS, 0);

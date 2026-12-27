@@ -31,7 +31,7 @@ use super::program::{Dispatch, KERNARG_BLOCK, MAX_DISPATCHES, Program};
 ///
 /// **This list is a debt, not a design.** That a dedicated example exists for each of these is
 /// a claim nobody has checked program by program; `TF-P02-055` carries it as a question.
-pub const COMPARED_ELSEWHERE: [&str; 367] = [
+pub const COMPARED_ELSEWHERE: [&str; 369] = [
     // examples/nano-delta.rs compares every Nano GDP output and state cell to the wide CPU trace.
     "NanoDelta",
     // `kernels::nemochonk::device_tests::a_lone_row_holds_the_definition` holds both to the host's definition.
@@ -73,6 +73,7 @@ pub const COMPARED_ELSEWHERE: [&str; 367] = [
     "NanoInt16Mxfp4Up",
     "NanoInt8Mxfp4Turned",
     "NanoInt16Mxfp4Live",
+    "NanoInt16Mxfp4Picked",
     "NanoInt16Q6k",
     "NanoInt16Q6kUp",
     "NanoInt16Iq3s",
@@ -127,6 +128,7 @@ pub const COMPARED_ELSEWHERE: [&str; 367] = [
     "NanoSparseJoin",
     // `kernels::nemochonk::head_device_tests` holds each to its host definition.
     "NanoHeadJoin",
+    "NanoHeadKept",
     // `kernels::nemochonk::unsure_device_tests` holds both to the programs of a step.
     "NanoUnsureMix",
     "NanoUnsureDelta",
@@ -1295,11 +1297,12 @@ pub struct DispatchRunner {
     /// own, so a chained greedy pass is published while the one before it, on the first lane (this
     /// runner's own arena and signal), still runs. Opened by [`Self::open_chain_lane`] on an engine
     /// that chains; `None` on every other.
-    chain_lane: Option<ChainLane>,
+    /// Behind it, where [`Self::open_side_lane`] was asked, the lane of a plan that neither of the two waits for.
+    further: Vec<ChainLane>,
     /// **The queue index of the chained plan on each lane** that nothing has waited for yet.
-    chained: [Option<u64>; CHAIN_LANES],
+    chained: [Option<u64>; LANES],
     /// The outcome of a chained plan a later submission waited for, for its own waiter.
-    chained_outcome: [Option<(u64, PendingOutcome)>; CHAIN_LANES],
+    chained_outcome: [Option<(u64, PendingOutcome)>; LANES],
     /// **The lane a tensor group's chained pass publishes its segments on**
     /// ([`Self::select_lane`]); `None` for every other plan.
     lane: Option<usize>,
@@ -1323,6 +1326,9 @@ pub struct DispatchRunner {
 /// **The argument lanes a chained greedy step alternates between** (ABI 44 group 41): one a pass
 /// in flight, two in flight at most.
 pub(crate) const CHAIN_LANES: usize = 2;
+/// The lane of [`DispatchRunner::open_side_lane`], and how many there are with it.
+pub(crate) const SIDE_LANE: usize = CHAIN_LANES;
+const LANES: usize = SIDE_LANE + 1;
 
 /// **A runner's second argument lane** (ABI 44 group 41): what a plan publishes into besides the
 /// queue — its argument arena, the host copy of what the arena holds, and the completion signal
@@ -1488,15 +1494,29 @@ impl DispatchRunner {
     /// **Opens the second argument lane** (ABI 44 group 41): an arena cut where the first is, and a
     /// completion signal of this queue's. Once a runner; a second call changes nothing.
     pub(crate) fn open_chain_lane(&mut self) -> io::Result<()> {
-        if self.chain_lane.is_some() {
-            return Ok(());
+        self.open_lanes(CHAIN_LANES)
+    }
+
+    /// Opens the lane [`SIDE_LANE`] behind the chained two: a plan on it goes on while the next one goes out on either of them.
+    /// It takes the card's memory of one more [`Self::chain_lane_allocations`].
+    pub(crate) fn open_side_lane(&mut self) -> io::Result<()> {
+        self.open_lanes(LANES)
+    }
+
+    fn open_lanes(&mut self, count: usize) -> io::Result<()> {
+        while self.further.len() + 1 < count {
+            self.open_lane()?;
         }
+        Ok(())
+    }
+
+    fn open_lane(&mut self) -> io::Result<()> {
         let mut kernargs =
             MemoryBuffer::allocate(&self.context, KERNARG_ARENA_BYTES, self.kernarg_kind)?;
         kernargs.zero()?;
         let kernarg_va = kernargs.va();
         let signal = self.queue.create_signal()?;
-        self.chain_lane = Some(ChainLane {
+        self.further.push(ChainLane {
             kernargs,
             kernarg_va,
             written: Vec::new(),
@@ -1511,7 +1531,7 @@ impl DispatchRunner {
     /// ahead and a replay behind the queue all keep their passes one at a time.
     #[must_use]
     pub(crate) fn chain_refusal(&self) -> Option<&'static str> {
-        if self.chain_lane.is_none() {
+        if self.further.is_empty() {
             return Some("this runner has no second argument lane");
         }
         if self.stamps.is_some() {
@@ -1530,19 +1550,20 @@ impl DispatchRunner {
     }
 
     /// **Runs `work` with lane `lane` as this runner's arena and signal** (ABI 44 group 41): lane
-    /// zero is the runner's own, lane one is swapped in for the length of `work` and back after it.
+    /// zero is the runner's own, another one is swapped in for the length of `work` and back after it.
     fn with_lane<T>(&mut self, lane: usize, work: impl FnOnce(&mut Self) -> T) -> T {
-        let swapped = lane == 1 && self.swap_lane();
+        let swapped = self.swap_lane(lane);
         let answer = work(self);
         if swapped {
-            self.swap_lane();
+            self.swap_lane(lane);
         }
         answer
     }
 
-    /// Exchanges the runner's own arena and signal with its second lane's; `false` with none.
-    fn swap_lane(&mut self) -> bool {
-        let Some(lane) = self.chain_lane.as_mut() else {
+    /// Exchanges the runner's own arena and signal with those of `lane`; `false` for its own lane and for none.
+    fn swap_lane(&mut self, lane: usize) -> bool {
+        let further = lane.checked_sub(1);
+        let Some(lane) = further.and_then(|lane| self.further.get_mut(lane)) else {
             return false;
         };
         std::mem::swap(&mut self.kernargs, &mut lane.kernargs);
@@ -1562,7 +1583,7 @@ impl DispatchRunner {
         plan: &[Dispatch],
         lane: usize,
     ) -> io::Result<SubmittedPlan> {
-        if lane >= CHAIN_LANES || self.chain_lane.is_none() {
+        if self.further.is_empty() || lane > self.further.len() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "a chained plan on a lane this runner does not have",
@@ -1579,14 +1600,14 @@ impl DispatchRunner {
 
     /// **Whether the chained plan `submitted` on `lane` has completed**, without waiting.
     pub(crate) fn chained_done(&self, submitted: &SubmittedPlan, lane: usize) -> io::Result<bool> {
-        if lane >= CHAIN_LANES || self.chained[lane] != Some(submitted.index) {
+        if lane >= LANES || self.chained[lane] != Some(submitted.index) {
             return Ok(true);
         }
         let signal = if lane == 0 {
             &self.signal
         } else {
-            match self.chain_lane.as_ref() {
-                Some(chain) => &chain.signal,
+            match self.further.get(lane - 1) {
+                Some(further) => &further.signal,
                 None => return Ok(true),
             }
         };
@@ -1601,7 +1622,7 @@ impl DispatchRunner {
         plan: &[Dispatch],
         lane: usize,
     ) -> io::Result<Duration> {
-        if lane < CHAIN_LANES && self.chained[lane] == Some(submitted.index) {
+        if lane < LANES && self.chained[lane] == Some(submitted.index) {
             self.chained[lane] = None;
             // a plan published segment by segment names no stop (it is not one submission)
             if plan.is_empty() {
@@ -1771,9 +1792,9 @@ impl DispatchRunner {
             clock: super::round_clock::runner_id(),
             clock_busy: false,
             kernarg_kind,
-            chain_lane: None,
-            chained: [None; CHAIN_LANES],
-            chained_outcome: [None, None],
+            further: Vec::new(),
+            chained: [None; LANES],
+            chained_outcome: [const { None }; LANES],
             lane: None,
             phase_store: super::phases::PhaseStore::default(),
             persistent_grid,
@@ -2214,7 +2235,7 @@ impl DispatchRunner {
     /// **Names the lane a tensor group's chained pass publishes its segments on** (ABI 44 group
     /// 41), `None` for every other pass: set for the length of one pass's plan.
     pub(crate) fn select_lane(&mut self, lane: Option<usize>) {
-        self.lane = lane.filter(|lane| *lane < CHAIN_LANES && self.chain_lane.is_some());
+        self.lane = lane.filter(|lane| *lane < CHAIN_LANES && !self.further.is_empty());
     }
 
     /// **Records the last packet of a chained pass published segment by segment** (ABI 44 group

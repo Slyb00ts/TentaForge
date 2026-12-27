@@ -52,6 +52,7 @@ use crate::kernels::program::{Dispatch, Program};
 use crate::kernels::schedule::{CHAIN_ROWS, chain_ids_dispatch};
 use std::io;
 use tenta_execution_artifact::{NEMOCHONK_EXPERTS, NanoMtpHead, NanoRowGeometry};
+use tenta_pool_runtime::head_drafts::AHEAD_ROWS;
 
 const WIDTH: CodeWidth = CodeWidth::Int16;
 /// The most rows a pass stores, and the most it answers.
@@ -60,8 +61,13 @@ pub(super) const MOST_ANSWERED: usize = MOST_STEP_SEATS;
 /// The most passes of one draft, and the passes that store the rows of a prompt's block in one submission.
 pub(super) const TURNS: usize = 5;
 pub(super) const READS: usize = LONE_ROWS / MOST_READ;
-/// The passes whose rows the kept buffer has a place for: those of a draft, then those of a prompt.
-pub(super) const PASSES: usize = TURNS + READS;
+/// The pass of a draft that is made behind a check nobody has read ([`HeadBehind`]).
+pub(super) const BEHIND: usize = TURNS + READS;
+/// The passes whose rows the kept buffer has a place for: those of a draft, then those of a prompt, then that one.
+pub(super) const PASSES: usize = BEHIND + 1;
+/// Words the program of [`BEHIND`] reads of a run, and the most rows of one.
+pub(super) const BEHIND_WORDS: usize = 16;
+pub(super) const BEHIND_ROWS: usize = AHEAD_ROWS;
 /// Words the head reads: an embedding, and the row before it.
 const JOINED_WORDS: usize = 2 * STREAM_WORDS;
 /// Words of a key or of a value.
@@ -291,6 +297,31 @@ pub(super) struct HeadTurn {
     pub(super) sources: u64,
 }
 
+/// **A run of a check behind which the head drafts before anybody has read it**, as the card finds the row it goes on from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct HeadBehind<'a> {
+    /// The place of the first row's pick among those of the check.
+    pub(super) pick: usize,
+    /// The position of the first row, and the tokens of all of them.
+    pub(super) position: usize,
+    pub(super) tokens: &'a [u32],
+    /// The row of the pass that stands behind the first row of the run. Those behind the others follow it.
+    pub(super) stored: usize,
+}
+
+impl HeadBehind<'_> {
+    pub(super) fn words(&self) -> [u32; BEHIND_WORDS] {
+        let mut words = [0; BEHIND_WORDS];
+        let own = [self.pick, self.tokens.len(), self.position, self.stored];
+        let own = own.into_iter().map(|word| word as u32);
+        let given = self.tokens.iter().skip(1).copied();
+        for (to, word) in words.iter_mut().zip(own.chain(given)) {
+            *to = word;
+        }
+        words
+    }
+}
+
 /// What the choice of positions takes, where a seat's window asks for one.
 #[derive(Clone, Copy, Debug)]
 struct HeadChoice {
@@ -310,6 +341,8 @@ struct HeadChoice {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct HeadPlanes {
     pub(super) turns: [HeadTurn; PASSES],
+    /// The runs of the pass [`BEHIND`], [`BEHIND_WORDS`] words each.
+    pub(super) behind: u64,
     /// The normed rows of the last pass, which the next one reads as the rows before its own.
     pub(super) row: u64,
     /// A row of zeros, which stands before the first token of a seat.
@@ -373,6 +406,7 @@ impl HeadPlanes {
                 ids: keep(MOST_READ.max(CHAIN_ROWS) * 4),
                 sources: keep(MOST_READ.max(CHAIN_ROWS) * 4),
             }),
+            behind: keep(answered(BEHIND_WORDS)),
             row: keep(read(STREAM_WORDS)),
             none: keep(STREAM_WORDS * 4),
             carried: keep(STREAM_WORDS * 4),
@@ -698,13 +732,32 @@ impl HeadBench<'_> {
         };
         let HeadTurn {
             entries,
+            visible,
+            counts,
             ids,
             sources,
-            ..
         } = own.turns[pass];
         let gains = head.gains;
         // The tokens, their embeddings, and the row before each beside them.
-        if (1..TURNS).contains(&pass) {
+        if pass == BEHIND {
+            let [first, second] = counts;
+            let words = [
+                own.behind,
+                self.before,
+                entries,
+                visible,
+                first,
+                second,
+                sources,
+            ];
+            let arguments = words.iter().enumerate().map(|(at, word)| (at * 8, *word));
+            desk.script.stage([packet(
+                Program::NanoHeadKept,
+                answered,
+                arguments.collect(),
+            )?]);
+        }
+        if (1..TURNS).contains(&pass) || pass == BEHIND {
             desk.script.stage([chain_ids_dispatch(
                 ids,
                 sources,

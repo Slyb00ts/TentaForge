@@ -118,7 +118,7 @@ use tenta_tensor_parallel::nemochonk::ExpertShares;
 
 pub(crate) use block::{LONE_ROWS, UNIT_ROWS};
 pub(crate) use drafts::{
-    DRAFTS, HEAD_ROWS, HEAD_SEATS, HeadRun, LeftRows, Readout, Readouts, head_room,
+    DRAFTS, HEAD_ROWS, HEAD_SEATS, HeadRun, LeftRows, ROWS_AHEAD, Readout, Readouts, head_room,
 };
 pub(crate) use price::{
     NemochonkAllowance, NemochonkHolding, NemochonkQuote, NemochonkSeats, drafting_budget,

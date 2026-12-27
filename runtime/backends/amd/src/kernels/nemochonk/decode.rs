@@ -36,7 +36,7 @@
 use super::block::POSITION_WORDS;
 use super::matrix::{
     CodeWidth, Leaves, PART_WORDS, ProductParts, Records, SourceRows, TILE_ROWS, list_bytes,
-    listing, quantized, recorded_products, turned_products,
+    listing, picked_ups, picks, quantized, recorded_products, turned_products,
 };
 use super::plan::{
     DECAYS, DELTA_WORDS, HEAD_WORDS, HeadPlanes, LISTED_BYTES, Lines, ProductMatrix, ProductPair,
@@ -56,8 +56,7 @@ use super::sparse::{
 };
 use super::step::{
     GatheredRecords, MOST_STEP_ROWS, RECORDS_BYTES, RoutedLists, SLOTS_BYTES, StepDelta,
-    StepGather, StepMix, StepNorm, StepRates, StepRoute, StepStore, embedded, gathered,
-    gathered_downs, ordered,
+    StepGather, StepMix, StepNorm, StepRates, StepRoute, StepStore, embedded, gathered, ordered,
 };
 use super::tables::{CardTables, VisitPlace, table_bytes};
 use super::target::{
@@ -1013,34 +1012,49 @@ impl StepBench<'_> {
             rows: self.rows(),
             down_rows: bank.down_rows(WIDTH),
         };
-        let (count, tiles) = gathered(self.rows(), bank.own.len());
+        let counts = gather.counts();
         let ProductPair { up, down } = bank.base;
         let latents = up.tiles(own.gathered, WIDTH);
+        // The slots name the rows either to the up products or to what lays each record's together for them.
+        let picked = picks(&up);
         let rows = SourceRows {
             address: own.latent,
             stride: LATENT_WORDS,
-            list: Some(own.records.slots),
-            slots: tiles * TILE_ROWS,
+            list: (!picked).then_some(own.records.slots),
+            slots: if picked {
+                self.rows()
+            } else {
+                counts.tiles * TILE_ROWS
+            },
         };
         let records = |address: u64, count: usize| Records {
             address,
             count,
             by_part: false,
         };
-        let ups = recorded_products(
-            up,
-            latents,
-            own.hidden,
-            records(own.records.ups, count),
-            Leaves::Activated,
-        )?;
+        let up_records = records(own.records.ups, counts.ups);
+        let lists = bank.turned.then_some(own.neurons);
+        let ups = if picked {
+            picked_ups(
+                up,
+                latents,
+                own.hidden,
+                up_records,
+                (own.records.slots, lists),
+            )?
+        } else {
+            let ups = recorded_products(up, latents, own.hidden, up_records, Leaves::Activated)?;
+            match lists {
+                Some(lists) => listing(ups, lists)?,
+                None => ups,
+            }
+        };
         let hidden = down.tiles(own.hidden, WIDTH);
-        let count = gathered_downs(self.rows(), bank.own.len(), gather.down_rows);
-        let downs = records(own.records.downs, count);
+        let downs = records(own.records.downs, counts.downs);
         let [ups, downs] = if bank.turned {
             let to = (near.picks, LATENT_WORDS);
             [
-                listing(ups, own.neurons)?,
+                ups,
                 turned_products(down, hidden, to, downs, Some(own.neurons))?,
             ]
         } else {

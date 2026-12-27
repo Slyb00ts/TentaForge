@@ -6753,6 +6753,7 @@ fn weight_bytes(dispatch: &Dispatch) -> u64 {
         | Program::NanoInt16Mxfp4Up
         | Program::NanoInt8Mxfp4Turned
         | Program::NanoInt16Mxfp4Live
+        | Program::NanoInt16Mxfp4Picked
         | Program::NanoInt16Q6k
         | Program::NanoInt16Q6kUp
         | Program::NanoInt16Iq3s
@@ -6804,6 +6805,7 @@ fn weight_bytes(dispatch: &Dispatch) -> u64 {
         | Program::NanoSparseSums
         | Program::NanoSparseJoin
         | Program::NanoHeadJoin
+        | Program::NanoHeadKept
         | Program::NanoUnsureMix
         | Program::NanoUnsureDelta
         | Program::NanoCoarseCodes

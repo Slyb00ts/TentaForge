@@ -154,7 +154,7 @@ fn tried(target: &mut NemochonkTarget, known: &Known, (most, turn): (usize, usiz
                         row_of(seat, id)
                     })
                 });
-                let answers = target.verify(&asked.collect::<Vec<_>>()).unwrap();
+                let answers = target.verify(&asked.collect::<Vec<_>>(), &[]).unwrap();
                 let mut answers = answers.into_iter().map(StepAnswer::row);
                 for &(seat, rows, kept) in call {
                     for at in 0..rows {
@@ -196,7 +196,7 @@ fn tried(target: &mut NemochonkTarget, known: &Known, (most, turn): (usize, usiz
 fn rows_that_stay_are_as_many_steps() {
     let clock = Instant::now();
     let mut target = coded(UNIT_FILE, MOST_STEP_SEATS, 3072);
-    assert!(target.verify(&[row_of(0, 1)]).is_err(), "no room yet");
+    assert!(target.verify(&[row_of(0, 1)], &[]).is_err(), "no room yet");
     target.tries().unwrap();
     eprintln!("loaded: {:.1} s", clock.elapsed().as_secs_f64());
     let known = known(&mut target, MOST_STEP_SEATS, length);
@@ -262,7 +262,7 @@ fn seats_take_the_memory_of_waiting_rows() {
         tried(&mut target, &known, (4, turn));
 
         // A row waits, so its memory stays, and the seats have what is left beside it.
-        target.verify(&[row_of(0, 1)]).unwrap();
+        target.verify(&[row_of(0, 1)], &[]).unwrap();
         let mut rest = DRAFTING..MOST_STEP_SEATS;
         let refused = rest.find(|&seat| !target.acquire(seat).unwrap());
         let refused = refused.expect("a budget that is short of a seat");
@@ -284,7 +284,7 @@ fn seats_take_the_memory_of_waiting_rows() {
         // No request goes on with any of these seats, and a caller is told what they would have to give.
         assert!(target.tries_owed() > 0);
         let crowd = [row_of(0, 1); FEW_ROWS + 1];
-        assert!(target.verify(&crowd).is_err());
+        assert!(target.verify(&crowd, &[]).is_err());
         assert_eq!(target.state_digests(0).unwrap(), state);
         tried(&mut target, &known, (4, turn));
         assert!(target.steps.lent().is_none());
@@ -352,7 +352,7 @@ fn waiting_rows_and_prompts_keep_apart() {
                 assert!(target.prompt(&runs, stops).unwrap().is_none());
             }
             let rows = if verify {
-                target.verify(&asked).unwrap()
+                target.verify(&asked, &[]).unwrap()
             } else {
                 let rows = asked[..2].iter();
                 rows.map(|row| target.step(&[*row]).unwrap().remove(0))
@@ -406,18 +406,18 @@ fn a_run_with_no_number_ends_alone() {
             .collect::<Vec<_>>()
     };
     filled(&mut target, SEATS);
-    let known = rows(target.verify(&asked).unwrap());
+    let known = rows(target.verify(&asked, &[]).unwrap());
     assert!(known.iter().all(Option::is_some));
     for wrong in [&[(0, 4)][..], &[(0, 1), (0, 1)], &[(SEATS, 1)]] {
         assert!(target.keep(wrong).is_err());
     }
-    assert!(target.verify(&asked[..3]).is_err(), "its rows wait");
+    assert!(target.verify(&asked[..3], &[]).is_err(), "its rows wait");
     target.keep(&all).unwrap();
     assert!(target.keep(&all).is_err(), "they were kept");
     for (rank, ill) in [(0, 2), (1, 1)] {
         filled(&mut target, SEATS);
         target.spoil(rank, ill).unwrap();
-        let answers = rows(target.verify(&asked).unwrap());
+        let answers = rows(target.verify(&asked, &[]).unwrap());
         for (at, (answer, known)) in answers.iter().zip(&known).enumerate() {
             assert_eq!(
                 answer,
@@ -430,7 +430,7 @@ fn a_run_with_no_number_ends_alone() {
             assert_eq!(target.ended(seat), seat == ill);
             assert_eq!(target.position(seat), length(seat) + 3);
         }
-        let again = rows(target.verify(&asked).unwrap());
+        let again = rows(target.verify(&asked, &[]).unwrap());
         assert!(
             again
                 .iter()
@@ -454,7 +454,7 @@ fn proposals_are_judged_as_the_definition_judges_them() {
     let asked = (0..SEATS * DEPTH).map(|at| row_of(at / DEPTH, token(at / DEPTH, at % DEPTH)));
     let mut asked = asked.collect::<Vec<_>>();
     let none = (0..SEATS).map(|seat| (seat, 0)).collect::<Vec<_>>();
-    let rows = target.verify(&asked).unwrap();
+    let rows = target.verify(&asked, &[]).unwrap();
     let rows = rows
         .into_iter()
         .map(|answer| answer.row().expect("a row of numbers"))
@@ -486,7 +486,7 @@ fn proposals_are_judged_as_the_definition_judges_them() {
                 StepAsk::Judged(params(at), judge.expect("a proposal to judge"))
             };
         }
-        let answers = target.verify(&asked).unwrap();
+        let answers = target.verify(&asked, &[]).unwrap();
         target.keep(&none).unwrap();
         for (at, (answer, row)) in answers.iter().zip(&rows).enumerate() {
             match answer {
@@ -543,7 +543,7 @@ fn the_pace_of_verifies() {
                 }));
             }
             let clock = Instant::now();
-            target.verify(&asked).unwrap();
+            target.verify(&asked, &[]).unwrap();
             let verified = clock.elapsed();
             let kept = (0..seats).map(|seat| (seat, depth)).collect::<Vec<_>>();
             target.keep(&kept).unwrap();
@@ -612,7 +612,7 @@ fn deep_rows_are_as_many_steps() {
         for rows in [1, 2, 4, TAIL] {
             fill(&mut target, length);
             let asked = tail[..rows].iter().map(|&token| row_of(0, token));
-            let answers = target.verify(&asked.collect::<Vec<_>>()).unwrap();
+            let answers = target.verify(&asked.collect::<Vec<_>>(), &[]).unwrap();
             let answers = answers.into_iter().map(row).collect::<Vec<_>>();
             assert_eq!(answers, known[..rows], "{rows} rows behind {length}");
             target.keep(&[(0, rows)]).unwrap();
@@ -621,7 +621,9 @@ fn deep_rows_are_as_many_steps() {
         fill(&mut target, length);
         for at in [0, 2] {
             let asked = [tail[at], tail[at + 1], 77_777, 88_888, 99_999, 66_666];
-            let answers = target.verify(&asked.map(|token| row_of(0, token))).unwrap();
+            let answers = target
+                .verify(&asked.map(|token| row_of(0, token)), &[])
+                .unwrap();
             let answers = answers.into_iter().take(2).map(row).collect::<Vec<_>>();
             assert_eq!(answers, known[at..at + 2], "beside refused rows");
             target.keep(&[(0, 2)]).unwrap();

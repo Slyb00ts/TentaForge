@@ -636,6 +636,7 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
             "nano_sparse_join_gfx1201_v1.s",
         ),
         "nano-head-join" => (kernels::nano_head::join(), "nano_head_join_gfx1201_v1.s"),
+        "nano-head-kept" => (kernels::nano_head::kept(), "nano_head_kept_gfx1201_v1.s"),
         "nano-unsure-mix" => (kernels::nano_unsure::mix(), "nano_unsure_mix_gfx1201_v1.s"),
         "nano-unsure-delta" => (
             kernels::nano_unsure::delta(),
@@ -1726,6 +1727,7 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
                 .or_else(|| kernels::q4k_int8::source(other))
                 .or_else(|| kernels::nano_int8::source(other))
                 .or_else(|| kernels::nano_live::source(other))
+                .or_else(|| kernels::nano_picked::source(other))
                 .or_else(|| kernels::mlx_affine::source(other));
         }
     })
@@ -1913,6 +1915,7 @@ const EVERY: &[(&str, &str)] = &[
     ("nano-int16-mxfp4-up", "nano_int16_mxfp4_up"),
     ("nano-int8-mxfp4-turned", "nano_int8_mxfp4_turned"),
     ("nano-int16-mxfp4-live", "nano_int16_mxfp4_live"),
+    ("nano-int16-mxfp4-picked", "nano_int16_mxfp4_picked"),
     ("nano-int16-q6k", "nano_int16_q6k"),
     ("nano-int16-q6k-up", "nano_int16_q6k_up"),
     ("nano-int16-q5k", "nano_int16_q5k"),
@@ -1973,6 +1976,7 @@ const EVERY: &[(&str, &str)] = &[
     ("nano-sparse-sums", "nano_sparse_sums"),
     ("nano-sparse-join", "nano_sparse_join"),
     ("nano-head-join", "nano_head_join"),
+    ("nano-head-kept", "nano_head_kept"),
     ("nano-unsure-mix", "nano_unsure_mix"),
     ("nano-unsure-delta", "nano_unsure_delta"),
     ("nano-coarse-codes", "nano_coarse_codes"),
@@ -4488,6 +4492,11 @@ fn host_constants() -> Vec<HostConstant> {
             generated: kernels::nano_live::NANO_LIVE_SEGMENT as u64,
             host: "backends/amd/src/kernels/program.rs",
             constant: "NANO_LIVE_SEGMENT",
+        },
+        HostConstant {
+            generated: kernels::nano_picked::NANO_PICKED_SEGMENT as u64,
+            host: "backends/amd/src/kernels/program.rs",
+            constant: "NANO_PICKED_SEGMENT",
         },
         HostConstant {
             generated: kernels::nano_live::NANO_LIVE_LIST as u64,

@@ -11,13 +11,16 @@
 //! ([`tenta_pool_runtime::head_drafts`]). A readout is a place in host memory here, which both cards reach. It is another
 //! row's once nobody names it, so rows that were refused give theirs back by being forgotten.
 //!
+//! **Where every seat asks for one token, the next draft is made behind the verify that is on the cards**
+//! ([`NanoResidentPair::ahead_of`]): the head goes on from the rows the target keeps while the host still answers the clients.
+//!
 //! A pair without a head keeps nothing: no seat leaves a readout, and a verify is as many steps.
 
 use super::{NanoChunk, NanoResidentPair, lost, put};
 use crate::kernels::nemochonk::{
     BLOCK_POSITIONS, DRAFTS, FEW_ROWS, HEAD_ROWS, HEAD_SEATS, HeadRun, LeftRows, MOST_STEP_SEATS,
-    NANO, NemochonkTarget, Readout, Readouts, StepAnswer, StepAsk, StepAsked, StepToken,
-    UNSURE_ROWS,
+    NANO, NemochonkTarget, ROWS_AHEAD, Readout, Readouts, StepAnswer, StepAsk, StepAsked,
+    StepToken, UNSURE_ROWS,
 };
 use crate::kernels::qwen::JudgedProposal;
 use crate::kernels::schedule::RowAnswer;
@@ -30,7 +33,8 @@ use std::time::{Duration, Instant};
 use tenta_device::plugin::repr::SampledPickRepr;
 use tenta_execution_artifact::NanoMtpHead;
 use tenta_pool_runtime::head_drafts::{
-    CatchingUp, HeadAsk, HeadDraft, HeadPart, HeadSeat, HeadTokens, drafted_beside,
+    CatchingUp, DraftedBehind, HeadAsk, HeadDraft, HeadPart, HeadSeat, HeadTokens, RideBehind,
+    drafted_beside, rides_behind,
 };
 
 /// The rows of a seat in a pass that has not ended.
@@ -69,6 +73,11 @@ pub(super) struct Drafting {
     /// Whether the last verify had more rows than there is room for. Nobody drafts then before the seats have stepped, or the same
     /// verify would come again.
     full: bool,
+    /// The drafts made behind the last verify, each with the tokens of the rows it read, until the host asks for the next ones.
+    ahead: Vec<(RideBehind, Vec<u32>)>,
+    /// Tests: how many of them answered.
+    #[cfg(test)]
+    pub(super) answered_ahead: usize,
     /// The rows the head has read in passes of their own since the seats' last pass.
     catching_up: CatchingUp,
 }
@@ -99,6 +108,15 @@ fn pick_of(answer: &StepAnswer) -> Option<u32> {
         StepAnswer::Judged(pick) => Some(pick.token),
         StepAnswer::Row(_) | StepAnswer::NoNumber => None,
     }
+}
+
+/// The tokens of the rows the head reads behind a run whose rows had `tokens` and picked `picks`: those that the target keeps,
+/// and its own last pick. None where a row met no number.
+fn rows_ahead(tokens: &[StepToken], picks: &[Option<u32>]) -> Option<Vec<u32>> {
+    let proposed = tokens.iter().skip(1).zip(picks);
+    let same = |(token, pick): &(&StepToken, &Option<u32>)| matches!((token, pick), (StepToken::Given(token), Some(pick)) if token == pick);
+    let kept = 1 + proposed.take_while(same).count();
+    picks.iter().take(kept).copied().collect()
 }
 
 /// A refusal of a step's tokens, as the verify and commit words name it.
@@ -166,6 +184,7 @@ impl Drafting {
     /// Nothing of the seat is known any more.
     pub(super) fn forget(&mut self, seat: usize) {
         self.unsure.remove(&seat);
+        self.ahead.retain(|(ride, _)| ride.seat != seat);
         self.call.retain(|rows| rows.seat != seat);
         for rows in self.flights.iter_mut().flatten() {
             if rows.seat == seat {
@@ -464,7 +483,9 @@ impl NanoResidentPair {
             }));
             placed.push(noted);
         }
-        let ran = self.target.verify(&rows);
+        let rides = self.ahead_of(runs, &placed);
+        let ahead = rides.iter().map(|ride| ride.seat).collect::<Vec<_>>();
+        let ran = self.target.verify(&rows, &ahead);
         let ran = ran.map_err(|error| of_verify(self.refusal(&error)))?;
         let mut picks = Vec::with_capacity(ran.len());
         for (into, answer) in answers.iter_mut().zip(ran) {
@@ -475,6 +496,12 @@ impl NanoResidentPair {
         for (rows, count) in placed.into_iter().zip(counts) {
             self.drafting.unsure.insert(rows.seat, rows.first);
             let picks = picks.by_ref().take(count).collect::<Vec<_>>();
+            let ride = rides.iter().find(|ride| ride.seat == rows.seat);
+            if let Some(&ride) = ride
+                && let Some(read) = rows_ahead(&rows.tokens, &picks)
+            {
+                self.drafting.ahead.push((ride, read));
+            }
             let (Some(own), Some(places)) = (self.drafting.seats.get_mut(rows.seat), rows.places)
             else {
                 continue;
@@ -486,6 +513,44 @@ impl NanoResidentPair {
             }
         }
         Ok(began.elapsed())
+    }
+
+    /// The drafts to make behind the `runs` of a verify that is about to go out, a token each: those of the seats that ask for
+    /// one, whose rows leave readouts and which have a block for the row the head reads behind the last of them.
+    fn ahead_of(&mut self, runs: &[NanoRun<'_>], placed: &[Noted]) -> Vec<RideBehind> {
+        self.drafting.ahead.clear();
+        let mut own = Vec::with_capacity(runs.len());
+        for (&(seat, first, tokens), noted) in runs.iter().zip(placed) {
+            let behind = first as usize + tokens.len();
+            if noted.places.is_some() && self.within_blocks(seat, behind, 1) == 1 {
+                own.push((seat, first as usize, tokens));
+            } else if let Some(head) = self.drafting.seats.get_mut(seat) {
+                head.forget_behind();
+            }
+        }
+        rides_behind(&mut self.drafting.seats, &own, ROWS_AHEAD, 1)
+    }
+
+    /// Tells the seats what the head drafted behind their last verify.
+    fn told_ahead(&mut self) -> AmdPluginResult<()> {
+        let rides = std::mem::take(&mut self.drafting.ahead);
+        if rides.is_empty() {
+            return Ok(());
+        }
+        let told = self.target.drafted_ahead();
+        let mut told = told.map_err(|error| lost(&error))?;
+        for (ride, rows) in rides {
+            let own = told.iter().position(|(seat, _)| *seat == ride.seat);
+            if let (Some(at), Some(head)) = (own, self.drafting.seats.get_mut(ride.seat)) {
+                head.drafted_behind(DraftedBehind {
+                    taken: ride.taken,
+                    rows,
+                    wants: ride.wants,
+                    tokens: told.swap_remove(at).1,
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Moves each seat behind the first rows of its verify, as many as are named.
@@ -585,6 +650,7 @@ impl NanoResidentPair {
         if depth == 0 {
             return Ok(Vec::new());
         }
+        self.told_ahead()?;
         if let Some(kept) = self.drafting.seats[seat].asks(position, token, depth) {
             return Ok(kept);
         }
@@ -631,6 +697,16 @@ impl NanoResidentPair {
         let Some((mut draft, parts)) = begun else {
             return Ok(Vec::new());
         };
+        #[cfg(test)]
+        let asked = parts.len();
+        let parts = draft.answered_behind(&mut self.drafting.seats, parts);
+        #[cfg(test)]
+        {
+            self.drafting.answered_ahead += asked - parts.len();
+        }
+        if parts.is_empty() {
+            return Ok(draft.end(&mut self.drafting.seats));
+        }
         match self.head_tokens(&parts) {
             Ok(answers) => {
                 draft.told(&mut self.drafting.seats, answers);

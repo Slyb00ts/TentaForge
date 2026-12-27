@@ -23,7 +23,7 @@ use super::decode::{
 use super::loan::{Loan, loan_bytes};
 use super::plan::{ProductMatrix, copied_quads, past};
 use super::price::mapped_bytes;
-use super::script::{Joint, Room, Script, Shelf, Signals, finished, ran, submitted};
+use super::script::{Joint, Room, Script, Shelf, Signals, finished, ran, signal_at, submitted};
 use super::seats::SeatRoom;
 use super::sparse::NANO_CHOSEN_POSITIONS;
 use super::step::{MOST_STEP_ROWS, MOST_STEP_SEATS};
@@ -235,7 +235,7 @@ pub(super) fn round_bytes(
     let host = mapped_bytes(Left::of(coded).bytes)? + mapped_bytes(PICKED_BYTES)?;
     Ok((
         cards.collect(),
-        BANKS as u64 * Signals::bytes(SIGNALS) + host,
+        BANKS as u64 * Signals::bytes(SIGNALS + 1) + host,
     ))
 }
 
@@ -293,7 +293,8 @@ impl StepRoom {
         }
         let left = Left::of(coded);
         let host = runners[0].allocate(left.bytes)?;
-        let signals = (0..BANKS).map(|_| Signals::open(runners[0].context(), peer(0), SIGNALS));
+        // One more says that the picks are there.
+        let signals = (0..BANKS).map(|_| Signals::open(runners[0].context(), peer(0), SIGNALS + 1));
         let mut room = Self {
             cards,
             signals: signals.collect::<io::Result<_>>()?,
@@ -610,6 +611,9 @@ impl Rounds {
     /// Rows that may be taken back leave the records alone and wait from the row of `unsure` on for [`Self::take`]. Theirs
     /// are the runs beside it, one a seat, whose rows follow each other.
     ///
+    /// Where `told` names a place, the words of the picks go there too, and the signal of [`Self::told`] is lowered once they
+    /// and the readouts of the rows are where the last card reads them.
+    ///
     /// # Errors
     ///
     /// No or too many rows, or a round too many: refused with no effect. Behind a card's refusal the seats' layers hold
@@ -621,6 +625,7 @@ impl Rounds {
         seats: &SeatRoom,
         (rows, coded): (&[NextToken], bool),
         unsure: Option<(usize, &[SeatRun])>,
+        told: Option<u64>,
     ) -> io::Result<()> {
         let before = self.flights.back().map_or(0, |flight| flight.asks.len());
         let named = |row: &NextToken| match row.token {
@@ -674,6 +679,12 @@ impl Rounds {
         scripts.iter_mut().try_for_each(set)?;
         if let Some(first) = scripts.first_mut() {
             first.ask([asked]);
+            if let Some(to) = told {
+                let from = self.room.picks.va();
+                let words = copied_quads(to, from, rows.len().div_ceil(4))?;
+                let signal = signal_at(self.room.signals[bank].va(), SIGNALS);
+                first.tell(words, signal, copied_quads(to, from, 1)?);
+            }
         }
         let began = Instant::now();
         let mut tickets = Vec::with_capacity(scripts.len());
@@ -703,6 +714,11 @@ impl Rounds {
             self.release(bank)?;
         }
         Ok(())
+    }
+
+    /// What the last round lowers once its picks are there, where [`Self::start`] was told a place for them.
+    pub(super) fn told(&self) -> u64 {
+        signal_at(self.room.signals[self.last].va(), SIGNALS)
     }
 
     /// Whether the oldest rounds, `count` of them, have all left the cards.
@@ -987,7 +1003,7 @@ impl Rounds {
 
     /// Lowers every signal of a bank, for a card that waits for one that will not come.
     fn release(&mut self, bank: usize) -> io::Result<()> {
-        (0..SIGNALS).try_for_each(|slot| self.room.signals[bank].lower(slot))
+        (0..=SIGNALS).try_for_each(|slot| self.room.signals[bank].lower(slot))
     }
 
     /// What a round left in host memory for its rows.

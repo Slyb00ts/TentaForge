@@ -97,6 +97,8 @@ pub const NANO_BF16_ROWS: usize = 128;
 /// Of the products that read live columns: the local memory of a wave, where the places of a record's neurons lie, the bytes
 /// of a record's list, and those of a matrix's codes, behind which its scales lie.
 pub const NANO_LIVE_SEGMENT: u32 = 4_096;
+/// Local memory of a wave of the experts' up product of a step: its matrix rows as they are stored.
+pub const NANO_PICKED_SEGMENT: u32 = 13_056;
 pub const NANO_LIVE_LIST: usize = 4_224;
 pub const NANO_LIVE_SCALES: usize = 1_572_864;
 /// Bytes of the table of the `nano_int8` products of the `IQ1`, `IQ2` and `IQ3` types, which each of their waves keeps in
@@ -231,7 +233,7 @@ pub const MODULE_BYTES: u64 = 36_864;
 /// Allocation and
 /// placement both read this constant; [`load_every_program`] refuses a list that outgrows it rather
 /// than writing past its end.
-pub const CODE_BYTES: u64 = 245 * 65_536; // Includes the Nano programs and the 48-token products, 435 slots.
+pub const CODE_BYTES: u64 = 247 * 65_536; // Includes the Nano programs and the 48-token products, 437 slots.
 
 const _: () = assert!(
     MODULE_BYTES * Program::COUNT as u64 <= CODE_BYTES,
@@ -1212,6 +1214,7 @@ pub enum Program {
     NanoInt8Mxfp4Turned,
     /// `NanoInt16Mxfp4` over such a matrix, of which it reads the columns of the live neurons of up to four token rows.
     NanoInt16Mxfp4Live,
+    NanoInt16Mxfp4Picked,
     NanoInt16Q6k,
     NanoInt16Q6kUp,
     NanoInt16Iq3s,
@@ -1294,6 +1297,7 @@ pub enum Program {
     /// The runs of a lone row's sums, added up in their order.
     NanoSparseJoin,
     NanoHeadJoin,
+    NanoHeadKept,
     NanoUnsureMix,
     NanoUnsureDelta,
     NanoCoarseCodes,
@@ -1305,7 +1309,7 @@ pub enum Program {
 
 impl Program {
     /// How many programs there are. A forty-seventh joins [`Self::ALL`] or the count refuses to match.
-    pub const COUNT: usize = 435;
+    pub const COUNT: usize = 437;
 
     /// Every program, in the order their code objects sit in the shared buffer.
     ///
@@ -1690,6 +1694,7 @@ impl Program {
         Self::NanoInt16Mxfp4Up,
         Self::NanoInt8Mxfp4Turned,
         Self::NanoInt16Mxfp4Live,
+        Self::NanoInt16Mxfp4Picked,
         Self::NanoInt16Q6k,
         Self::NanoInt16Q6kUp,
         Self::NanoInt16Iq3s,
@@ -1741,6 +1746,7 @@ impl Program {
         Self::NanoSparseSums,
         Self::NanoSparseJoin,
         Self::NanoHeadJoin,
+        Self::NanoHeadKept,
         Self::NanoUnsureMix,
         Self::NanoUnsureDelta,
         Self::NanoCoarseCodes,
@@ -1952,6 +1958,7 @@ impl Program {
             Self::NanoInt16Mxfp4Up => "emit_nano_int16_mxfp4_up",
             Self::NanoInt8Mxfp4Turned => "emit_nano_int8_mxfp4_turned",
             Self::NanoInt16Mxfp4Live => "emit_nano_int16_mxfp4_live",
+            Self::NanoInt16Mxfp4Picked => "emit_nano_int16_mxfp4_picked",
             Self::NanoInt16Q6k => "emit_nano_int16_q6k",
             Self::NanoInt16Q6kUp => "emit_nano_int16_q6k_up",
             Self::NanoInt16Iq3s => "emit_nano_int16_iq3s",
@@ -2003,6 +2010,7 @@ impl Program {
             Self::NanoSparseSums => "emit_nano_sparse_sums",
             Self::NanoSparseJoin => "emit_nano_sparse_join",
             Self::NanoHeadJoin => "emit_nano_head_join",
+            Self::NanoHeadKept => "emit_nano_head_kept",
             Self::NanoUnsureMix => "emit_nano_unsure_mix",
             Self::NanoUnsureDelta => "emit_nano_unsure_delta",
             Self::NanoCoarseCodes => "emit_nano_coarse_codes",
@@ -2441,6 +2449,7 @@ impl Program {
             Self::NanoInt16Mxfp4Up => emitter.emit_nano_int16_mxfp4_up(),
             Self::NanoInt8Mxfp4Turned => emitter.emit_nano_int8_mxfp4_turned(),
             Self::NanoInt16Mxfp4Live => emitter.emit_nano_int16_mxfp4_live(),
+            Self::NanoInt16Mxfp4Picked => emitter.emit_nano_int16_mxfp4_picked(),
             Self::NanoInt16Q6k => emitter.emit_nano_int16_q6k(),
             Self::NanoInt16Q6kUp => emitter.emit_nano_int16_q6k_up(),
             Self::NanoInt16Iq3s => emitter.emit_nano_int16_iq3s(),
@@ -2492,6 +2501,7 @@ impl Program {
             Self::NanoSparseSums => emitter.emit_nano_sparse_sums(),
             Self::NanoSparseJoin => emitter.emit_nano_sparse_join(),
             Self::NanoHeadJoin => emitter.emit_nano_head_join(),
+            Self::NanoHeadKept => emitter.emit_nano_head_kept(),
             Self::NanoUnsureMix => emitter.emit_nano_unsure_mix(),
             Self::NanoUnsureDelta => emitter.emit_nano_unsure_delta(),
             Self::NanoCoarseCodes => emitter.emit_nano_coarse_codes(),
@@ -2940,6 +2950,7 @@ impl Program {
             Self::NanoInt16Mxfp4Up => Some("nano_int16_mxfp4_up_gfx1201_v1.s"),
             Self::NanoInt8Mxfp4Turned => Some("nano_int8_mxfp4_turned_gfx1201_v1.s"),
             Self::NanoInt16Mxfp4Live => Some("nano_int16_mxfp4_live_gfx1201_v1.s"),
+            Self::NanoInt16Mxfp4Picked => Some("nano_int16_mxfp4_picked_gfx1201_v1.s"),
             Self::NanoInt16Q6k => Some("nano_int16_q6k_gfx1201_v1.s"),
             Self::NanoInt16Q6kUp => Some("nano_int16_q6k_up_gfx1201_v1.s"),
             Self::NanoInt16Iq3s => Some("nano_int16_iq3s_gfx1201_v1.s"),
@@ -2991,6 +3002,7 @@ impl Program {
             Self::NanoSparseSums => Some("nano_sparse_sums_gfx1201_v1.s"),
             Self::NanoSparseJoin => Some("nano_sparse_join_gfx1201_v1.s"),
             Self::NanoHeadJoin => Some("nano_head_join_gfx1201_v1.s"),
+            Self::NanoHeadKept => Some("nano_head_kept_gfx1201_v1.s"),
             Self::NanoUnsureMix => Some("nano_unsure_mix_gfx1201_v1.s"),
             Self::NanoUnsureDelta => Some("nano_unsure_delta_gfx1201_v1.s"),
             Self::NanoCoarseCodes => Some("nano_coarse_codes_gfx1201_v1.s"),
@@ -3440,6 +3452,7 @@ impl Program {
             Self::NanoInt16Mxfp4 => 32,
             Self::NanoInt16Mxfp4Up => 32,
             Self::NanoInt16Mxfp4Live => 32,
+            Self::NanoInt16Mxfp4Picked => 32,
             Self::NanoInt16Q6k => 32,
             Self::NanoInt16Q6kUp => 32,
             Self::NanoInt16Iq3s => 32,
@@ -3491,6 +3504,7 @@ impl Program {
             Self::NanoSparseSums => 32,
             Self::NanoSparseJoin => 32,
             Self::NanoHeadJoin => 32,
+            Self::NanoHeadKept => 32,
             Self::NanoUnsureMix => 32,
             Self::NanoUnsureDelta => 32,
             Self::NanoCoarseCodes => 32,
@@ -3893,6 +3907,7 @@ impl Program {
             Self::NanoInt16Mxfp4 => 0,
             Self::NanoInt16Mxfp4Up => 0,
             Self::NanoInt16Mxfp4Live => NANO_LIVE_SEGMENT,
+            Self::NanoInt16Mxfp4Picked => NANO_PICKED_SEGMENT,
             Self::NanoInt16Q6k => 0,
             Self::NanoInt16Q6kUp => 0,
             Self::NanoInt16Iq3s => NANO_INT8_TABLE_BYTES,
@@ -3944,6 +3959,7 @@ impl Program {
             Self::NanoSparseSums => 0,
             Self::NanoSparseJoin => 0,
             Self::NanoHeadJoin => 0,
+            Self::NanoHeadKept => 0,
             Self::NanoUnsureMix => 0,
             Self::NanoUnsureDelta => 0,
             Self::NanoCoarseCodes => 0,

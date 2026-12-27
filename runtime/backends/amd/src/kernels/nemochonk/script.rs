@@ -27,6 +27,23 @@ use std::time::{Duration, Instant};
 /// The longest a card may be on its way to one event. A whole block takes a part of a second.
 const PATIENCE: Duration = Duration::from_secs(20);
 
+/// The waves a card holds at once: 64 compute units of two SIMDs of sixteen places.
+const CARD_WAVES: usize = 2048;
+/// The last places of a full card at which a launch must not end.
+const LAST_PLACES: usize = 32;
+
+/// The waves to launch in the place of `waves`, those behind them having nothing to do: as many, or the first count past a
+/// full card. A launch whose last wave takes one of the last [`LAST_PLACES`] of a full card ends about 22 us later than one of
+/// a few waves more; the rule and the figure are Radiance's, for the R9700.
+pub(super) const fn clear_waves(waves: usize) -> usize {
+    let full = waves.next_multiple_of(CARD_WAVES);
+    if waves == 0 || full - waves >= LAST_PLACES {
+        waves
+    } else {
+        full + 1
+    }
+}
+
 /// Places in one buffer, one behind the other. A walk may read behind the last row of a plane.
 pub(super) struct Shelf(pub(super) u64);
 
@@ -201,7 +218,14 @@ impl Script {
     pub(super) fn ask(&mut self, stages: impl IntoIterator<Item = Vec<Dispatch>>) {
         let own = *self.own.get_or_insert(self.plan.len());
         self.plan.truncate(own);
+        self.lowering.retain(|(packet, _)| *packet < own);
         stages.into_iter().for_each(|stage| self.stage(stage));
+    }
+    /// Puts a packet behind what [`Self::ask`] asked that lowers `signal` once it and all before it are where the other card
+    /// reads them. `last` runs behind it: a submission's last packet has the submission's own signal.
+    pub(super) fn tell(&mut self, packet: Dispatch, signal: u64, last: Dispatch) {
+        self.stage_lowering(vec![packet], [], signal);
+        self.stage([last]);
     }
     /// The choice of positions for the rows from `first` on: the scores, then the lists.
     pub(super) fn choose(&mut self, choice: &Choice, first: usize) -> io::Result<()> {

@@ -71,6 +71,7 @@ pub mod nano_head;
 pub mod nano_int8;
 pub mod nano_int8_codes;
 pub mod nano_live;
+pub mod nano_picked;
 pub mod nano_product;
 pub mod nano_product_tiles;
 pub mod nano_recurrent;

@@ -262,6 +262,7 @@ impl NemochonkTarget {
                 self.planned(runs, left.is_some(), most)?
             }
         };
+        self.rest();
         // A worker can unwind after a state write. Only a completed pass may reopen the seats.
         self.failed = true;
         let whole = if self.units.is_some() {

@@ -198,7 +198,7 @@ use super::{
     nano_book_product_program, nano_coarse_codes_program, nano_coarse_list_program,
     nano_coarse_pick_program, nano_coarse_ranks_program, nano_coarse_rows_program,
     nano_delta_program, nano_expert_tiles_program, nano_grid_product_program,
-    nano_head_join_program, nano_int8_iq1s_program, nano_int8_iq2s_program,
+    nano_head_join_program, nano_head_kept_program, nano_int8_iq1s_program, nano_int8_iq2s_program,
     nano_int8_iq2xs_program, nano_int8_iq2xs_up_program, nano_int8_iq2xxs_program,
     nano_int8_iq2xxs_up_program, nano_int8_iq3s_program, nano_int8_iq3xxs_program,
     nano_int8_iq4xs_program, nano_int8_iq4xs_up_program, nano_int8_mxfp4_program,
@@ -209,33 +209,33 @@ use super::{
     nano_int16_iq2xs_program, nano_int16_iq2xs_up_program, nano_int16_iq2xxs_program,
     nano_int16_iq2xxs_up_program, nano_int16_iq3s_program, nano_int16_iq3xxs_program,
     nano_int16_iq4xs_program, nano_int16_iq4xs_up_program, nano_int16_mxfp4_live_program,
-    nano_int16_mxfp4_program, nano_int16_mxfp4_up_program, nano_int16_q4k_program,
-    nano_int16_q4k_up_program, nano_int16_q5k_program, nano_int16_q5k_up_program,
-    nano_int16_q6k_program, nano_int16_q6k_up_program, nano_int16_q8_program,
-    nano_int16_q8_up_program, nano_int16_quantize_program, nano_lone_combine_program,
-    nano_lone_visit_program, nano_product_program, nano_product_tiles_program,
-    nano_rows_combine_program, nano_rows_fold_program, nano_rows_join_program,
-    nano_rows_mix_program, nano_rows_visit_program, nano_sparse_dots_program,
-    nano_sparse_gather_program, nano_sparse_join_program, nano_sparse_match_program,
-    nano_sparse_norm_program, nano_sparse_scores_program, nano_sparse_seek_program,
-    nano_sparse_select_program, nano_sparse_shares_program, nano_sparse_sums_program,
-    nano_sparse_turn_program, nano_sparse_weigh_program, nano_step_combine_program,
-    nano_step_delta_program, nano_step_embed_q4k_program, nano_step_embed_q5k_program,
-    nano_step_embed_q6k_program, nano_step_embed_q8_program, nano_step_gather_program,
-    nano_step_mix_program, nano_step_norm_program, nano_step_order_program,
-    nano_step_rates_program, nano_step_route_program, nano_step_store_program,
-    nano_step_visit_program, nano_tower_attend_program, nano_tower_gate_program,
-    nano_tower_gelu_program, nano_tower_lines_program, nano_tower_merge_program,
-    nano_tower_norm_program, nano_tower_norm_rows_program, nano_tower_probe_program,
-    nano_tower_turn_program, nano_unsure_delta_program, nano_unsure_mix_program,
-    nano_wide_tiles_program, nucleus_sampling_program, nvfp4_gemm_f16_program,
-    nvfp4_gemm_f16_t1_program, nvfp4_gemm_f16_t16_program, nvfp4_gemm_f16_t32_program,
-    nvfp4_gemm_f16_t256_program, phase_bf16_gemm_f16_t1_program, phase_conv_causal_program,
-    phase_elementwise_program, phase_exchange_flags_program, phase_moe_route_e256_shared_program,
-    phase_moe_route_partials_e256_program, phase_prefetch_lines_program,
-    phase_q4_gemm_f16_experts_glu_t1_program, phase_q4_gemm_f16_experts_t1_program,
-    phase_q8_gemm_f16_t1_program, phase_stream_norm_program, phases_program,
-    prefetch_lines_program, prefill_half_mx_program, prefill_half_program,
+    nano_int16_mxfp4_picked_program, nano_int16_mxfp4_program, nano_int16_mxfp4_up_program,
+    nano_int16_q4k_program, nano_int16_q4k_up_program, nano_int16_q5k_program,
+    nano_int16_q5k_up_program, nano_int16_q6k_program, nano_int16_q6k_up_program,
+    nano_int16_q8_program, nano_int16_q8_up_program, nano_int16_quantize_program,
+    nano_lone_combine_program, nano_lone_visit_program, nano_product_program,
+    nano_product_tiles_program, nano_rows_combine_program, nano_rows_fold_program,
+    nano_rows_join_program, nano_rows_mix_program, nano_rows_visit_program,
+    nano_sparse_dots_program, nano_sparse_gather_program, nano_sparse_join_program,
+    nano_sparse_match_program, nano_sparse_norm_program, nano_sparse_scores_program,
+    nano_sparse_seek_program, nano_sparse_select_program, nano_sparse_shares_program,
+    nano_sparse_sums_program, nano_sparse_turn_program, nano_sparse_weigh_program,
+    nano_step_combine_program, nano_step_delta_program, nano_step_embed_q4k_program,
+    nano_step_embed_q5k_program, nano_step_embed_q6k_program, nano_step_embed_q8_program,
+    nano_step_gather_program, nano_step_mix_program, nano_step_norm_program,
+    nano_step_order_program, nano_step_rates_program, nano_step_route_program,
+    nano_step_store_program, nano_step_visit_program, nano_tower_attend_program,
+    nano_tower_gate_program, nano_tower_gelu_program, nano_tower_lines_program,
+    nano_tower_merge_program, nano_tower_norm_program, nano_tower_norm_rows_program,
+    nano_tower_probe_program, nano_tower_turn_program, nano_unsure_delta_program,
+    nano_unsure_mix_program, nano_wide_tiles_program, nucleus_sampling_program,
+    nvfp4_gemm_f16_program, nvfp4_gemm_f16_t1_program, nvfp4_gemm_f16_t16_program,
+    nvfp4_gemm_f16_t32_program, nvfp4_gemm_f16_t256_program, phase_bf16_gemm_f16_t1_program,
+    phase_conv_causal_program, phase_elementwise_program, phase_exchange_flags_program,
+    phase_moe_route_e256_shared_program, phase_moe_route_partials_e256_program,
+    phase_prefetch_lines_program, phase_q4_gemm_f16_experts_glu_t1_program,
+    phase_q4_gemm_f16_experts_t1_program, phase_q8_gemm_f16_t1_program, phase_stream_norm_program,
+    phases_program, prefetch_lines_program, prefill_half_mx_program, prefill_half_program,
     prefill_quantize_program, proof_program, q4_0_gemm_f16_program, q4_0_gemm_f16_t1c_program,
     q4_0_gemm_f16_t16_program, q4_0_gemm_f16_t32_program, q4_0_gemm_f16_t48_program,
     q4_0_gemm_f16_t128_program, q4_0_w4a8_t256_program, q4_decode_program,
@@ -2815,6 +2815,11 @@ pub(super) fn build_nano_int8_mxfp4_turned(emitter: Emitter) -> Result<NativeMod
 pub(super) fn build_nano_int16_mxfp4_live(emitter: Emitter) -> Result<NativeModule, EmitterError> {
     build(emitter, nano_int16_mxfp4_live_spec())
 }
+pub(super) fn build_nano_int16_mxfp4_picked(
+    emitter: Emitter,
+) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_int16_mxfp4_picked_spec())
+}
 pub(super) fn build_nano_int16_q6k(emitter: Emitter) -> Result<NativeModule, EmitterError> {
     build(emitter, nano_int16_q6k_spec())
 }
@@ -2964,6 +2969,9 @@ pub(super) fn build_nano_sparse_join(emitter: Emitter) -> Result<NativeModule, E
 }
 pub(super) fn build_nano_head_join(emitter: Emitter) -> Result<NativeModule, EmitterError> {
     build(emitter, nano_head_join_spec())
+}
+pub(super) fn build_nano_head_kept(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, nano_head_kept_spec())
 }
 pub(super) fn build_nano_unsure_mix(emitter: Emitter) -> Result<NativeModule, EmitterError> {
     build(emitter, nano_unsure_mix_spec())
@@ -7685,6 +7693,13 @@ fn nano_int16_mxfp4_live_spec() -> ModuleSpec {
         ..nano_block_spec("gfx1201-nano-int16-mxfp4-live-v1", b"gfx1201-nanoijml")
     }
 }
+fn nano_int16_mxfp4_picked_spec() -> ModuleSpec {
+    ModuleSpec {
+        compute_pgm_rsrc1: 0xe00f_001d,
+        program: nano_int16_mxfp4_picked_program().to_vec(),
+        ..nano_block_spec("gfx1201-nano-int16-mxfp4-picked-v1", b"gfx1201-nanoijmp")
+    }
+}
 fn nano_int16_q6k_spec() -> ModuleSpec {
     ModuleSpec {
         compute_pgm_rsrc1: 0xe00f_001f,
@@ -8040,6 +8055,13 @@ fn nano_head_join_spec() -> ModuleSpec {
         compute_pgm_rsrc1: 0xe00f_0018,
         program: nano_head_join_program().to_vec(),
         ..nano_block_spec("gfx1201-nano-head-join-v1", b"gfx1201-nanohejo")
+    }
+}
+fn nano_head_kept_spec() -> ModuleSpec {
+    ModuleSpec {
+        compute_pgm_rsrc1: 0xe00f_0001,
+        program: nano_head_kept_program().to_vec(),
+        ..nano_block_spec("gfx1201-nano-head-kept-v1", b"gfx1201-nanoheke")
     }
 }
 fn nano_unsure_mix_spec() -> ModuleSpec {
@@ -9882,6 +9904,7 @@ fn spec_for_version(version: &str) -> Result<ModuleSpec, EmitterError> {
         "gfx1201-nano-int16-mxfp4-up-v1" => Ok(nano_int16_mxfp4_up_spec()),
         "gfx1201-nano-int8-mxfp4-turned-v1" => Ok(nano_int8_mxfp4_turned_spec()),
         "gfx1201-nano-int16-mxfp4-live-v1" => Ok(nano_int16_mxfp4_live_spec()),
+        "gfx1201-nano-int16-mxfp4-picked-v1" => Ok(nano_int16_mxfp4_picked_spec()),
         "gfx1201-nano-int16-q6k-v1" => Ok(nano_int16_q6k_spec()),
         "gfx1201-nano-int16-q6k-up-v1" => Ok(nano_int16_q6k_up_spec()),
         "gfx1201-nano-int16-iq3s-v1" => Ok(nano_int16_iq3s_spec()),
@@ -9933,6 +9956,7 @@ fn spec_for_version(version: &str) -> Result<ModuleSpec, EmitterError> {
         "gfx1201-nano-sparse-sums-v1" => Ok(nano_sparse_sums_spec()),
         "gfx1201-nano-sparse-join-v1" => Ok(nano_sparse_join_spec()),
         "gfx1201-nano-head-join-v1" => Ok(nano_head_join_spec()),
+        "gfx1201-nano-head-kept-v1" => Ok(nano_head_kept_spec()),
         "gfx1201-nano-unsure-mix-v1" => Ok(nano_unsure_mix_spec()),
         "gfx1201-nano-unsure-delta-v1" => Ok(nano_unsure_delta_spec()),
         "gfx1201-nano-coarse-codes-v1" => Ok(nano_coarse_codes_spec()),

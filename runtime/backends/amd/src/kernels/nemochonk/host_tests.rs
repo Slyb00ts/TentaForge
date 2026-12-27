@@ -16,9 +16,10 @@ use super::price::{
     READOUT, SHARED_PAIR, TAPS, TOKEN_ROWS, copy_end, mapped_bytes, matrices, named, pieces,
     residual_vectors,
 };
+use super::script::clear_waves;
 use super::seats::{BLOCK_POSITIONS, STANDING_RECORDS, SeatRoomShape};
 use super::sparse::NANO_CHOSEN_POSITIONS;
-use super::step::{GatheredRecords, MOST_STEP_ROWS, StepGather};
+use super::step::{GatheredRecords, MOST_STEP_ROWS, StepGather, gathered, gathered_downs};
 use super::target::{Twin, layer_key, twin_parts};
 use super::{GATES, LATENT_WORDS, NANO, PAIR_CARDS, STREAM_WORDS, WINDOW, own_experts};
 use crate::memory::PAGE_BYTES;
@@ -1100,6 +1101,58 @@ fn cold_host_refusal_does_not_start_workers() {
     let actual = WorkerPool::global().held_bytes() as u64;
     let warm = Price::admitted(&directory, (&arena, None), &seat, &limit, 2).unwrap();
     assert_eq!(cold.host - warm.host, reservation - actual);
+}
+
+/// A launch is moved off the end of a full card, by no more waves than that takes, and no other launch is changed.
+#[test]
+fn no_launch_ends_at_a_full_card() {
+    assert_eq!(clear_waves(0), 0);
+    let ends_there = |waves: usize| waves.is_multiple_of(2048) || waves % 2048 > 2016;
+    for waves in 1..=1 << 16 {
+        let clear = clear_waves(waves);
+        assert!(!ends_there(clear), "{waves} waves");
+        assert!((waves..clear).all(ends_there), "{waves} waves");
+    }
+}
+
+/// No step launches its experts with waves that end at a full card, and it adds no more records for that than it must.
+#[test]
+fn no_step_ends_the_waves_of_its_experts_at_a_full_card() {
+    let width = CodeWidth::Int16;
+    let ends_there = |waves: usize| waves.is_multiple_of(2048) || waves % 2048 > 2016;
+    let mut added = 0;
+    for count in [0, 1].map(|rank| own_experts(rank, PAIR_CARDS)) {
+        for rows in 1..=MOST_STEP_ROWS {
+            for (down_rows, down_waves) in [(width.record_rows(), 24), (width.turned_rows(), 12)] {
+                let gather = StepGather {
+                    picks: 0,
+                    own: 0,
+                    records: GatheredRecords {
+                        ups: 0,
+                        downs: 0,
+                        slots: 0,
+                    },
+                    places: 0,
+                    first: 0,
+                    count,
+                    rows,
+                    down_rows,
+                };
+                let counts = gather.counts();
+                let ups = (counts.ups, gathered(rows, count).0, 128);
+                let downs = gathered_downs(rows, count, down_rows);
+                for (records, least, waves) in [ups, (counts.downs, downs, down_waves)] {
+                    assert!(
+                        !ends_there(records * waves),
+                        "{rows} rows, {records} records"
+                    );
+                    assert!((least..records).all(|fewer| ends_there(fewer * waves)));
+                    added += records - least;
+                }
+            }
+        }
+    }
+    assert!(added > 0);
 }
 
 /// The rows of every step up to the widest are gathered for the experts of either card of a pair, in records of either width.

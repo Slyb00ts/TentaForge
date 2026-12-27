@@ -8,7 +8,7 @@ use super::device_tests::blocks_of;
 use super::matrix::{
     CodeWidth, Leaves, NO_ROW, NO_TILE, PART_WORDS, ProductPart, ProductParts, Records,
     SPAN_COLUMNS, SourceRows, TILE_ROWS, TokenTiles, column, lane_table, list_bytes, listing,
-    matrix_products, part_records, quantized, recorded_products, turned_products,
+    matrix_products, part_records, picked_ups, quantized, recorded_products, turned_products,
 };
 use super::plan::{
     Lines, Product, ProductMatrix, Sheet, TILE_LIMIT, TILE_RECORD, TileStorage, copied_quads,
@@ -882,7 +882,7 @@ fn turned_products_hold_the_definition() {
 }
 
 /// A step's up product with an address for its lists leaves the live neurons of each block in front and names them, and
-/// leaves what the definition says otherwise.
+/// leaves what the definition says otherwise, whether each record has token tiles of its own or slots that name the rows.
 #[test]
 #[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
 fn an_up_product_lists_its_live_neurons() {
@@ -937,10 +937,26 @@ fn an_up_product_lists_its_live_neurons() {
     let table = table.collect::<Vec<_>>();
     let mut records = runner.allocate_device(table.len() as u64).unwrap();
     records.write(0, &table).unwrap();
-    let mut out = runner.allocate_device((tile * tile_bytes) as u64).unwrap();
-    out.write(0, &vec![0xa5; tile * tile_bytes]).unwrap();
-    let mut lists = runner.allocate_device(list_bytes(tile) as u64).unwrap();
-    lists.write(0, &vec![0xee; list_bytes(tile)]).unwrap();
+    // The same rows in the order of a step, each once, and the slots that find them there.
+    let rows = latents.iter().flatten().cloned().collect::<Vec<_>>();
+    let stepped = |at: usize| (at * 37 + 11) % rows.len();
+    let mut step = rows.clone();
+    for (at, row) in rows.iter().enumerate() {
+        step[stepped(at)] = row.clone();
+    }
+    let tiles = tiled(&step, width);
+    let mut steps = runner.allocate_device(tiles.len() as u64).unwrap();
+    steps.write(0, &tiles).unwrap();
+    let (mut named, mut at) = (Vec::new(), 0);
+    for rows in LIVE_COUNTS {
+        named.extend((at..at + rows).map(|at| stepped(at) as u32));
+        named.resize(named.len().next_multiple_of(TILE_ROWS), NO_ROW);
+        at += rows;
+    }
+    let named = named.iter().flat_map(|v| v.to_le_bytes());
+    let named = named.collect::<Vec<_>>();
+    let mut slots = runner.allocate_device(named.len() as u64).unwrap();
+    slots.write(0, &named).unwrap();
     let matrix = ProductMatrix {
         weights: weights.va(),
         ..shape
@@ -950,10 +966,6 @@ fn an_up_product_lists_its_live_neurons() {
         count: words.len() / PART_WORDS,
         by_part: false,
     };
-    let from = matrix.tiles(held.va(), width);
-    let up = recorded_products(matrix, from, out.va(), records, Leaves::Activated);
-    let packet = listing(up.unwrap(), lists.va()).unwrap();
-    runner.submit(&[packet]).unwrap();
     let parts = latents.iter().zip(made.chunks(bytes)).map(|(latents, of)| {
         let of = of.chunks(shape.stride()).map(|row| stored(row, 39));
         let of = of.collect::<Vec<_>>();
@@ -966,28 +978,49 @@ fn an_up_product_lists_its_live_neurons() {
     });
     let parts = parts.collect::<Vec<_>>();
     let (want, want_lists) = listed(&parts, width);
-    let got_lists = read(&mut runner, &lists, want_lists.len());
-    let astray = got_lists.iter().zip(&want_lists);
-    let astray = astray.clone().position(|(a, b)| a != b);
-    assert_eq!(
-        astray.map(|at| (
-            at / NANO_LIVE_LIST,
-            at % NANO_LIVE_LIST,
-            got_lists[at],
-            want_lists[at]
-        )),
-        None,
-        "{width:?}: a list"
-    );
-    let got = read(&mut runner, &out, want.len());
-    for (at, (got, want)) in got.chunks(4).zip(want.chunks(4)).enumerate() {
-        let scale = at * 4 % width.step_bytes() < 64;
-        let [a, b] = [got, want].map(|word| f32::from_le_bytes(word.try_into().unwrap()));
-        assert!(
-            got == want || scale && a.is_nan() && b.is_nan(),
-            "{width:?}, tile {}, word {at}: {got:?}, not {want:?}",
-            at * 4 / tile_bytes
+    for picked in [false, true] {
+        let mut out = runner.allocate_device((tile * tile_bytes) as u64).unwrap();
+        out.write(0, &vec![0xa5; tile * tile_bytes]).unwrap();
+        let mut lists = runner.allocate_device(list_bytes(tile) as u64).unwrap();
+        lists.write(0, &vec![0xee; list_bytes(tile)]).unwrap();
+        let packet = if picked {
+            let from = matrix.tiles(steps.va(), width);
+            picked_ups(
+                matrix,
+                from,
+                out.va(),
+                records,
+                (slots.va(), Some(lists.va())),
+            )
+        } else {
+            let from = matrix.tiles(held.va(), width);
+            let up = recorded_products(matrix, from, out.va(), records, Leaves::Activated);
+            listing(up.unwrap(), lists.va())
+        };
+        runner.submit(&[packet.unwrap()]).unwrap();
+        let got_lists = read(&mut runner, &lists, want_lists.len());
+        let astray = got_lists.iter().zip(&want_lists);
+        let astray = astray.clone().position(|(a, b)| a != b);
+        assert_eq!(
+            astray.map(|at| (
+                at / NANO_LIVE_LIST,
+                at % NANO_LIVE_LIST,
+                got_lists[at],
+                want_lists[at]
+            )),
+            None,
+            "{width:?}, picked {picked}: a list"
         );
+        let got = read(&mut runner, &out, want.len());
+        for (at, (got, want)) in got.chunks(4).zip(want.chunks(4)).enumerate() {
+            let scale = at * 4 % width.step_bytes() < 64;
+            let [a, b] = [got, want].map(|word| f32::from_le_bytes(word.try_into().unwrap()));
+            assert!(
+                got == want || scale && a.is_nan() && b.is_nan(),
+                "{width:?}, picked {picked}, tile {}, word {at}: {got:?}, not {want:?}",
+                at * 4 / tile_bytes
+            );
+        }
     }
     println!("{width:?}, {LIVE_COUNTS:?} token rows with their live neurons in front: exact");
 }

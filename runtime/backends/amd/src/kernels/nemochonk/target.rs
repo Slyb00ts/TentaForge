@@ -7,7 +7,7 @@
 use super::block::{
     EmbeddingTable, ExpertBank, ForwardMatrices, LONE_ROWS, MixerMatrices, RowMatrices, UNIT_ROWS,
 };
-use super::drafts::{HeadRoom, LeftRows};
+use super::drafts::{HeadRoom, LeftRows, RunAhead};
 use super::host::{self, Attended, Decays, IndexNorm, Landed, QueryNorm, StoredRowDecoder, Team};
 use super::lead::{UnitRoom, Units};
 use super::matrix::{CodeWidth, lane_table, turns};
@@ -2122,6 +2122,7 @@ impl NemochonkTarget {
 
     /// Waits until no step is on the cards. The answers stay for [`Self::finish`].
     pub(super) fn settle(&mut self) {
+        self.rest();
         // Behind rows that did not all reach their records only a load helps.
         self.failed |= self.steps.settle(&mut self.grid.cards).is_err();
         self.failed |= self.seats.end_landings().is_err();
@@ -2238,11 +2239,20 @@ impl NemochonkTarget {
     /// `rows`, and have the bits of as many steps. No seat moves: [`Self::keep`] says what stays, before the seat takes
     /// anything else.
     ///
+    /// Behind the runs of the seats of `ahead` the head makes its next draft, a token each, while the host still reads the
+    /// answers: from the last row the target keeps, which the card finds by the picks. [`Self::drafted_ahead`] answers it. A
+    /// verify of several rounds makes none, and no run does whose rows leave no readouts. The seats have the blocks of one
+    /// position more than their runs have.
+    ///
     /// # Errors
     ///
     /// As [`Self::step`]. No room beside the rows that wait, a seat with rows that wait, one that holds nothing and a pick
     /// for a token are refused before anything is submitted.
-    pub(crate) fn verify(&mut self, rows: &[StepAsked]) -> io::Result<Vec<StepAnswer>> {
+    pub(crate) fn verify(
+        &mut self,
+        rows: &[StepAsked],
+        ahead: &[usize],
+    ) -> io::Result<Vec<StepAnswer>> {
         let runs = { rows }
             .chunk_by(|a, b| a.seat == b.seat)
             .collect::<Vec<_>>();
@@ -2273,6 +2283,7 @@ impl NemochonkTarget {
             let mut steps = Vec::with_capacity(MOST_STEP_ROWS);
             let mut tries = Vec::with_capacity(round.len());
             let mut asked = Vec::with_capacity(MOST_STEP_ROWS);
+            let mut behind = Vec::new();
             for &run in round {
                 let seat = runs[run][0].seat;
                 let Held {
@@ -2285,6 +2296,9 @@ impl NemochonkTarget {
                     sound: 0,
                 });
                 let Some(first) = first else { continue };
+                if rounds.len() == 1 && ahead.contains(&seat) {
+                    behind.extend(RunAhead::of(runs[run], position, steps.len()));
+                }
                 tries.push(SeatRun {
                     seat,
                     first,
@@ -2307,7 +2321,10 @@ impl NemochonkTarget {
             if !(flights.is_empty() || self.takes_another()) {
                 self.tried_round(&mut flights, &mut answers)?;
             }
-            self.started(&steps, true, Some((at, &tries)))?;
+            let told = self.head.as_ref().filter(|_| !behind.is_empty());
+            let told = told.map(HeadRoom::picked);
+            self.started(&steps, true, Some((at, &tries)), told)?;
+            self.goes_ahead(&behind)?;
             flights.push_back(asked);
         }
         while !flights.is_empty() {
@@ -2493,7 +2510,7 @@ impl NemochonkTarget {
         let copies = copies.collect::<io::Result<Vec<_>>>()?;
         self.grid.copy(&copies)?;
         if !steps.is_empty() {
-            self.started(&steps, self.coded, None)?;
+            self.started(&steps, self.coded, None, None)?;
         }
         rows.iter()
             .for_each(|row| self.held[row.seat].position += 1);
@@ -2508,7 +2525,9 @@ impl NemochonkTarget {
         rows: &[NextToken],
         coded: bool,
         unsure: Option<(usize, &[SeatRun])>,
+        told: Option<u64>,
     ) -> io::Result<()> {
+        self.rest();
         if self.embedding.program.is_none() {
             let given = rows.iter().map(|row| match row.token {
                 StepToken::Given(token) => Ok(token),
@@ -2530,6 +2549,7 @@ impl NemochonkTarget {
             &self.seats,
             (rows, coded),
             unsure,
+            told,
         )
     }
 
@@ -2539,7 +2559,7 @@ impl NemochonkTarget {
         rows: &[NextToken],
         coded: bool,
     ) -> io::Result<Vec<StepAnswer>> {
-        self.started(rows, coded, None)?;
+        self.started(rows, coded, None, None)?;
         self.steps
             .finish(&mut self.grid.cards)
             .map(|(answers, _)| answers)
