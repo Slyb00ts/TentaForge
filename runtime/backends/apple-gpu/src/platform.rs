@@ -15,7 +15,7 @@
 pub(crate) use imp::{
     ChainPass, PlatformBuffer, PlatformDevice, PlatformEngine, PlatformInFlight, PlatformKeptRun,
     PlatformPromise, device_allocated_bytes, kernel_release, kernel_reserve_bytes, os_page_counts,
-    page_bytes, process_footprint_bytes, tower_working_set,
+    page_bytes, process_footprint_bytes, tower_working_set, wired_bytes,
 };
 
 /// **What a prompt call takes of its paired tower seat** (ABI 38): the call's plan against the
@@ -4217,6 +4217,11 @@ mod imp {
         pages.checked_mul(page_bytes()?)
     }
 
+    /// What the whole system has wired, or `None` where the kernel does not answer it.
+    pub(crate) fn wired_bytes() -> Option<u64> {
+        ffi::wired_pages()?.checked_mul(page_bytes()?)
+    }
+
     /// This process's physical footprint, or `None` where the kernel does not answer it.
     pub(crate) fn process_footprint_bytes() -> Option<u64> {
         ffi::task_phys_footprint().filter(|bytes| *bytes > 0)
@@ -5452,6 +5457,10 @@ mod imp {
     }
 
     pub(crate) fn kernel_reserve_bytes() -> Option<u64> {
+        None
+    }
+
+    pub(crate) fn wired_bytes() -> Option<u64> {
         None
     }
 

@@ -246,6 +246,11 @@ impl MemoryCeiling {
 /// How often [`wait_for_memory`] reads.
 const READ_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
 
+/// How long behind a reading that would end the wait it reads once more. A server's memory comes in 0.2 s, some 5 GB in this time,
+/// and what the system has wired is at its rest while half of it is still to come
+/// (`evidence/TF-P02-142/apple-restart-pool-20261227.md`).
+const READ_AGAIN: std::time::Duration = std::time::Duration::from_millis(20);
+
 /// The readings in a row without growth behind which it waits no longer, two seconds of them: a server's memory stood for
 /// 0.66 s behind the end of its process before it came back at once
 /// (`evidence/TF-P02-142/apple-restart-memory-20261225.md`).
@@ -257,25 +262,46 @@ const MOST_READINGS: usize = 80;
 /// What a reading must have gained to count as growth.
 const GROWTH: u64 = 64 << 20;
 
-/// **Waits while memory comes back that `models`, the bytes of the files a start loads, need**: from a first reading under
-/// 5/4 of them until one holds that much, until [`STILL_READINGS`] in a row bring nothing, or for [`MOST_READINGS`].
-/// Answers the first reading and the last where memory came, and nothing where there was nothing to wait for.
+/// The most a system at rest has wired: 7.6 to 7.8 GB on a Mac of 128 GB beside its desktop, and 63 behind the end of a server of
+/// 53 (`evidence/TF-P02-142/apple-restart-pool-20261227.md`). More is a server's: one that ended, whose memory comes, or one that
+/// serves, beside which a start waits the still stretch.
+const WIRED_AT_REST: u64 = 12_000_000_000;
+
+/// What a start sees of the host's memory.
+#[derive(Clone, Copy)]
+pub(crate) struct HostReading {
+    pub(crate) available: u64,
+    /// What the whole system has wired, zero where no process's memory comes back behind its end.
+    pub(crate) wired: u64,
+}
+
+/// **Waits while the memory of a server that has just ended comes back** to a start of `models`, the bytes of the files it loads:
+/// from a first reading that has under 5/4 of them available, or more than [`WIRED_AT_REST`] wired, until one has neither and the
+/// next, [`READ_AGAIN`] behind it, no more, until [`STILL_READINGS`] in a row bring nothing, or for [`MOST_READINGS`]. A start whose models fit beside what has not come back yet
+/// would cut its pool of the little that is there. Answers what the first reading had available and the last where memory came, and
+/// nothing where there was nothing to wait for.
 pub(crate) fn wait_for_memory(
     models: u64,
-    mut read: impl FnMut() -> Option<u64>,
+    mut read: impl FnMut() -> Option<HostReading>,
     mut wait: impl FnMut(std::time::Duration),
 ) -> Option<(u64, u64)> {
     let asked = models.saturating_add(models / 4);
-    let first = read()?;
+    let whole = |own: HostReading| own.available >= asked && own.wired <= WIRED_AT_REST;
+    let mut own = read().filter(|_| models > 0)?;
+    let first = own.available;
     let (mut now, mut most, mut still) = (first, first, 0);
     for _ in 0..MOST_READINGS {
-        if now >= asked || still == STILL_READINGS {
+        if still == STILL_READINGS {
             break;
         }
-        wait(READ_EVERY);
-        now = read()?;
+        let ends = whole(own);
+        wait(if ends { READ_AGAIN } else { READ_EVERY });
+        own = read()?;
+        now = own.available;
         if now >= most.saturating_add(GROWTH) {
             (most, still) = (now, 0);
+        } else if ends {
+            break;
         } else {
             still += 1;
         }
@@ -2477,26 +2503,38 @@ mod tests {
 
     /// **A start waits for the memory of a server that has just ended, and for nothing else**: it reads through a still
     /// stretch as long as the measured one, ends as soon as the models fit, takes what came where they never do, and a
-    /// start whose models fit, or that nobody gives anything, waits not at all or two seconds.
+    /// start whose models fit, or that nobody gives anything, waits not at all or two seconds. **One whose models fit already waits
+    /// too where a server's memory is still wired**: 69 GB available held a file of 53 and left a pool of 3 where it is 42.
     ///
-    /// **Mutation:** end at the first reading that brought nothing: the start behind a server of 57 GB sees 40 GB.
+    /// **Mutation:** end at the first reading that brought nothing: the start behind a server of 57 GB sees 40 GB. Or look at what is
+    /// available alone: the one behind the wired 63 GB sees 69. Or end at the first whole reading: 85 GB of 115 are there.
     #[test]
     fn a_start_waits_for_the_memory_of_an_ended_server() {
         const GB: u64 = 1_000_000_000;
         const MODELS: u64 = 56 * GB;
-        let run = |models: u64, readings: &[(usize, u64)]| {
+        let run_wired = |models: u64, readings: &[(usize, u64)], wired: &[(usize, u64)]| {
+            // a reading by the whole steps before it, and those of the short ones
             let (at, waited) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
             let read = || {
-                let taken = at.replace(at.get() + 1);
-                let own = readings.iter().rev().find(|own| own.0 <= taken);
-                own.map(|own| own.1)
+                let of = |all: &[(usize, u64)]| {
+                    let own = all
+                        .iter()
+                        .rev()
+                        .find(|own| own.0 <= waited.get() + at.get());
+                    own.map(|own| own.1)
+                };
+                let available = of(readings)?;
+                let wired = of(wired).unwrap_or(0);
+                Some(HostReading { available, wired })
             };
             let came = wait_for_memory(models, read, |step| {
-                assert_eq!(step, READ_EVERY);
-                waited.set(waited.get() + 1);
+                assert!([READ_EVERY, READ_AGAIN].contains(&step));
+                let count = if step == READ_EVERY { &waited } else { &at };
+                count.set(count.get() + 1);
             });
             (came, waited.get())
         };
+        let run = |models, readings: &[(usize, u64)]| run_wired(models, readings, &[]);
         // 0.75 s of nothing, then two steps
         let behind = [(0, 40 * GB), (3, 55 * GB), (5, 97 * GB)];
         assert_eq!(run(MODELS, &behind), (Some((40 * GB, 97 * GB)), 5));
@@ -2520,6 +2558,18 @@ mod tests {
         assert_eq!(run(MODELS, &[(0, 97 * GB)]), (None, 0));
         assert_eq!(run(0, &[(0, GB)]), (None, 0));
         assert_eq!(run(MODELS, &[]), (None, 0));
+        // models that fit beside an ended server's memory, which comes in the fourth reading; beside a serving one; and at rest
+        let fits = [(0, 71 * GB), (4, 115 * GB)];
+        let ended = run_wired(MODELS, &fits, &[(0, 63 * GB), (4, 8 * GB)]);
+        assert_eq!(ended, (Some((71 * GB, 115 * GB)), 4));
+        let serving = run_wired(MODELS, &[(0, 71 * GB)], &[(0, 63 * GB)]);
+        assert_eq!(serving, (None, STILL_READINGS));
+        let rest = run_wired(MODELS, &[(0, 71 * GB)], &[(0, 8 * GB)]);
+        assert_eq!(rest, (None, 0));
+        assert_eq!(run_wired(0, &[(0, GB)], &[(0, 63 * GB)]), (None, 0));
+        // nothing is wired any more while half of it is still to come: the short steps follow it to its end
+        let half = [(0, 85 * GB), (1, 95 * GB), (2, 105 * GB), (3, 115 * GB)];
+        assert_eq!(run(MODELS, &half), (Some((85 * GB, 115 * GB)), 0));
     }
 
     /// A split file counts its members and no neighbour, a directory its files, and a path of nothing no byte.

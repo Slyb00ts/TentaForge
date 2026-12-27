@@ -108,6 +108,15 @@ mod metal {
             info: *mut std::ffi::c_int,
             count: *mut std::ffi::c_uint,
         ) -> std::ffi::c_int;
+        /// A send right to the host's port, which the caller gives back.
+        fn mach_host_self() -> std::ffi::c_uint;
+        fn mach_port_deallocate(task: std::ffi::c_uint, name: std::ffi::c_uint) -> std::ffi::c_int;
+        fn host_statistics64(
+            host: std::ffi::c_uint,
+            flavor: std::ffi::c_int,
+            info: *mut std::ffi::c_int,
+            count: *mut std::ffi::c_uint,
+        ) -> std::ffi::c_int;
     }
 
     #[link(name = "Metal", kind = "framework")]
@@ -493,6 +502,33 @@ mod metal {
         };
         (status == 0 && count as usize >= (FOOTPRINT_WORD + 1) * 2)
             .then_some(record[FOOTPRINT_WORD])
+    }
+
+    /// **The pages the whole system has wired** (`host_statistics64(HOST_VM_INFO64)`'s `wire_count`; no `sysctl` publishes it),
+    /// or `None` where the kernel refuses the call.
+    pub(crate) fn wired_pages() -> Option<u64> {
+        /// `HOST_VM_INFO64`.
+        const FLAVOR: std::ffi::c_int = 4;
+        /// `wire_count` is the fourth 32-bit word of `vm_statistics64`, after the free, active and inactive pages.
+        const WIRED_WORD: usize = 3;
+        // 64-bit words keep the record's fields aligned; the kernel counts it in 32-bit units
+        let mut record = [0_u64; 64];
+        let mut count = (std::mem::size_of_val(&record) / 4) as std::ffi::c_uint;
+        // SAFETY: `record` is `count` writable 32-bit units and `count` says so; the kernel writes at most that many and
+        // stores how many it wrote; the right to the host's port is given back once, to this process's own task.
+        let status = unsafe {
+            let host = mach_host_self();
+            let status = host_statistics64(
+                host,
+                FLAVOR,
+                record.as_mut_ptr().cast::<std::ffi::c_int>(),
+                &raw mut count,
+            );
+            mach_port_deallocate(mach_task_self_, host);
+            status
+        };
+        // little-endian: the fourth 32-bit word is the upper half of the second 64-bit one
+        (status == 0 && count as usize > WIRED_WORD).then_some(record[WIRED_WORD / 2] >> 32)
     }
 
     /// An unsigned integer the kernel publishes under `name`, or `None` where it publishes none, or

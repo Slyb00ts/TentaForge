@@ -78,6 +78,13 @@ pub fn host_available_memory() -> Option<u64> {
     crate::placement::reclaimable_room(&counts, page).ok()
 }
 
+/// **What the whole system has wired**, in bytes, or `None` where the kernel does not answer it or this is not an Apple silicon
+/// build. A Metal buffer in use is wired, and that of a process that has ended stays so until the system has taken it back.
+#[must_use]
+pub fn wired_memory() -> Option<u64> {
+    crate::platform::wired_bytes()
+}
+
 /// **This process's physical footprint**, in bytes (`task_info(TASK_VM_INFO)`'s `phys_footprint`), or `None` where
 /// the kernel does not answer it or this is not an Apple silicon build. Measured on the M5 Max (2026-11-20,
 /// `evidence/TF-P02-104/apple-ram-other-20261120.md`): every Metal buffer of the process is inside it (`footprint`

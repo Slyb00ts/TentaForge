@@ -1684,6 +1684,15 @@ pub(crate) const fn memory_comes_back_late(backend: Backend) -> bool {
     }
 }
 
+/// What the whole system has wired, on a device of [`memory_comes_back_late`]; nothing elsewhere.
+pub(crate) fn wired_memory(backend: Backend) -> u64 {
+    match backend {
+        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+        Backend::AppleGpu => tenta_backend_apple_gpu::capability::wired_memory().unwrap_or(0),
+        _ => 0,
+    }
+}
+
 /// **The system memory reading where `/proc/meminfo` may be absent**: `MemAvailable` where it is read, else the operating
 /// system's own call (Windows, the NVIDIA backend's driver layer), else the unread reading. Read by the consumers whose answer
 /// moves no pool: a graph server's account (TF-P02-080 NV-2, an unread reading refuses it by name), the drafter's pageable room
@@ -7608,11 +7617,11 @@ mod tests {
             let apple = bare.matches("tenta_backend_apple_gpu").count();
             if name == "backend.rs" {
                 assert_eq!(
-                    apple, 21,
-                    "the adapter names `tenta_backend_apple_gpu` {apple} time(s); twenty-one is its                      one import of the hybrid engine's seat records and its pricing (the floor of one budget, 2026-11-21), its \
+                    apple, 22,
+                    "the adapter names `tenta_backend_apple_gpu` {apple} time(s); twenty-two is its                      one import of the hybrid engine's seat records and its pricing (the floor of one budget, 2026-11-21), its \
                      registration, its device, its attestation, its kernel release, the graph \
                      group it declares (TF-P02-080 S6-A), the host memory a graph account \
-                     reads where there is no `/proc/meminfo`, the instruments \
+                     reads where there is no `/proc/meminfo`, what the whole system has wired, the instruments \
                      `--diagnostics` switches on, the one import of its DSpine drafter's \
                      sizing (TF-P02-104), the process allocator of a macOS server, the process's \
                      physical footprint, what the device has allocated and the host memory its \

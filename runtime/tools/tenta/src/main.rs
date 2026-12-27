@@ -13066,8 +13066,9 @@ fn hold_the_ram_ceiling(arguments: &Arguments) -> Result<(), String> {
 
 /// **Lets the memory of a server that has just ended come back before a start plans over what is left**, where the device
 /// gives it back behind the process's end ([`crate::backend::memory_comes_back_late`]): a restart otherwise finds the card
-/// full and is refused, or leaves its drafter out. Only a start whose models do not fit what is available waits, and only
-/// while more comes ([`memory_ceiling::wait_for_memory`]).
+/// full and is refused, leaves its drafter out, or cuts a pool of what little is there. Only a start whose models do not fit what is
+/// available waits, or one that finds more memory wired than a system at rest wires, and only while more comes
+/// ([`memory_ceiling::wait_for_memory`]).
 fn wait_for_an_ended_server(arguments: &Arguments) {
     if !plans_under_a_ceiling(arguments.command)
         || !crate::backend::memory_comes_back_late(arguments.backend)
@@ -13080,7 +13081,13 @@ fn wait_for_an_ended_server(arguments: &Arguments) {
         .sum();
     let came = memory_ceiling::wait_for_memory(
         models,
-        || crate::backend::cpu_system_memory().available(),
+        || {
+            // what is wired first: the kernel may answer what it was up to a second ago, which behind a server's end is more
+            // than it is, never less
+            let wired = crate::backend::wired_memory(arguments.backend);
+            let available = crate::backend::cpu_system_memory().available()?;
+            Some(memory_ceiling::HostReading { available, wired })
+        },
         std::thread::sleep,
     );
     if let Some((first, now)) = came {
