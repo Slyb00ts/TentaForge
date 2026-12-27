@@ -1380,6 +1380,7 @@ impl HybridEngine {
                 figures,
                 form,
                 stream_places,
+                kernels.hand_layout(),
             )?)),
             None => None,
         };

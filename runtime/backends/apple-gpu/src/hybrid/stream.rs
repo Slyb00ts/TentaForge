@@ -36,7 +36,7 @@ use crate::shape::{
     GemvShape, KvPaging, KvPlane, L2NormShape, PagedAppendShape, PreworkShape, RmsNormShape,
     RotaryPairing, RotaryShape,
 };
-use crate::stream_kernels::{LonePlane, StreamKernels};
+use crate::stream_kernels::{ExpertRoad, LonePlane, StreamKernels};
 use crate::stream_pass_shape::{
     MaskedAttentionShape, NgramShape, QSA_LANE_BLOCK_BYTES, QSA_PROJECTED, QSA_RING_VALUES,
     QSA_TURNS, QsaShape, STREAM_ROW_WORDS, StreamRows, StreamSeatRun, qsa_turns,
@@ -303,6 +303,7 @@ impl MetalStream {
         figures: StreamFigures,
         form: StreamForm,
         places: StreamPlaces,
+        hand_layout: bool,
     ) -> AppleResult<Self> {
         let parts =
             plan.stream.as_deref().cloned().ok_or_else(|| {
@@ -354,7 +355,7 @@ impl MetalStream {
             ));
         }
         Ok(Self {
-            kernels: StreamKernels::compile(device)?,
+            kernels: StreamKernels::compile(device, hand_layout)?,
             parts,
             figures,
             form,
@@ -3559,6 +3560,19 @@ impl HybridEngine {
                 // bf16 copy, written beside it by the read (`stream_mix_read_bf16`)
                 let prompt_tiles = prompt_pass && gate_stack.is_affine() && down_stack.is_affine();
                 // (the bf16 road's block input is that copy itself)
+                // **The MLX affine expert products of every pass that is neither a prompt chunk nor a lone decode row run over
+                // the codes on the matrix units** (role 23, the ADR-0050 amendment of 2026-12-27) where the device takes the
+                // stacks, one order for every pass size (a lone decode row's run in the `qmv` order below);
+                // `--decode-precision exact` keeps the SIMD groups' `f32` products
+                let road = if !prompt_pass
+                    && !lone
+                    && this.lone_decode_row
+                    && sk.codes_serve((gate_stack, up_stack, down_stack))
+                {
+                    ExpertRoad::Codes
+                } else {
+                    ExpertRoad::Lanes
+                };
                 let tiles_copy = (prompt_tiles
                     && !bf16
                     && matches!(expert_operands, crate::kernels::ExpertOperands::Bf16))
@@ -3761,7 +3775,11 @@ impl HybridEngine {
                 // the combine), held word for word by `a_one_rows_routed_block_in_three_launches_is_its_launches_words`
                 let routed_fused = one_row
                     && !prompt_pass
-                    && sk.routed_one_row_serves(routed_shape, (gate_stack, up_stack, down_stack));
+                    && sk.routed_one_row_serves(
+                        routed_shape,
+                        road,
+                        (gate_stack, up_stack, down_stack),
+                    );
                 // with the half copy the shared down product reads where it reads one (`gated_silu_f16`,
                 // `f32_to_f16`'s bits); no dispatch between them makes or reads another copy
                 let shared_half = !bf16
@@ -3810,6 +3828,7 @@ impl HybridEngine {
                                 )?;
                                 sk.route_gate_up_one_row(
                                     routed_shape,
+                                    road,
                                     (gate_stack, up_stack),
                                     (gate_view, up_view),
                                     (logits, input),
@@ -3970,6 +3989,7 @@ impl HybridEngine {
                             set.slots([activated, ids, weights, shared, gates], [y])?;
                         sk.down_combine_one_row(
                             routed_shape,
+                            road,
                             down_stack,
                             down_view,
                             (activated, ids, weights, shared, gates),
@@ -3982,6 +4002,7 @@ impl HybridEngine {
                             set.slots([x, order_slot, work, items], [activated])?;
                         sk.gate_up(
                             routed_shape,
+                            road,
                             gate_stack,
                             up_stack,
                             gate_view,
@@ -3998,6 +4019,7 @@ impl HybridEngine {
                             set.slots([activated, work, items], [outputs])?;
                         sk.down(
                             routed_shape,
+                            road,
                             down_stack,
                             down_view,
                             activated,

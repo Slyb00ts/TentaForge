@@ -1,12 +1,8 @@
 // =============================================================================
 // File: kernels_mpp.metal
 // Description: Prefill products on the Apple matrix units (Metal Performance Primitives `matmul2d`): a block-quantised weight tile is dequantised to half in threadgroup memory and multiplied with the half input, read straight from device memory, the sums kept in float; and the float-to-half pass that makes that input.
-// Example: compiled after kernels.metal, which supplies the block helpers and `GemmParams` it uses.
+// Example: compiled after kernels.metal, which supplies the block helpers and `GemmParams` it uses, and matrix_operation.metal
 // =============================================================================
-
-#include <metal_tensor>
-#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
-using namespace mpp::tensor_ops;
 
 // A threadgroup computes MPP_TILE_M tokens by MPP_TILE_N weight rows. K is walked in chunks of
 // MPP_KC: the chunk's weights are dequantised to half into threadgroup memory and one `matmul2d`
@@ -41,40 +37,6 @@ constant uint MPP_FORMAT_Q40 = 8;
 constant uint MPP_FORMAT_F16 = 9;
 constant uint Q40_STEP_BYTES = 144;
 constant uint F16_STEP_BYTES = 512;
-
-// **An affine chunk's eight codes** (MLX 2-8 bit, `BITS` bytes a chunk, code j at bit `j * BITS`): the chunk read as
-// words (a chunk of a 2-, 4- or 8-bit step lies on its own width, every step on 8 bytes), and code j taken out of a
-// 32-bit word wherever the chunk or its half fits in one. Every reader of the affine step takes its codes through these
-// two, so each reads the same integers.
-template <uint BITS>
-inline ulong affine_chunk(device const uchar *p) {
-    if (BITS == 2) {
-        return ulong(*(device const ushort *)p);
-    }
-    if (BITS == 4) {
-        return ulong(*(device const uint *)p);
-    }
-    if (BITS == 8) {
-        const uint2 pair = *(device const uint2 *)p;
-        return ulong(pair.x) | (ulong(pair.y) << 32);
-    }
-    ulong packed = 0;
-    _Pragma("unroll") for (uint c = 0; c < BITS; ++c) {
-        packed |= ulong(p[c]) << (8 * c);
-    }
-    return packed;
-}
-
-template <uint BITS>
-inline uint affine_code(ulong packed, uint j) {
-    if (8 * BITS <= 32) {
-        return (uint(packed) >> (j * BITS)) & ((1u << BITS) - 1u);
-    }
-    if (BITS == 8) {
-        return j < 4 ? (uint(packed) >> (8 * j)) & 255u : (uint(packed >> 32) >> (8 * (j - 4))) & 255u;
-    }
-    return uint((packed >> (j * BITS)) & ((1ul << BITS) - 1ul));
-}
 
 // **An affine product's weight** (the prompt product `nax_affine_gemm_t` and the decode tile `nax_decode_affine_t`, one
 // definition for both): `fma(half(code), scale, bias)` in half, the scale and bias of `f32` rounded to half first, as
@@ -4748,32 +4710,6 @@ inline void naxa_mma(thread float (&c0)[8], thread float (&c1)[8], thread const 
     matmul2d<descriptor, execution_simdgroup> op;
     auto ct_a = op.get_left_input_cooperative_tensor<half, half, float>();
     auto ct_b = op.get_right_input_cooperative_tensor<half, half, float>();
-    auto ct_c = op.get_destination_cooperative_tensor<decltype(ct_a), decltype(ct_b), float>();
-    _Pragma("clang loop unroll(full)")
-    for (uint i = 0; i < 8; ++i) {
-        ct_a[i] = a[i];
-        ct_b[i] = b0[i];
-        ct_b[8 + i] = b1[i];
-        ct_c[i] = c0[i];
-        ct_c[8 + i] = c1[i];
-    }
-    op.run(ct_a, ct_b, ct_c);
-    _Pragma("clang loop unroll(full)")
-    for (uint i = 0; i < 8; ++i) {
-        c0[i] = ct_c[i];
-        c1[i] = ct_c[8 + i];
-    }
-}
-
-// One 16 x 32 x 16 operation over `T` operands (bfloat), as `naxa_mma` lays them out.
-template <typename T>
-inline void naxe_mma(thread float (&c0)[8], thread float (&c1)[8], thread const T (&a)[8], thread const T (&b0)[8],
-                     thread const T (&b1)[8]) {
-    constexpr auto descriptor = matmul2d_descriptor(
-        16, 32, 16, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
-    matmul2d<descriptor, execution_simdgroup> op;
-    auto ct_a = op.get_left_input_cooperative_tensor<T, T, float>();
-    auto ct_b = op.get_right_input_cooperative_tensor<T, T, float>();
     auto ct_c = op.get_destination_cooperative_tensor<decltype(ct_a), decltype(ct_b), float>();
     _Pragma("clang loop unroll(full)")
     for (uint i = 0; i < 8; ++i) {

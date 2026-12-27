@@ -63,7 +63,10 @@ pub const KERNEL_SOURCE: &str = concat!(
     include_str!("kernels.metal")
 );
 
-/// The matrix-unit kernels (Metal Performance Primitives), compiled after [`KERNEL_SOURCE`] and
+/// The matrix units' operation the sources below share, compiled after [`KERNEL_SOURCE`].
+pub(crate) const MATRIX_OPERATION_SOURCE: &str = include_str!("matrix_operation.metal");
+
+/// The matrix-unit kernels (Metal Performance Primitives), compiled after [`MATRIX_OPERATION_SOURCE`] and
 /// used only where the compiler accepts them (TF-P02-096).
 pub const MPP_SOURCE: &str = include_str!("kernels_mpp.metal");
 
@@ -913,7 +916,7 @@ fn mpp_source(device: &MetalDevice, defines: &str) -> Result<(String, [bool; 4])
     let short_tile = wide_steps && short_tile_of(device)?;
     Ok((
         format!(
-            "{defines}#define MATRIX_HAND_LAYOUT {}\n#define MATRIX_WIDE_STEPS {}\n#define MATRIX_NARROW_TILE {}\n#define MATRIX_SHORT_TILE {}\n#define NAXE_TILE_BM {}\n#define NAXE_TILE_RF {}\n#define NAXE_TILE_WN {}\n#define NAXE_TILE_GX {}\n{KERNEL_SOURCE}\n{MPP_SOURCE}\n{TOKEN_INT8_SOURCE}",
+            "{defines}#define MATRIX_HAND_LAYOUT {}\n#define MATRIX_WIDE_STEPS {}\n#define MATRIX_NARROW_TILE {}\n#define MATRIX_SHORT_TILE {}\n#define NAXE_TILE_BM {}\n#define NAXE_TILE_RF {}\n#define NAXE_TILE_WN {}\n#define NAXE_TILE_GX {}\n{KERNEL_SOURCE}\n{MATRIX_OPERATION_SOURCE}\n{MPP_SOURCE}\n{TOKEN_INT8_SOURCE}",
             u32::from(hand_layout),
             u32::from(wide_steps),
             u32::from(narrow_tile),

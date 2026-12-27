@@ -2730,6 +2730,34 @@ kernel void stream_lone_route_logits_t(device const float *input [[buffer(0)]],
 LONE_ROUTE_LOGITS_INSTANCE("stream_lone_route_logits_f32", float)
 LONE_ROUTE_LOGITS_INSTANCE("stream_lone_route_logits_bf16r", bfloat)
 
+// The threadgroups of the shared expert's gate and up in a lone row's route launch, and one of them (ROUTE_THREADS threads).
+constant uint LONE_ROUTED_TILE = (LONE_ROUTED_THREADS / 32) * LONE_ROUTED_ROWS;
+
+inline uint lone_shared_tiles(constant LonePlaneParams &shared) {
+    return (shared.rows + LONE_ROUTED_TILE - 1) / LONE_ROUTED_TILE;
+}
+
+template <uint SBITS, uint SGROUP>
+inline void lone_shared_gate_up(device const uchar *shared_gate, device const uchar *shared_up, device const float *input,
+                                device float *shared_activated, constant LonePlaneParams &shared, uint tile, uint lane,
+                                uint simd_group) {
+    #pragma clang fp contract(off)
+    constexpr uint ROWS = LONE_ROUTED_ROWS;
+    const uint first = tile * LONE_ROUTED_TILE + simd_group * ROWS;
+    if (first >= shared.rows) {
+        return;
+    }
+    float sums[2 * ROWS];
+    lone_qmv_lanes<SBITS, SGROUP, true, ROWS, 2>(shared_gate, shared_up, first, shared.steps, shared.header, input, lane,
+                                                 sums);
+    if (lane == 0) {
+        _Pragma("unroll") for (uint r = 0; r < ROWS; ++r) {
+            const float g = sums[r];
+            shared_activated[first + r] = (g / (1.0f + exp(-g))) * sums[ROWS + r];
+        }
+    }
+}
+
 template <uint BITS, uint GROUP, uint SBITS, uint SGROUP>
 kernel void stream_lone_route_gate_up_affine_t(device const float *row_logits [[buffer(0)]],
                                                device const uchar *gate_planes [[buffer(1)]],
@@ -2756,24 +2784,13 @@ kernel void stream_lone_route_gate_up_affine_t(device const float *row_logits [[
                                                uint simd_group [[simdgroup_index_in_threadgroup]]) {
     #pragma clang fp contract(off)
     constexpr uint ROWS = LONE_ROUTED_ROWS;
-    constexpr uint TILE = (LONE_ROUTED_THREADS / 32) * ROWS;
-    const uint shared_tiles = (shared.rows + TILE - 1) / TILE;
-    float sums[2 * ROWS];
+    constexpr uint TILE = LONE_ROUTED_TILE;
+    const uint shared_tiles = lone_shared_tiles(shared);
     if (tile < shared_tiles) {
-        const uint first = tile * TILE + simd_group * ROWS;
-        if (first >= shared.rows) {
-            return;
-        }
-        lone_qmv_lanes<SBITS, SGROUP, true, ROWS, 2>(shared_gate, shared_up, first, shared.steps, shared.header, input,
-                                                     lane, sums);
-        if (lane == 0) {
-            _Pragma("unroll") for (uint r = 0; r < ROWS; ++r) {
-                const float g = sums[r];
-                shared_activated[first + r] = (g / (1.0f + exp(-g))) * sums[ROWS + r];
-            }
-        }
+        lone_shared_gate_up<SBITS, SGROUP>(shared_gate, shared_up, input, shared_activated, shared, tile, lane, simd_group);
         return;
     }
+    float sums[2 * ROWS];
     threadgroup float logits[ROUTE_MOST_EXPERTS + 1];
     threadgroup float chances[ROUTE_MOST_EXPERTS];
     threadgroup uint picked[ROUTE_MOST_TOP_K];

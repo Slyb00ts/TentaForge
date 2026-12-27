@@ -42,6 +42,39 @@ use tenta_schedule::qsa::{INDEX_HEADS, INDEX_WIDTH};
 /// The Stream program's own kernels, compiled after [`crate::kernels::KERNEL_SOURCE`] (whose block decoders they read).
 pub(crate) const STREAM_SOURCE: &str = include_str!("stream.metal");
 
+/// The expert products over the codes on the matrix units, compiled after [`STREAM_SOURCE`] on a device whose matrix units
+/// take operands laid out by hand.
+const STREAM_CODES_SOURCE: &str = include_str!("stream_codes.metal");
+
+/// **The road of the expert products of a pass that is neither a prompt chunk nor a lone decode row.** Each launch binds the same buffers on either;
+/// the activated rows between the gate and up product and the down product are the road's own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExpertRoad {
+    /// The SIMD groups' `f32` products (`stream_expert_*_affine` and the joined launches that fold as they do), activated
+    /// rows in `f32`.
+    Lanes,
+    /// The matrix units over the codes (`stream_codes.metal`), one order for every pass size, activated rows in half
+    /// (ADR-0050 amendment of 2026-12-27). Only where [`StreamKernels::codes_serve`] says so.
+    Codes,
+}
+
+/// `CODES_SPLIT` and `CODES_ROUTED_COLUMNS` in `stream_codes.metal`: the SIMD groups that split a tile's
+/// steps, and the activated columns a threadgroup of a one-row route answers; and the activated columns and the down rows of
+/// a tile.
+const CODES_SPLIT: usize = 2;
+const CODES_ROUTED_COLUMNS: usize = ROUTE_THREADS / (SIMD_WIDTH * CODES_SPLIT) * CODES_COLUMNS;
+const CODES_COLUMNS: usize = 16;
+const CODES_DOWN_ROWS: usize = 32;
+
+/// The launches of the expert products over the codes ([`ExpertRoad::Codes`]), named as their twins of
+/// [`StreamKernels`]: one an MLX affine width and group in [`affine_expert_index`]'s order.
+struct StreamCodes {
+    gate_up: ByHeader,
+    down: ByHeader,
+    route_gate_up_one_row: ByHeader,
+    down_combine_one_row: ByHeader,
+}
+
 use crate::kernels::ByHeader;
 
 const SIMD_WIDTH: usize = 32;
@@ -167,6 +200,8 @@ pub(crate) struct StreamKernels {
     attn_prep: MetalPipeline,
     lone_route_gate_up: ByHeader,
     lone_down_combine: ByHeader,
+    /// The expert products over the codes; `None` on a device whose matrix units take no operands laid out by hand.
+    codes: Option<StreamCodes>,
     /// **A decode step's seats in one launch** (the seats forms, [`crate::device::MetalBinding::Places`]): each the
     /// per-run kernel's own body over every run of the step, a run's ring, window or state its own record.
     seats: StreamSeats,
@@ -226,6 +261,17 @@ const LONE_GATED_THREADS: usize = 2 * LONE_SPLIT * SIMD_WIDTH;
 /// The threads of a threadgroup of a lone decode row's joined expert products: `EXPERT_AFFINE_SPLIT` (eight) SIMD groups
 /// for each of the two planes.
 const ONE_ROW_GATE_UP_THREADS: usize = 2 * 8 * SIMD_WIDTH;
+
+/// Why [`ExpertRoad::Codes`] is refused on a device without it.
+const NO_CODES: &str = "matrix units that take no operands laid out by hand";
+
+/// `stack`'s pipeline of an affine family.
+fn affine_pipeline(stack: ExpertStack, family: &ByHeader) -> Option<&MetalPipeline> {
+    let BlockFormat::Affine(setting) = stack.format else {
+        return None;
+    };
+    affine_expert_index(setting.bits(), setting.group()).and_then(|index| family.of(index, setting))
+}
 
 /// **An affine family `stream_<stem>_b<bits>_g<group>`** in [`affine_expert_index`]'s order, each built for the headers
 /// its group keeps ([`ByHeader`]); with `threads`, a pipeline is kept only where it runs the threads its kernel is
@@ -508,13 +554,18 @@ impl StreamKernels {
     /// # Errors
     ///
     /// The compiler's refusal, a missing function, or a pipeline of another SIMD width.
-    pub(crate) fn compile(device: &MetalDevice) -> Result<Self, MetalError> {
+    pub(crate) fn compile(device: &MetalDevice, hand_layout: bool) -> Result<Self, MetalError> {
         #[cfg(test)]
         let before = device.device_allocated_bytes();
-        let library = device.compile(&format!(
-            "{}\n{STREAM_SOURCE}",
-            crate::kernels::KERNEL_SOURCE
-        ))?;
+        let library = device.compile(&if hand_layout {
+            format!(
+                "{}\n{}\n{STREAM_SOURCE}\n{STREAM_CODES_SOURCE}",
+                crate::kernels::KERNEL_SOURCE,
+                crate::kernels::MATRIX_OPERATION_SOURCE
+            )
+        } else {
+            format!("{}\n{STREAM_SOURCE}", crate::kernels::KERNEL_SOURCE)
+        })?;
         let pipeline = |name: &str| device.pipeline(&library, name);
         let mut gate_up = Vec::with_capacity(EXPERT_FORMATS.len());
         let mut down = Vec::with_capacity(EXPERT_FORMATS.len());
@@ -590,6 +641,20 @@ impl StreamKernels {
         };
         let lone_route_gate_up = lone_routed("route_gate_up")?.written_for(LONE_ROUTED_THREADS);
         let lone_down_combine = lone_routed("down_combine")?;
+        let codes = if hand_layout {
+            let family = |stem: &str, threads| affine_family(device, &library, stem, Some(threads));
+            Some(StreamCodes {
+                gate_up: family("codes_gate_up_affine", CODES_SPLIT * SIMD_WIDTH)?,
+                down: family("codes_down_affine", CODES_SPLIT * SIMD_WIDTH)?,
+                route_gate_up_one_row: family("codes_route_gate_up_one_row_affine", ROUTE_THREADS)?,
+                down_combine_one_row: family(
+                    "codes_down_combine_one_row_affine",
+                    ROUTE_MOST_TOP_K.min(8) * CODES_SPLIT * SIMD_WIDTH,
+                )?,
+            })
+        } else {
+            None
+        };
         // **The seats forms' probe**: a buffer that cannot be allocated is an error of the compile; only a device
         // with no device addresses (no Metal 3) runs every seat's launches of its own
         let mut probe = device.allocate(4)?;
@@ -656,6 +721,7 @@ impl StreamKernels {
             attn_prep: pipeline("stream_attn_prep_one_row_f32")?,
             lone_route_gate_up,
             lone_down_combine,
+            codes,
             seats: StreamSeats {
                 addresses: MetalBinding::places(vec![&mut probe], STREAM_MOST_PLACES).is_some(),
                 qsa_prep: pipeline("stream_qsa_prep_seats_f32")?,
@@ -2528,6 +2594,7 @@ impl StreamKernels {
     pub(crate) fn gate_up<'a>(
         &'a self,
         shape: RoutedShape,
+        road: ExpertRoad,
         gate: ExpertStack,
         up: ExpertStack,
         gate_planes: impl KernelInput<'a>,
@@ -2547,8 +2614,18 @@ impl StreamKernels {
                 ),
             });
         }
-        let (pipeline, threads) =
-            stack_pipeline((&self.gate_up, &self.affine_gate_up), gate, shape.hidden())?;
+        let (pipeline, threads, tiles) = match road {
+            ExpertRoad::Lanes => {
+                let (pipeline, threads) =
+                    stack_pipeline((&self.gate_up, &self.affine_gate_up), gate, shape.hidden())?;
+                (pipeline, threads, shape.expert_groups(gate, shape.width()))
+            }
+            ExpertRoad::Codes => (
+                self.codes_pipeline("stream_codes_gate_up_affine", gate, |codes| &codes.gate_up)?,
+                CODES_SPLIT * SIMD_WIDTH,
+                [shape.work_items(), shape.width().div_ceil(CODES_COLUMNS), 1],
+            ),
+        };
         let words = gate.words(shape.width(), shape.hidden(), up, shape.top_k())?;
         at_least(
             "gate_planes",
@@ -2577,7 +2654,7 @@ impl StreamKernels {
                 activated.bind(),
                 MetalBinding::Inline(words),
             ],
-            shape.expert_groups(gate, shape.width()),
+            tiles,
             [threads, 1, 1],
         ))
     }
@@ -2588,19 +2665,62 @@ impl StreamKernels {
     pub(crate) fn routed_one_row_serves(
         &self,
         shape: RoutedShape,
+        road: ExpertRoad,
         (gate, up, down): (ExpertStack, ExpertStack, ExpertStack),
     ) -> bool {
-        let pipeline = |stack: ExpertStack, family: &ByHeader| match stack.format {
-            BlockFormat::Affine(setting) => affine_expert_index(setting.bits(), setting.group())
-                .and_then(|index| family.of(index, setting))
-                .is_some(),
-            _ => false,
+        let runs = |stack: ExpertStack, family: &ByHeader, threads: usize| {
+            affine_pipeline(stack, family)
+                .is_some_and(|pipeline| pipeline.max_threads_per_threadgroup() >= threads)
         };
         shape.rows() == 1
             && shape.top_k() <= ROUTE_MOST_TOP_K
             && gate.pairs_with(up)
-            && pipeline(gate, &self.route_gate_up_one_row)
-            && pipeline(down, &self.down_combine_one_row)
+            && match road {
+                ExpertRoad::Lanes => {
+                    runs(gate, &self.route_gate_up_one_row, ONE_ROW_GATE_UP_THREADS)
+                        && runs(down, &self.down_combine_one_row, ONE_ROW_GATE_UP_THREADS)
+                }
+                ExpertRoad::Codes => {
+                    shape.width().is_multiple_of(CODES_ROUTED_COLUMNS)
+                        && self.codes.as_ref().is_some_and(|codes| {
+                            runs(gate, &codes.route_gate_up_one_row, ROUTE_THREADS)
+                                && runs(
+                                    down,
+                                    &codes.down_combine_one_row,
+                                    shape.top_k() * CODES_SPLIT * SIMD_WIDTH,
+                                )
+                        })
+                }
+            }
+    }
+
+    /// **Whether the expert products of these stacks run over the codes on this device** ([`ExpertRoad::Codes`]): MLX affine
+    /// stacks, the gate and up a pair, on matrix units that take operands laid out by hand.
+    pub(crate) fn codes_serve(
+        &self,
+        (gate, up, down): (ExpertStack, ExpertStack, ExpertStack),
+    ) -> bool {
+        gate.pairs_with(up)
+            && self.codes.as_ref().is_some_and(|codes| {
+                affine_pipeline(gate, &codes.gate_up).is_some()
+                    && affine_pipeline(down, &codes.down).is_some()
+            })
+    }
+
+    fn codes_pipeline<'a>(
+        &'a self,
+        kernel: &'static str,
+        stack: ExpertStack,
+        family: impl Fn(&'a StreamCodes) -> &'a ByHeader,
+    ) -> Result<&'a MetalPipeline, MetalError> {
+        let codes = self.codes.as_ref().ok_or(MetalError::InvalidShape {
+            kernel,
+            reason: NO_CODES.to_owned(),
+        })?;
+        affine_pipeline(stack, family(codes)).ok_or_else(|| MetalError::InvalidShape {
+            kernel,
+            reason: format!("no product over the codes reads {:?}", stack.format),
+        })
     }
 
     /// **A pass of one row's route with its routed gate and up products** (`stream_route_gate_up_one_row_affine`): what
@@ -2610,6 +2730,7 @@ impl StreamKernels {
     pub(crate) fn route_gate_up_one_row<'a>(
         &'a self,
         shape: RoutedShape,
+        road: ExpertRoad,
         (gate, up): (ExpertStack, ExpertStack),
         (gate_planes, up_planes): (impl KernelInput<'a>, impl KernelInput<'a>),
         (logits, input): (impl KernelInput<'a>, impl KernelInput<'a>),
@@ -2641,8 +2762,21 @@ impl StreamKernels {
         let BlockFormat::Affine(setting) = gate.format else {
             return Err(refused(format!("a stack of {:?}", gate.format)));
         };
+        let (family, tiles, threads) = match (road, self.codes.as_ref()) {
+            (ExpertRoad::Lanes, _) => (
+                &self.route_gate_up_one_row,
+                shape.width().div_ceil(32),
+                ONE_ROW_GATE_UP_THREADS,
+            ),
+            (ExpertRoad::Codes, Some(codes)) => (
+                &codes.route_gate_up_one_row,
+                shape.width() / CODES_ROUTED_COLUMNS,
+                ROUTE_THREADS,
+            ),
+            (ExpertRoad::Codes, None) => return Err(refused(NO_CODES.to_owned())),
+        };
         let pipeline = affine_expert_index(setting.bits(), setting.group())
-            .and_then(|index| self.route_gate_up_one_row.of(index, setting))
+            .and_then(|index| family.of(index, setting))
             .ok_or_else(|| refused(format!("no product of {setting:?} runs on this device")))?;
         let words = gate.words(shape.width(), shape.hidden(), up, shape.top_k())?;
         at_least("logits", logits.byte_len(), shape.logits_bytes())?;
@@ -2685,8 +2819,8 @@ impl StreamKernels {
                 MetalBinding::Inline(shape.route_words()),
                 MetalBinding::Inline(words),
             ],
-            [shape.top_k(), shape.width().div_ceil(32), 1],
-            [ONE_ROW_GATE_UP_THREADS, 1, 1],
+            [shape.top_k(), tiles, 1],
+            [threads, 1, 1],
         ))
     }
 
@@ -2697,6 +2831,7 @@ impl StreamKernels {
     pub(crate) fn down_combine_one_row<'a>(
         &'a self,
         shape: RoutedShape,
+        road: ExpertRoad,
         down: ExpertStack,
         planes: impl KernelInput<'a>,
         (activated, ids, weights, shared, gates): (
@@ -2722,8 +2857,17 @@ impl StreamKernels {
         let BlockFormat::Affine(setting) = down.format else {
             return Err(refused(format!("a stack of {:?}", down.format)));
         };
+        let (family, threads) = match (road, self.codes.as_ref()) {
+            (ExpertRoad::Lanes, _) => (&self.down_combine_one_row, ONE_ROW_GATE_UP_THREADS),
+            (ExpertRoad::Codes, Some(codes)) => (
+                &codes.down_combine_one_row,
+                shape.top_k() * CODES_SPLIT * SIMD_WIDTH,
+            ),
+            (ExpertRoad::Codes, None) => return Err(refused(NO_CODES.to_owned())),
+        };
         let pipeline = affine_expert_index(setting.bits(), setting.group())
-            .and_then(|index| self.down_combine_one_row.of(index, setting))
+            .and_then(|index| family.of(index, setting))
+            .filter(|pipeline| pipeline.max_threads_per_threadgroup() >= threads)
             .ok_or_else(|| refused(format!("no product of {setting:?} runs on this device")))?;
         let words = down.words(shape.hidden(), shape.width(), down, shape.top_k())?;
         at_least(
@@ -2750,7 +2894,7 @@ impl StreamKernels {
                 MetalBinding::Inline(words),
             ],
             [shape.hidden().div_ceil(32), 1, 1],
-            [ONE_ROW_GATE_UP_THREADS, 1, 1],
+            [threads, 1, 1],
         ))
     }
 
@@ -3083,6 +3227,7 @@ impl StreamKernels {
     pub(crate) fn down<'a>(
         &'a self,
         shape: RoutedShape,
+        road: ExpertRoad,
         down: ExpertStack,
         planes: impl KernelInput<'a>,
         activated: impl KernelInput<'a>,
@@ -3090,8 +3235,22 @@ impl StreamKernels {
         items: impl KernelInput<'a>,
         outputs: impl KernelOutput<'a>,
     ) -> Result<MetalDispatch<'a>, MetalError> {
-        let (pipeline, threads) =
-            stack_pipeline((&self.down, &self.affine_down), down, shape.width())?;
+        let (pipeline, threads, tiles) = match road {
+            ExpertRoad::Lanes => {
+                let (pipeline, threads) =
+                    stack_pipeline((&self.down, &self.affine_down), down, shape.width())?;
+                (pipeline, threads, shape.expert_groups(down, shape.hidden()))
+            }
+            ExpertRoad::Codes => (
+                self.codes_pipeline("stream_codes_down_affine", down, |codes| &codes.down)?,
+                CODES_SPLIT * SIMD_WIDTH,
+                [
+                    shape.work_items(),
+                    shape.hidden().div_ceil(CODES_DOWN_ROWS),
+                    1,
+                ],
+            ),
+        };
         let words = down.words(shape.hidden(), shape.width(), down, shape.top_k())?;
         at_least(
             "planes",
@@ -3112,7 +3271,7 @@ impl StreamKernels {
                 outputs.bind(),
                 MetalBinding::Inline(words),
             ],
-            shape.expert_groups(down, shape.hidden()),
+            tiles,
             [threads, 1, 1],
         ))
     }

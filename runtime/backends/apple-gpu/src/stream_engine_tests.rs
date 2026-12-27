@@ -33,7 +33,7 @@ const RELEASE: &str = "mlx/Qwen4-35B-A3B-oQ4e-mtp";
 const SEAT_WINDOW: usize = 1_024;
 
 /// The oracle test's seats: a (the prompt and the greedy steps), b, c, d and e (the rows alone and in batches).
-const SEATS: usize = 5;
+const SEATS: usize = 7;
 
 /// The decode steps after each prompt.
 const DECODES: usize = 8;
@@ -483,7 +483,9 @@ fn oracle_road(bf16: bool) {
     // engine compiled after an earlier one (an earlier test of this process) takes none. The code is compiled here
     // first, held through the measurement, and counted as what the process's first compile took, alone or after
     // another test
-    let _code = crate::stream_kernels::StreamKernels::compile(device).expect("the Stream kernels");
+    let hand_layout = crate::kernels::hand_layout_of(device).expect("the layout probe");
+    let _code = crate::stream_kernels::StreamKernels::compile(device, hand_layout)
+        .expect("the Stream kernels");
     let code_held = crate::stream_kernels::StreamKernels::first_compile_held()
         .expect("the process's first compile measured") as u64;
     let before_the_engine = device.device_allocated_bytes();
@@ -581,6 +583,7 @@ fn oracle_road(bf16: bool) {
         seats.push(seat);
     }
     let (a, b, c, d, e) = (seats[0], seats[1], seats[2], seats[3], seats[4]);
+    let (f, g) = (seats[5], seats[6]);
     // the served default (plan role 23): a pass of one decode row runs its MLX affine products in its own order
     engine.set_lone_decode_row(true);
     // seat a: the prompt as the server runs it (chunks of the load's prompt pass, each marked a prompt chunk's, so the
@@ -666,12 +669,13 @@ fn oracle_road(bf16: bool) {
         DECODES - 1,
         (DECODES - 1) as f64 / decode_seconds,
     );
-    // **A decode row alone and in a batch**: seats b, c, d and e take the prompt alone (the same passes as a); c's first
+    // **A decode row alone and in a batch**: seats b to g take the prompt alone (the same passes as a); c's first
     // decode row runs alone in its own order, as a's did (role 23). b's runs beside a's in one pass with role 23 on (the
-    // served default: a pass of two rows is never a lone row's), d's alone under `--decode-precision exact`, and e's
-    // beside c's with role 23 off: the three rows' bits are equal.
+    // served default: a pass of two rows is never a lone row's, and its expert products run over the codes), and f's and
+    // g's beside each other so: the three rows' bits are equal. d's runs alone under `--decode-precision exact` and e's
+    // beside c's with role 23 off: those two rows' bits are equal.
     engine.set_prompt_rows(true);
-    for &seat in &[b, c, d, e] {
+    for &seat in &[b, c, d, e, f, g] {
         let mut at = 0_usize;
         for pass in prompt.chunks(crate::placement::METAL_PROMPT_PASS as usize) {
             let keys: Vec<_> = pass
@@ -712,6 +716,35 @@ fn oracle_road(bf16: bool) {
         .expect("a and b in one pass")
         .rows;
     side.commit(histories);
+    // f and g side by side through seat a's tokens: every decode step a pass of two rows
+    let mut served_rows = Vec::new();
+    for (step, token) in generated[..DECODES - 1].iter().enumerate() {
+        let at = prompt.len() + step;
+        let histories = staged(
+            &mut side,
+            &mut engine,
+            &[key(f, *token, at), key(g, *token, at)],
+        );
+        let mut twins = engine
+            .step_batch(
+                device,
+                &arena,
+                &[(f, at, *token), (g, at, *token)],
+                &[Pick::Logits, Pick::Logits],
+            )
+            .expect("f and g in one pass")
+            .rows;
+        side.commit(histories);
+        let twin = twins.split_off(vocabulary);
+        assert!(
+            twins
+                .iter()
+                .zip(&twin)
+                .all(|(left, right)| left.to_bits() == right.to_bits()),
+            "step {step}: the twins of one pass answer one row's bits"
+        );
+        served_rows.push(twins);
+    }
     engine.set_lone_decode_row(false);
     let histories = staged(&mut side, &mut engine, &[key(d, token, at)]);
     let exact_alone = engine
@@ -719,6 +752,17 @@ fn oracle_road(bf16: bool) {
         .expect("d alone")
         .rows;
     side.commit(histories);
+    // d goes on through seat a's tokens in the exact order: what the rows of f and g are held to
+    let mut exact_rows = vec![exact_alone.clone()];
+    for (step, token) in generated[..DECODES - 1].iter().enumerate().skip(1) {
+        let at = prompt.len() + step;
+        let histories = staged(&mut side, &mut engine, &[key(d, *token, at)]);
+        let answer = engine
+            .step_batch(device, &arena, &[(d, at, *token)], &[Pick::Logits])
+            .expect("a decode step in the exact order");
+        side.commit(histories);
+        exact_rows.push(answer.rows);
+    }
     // role 23 off: e beside c (c one lone step past its prompt)
     let histories = staged(
         &mut side,
@@ -746,14 +790,24 @@ fn oracle_road(bf16: bool) {
         engine_rows
             .iter()
             .chain([&alone, &exact_alone, &batch, &exact_batch])
+            .chain(&served_rows)
+            .chain(&exact_rows)
             .all(|row| row.iter().all(|value| value.is_finite())),
         "a row of numbers"
     );
     assert_eq!(
-        bits(&exact_alone),
+        bits(&served_rows[0]),
         bits(&batch[vocabulary..]),
-        "a decode row's bits alone (exact) and in a batch with role 23 on"
+        "a decode row's bits in two passes of several rows with role 23 on"
     );
+    // the order over the codes is lossy to the exact one, never equal by accident of a road not taken
+    if crate::kernels::hand_layout_of(device).expect("the layout probe") {
+        assert_ne!(
+            bits(&exact_alone),
+            bits(&batch[vocabulary..]),
+            "the expert products over the codes ran"
+        );
+    }
     assert_eq!(
         bits(&exact_alone),
         bits(&exact_batch[vocabulary..]),
@@ -853,13 +907,46 @@ fn oracle_road(bf16: bool) {
         );
         assert!(misses.is_empty(), "flips past {margin}: {misses:?}");
     }
+    // **The several-row order against the exact one and the oracle** (role 23 on, seat f's rows): that its bits differ from
+    // the exact order's says the products over the codes ran, this says they are right. Over the words the reference gives
+    // at least `LIKELY`, no log probability lies further from the exact order's than `SERVED_FROM_EXACT` and from the
+    // oracle's than `SERVED_FROM_ORACLE`, and where the reference's first word stands further than that above its second,
+    // the greedy pick is that word. All steps but one stand within `SERVED_NEAR_EXACT` of the exact order.
+    let mut strays = Vec::new();
+    let mut apart = 0;
+    for (step, (row, exact)) in served_rows.iter().zip(&exact_rows).enumerate() {
+        let (own, picked) = (log_softmax(row), argmax(row));
+        for (name, reference, bound) in [
+            ("exact order", exact, SERVED_FROM_EXACT),
+            ("oracle", &oracle[prompt.len() + step], SERVED_FROM_ORACLE),
+        ] {
+            let (theirs, top) = (log_softmax(reference), argmax(reference));
+            let likely = own.iter().zip(&theirs).filter(|(_, o)| **o >= LIKELY.ln());
+            let far = likely.fold(0.0_f64, |far, (c, o)| far.max((c - o).abs()));
+            let others = theirs.iter().enumerate().filter(|(word, _)| *word != top);
+            let second = others.fold(f64::NEG_INFINITY, |second, (_, value)| second.max(*value));
+            let gap = theirs[top] - second;
+            eprintln!(
+                "several rows, step {step}: an output row lies {far:.4} from the {name}, pick {picked} of {top}, whose margin is {gap:.4}"
+            );
+            apart += usize::from(name == "exact order" && far > SERVED_NEAR_EXACT);
+            if far > bound || (gap > bound && picked != top) {
+                strays.push(format!(
+                    "step {step}: {far:.4} from the {name}, pick {picked} of {top}"
+                ));
+            }
+        }
+    }
+    assert!(strays.is_empty(), "rows past their bounds: {strays:?}");
+    assert!(apart <= 1, "{apart} steps apart from the exact order");
     // **The goldens of this device class** (bits are equal within a device class, not across): seat a's rows, its
     // decode rows each alone in its own order (role 23: the read split by branch, and the routed block and the dense in-
     // and out-projections in MLX's `qmv` order, the ADR-0050 amendments of 2026-12-12 and 2026-12-14; the head and the
     // n-gram products in the 2026-12-07 order), against
     // `qwen4-35b-a3b-lone-row-digests-apple-<class>.txt`; the rows of the batch's order (d's decode row alone under
     // `--decode-precision exact`, and a and b in one pass) against `qwen4-35b-a3b-digests-apple-<class>.txt` (a's row
-    // there reads the history its lone steps wrote, so it moves with the lone order; d's never does)
+    // there reads the history its lone steps wrote, so it moves with the lone order; d's never does; the two rows of the
+    // pass moved with the ADR-0050 amendment of 2026-12-27, the expert products over the codes)
     if !bf16 {
         return;
     }
@@ -2279,7 +2366,8 @@ fn qwen4_35b_a3b_a_prompts_rows_take_one_road_at_any_pass_width() {
 /// the seats in pairs, in threes (3, 3 and 2), all eight in one pass. Every row is finite and each seat's rows are the
 /// same bits on the four. A pass of several seats runs the seats forms (each attention and recurrent launch once over
 /// every run, a run's records by their addresses), a seat alone each run's own launches, so the test holds the one to
-/// the other.
+/// the other. Then the pairs, the threes and the eight again with role 23 on, the served default, whose expert products run
+/// over the codes in an order of their own (the ADR-0050 amendment of 2026-12-27): the same bits on the three.
 /// Mutation: the masked attention walking 16 SIMD groups where the pass holds more than one row (32 where it holds one)
 /// fails it.
 /// `cargo test --release -p tenta-backend-apple-gpu --features apple-gpu --lib qwen4_35b_a3b_selected_decode_rows_are_their_own_alone_and_in_batches_of_two_and_eight -- --ignored --nocapture`
@@ -2319,11 +2407,14 @@ fn qwen4_35b_a3b_selected_decode_rows_are_their_own_alone_and_in_batches_of_two_
     let chunk = crate::placement::METAL_PROMPT_PASS as usize;
     // each way's rows: `rows[seat][step]` as bits
     let mut ways: Vec<(&str, Vec<Vec<Vec<u32>>>)> = Vec::new();
-    for (label, batch) in [
-        ("alone", 1_usize),
-        ("pairs", 2),
-        ("threes", 3),
-        ("eight", SEATS),
+    for (label, batch, served) in [
+        ("alone", 1_usize, false),
+        ("pairs", 2, false),
+        ("threes", 3, false),
+        ("eight", SEATS, false),
+        ("served pairs", 2, true),
+        ("served threes", 3, true),
+        ("served eight", SEATS, true),
     ] {
         let mut side =
             tenta_serving::side_rows::side_rows_of_document(&landed.document, landed.files.clone())
@@ -2346,8 +2437,8 @@ fn qwen4_35b_a3b_selected_decode_rows_are_their_own_alone_and_in_batches_of_two_
             None,
         )
         .expect("the engine");
-        // `--decode-precision exact`: a lone decode row runs the batch's order
-        engine.set_lone_decode_row(false);
+        // off is `--decode-precision exact`: one order for every pass; on, a pass of several rows has the served one
+        engine.set_lone_decode_row(served);
         engine.set_expert_operands(RATE_OPERANDS);
         engine
             .cut_pass_scratch(device, crate::placement::METAL_PROMPT_PASS)
@@ -2420,19 +2511,36 @@ fn qwen4_35b_a3b_selected_decode_rows_are_their_own_alone_and_in_batches_of_two_
         ways.push((label, rows));
         drop(engine);
     }
-    let (_, reference) = &ways[0];
-    for (label, rows) in &ways[1..] {
-        for seat in 0..SEATS {
-            for step in 0..SELECTED_DECODES {
-                assert!(
-                    rows[seat][step] == reference[seat][step],
-                    "{label}: seat {seat}'s decode row {step} (at {} positions) differs from its row alone",
-                    prompts[seat].len() + step
-                );
+    for own in [&ways[..4], &ways[4..]] {
+        let (first, reference) = &own[0];
+        for (label, rows) in &own[1..] {
+            for seat in 0..SEATS {
+                for step in 0..SELECTED_DECODES {
+                    assert!(
+                        rows[seat][step] == reference[seat][step],
+                        "{label}: seat {seat}'s decode row {step} (at {} positions) differs from {first}'s",
+                        prompts[seat].len() + step
+                    );
+                }
             }
         }
     }
 }
+
+/// The least probability of the oracle's words whose log probability a pass of several rows is held to.
+const LIKELY: f64 = 1e-3;
+
+/// **How far a pass of several rows may lie from the exact order** in the log probability of a word that order gives at least
+/// [`LIKELY`], role 23 on (the expert products over the codes, the ADR-0050 amendment of 2026-12-27). Measured on one M5
+/// Max over the fourteen steps of the two prompt roads: 0.342 at most, on the one step whose pick differed too (the exact
+/// order's first word led by 0.055 there).
+const SERVED_FROM_EXACT: f64 = 0.5;
+
+/// How far all steps of a run but one may lie from it: the thirteen others lay 0.0054 away at most.
+const SERVED_NEAR_EXACT: f64 = 0.02;
+
+/// The same from the oracle: 1.14 at most over those steps, where a lone row, in an order of its own, lay as far (1.15).
+const SERVED_FROM_ORACLE: f64 = 1.5;
 
 /// The decode steps of [`qwen4_35b_a3b_selected_decode_rows_are_their_own_alone_and_in_batches_of_two_and_eight`].
 const SELECTED_DECODES: usize = 4;
@@ -3587,6 +3695,8 @@ fn records_agree(
 /// for every `j` from 0 to 8 each verify row is the plain step's bits, the record after the commit (the recurrent layers'
 /// states and windows, the n-gram history, each ring's open slots) is byte for byte the one after `j` plain steps, the
 /// seat stands at its prompt and `j`, and its next plain step (the draft's token `j`) answers the plain row `j`.
+/// With role 23 on (the served default) the rows and records are held to the plain steps of a pass of two rows, whose
+/// expert products run over the codes as a verify's do (the ADR-0050 amendment of 2026-12-27).
 ///
 /// Mutations, each seen to fail once: the replay without its value-head order (`with_order` dropped: a recurrent
 /// layer's state after a commit of 1), the rings' replay left out (`stream_replay`'s `qsa_ring`: an open ring slot after a
@@ -3697,7 +3807,9 @@ fn qwen4_35b_a3b_verify_rows_and_commits_are_plain_steps() {
             .expect("the commit");
         side.commit_kept(seat as u32, kept);
     };
-    let check = |engine: &mut HybridEngine,
+    type Reference = (Vec<Vec<u32>>, Vec<Vec<(bool, Vec<u8>)>>);
+    let check = |references: &[Reference],
+                 engine: &mut HybridEngine,
                  seat: usize,
                  prompt: usize,
                  which: usize,
@@ -3730,7 +3842,7 @@ fn qwen4_35b_a3b_verify_rows_and_commits_are_plain_steps() {
             );
         }
         commit(&mut engine, &mut side, seat, kept);
-        check(&mut engine, seat, long.len(), 0, kept, "alone");
+        check(&references, &mut engine, seat, long.len(), 0, kept, "alone");
         if kept < ROWS {
             let next = plain_step(
                 device,
@@ -3771,8 +3883,17 @@ fn qwen4_35b_a3b_verify_rows_and_commits_are_plain_steps() {
         }
         commit(&mut engine, &mut side, first, kept);
         commit(&mut engine, &mut side, second, ROWS - kept);
-        check(&mut engine, first, long.len(), 0, kept, "batch");
         check(
+            &references,
+            &mut engine,
+            first,
+            long.len(),
+            0,
+            kept,
+            "batch",
+        );
+        check(
+            &references,
             &mut engine,
             second,
             short.len(),
@@ -3784,61 +3905,113 @@ fn qwen4_35b_a3b_verify_rows_and_commits_are_plain_steps() {
         give_back(&mut engine, &mut side, second);
         eprintln!("kept {kept}: rows and records are the plain steps', alone and in a batch");
     }
-    // **role 23 on** (the served default): a verify is never a lone decode row, so its rows are still the plain steps'
-    // (the batch order's), alone and beside another seat
+    // **role 23 on** (the served default): a verify is never a lone decode row, so its rows and the records its commits
+    // leave are those of the plain steps of a pass of two rows, whose expert products run over the codes too, alone and
+    // beside another seat
     engine.set_lone_decode_row(true);
-    let seat = seat_of(&mut engine, &mut side, long);
-    let rows = verify(&mut engine, &mut side, &[(seat, long.len(), long_draft)]);
-    assert!(
-        rows == references[0].0,
-        "alone with role 23 on: the verify rows are not the plain steps'"
-    );
-    commit(&mut engine, &mut side, seat, ROWS);
-    check(
-        &mut engine,
-        seat,
-        long.len(),
-        0,
-        ROWS,
-        "alone with role 23 on",
-    );
-    give_back(&mut engine, &mut side, seat);
-    let (first, second) = (
+    let mut served = [
+        (Vec::new(), Vec::new()),
+        (Vec::<Vec<u32>>::new(), Vec::new()),
+    ];
+    let pair = [
         seat_of(&mut engine, &mut side, long),
         seat_of(&mut engine, &mut side, short),
-    );
-    let rows = verify(
-        &mut engine,
-        &mut side,
-        &[
-            (first, long.len(), long_draft),
-            (second, short.len(), short_draft),
-        ],
-    );
-    assert!(
-        rows[..ROWS] == references[0].0[..] && rows[ROWS..] == references[1].0[..],
-        "batch with role 23 on: the verify rows are not the plain steps'"
-    );
-    commit(&mut engine, &mut side, first, ROWS);
-    commit(&mut engine, &mut side, second, ROWS);
-    check(
-        &mut engine,
-        first,
-        long.len(),
-        0,
-        ROWS,
-        "batch with role 23 on",
-    );
-    check(
-        &mut engine,
-        second,
-        short.len(),
-        1,
-        ROWS,
-        "batch beside with role 23 on",
-    );
-    give_back(&mut engine, &mut side, first);
-    give_back(&mut engine, &mut side, second);
+    ];
+    for (own, seat) in served.iter_mut().zip(pair) {
+        own.1.push(engine.stream_record_bytes(seat));
+    }
+    for offset in 0..ROWS {
+        let step = [
+            (pair[0], long.len() + offset, long_draft[offset]),
+            (pair[1], short.len() + offset, short_draft[offset]),
+        ];
+        let histories = staged(
+            &mut side,
+            &mut engine,
+            &step.map(|(seat, at, token)| key(seat, token, at)),
+        );
+        let rows = engine
+            .step_batch(device, &arena, &step, &[Pick::Logits, Pick::Logits])
+            .expect("a step of two rows")
+            .rows;
+        side.commit(histories);
+        for ((own, row), seat) in served
+            .iter_mut()
+            .zip(rows.chunks_exact(vocabulary))
+            .zip(pair)
+        {
+            own.0
+                .push(row.iter().map(|value| value.to_bits()).collect::<Vec<_>>());
+            own.1.push(engine.stream_record_bytes(seat));
+        }
+    }
+    for seat in pair {
+        give_back(&mut engine, &mut side, seat);
+    }
+    if crate::kernels::hand_layout_of(device).expect("the layout probe") {
+        assert!(
+            served[0].0 != references[0].0,
+            "the expert products over the codes ran"
+        );
+    }
+    references = served.into();
+    for kept in [3, ROWS] {
+        let seat = seat_of(&mut engine, &mut side, long);
+        let rows = verify(&mut engine, &mut side, &[(seat, long.len(), long_draft)]);
+        assert!(
+            rows == references[0].0,
+            "alone with role 23 on: the verify rows are not the steps' of two rows"
+        );
+        commit(&mut engine, &mut side, seat, kept);
+        check(
+            &references,
+            &mut engine,
+            seat,
+            long.len(),
+            0,
+            kept,
+            "alone with role 23 on",
+        );
+        give_back(&mut engine, &mut side, seat);
+        let (first, second) = (
+            seat_of(&mut engine, &mut side, long),
+            seat_of(&mut engine, &mut side, short),
+        );
+        let rows = verify(
+            &mut engine,
+            &mut side,
+            &[
+                (first, long.len(), long_draft),
+                (second, short.len(), short_draft),
+            ],
+        );
+        assert!(
+            rows[..ROWS] == references[0].0[..] && rows[ROWS..] == references[1].0[..],
+            "batch with role 23 on: the verify rows are not the steps' of two rows"
+        );
+        commit(&mut engine, &mut side, first, kept);
+        commit(&mut engine, &mut side, second, ROWS - kept);
+        check(
+            &references,
+            &mut engine,
+            first,
+            long.len(),
+            0,
+            kept,
+            "batch with role 23 on",
+        );
+        check(
+            &references,
+            &mut engine,
+            second,
+            short.len(),
+            1,
+            ROWS - kept,
+            "batch beside with role 23 on",
+        );
+        give_back(&mut engine, &mut side, first);
+        give_back(&mut engine, &mut side, second);
+    }
 }
 
 /// **A DFlash 2 draft on the Metal Stream program is its seat's own bits, whatever road its prompt took and whatever
