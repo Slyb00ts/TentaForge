@@ -193,7 +193,8 @@ tenta --model <m> <command> ... [--backend <amd|apple-gpu>] [--diagnostics <name
                      card runs every layer as one rank of a tensor-parallel group, holding its
                      shards of the split tensors and every replicated one (ABI 23 group 25); the
                      backend answers what each rank holds before the load and the links it
-                     measured after it
+                     measured after it. `tensor` is the default of NemoChonk Nano's MXFP4 release
+                     over four RTX 3090s
                      `replicas`: one complete copy of the model on each card, behind one name and
                      one socket (TF-P02-109, ADR-0061); a request goes to the replica whose prefix
                      cache holds most of its prompt, else the least loaded, and answers are the
@@ -930,7 +931,8 @@ struct Arguments {
     /// the engine fits to the cards itself.
     split: Option<Vec<u32>>,
     /// **Whether `--devices` runs the model as a tensor-parallel group** (`--span tensor`, ABI 23
-    /// group 25) rather than a span of layer ranges (`--span layers`, the default).
+    /// group 25) rather than a span of layer ranges (`--span layers`, the default but where a row of
+    /// [`backend::GROUP_SPAN_ROWS`] names the load).
     tensor_span: bool,
     /// **Whether `--devices` runs one complete copy of the model on each card** (`--span
     /// replicas`, TF-P02-109, ADR-0061): data-parallel replicas behind one name and one socket.
@@ -5442,6 +5444,14 @@ where
         }
     }
     let nvme_seal = nvme_seal_of(parser.nvme_seal.take().as_deref(), parser.nvme.is_some())?;
+    // a span of one text model that says nothing of its road takes the one its row names; a split, a topology, a tower and a
+    // member are words of a road of their own
+    let group_by_default = parser.span.is_none()
+        && parser.split.is_none()
+        && parser.topology.is_none()
+        && parser.mmproj.is_none()
+        && parser.member.is_none()
+        && matches!(&*parser.models, [one] if backend::spans_as_a_group(backend, &devices, &one.path));
     let arguments = Arguments {
         agreement_ram: std::sync::OnceLock::new(),
         models_keep_no_image: std::sync::OnceLock::new(),
@@ -5488,7 +5498,7 @@ where
                 .take()
                 .filter(|word| word != "replicas")
                 .as_deref(),
-        )?,
+        )? || group_by_default,
         topology: std::mem::take(&mut parser.topology),
         member: parser
             .member
@@ -10759,13 +10769,14 @@ fn span_cards(
         _ => {}
     }
     // A tensor group runs every layer. Nano's GDP order is validated
-    // by span_model against the declared pair, never by a pipeline cut.
+    // by the backend against the declared cards, never by a pipeline cut.
     let stages = if arguments.tensor_span && shape.gdp != [0; 4] {
-        if arguments.backend != backend::Backend::Amd
-            || ordinals.len() != 2
-            || shape != tenta_serving::plugin::ModelShapeRepr::nemochonk_nano()
-        {
-            return Err(io::Error::other("this GDP span requires the AMD Nano pair"));
+        let runs = arguments.backend.is_nvidia()
+            || arguments.backend == backend::Backend::Amd && ordinals.len() == 2;
+        if !runs || shape != tenta_serving::plugin::ModelShapeRepr::nemochonk_nano() {
+            return Err(io::Error::other(
+                "NemoChonk Nano runs as a tensor group on two AMD cards and on NVIDIA's",
+            ));
         }
         None
     } else if shape.gdp != [0; 4] && !arguments.backend.is_nvidia() {
@@ -23798,6 +23809,7 @@ mod tests {
             let head = super::backend::DrafterSizing::NanoMtp {
                 image_bytes: 1 << 30,
                 window: 32_768,
+                head: None,
             };
             let amd = super::backend::Backend::Amd;
             let least = super::backend::pool_a_drafter_drafts_in(amd, &head, 33_024).unwrap();

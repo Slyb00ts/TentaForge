@@ -18,6 +18,8 @@ pub enum Int8Weights {
     Mxfp4,
     /// The same numbers turned by columns ([`columns`](super::columns)).
     Mxfp4Columns,
+    /// The same numbers in the tiles of a tensor group's chain ([`tiles`](super::tiles)).
+    Mxfp4Tiles,
     /// A `Q8_0` matrix's copy with one scale for 128 columns ([`spans`](super::spans)).
     Spans,
     Q6K,
@@ -163,7 +165,7 @@ impl Int8Weights {
     pub(super) const fn unit(self) -> [u32; 2] {
         match self {
             Self::Q8_0 => [128, 136],
-            Self::Mxfp4 | Self::Mxfp4Columns => [128, 68],
+            Self::Mxfp4 | Self::Mxfp4Columns | Self::Mxfp4Tiles => [128, 68],
             Self::Spans => [256, super::spans::UNIT],
             Self::Q6K => [256, 210],
             Self::Q5K => [256, 176],
@@ -189,6 +191,7 @@ impl Int8Weights {
             Self::Q8_0
             | Self::Mxfp4
             | Self::Mxfp4Columns
+            | Self::Mxfp4Tiles
             | Self::Spans
             | Self::Q6K
             | Self::Q5K
@@ -202,7 +205,7 @@ impl Int8Weights {
     pub(super) const fn stage_is_a_span(self) -> bool {
         matches!(
             self,
-            Self::Q8_0 | Self::Mxfp4 | Self::Mxfp4Columns | Self::Spans
+            Self::Q8_0 | Self::Mxfp4 | Self::Mxfp4Columns | Self::Mxfp4Tiles | Self::Spans
         )
     }
 
@@ -215,7 +218,7 @@ impl Int8Weights {
         match self {
             Self::Q8_0 => &Q8_0,
             Self::Mxfp4 => &MXFP4,
-            Self::Mxfp4Columns => &[],
+            Self::Mxfp4Columns | Self::Mxfp4Tiles => &[],
             Self::Spans => &SPANS,
             Self::Q6K => &Q6_K,
             Self::Q5K => &Q5_K,
@@ -252,6 +255,9 @@ impl Int8Weights {
     pub(super) const fn pitch(self) -> u32 {
         if matches!(self, Self::Mxfp4Columns) {
             return super::columns::PITCH;
+        }
+        if matches!(self, Self::Mxfp4Tiles) {
+            return super::tiles::PITCH;
         }
         let (fields, mut i, mut pieces) = (self.fields(), 0, 0);
         while i < fields.len() {
@@ -290,10 +296,17 @@ impl Int8Weights {
         self.grid()[1] > 0
     }
 
-    /// Bytes of one row of `columns`, for whole pairs of spans alone, so that eight rows are whole 16-byte pieces.
+    /// Whether 16 rows of a matrix lie together in tiles, so that their first row says where all of them are.
+    pub(super) const fn tiled(self) -> bool {
+        matches!(self, Self::Mxfp4Tiles)
+    }
+
+    /// Bytes of one row of `columns`, for whole pairs of spans alone, so that eight rows are whole 16-byte pieces. Tiles are
+    /// whole pieces over any span.
     #[must_use]
     pub const fn stride(self, columns: u32) -> Option<u32> {
-        if columns == 0 || !columns.is_multiple_of(2 * SPAN) || columns > 1 << 16 {
+        let least = if self.tiled() { SPAN } else { 2 * SPAN };
+        if columns == 0 || !columns.is_multiple_of(least) || columns > 1 << 16 {
             return None;
         }
         let [unit, bytes] = self.unit();
@@ -306,6 +319,7 @@ impl Int8Weights {
             Self::Q8_0 => "q8_0",
             Self::Mxfp4 => "mxfp4",
             Self::Mxfp4Columns => "mxfp4_columns",
+            Self::Mxfp4Tiles => "mxfp4_tiles",
             Self::Spans => "spans",
             Self::Q6K => "q6_k",
             Self::Q5K => "q5_k",

@@ -9,6 +9,10 @@
 //! passes that write and that read it are queued on that card in their order, and a pass that has still to write one names it
 //! until then, so no row meets the readout of another.
 
+#[path = "nano_drafts/runs.rs"]
+mod runs;
+
+use self::runs::FreeRuns;
 use super::{EngineError, MODEL, NanoSpan, Stage, held, invalid};
 use crate::nano_arena::operators::session::{HeadPick, NanoHeadRow, NanoHeadRun, READOUTS, RINGS};
 use crate::nano_arena::{NanoArenas, head_tensors};
@@ -18,17 +22,17 @@ use tenta_execution_artifact::NanoMtpHead;
 use tenta_pool_runtime::head_drafts::{HeadRings, HeadSeat};
 
 /// Bytes of a readout.
-const ROW: u64 = 4 * MODEL.hidden as u64;
+pub(crate) const READOUT: u64 = 4 * MODEL.hidden as u64;
 
 struct Place {
     at: u64,
     number: u32,
-    free: Arc<Mutex<Vec<u32>>>,
+    free: Arc<Mutex<FreeRuns>>,
 }
 
 impl Drop for Place {
     fn drop(&mut self) {
-        held(&self.free).push(self.number);
+        held(&self.free).give(self.number);
     }
 }
 
@@ -47,13 +51,13 @@ impl Readout {
         }))
     }
 
-    pub(super) fn at(&self) -> u64 {
+    pub(crate) fn at(&self) -> u64 {
         self.0.at
     }
 }
 
 /// The rows of a pass whose readouts stay, each with its place.
-pub(super) type LeftReadouts = Vec<(usize, Readout)>;
+pub(crate) type LeftReadouts = Vec<(usize, Readout)>;
 
 pub(super) fn places(left: &LeftReadouts) -> Vec<(usize, u64)> {
     left.iter().map(|(row, own)| (*row, own.at())).collect()
@@ -62,12 +66,12 @@ pub(super) fn places(left: &LeftReadouts) -> Vec<(usize, u64)> {
 /// A row that the head reads: a token, and the readout of the position before it.
 pub type HeadInput<'a> = (u32, Option<&'a Readout>);
 
-/// What a span has for the head.
+/// What the cards have for the head beside its weights.
 #[derive(Default)]
-pub(super) struct Drafts {
-    /// Where the readouts lie on the last card, zero without a head, and the places that nobody names.
+pub(crate) struct Drafts {
+    /// Where the readouts lie, zero without a head, and the places that nobody names.
     base: u64,
-    free: Arc<Mutex<Vec<u32>>>,
+    free: Arc<Mutex<FreeRuns>>,
     /// The rings of the seats that draft.
     rings: HeadRings,
     /// The places that the last rows of a seat's next run leave their readouts at.
@@ -75,8 +79,55 @@ pub(super) struct Drafts {
 }
 
 impl Drafts {
+    /// So many places for readouts from `base` on, and rings.
+    pub(crate) fn new(base: u64, readouts: usize, rings: usize) -> Self {
+        Self {
+            base,
+            free: Arc::new(Mutex::new(FreeRuns::new(readouts))),
+            rings: HeadRings::new(rings),
+            leaves: BTreeMap::new(),
+        }
+    }
+
+    /// Places for up to `rows` readouts, fewer where only `spare` others would be left. They ascend with the rows, so that
+    /// neighbouring rows lie together and leave in one copy.
+    pub(crate) fn readouts(&self, rows: usize, spare: usize) -> Vec<Readout> {
+        let numbers = {
+            let mut free = held(&self.free);
+            let rows = rows.min(free.len().saturating_sub(spare));
+            free.take(rows)
+        };
+        let place = |number: u32| Place {
+            at: self.base + u64::from(number) * READOUT,
+            number,
+            free: Arc::clone(&self.free),
+        };
+        let numbers = numbers.into_iter().map(place);
+        numbers.map(|place| Readout(Arc::new(place))).collect()
+    }
+
+    /// Let the last rows of the seat's next round, call or prompt chunk leave their readouts at `places`.
+    pub(crate) fn leave(&mut self, seat: usize, places: Vec<Readout>) {
+        if !places.is_empty() {
+            self.leaves.insert(seat, places);
+        }
+    }
+
+    /// The seat's ring.
+    pub(crate) fn ring(&self, seat: usize) -> Option<usize> {
+        self.rings.of(seat)
+    }
+
+    pub(crate) fn give_ring(&mut self, seat: usize) {
+        self.rings.give(seat);
+    }
+
+    pub(crate) fn joins(&mut self, seat: usize, own: &mut HeadSeat<Readout>) -> bool {
+        self.rings.joins(seat, own)
+    }
+
     /// The places for a seat's next run of `rows` rows, with the rows that they are of.
-    pub(super) fn left(&mut self, seat: usize, rows: usize) -> LeftReadouts {
+    pub(crate) fn left(&mut self, seat: usize, rows: usize) -> LeftReadouts {
         let places = self.leaves.remove(&seat).unwrap_or_default();
         let first = rows.saturating_sub(places.len());
         (first..rows).zip(places).collect()
@@ -108,13 +159,7 @@ impl NanoSpan {
             session.attach_head(weights, &tensors, tokens)
         };
         let base = self.on_last(attach)?;
-        let numbers = (0..READOUTS as u32).rev().collect();
-        self.drafts = Drafts {
-            base,
-            free: Arc::new(Mutex::new(numbers)),
-            rings: HeadRings::new(RINGS),
-            ..Drafts::default()
-        };
+        self.drafts = Drafts::new(base, READOUTS, RINGS);
         Ok(())
     }
 
@@ -151,26 +196,12 @@ impl NanoSpan {
 
     /// Places for up to `rows` readouts, fewer where only `spare` others would be left.
     pub(crate) fn readouts(&self, rows: usize, spare: usize) -> Vec<Readout> {
-        let numbers = {
-            let mut free = held(&self.drafts.free);
-            let rows = rows.min(free.len().saturating_sub(spare));
-            let kept = free.len() - rows;
-            free.split_off(kept)
-        };
-        let place = |number: u32| Place {
-            at: self.drafts.base + u64::from(number) * ROW,
-            number,
-            free: Arc::clone(&self.drafts.free),
-        };
-        let numbers = numbers.into_iter().map(place);
-        numbers.map(|place| Readout(Arc::new(place))).collect()
+        self.drafts.readouts(rows, spare)
     }
 
     /// Let the last rows of the seat's next round, call or prompt chunk leave their readouts at `places`.
     pub(crate) fn leave(&mut self, seat: usize, places: Vec<Readout>) {
-        if !places.is_empty() {
-            self.drafts.leaves.insert(seat, places);
-        }
+        self.drafts.leave(seat, places);
     }
 
     /// Give the seat a ring, where it has none. `false` where other seats have them all.
@@ -248,7 +279,7 @@ impl NanoSpan {
     pub(crate) fn read_readout(&self, own: &Readout) -> Result<Vec<u8>, EngineError> {
         let at = own.at() - self.drafts.base;
         self.on_last(move |stage| {
-            let mut bytes = vec![0; ROW as usize];
+            let mut bytes = vec![0; READOUT as usize];
             stage.card.session.readout(at)?.read(&mut bytes)?;
             Ok(bytes)
         })

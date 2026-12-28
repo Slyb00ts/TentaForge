@@ -4,7 +4,7 @@
 // Example: load.nano.put(&session, &cards, room, (COMPONENT_WEIGHTS, offset, bytes, &hash))?;
 // =============================================================================
 
-//! The seats of [`NanoSpan`], whole on one card (ADR-0016 amendment of 2026-12-23 on Nano over CUDA) or cut by layers over
+//! The seats of [`crate::nano_arena::NanoSpan`], whole on one card (ADR-0016 amendment of 2026-12-23 on Nano over CUDA) or cut by layers over
 //! several (ADR-0049 amendment of 2026-12-23 on Nano's span). The key/value cache is FP8 E4M3 alone and the plan has to
 //! require it. A seat is not rewound or parked, and every such word is refused by name.
 //!
@@ -35,9 +35,11 @@ use crate::engine::{
     MixedRun, NO_STATE_PAGE, NO_STATE_PAGE_ROOM, POOL_FULL, SpeculativeRun, StepRow,
 };
 use crate::nano_arena::{
-    NanoCopies, NanoSeatPlan, NanoSpan, NanoTargetUpload, ROUND_ROWS, RowToken, SeatRows, SpanRow,
-    SpanRun, SpanToken, turns_downs,
+    NanoCopies, NanoSeatPlan, NanoTargetUpload, ROUND_ROWS, RowToken, SeatRows, SpanRow, SpanRun,
+    SpanToken, turns_downs,
 };
+use crate::nano_cards::NanoCards;
+use crate::nano_group::{GroupLoad, NanoGroup};
 use crate::nano_seats::{self, HELD_COPIES, NanoSeatPlaces, granules};
 use crate::plugin::error::{NvidiaRefusal, NvidiaResult};
 use crate::plugin::image_runs::PlacedRow;
@@ -66,8 +68,11 @@ use tenta_pool_runtime::{InFlight, SeatRecords, WorkingParts};
 use tenta_schedule::nemochonk::{SNAPSHOT_GRID as KEPT_GRID, kept_snapshot};
 
 mod drafting;
+mod group;
 
 use drafting::{NanoDrafting, drafts_on};
+use group::group_places;
+pub(crate) use group::{resolve_group_plan, tensor_placement};
 
 /// Positions of a pool block.
 const BLOCK: usize = CUDA_POOL_BLOCK_POSITIONS as usize;
@@ -600,7 +605,11 @@ pub(crate) fn working_parts(query: &placement::NvidiaCardQuery) -> NvidiaResult<
         pass_scratch: vec![held.scratch],
         unattributed: state,
         host_held: held.host,
-        tables: tables(&seat, &beside.plan, query),
+        tables: tables(
+            vec![seat.registered_bytes()],
+            &beside.plan,
+            query.compute_capability,
+        ),
         ..WorkingParts::default()
     })
 }
@@ -635,10 +644,9 @@ fn code_bytes(target: Option<(u32, u32)>, layers: usize) -> Vec<u64> {
     Some(bytes).filter(|bytes| *bytes > 0).into_iter().collect()
 }
 
-/// A card's page tables of the host memory that a stage of the seats registers.
-fn tables(seat: &NanoSeatPlan, plan: &[Role], query: &placement::NvidiaCardQuery) -> Vec<u64> {
-    let registered = vec![seat.registered_bytes()];
-    placement::registration_tables(registered, Some(plan), query.compute_capability)
+/// A card's page tables of the host memory that the seats register, by its pieces.
+fn tables(registered: Vec<u64>, plan: &[Role], compute_capability: Option<(u32, u32)>) -> Vec<u64> {
+    placement::registration_tables(registered, Some(plan), compute_capability)
         .into_iter()
         .collect()
 }
@@ -702,7 +710,11 @@ pub(crate) fn stage_working_parts(
                 exchange: Some(inbox).filter(|bytes| *bytes > 0).into_iter().collect(),
                 unattributed: vec![held.state, held.weights.saturating_sub(charged)],
                 host_held: held.host,
-                tables: tables(&seat, &beside.plan, query),
+                tables: tables(
+                    vec![seat.registered_bytes()],
+                    &beside.plan,
+                    query.compute_capability,
+                ),
                 ..WorkingParts::default()
             }
         })
@@ -774,6 +786,12 @@ const HOST_RESERVE_BYTES: u64 = 2 << 30;
 /// The chunk of a component, as the load's word carries it.
 pub(crate) type ComponentChunk<'a> = (u32, u64, &'a [u8], &'a ContentHash);
 
+/// The tensors on their way to the cards of a span by layers, or of a tensor group.
+enum Upload {
+    Layers(Box<NanoTargetUpload>),
+    Tensors(Box<GroupLoad>, NanoSeatPlaces),
+}
+
 /// **A load of the model between its plan and its seal.** Its memory is taken at the first chunk past the metadata.
 #[derive(Default)]
 pub(crate) struct CudaNanoLoad {
@@ -781,7 +799,9 @@ pub(crate) struct CudaNanoLoad {
     plan: Option<Vec<Role>>,
     /// The cards of a span by layers, each with the layer that its stage ends at.
     span: Option<Vec<(Arc<Card>, usize)>>,
-    upload: Option<(Box<NanoTargetUpload>, Vec<NanoHolding>)>,
+    /// The cards of a tensor group.
+    group: Option<Vec<Arc<Card>>>,
+    upload: Option<(Upload, Vec<NanoHolding>)>,
 }
 
 impl CudaNanoLoad {
@@ -790,9 +810,43 @@ impl CudaNanoLoad {
         self.plan = Some(answers.to_vec());
     }
 
-    /// Whether the load runs as a span.
+    /// Whether the load runs over several cards.
     pub(crate) const fn spans(&self) -> bool {
-        self.span.is_some()
+        self.span.is_some() || self.group.is_some()
+    }
+
+    /// What the load computes of `plan` on cards of `target`.
+    ///
+    /// # Errors
+    /// A required entry that it does not compute.
+    pub(crate) fn resolve(
+        &self,
+        plan: &[Role],
+        target: Option<(u32, u32)>,
+    ) -> Result<Vec<Role>, String> {
+        if self.group.is_some() {
+            resolve_group_plan(plan)
+        } else {
+            resolve_plan(plan, target)
+        }
+    }
+
+    /// Runs the load as a tensor group over `cards`, before its first chunk.
+    ///
+    /// # Errors
+    /// A file with matrices of another kind than a group multiplies.
+    pub(crate) fn share(
+        &mut self,
+        manifest: &ExecutionManifest,
+        cards: Vec<Arc<Card>>,
+    ) -> NvidiaResult<()> {
+        if !GroupLoad::takes(manifest) {
+            return Err(unanswered(
+                "a tensor group multiplies Q8_0 matrices and MXFP4 experts, and this file has others",
+            ));
+        }
+        self.group = Some(cards);
+        Ok(())
     }
 
     /// Cuts the load by layers over the stages' cards, before its first chunk.
@@ -834,9 +888,11 @@ impl CudaNanoLoad {
             .upload
             .as_mut()
             .ok_or(NvidiaRefusal::ModelLoadPoisoned)?;
-        upload
-            .put(component, offset, bytes, hash)
-            .map_err(|error| NvidiaRefusal::ModelManifest(error.0))
+        let put = match upload {
+            Upload::Layers(upload) => upload.put(component, offset, bytes, hash),
+            Upload::Tensors(upload, _) => upload.put(component, offset, bytes, hash),
+        };
+        put.map_err(|error| NvidiaRefusal::ModelManifest(error.0))
     }
 
     fn open<A: NvidiaArena>(
@@ -844,17 +900,18 @@ impl CudaNanoLoad {
         session: &NvidiaModelLoad<A>,
         card: &Arc<Card>,
         limits: &EngineLimits,
-    ) -> NvidiaResult<(Box<NanoTargetUpload>, Vec<NanoHolding>)> {
+    ) -> NvidiaResult<(Upload, Vec<NanoHolding>)> {
         let answers = self.plan.as_ref().ok_or_else(|| {
             unanswered("a load without the plan that requires its FP8 E4M3 cache")
         })?;
         let manifest = session.manifest();
-        let (cards, ends): (Vec<_>, Option<Vec<_>>) = match &self.span {
-            Some(stages) => {
+        let (cards, ends): (Vec<_>, Option<Vec<_>>) = match (&self.group, &self.span) {
+            (Some(cards), _) => (cards.clone(), None),
+            (None, Some(stages)) => {
                 let (cards, ends) = stages.iter().cloned().unzip();
                 (cards, Some(ends))
             }
-            None => (vec![Arc::clone(card)], None),
+            (None, None) => (vec![Arc::clone(card)], None),
         };
         let rooms = cards
             .iter()
@@ -863,17 +920,26 @@ impl CudaNanoLoad {
         let free: Vec<_> = rooms.iter().map(|room| room.card).collect();
         let host = rooms.iter().map(|room| room.host).min();
         let host = host.ok_or_else(|| unanswered("a load on no card"))?;
-        let places = NanoSeatPlaces {
-            seats: limits.seats,
-            window: limits.max_blocks.min(limits.pool_blocks),
-            blocks: limits.pool_blocks,
-            copies: record_copies(cards.len()),
-            grows: ends.is_none() && crate::plugin::precision::one_budget(answers),
+        let window = limits.max_blocks.min(limits.pool_blocks);
+        let shared = self.group.is_some();
+        let places = if shared {
+            group_places(limits.seats, window, limits.pool_blocks)
+        } else {
+            NanoSeatPlaces {
+                seats: limits.seats,
+                window,
+                blocks: limits.pool_blocks,
+                copies: record_copies(cards.len()),
+                grows: ends.is_none() && crate::plugin::precision::one_budget(answers),
+            }
         };
-        let info = card.info();
-        let capability = Some(info.compute_capability);
+        let capability = Some(card.info().compute_capability);
         let seat = seat_plan(places, (answers, capability), ends.as_deref());
-        let held = NanoHolding::of(manifest, &seat, (&free, host))?;
+        let held = if shared {
+            NanoHolding::of_group(manifest, &places, (cards.len(), capability), answers)?
+        } else {
+            NanoHolding::of(manifest, &seat, (&free, host))?
+        };
         for (stage, (held, room)) in held.iter().zip(&rooms).enumerate() {
             eprintln!(
                 "tenta-backend-nvidia nano stage={stage} weights={} cache={} state={} scratch={} host={} room={}",
@@ -884,11 +950,17 @@ impl CudaNanoLoad {
         let address = manifest.content_address().map_err(refused)?;
         audit_stages("before-the-target", &cards);
         let upload = session.with_metadata(|context, metadata| {
-            NanoTargetUpload::open(context, &address, metadata, &cards, &free, host, seat)
-                .map_err(|error| NvidiaRefusal::ModelManifest(error.0))
+            let opened = if shared {
+                GroupLoad::open(context, &address, metadata, &cards)
+                    .map(|upload| Upload::Tensors(Box::new(upload), places))
+            } else {
+                NanoTargetUpload::open(context, &address, metadata, &cards, &free, host, seat)
+                    .map(|upload| Upload::Layers(Box::new(upload)))
+            };
+            opened.map_err(|error| NvidiaRefusal::ModelManifest(error.0))
         })?;
         audit_stages("target-allocated", &cards);
-        Ok((Box::new(upload), held))
+        Ok((upload, held))
     }
 
     /// Binds the engine once every chunk arrived. `suppressed` are the tokens no pick of it answers.
@@ -904,9 +976,17 @@ impl CudaNanoLoad {
         let (upload, held) = self
             .upload
             .ok_or_else(|| NvidiaRefusal::ModelManifest("the load wrote no weights".to_owned()))?;
-        let mut span = upload
-            .finish(manifest)
-            .map_err(|error| NvidiaRefusal::ModelManifest(error.0))?;
+        let bound = match upload {
+            Upload::Layers(upload) => upload
+                .finish(manifest)
+                .map(|span| NanoCards::Layers(Box::new(span))),
+            Upload::Tensors(upload, places) => {
+                let coded = held.iter().all(|held| held.coded_prompt);
+                NanoGroup::new(*upload, manifest, places, coded)
+                    .map(|group| NanoCards::Tensors(Box::new(group)))
+            }
+        };
+        let mut span = bound.map_err(|error| NvidiaRefusal::ModelManifest(error.0))?;
         span.suppress(suppressed)
             .map_err(|error| NvidiaRefusal::ModelManifest(error.0))?;
         let stages = held.len();
@@ -975,7 +1055,7 @@ struct GrownCache {
 /// **The seats behind the serving words.**
 pub(crate) struct CudaNanoEngine {
     // the span goes first: its passes read the memory of the cache
-    span: NanoSpan,
+    span: NanoCards,
     /// `None` where the cache is whole.
     grown: Option<GrownCache>,
     /// What each stage holds from the seal on, one on a card alone.
@@ -1022,7 +1102,7 @@ impl SeatCopies for CudaNanoEngine {
 
 impl CudaNanoEngine {
     fn over(
-        mut span: NanoSpan,
+        mut span: NanoCards,
         held: Vec<NanoHolding>,
         limits: EngineLimits,
     ) -> NvidiaResult<Self> {
@@ -1053,12 +1133,13 @@ impl CudaNanoEngine {
 
     /// An engine over a span whose seats have their blocks.
     #[cfg(test)]
-    pub(crate) fn of_span(span: NanoSpan, seats: usize) -> Self {
+    pub(crate) fn of_span(span: crate::nano_arena::NanoSpan, seats: usize) -> Self {
         let limits = Self::on_no_card().limits;
+        let span = NanoCards::Layers(Box::new(span));
         Self::over(span, Vec::new(), EngineLimits { seats, ..limits }).unwrap()
     }
 
-    /// Run the first decode passes of every stage ([`NanoSpan::first_passes`]). One card's cache has no memory before a
+    /// Run the first decode passes of every stage ([`NanoCards::first_passes`]). One card's cache has no memory before a
     /// seat is promised some, so its first extent, a block for each of their seats and more, is mapped for them alone.
     fn first_passes(&mut self) -> Result<(), EngineError> {
         let extent = |map: &GrowableBuffer| map.extent_bytes().min(map.reserved());
@@ -1078,7 +1159,10 @@ impl CudaNanoEngine {
     #[cfg(test)]
     pub(crate) fn on_no_card() -> Self {
         Self {
-            span: NanoSpan::of_no_stage(NANO_BLOCK_ROWS, NANO_RUN_WORDS[0] / NANO_BLOCK_ROWS),
+            span: NanoCards::Layers(Box::new(crate::nano_arena::NanoSpan::of_no_stage(
+                NANO_BLOCK_ROWS,
+                NANO_RUN_WORDS[0] / NANO_BLOCK_ROWS,
+            ))),
             grown: None,
             held: Vec::new(),
             limits: EngineLimits {
@@ -1101,6 +1185,11 @@ impl CudaNanoEngine {
 
     pub(crate) fn held(&self) -> &[NanoHolding] {
         &self.held
+    }
+
+    /// The cards of a tensor group, and `None` for one card or a span.
+    pub(crate) fn group_ranks(&self) -> Option<usize> {
+        matches!(self.span, NanoCards::Tensors(_)).then_some(self.held.len())
     }
 
     /// The ledger of a stage against what its card says, and `None` past the last.
@@ -1578,14 +1667,16 @@ impl StepEngine for CudaNanoEngine {
         let Some(picks) = kept else {
             return Ok(None);
         };
-        let records = self.span.sampled(&picks)?;
+        let Some(records) = self.span.sampled(&picks)? else {
+            return Ok(None);
+        };
         self.sees_draws(&picks, &records);
         Ok(Some(records))
     }
 
     /// The picks of a round stay on the first card, where the round behind it reads them.
     fn chain_supported(&self) -> bool {
-        true
+        self.span.chains()
     }
 
     /// The stages' own threads queue a round, so the driver's thread waits for no card.
@@ -1594,7 +1685,7 @@ impl StepEngine for CudaNanoEngine {
     }
 
     fn draws_chained(&self) -> bool {
-        true
+        self.span.chains()
     }
 
     fn submit_picks(
@@ -1639,8 +1730,9 @@ impl StepEngine for CudaNanoEngine {
         true
     }
 
+    /// Every card of a tensor group has the whole cache, so a block costs it on each.
     fn pool_block_bytes(&self) -> Option<u64> {
-        Some(block_bytes(&LAYERS))
+        Some(block_bytes(&LAYERS) * self.group_ranks().unwrap_or(1) as u64)
     }
 
     fn pool_mapped_blocks(&self) -> usize {
@@ -1731,6 +1823,10 @@ impl StepEngine for CudaNanoEngine {
     fn interior_rows(&self, slot: usize, position: u64) -> Option<u32> {
         let at = u32::try_from(position).ok()?;
         self.span.has_kept(slot, at as usize).then_some(at)
+    }
+
+    fn stands_in_a_prompt(&self, slot: usize) -> bool {
+        self.span.stands_in_a_prompt(slot)
     }
 
     fn snapshot_interior(&self, slot: usize, rows: u32) -> Result<Vec<u8>, EngineError> {

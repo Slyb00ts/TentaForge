@@ -809,6 +809,11 @@ pub(crate) trait StepEngine {
     fn interior_rows(&self, _slot: usize, _position: u64) -> Option<u32> {
         None
     }
+    /// Whether the state behind the seat's last row is the one that a longer prompt has there. An engine that runs a prompt's
+    /// last row as a decode row says no behind it, and nothing is published of the seat there.
+    fn stands_in_a_prompt(&self, _slot: usize) -> bool {
+        true
+    }
     /// Reads the page of the boundary `rows` into the last prompt pass of seat `slot` ([`Self::interior_rows`]).
     ///
     /// # Errors

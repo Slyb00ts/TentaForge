@@ -119,6 +119,12 @@ mod span_wave;
 mod nano_attention;
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
+mod nano_cards;
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub mod nano_group;
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub mod nano_seats;
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]

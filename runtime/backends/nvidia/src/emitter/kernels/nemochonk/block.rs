@@ -184,6 +184,8 @@ enum Planes {
     Halves,
     /// FP32 planes, which go to the pass's room, and no states.
     Unsure,
+    /// The packets of some heads, over the constants and the records of a group's chain.
+    Heads,
 }
 
 /// Load a value of a plane into an FP32 register: an FP32 value, or one in FP16 where the plane is `halved`.
@@ -202,13 +204,17 @@ fn recurrence(target: Target, planes: Planes) -> Result<PtxKernel, EmitError> {
         Planes::Kept => "nano_recurrence_rows",
         Planes::Halves => "nano_recurrence_halves",
         Planes::Unsure => "nano_recurrence_unsure",
+        Planes::Heads => "nano_recurrence_heads",
     };
     let unsure = planes == Planes::Unsure;
+    let packed = planes == Planes::Heads;
     let mut k = KernelBuilder::new(target, name)?;
     k.exact_block([32, STEP_WARPS + PLANE_WARPS, 1])?;
     k.shared(2 * TILE * HELD, 0);
     for name in ["planes", "weights", "runs", "rates", "out"] {
-        k.param(name, ArgKind::Ptr)?;
+        if name != "rates" || !packed {
+            k.param(name, ArgKind::Ptr)?;
+        }
     }
     k.param("tokens", ArgKind::U32)?;
     for name in ["state", "history"] {
@@ -218,7 +224,8 @@ fn recurrence(target: Target, planes: Planes) -> Result<PtxKernel, EmitError> {
         k.param("room", ArgKind::Ptr)?;
         k.param("part", ArgKind::U64)?;
     }
-    let [x, w, r, y] = ["planes", "weights", "rates", "out"].map(|name| k.ld_param(name));
+    let rates = if packed { "planes" } else { "rates" };
+    let [x, w, r, y] = ["planes", "weights", rates, "out"].map(|name| k.ld_param(name));
     let [x, w, r, y] = [x?, w?, r?, y?];
     let all = k.ld_param("tokens")?;
     let ([before, n], [s, h]) = run_of(&mut k, ["state", "history"])?;
@@ -240,8 +247,18 @@ fn recurrence(target: Target, planes: Planes) -> Result<PtxKernel, EmitError> {
         true => Some(room_of(&mut k, [x, r], all)?),
         false => None,
     };
-    k.line(format!("mad.wide.u32 {r}, {before}, {RATE_ROW}, {r};"));
-    k.line(format!("mad.wide.u32 {y}, {before}, {}, {y};", HEADS * 256));
+    // The bytes of a row of the packets, of a row of the rates and of a row of the results.
+    let [line, rate_line, result_line] = if packed {
+        let [line, result_line] = std::array::from_fn(|_| k.reg(RegClass::B32));
+        k.line(format!("mov.u32 {line}, %nctaid.x;"));
+        k.line(format!("mul.lo.u32 {result_line}, {line}, 128;"));
+        k.line(format!("mul.lo.u32 {line}, {line}, {};", heads::PACKET / 2));
+        [line, line, result_line].map(|reg| reg.to_string())
+    } else {
+        [0, RATE_ROW as u32, HEADS * 256].map(|bytes| bytes.to_string())
+    };
+    k.line(format!("mad.wide.u32 {r}, {before}, {rate_line}, {r};"));
+    k.line(format!("mad.wide.u32 {y}, {before}, {result_line}, {y};"));
     k.line(format!("setp.lt.u32 {steps}, {warp}, {STEP_WARPS};"));
     k.line(format!("@{steps} bra step_state;"));
     k.line(format!("sub.u32 {warp}, {warp}, {STEP_WARPS};"));
@@ -256,7 +273,10 @@ fn recurrence(target: Target, planes: Planes) -> Result<PtxKernel, EmitError> {
         tokens: n,
         before,
         all,
-        halved: planes == Planes::Halves,
+        halved: planes == Planes::Halves || packed,
+        packed: packed.then_some(line),
+        rate_line,
+        result_line,
     };
     mix_tiles(&mut k, &place, [x, w, h, r], room)?;
     k.label("step_state")?;
@@ -278,7 +298,8 @@ fn room_of(k: &mut KernelBuilder, from: [Reg; 2], all: Reg) -> Result<[Reg; 2], 
 
 /// Where a thread of [`nano_recurrence_rows`] stands: its lane, its warp among those of its side, the head and the
 /// half of its rows, the block's tiles, the next of them, the shared memory, the tokens of its run, those of the pass
-/// before them and those of the whole pass, and whether the planes are in FP16.
+/// before them and those of the whole pass, whether the planes are in FP16, the bytes of a row of the packets where it reads
+/// those, and the bytes of a row of the rates and of the results.
 struct Place {
     lane: Reg,
     warp: Reg,
@@ -291,6 +312,9 @@ struct Place {
     before: Reg,
     all: Reg,
     halved: bool,
+    packed: Option<String>,
+    rate_line: String,
+    result_line: String,
 }
 
 /// Between these a mixed value and its norm divide with quotients and remainders that binary32 holds: the smallest
@@ -430,9 +454,23 @@ fn mix_tiles(
     };
     k.line(format!(
         "mad.lo.u32 {column}, {warp}, {}, {lane};",
-        PLANES[0]
+        if at.packed.is_some() { 128 } else { PLANES[0] }
     ));
-    k.line(format!("mad.lo.u32 {column}, {}, 128, {column};", at.head));
+    if at.packed.is_none() {
+        k.line(format!("mad.lo.u32 {column}, {}, 128, {column};", at.head));
+    }
+    // What a head's packet, its constants and its record have for a column.
+    let of_head = |k: &mut KernelBuilder, column: Reg| -> [Reg; 3] {
+        [
+            (x, heads::PACKET, cell),
+            (w, heads::CONSTANTS, 16),
+            (h, heads::RECORD, 4),
+        ]
+        .map(|(from, head, bytes)| {
+            let own = wide(k, at.head, head, from);
+            wide(k, column, bytes, own)
+        })
+    };
     k.line(format!("setp.eq.u32 {query}, {warp}, 0;"));
     let [start, pitch] = std::array::from_fn(|_| k.reg(RegClass::B32));
     k.line(format!("selp.b32 {start}, 0, {}, {query};", PLANES[0]));
@@ -441,24 +479,62 @@ fn mix_tiles(
         cell * PLANES[0],
         cell * PLANES[1]
     ));
-    let normal = plane(k, column, start, &pitch.to_string());
-    let [normal_taps, normal_lags] = [(16, w), (4, h)].map(|(bytes, p)| wide(k, column, bytes, p));
+    let [normal, normal_taps, normal_lags] = if let Some(line) = &at.packed {
+        k.line(format!("mov.u32 {pitch}, {line};"));
+        let [from, taps, lags] = of_head(k, column);
+        k.line(format!(
+            "mad.wide.u32 {from}, {}, {line}, {from};",
+            at.before
+        ));
+        [from, taps, lags]
+    } else {
+        let normal = plane(k, column, start, &pitch.to_string());
+        let [taps, lags] = [(16, w), (4, h)].map(|(bytes, p)| wide(k, column, bytes, p));
+        [normal, taps, lags]
+    };
     // The warp without a value of its own mixes the one before it again and stores nothing of it.
     k.line(format!("setp.lt.u32 {valued}, {warp}, 3;"));
     k.line(format!("min.u32 {column}, {warp}, 2;"));
     k.line(format!(
         "mad.lo.u32 {column}, {column}, {}, {lane};",
-        PLANES[2] / 3
+        if at.packed.is_some() {
+            64
+        } else {
+            PLANES[2] / 3
+        }
     ));
-    k.line(format!("mad.lo.u32 {column}, {}, 64, {column};", at.head));
+    if at.packed.is_none() {
+        k.line(format!("mad.lo.u32 {column}, {}, 64, {column};", at.head));
+    }
     k.line(format!("mad.lo.u32 {column}, {}, 32, {column};", at.half));
     k.line(format!(
         "add.u32 {column}, {column}, {};",
-        PLANES[0] + PLANES[1]
+        if at.packed.is_some() {
+            512
+        } else {
+            PLANES[0] + PLANES[1]
+        }
     ));
-    k.line(format!("mov.u32 {start}, {};", PLANES[0] + PLANES[1]));
-    let value = plane(k, column, start, &(cell * PLANES[2]).to_string());
-    let [value_taps, value_lags] = [(16, w), (4, h)].map(|(bytes, p)| wide(k, column, bytes, p));
+    let value_line = at.packed.clone().unwrap_or((cell * PLANES[2]).to_string());
+    let [value, value_taps, value_lags] = if at.packed.is_some() {
+        let [from, taps, lags] = of_head(k, column);
+        k.line(format!(
+            "mad.wide.u32 {from}, {}, {value_line}, {from};",
+            at.before
+        ));
+        [from, taps, lags]
+    } else {
+        k.line(format!("mov.u32 {start}, {};", PLANES[0] + PLANES[1]));
+        let value = plane(k, column, start, &value_line);
+        let [taps, lags] = [(16, w), (4, h)].map(|(bytes, p)| wide(k, column, bytes, p));
+        [value, taps, lags]
+    };
+    // The bytes from the inputs of a row to those of the row before it.
+    let lag: usize = if at.packed.is_some() {
+        4 * heads::INPUTS as usize
+    } else {
+        MIXED as usize
+    };
 
     let four = |k: &mut KernelBuilder| -> [Reg; STEPS + 1] {
         std::array::from_fn(|_| k.reg(RegClass::F32))
@@ -488,7 +564,7 @@ fn mix_tiles(
     for (i, row) in lags.iter().rev().enumerate() {
         let planes = [normal_lags, value_lags].map(|from| {
             let to = k.reg(RegClass::B64);
-            k.line(format!("add.u64 {to}, {from}, {};", MIXED as usize * i));
+            k.line(format!("add.u64 {to}, {from}, {};", lag * i));
             to
         });
         read(k, false, planes, row);
@@ -504,11 +580,22 @@ fn mix_tiles(
     let decays = k.reg(RegClass::Pred);
     k.line(format!("setp.eq.u32 {decays}, {slot}, 0;"));
     let rate_place = k.reg(RegClass::B32);
-    k.line(format!(
-        "mad.lo.u32 {rate_place}, {slot}, {HEADS}, {};",
-        at.head
-    ));
-    let rates_from = wide(k, rate_place, 4, r);
+    let rates_from = if at.packed.is_some() {
+        k.line(format!(
+            "mad.lo.u32 {rate_place}, {}, {}, {};",
+            at.head,
+            heads::PACKET,
+            heads::RATES
+        ));
+        k.line(format!("mad.lo.u32 {rate_place}, {slot}, 4, {rate_place};"));
+        wide(k, rate_place, 1, r)
+    } else {
+        k.line(format!(
+            "mad.lo.u32 {rate_place}, {slot}, {HEADS}, {};",
+            at.head
+        ));
+        wide(k, rate_place, 4, r)
+    };
     // A tile that passes the end reads the block's last token there, and no warp looks at it.
     let ask = |k: &mut KernelBuilder| {
         let row = k.reg(RegClass::B32);
@@ -518,15 +605,18 @@ fn mix_tiles(
             let to: [Reg; 2] = std::array::from_fn(|_| k.reg(RegClass::B64));
             k.line(format!("mad.wide.u32 {}, {row}, {pitch}, {normal};", to[0]));
             k.line(format!(
-                "mad.wide.u32 {}, {row}, {}, {value};",
-                to[1],
-                cell * PLANES[2]
+                "mad.wide.u32 {}, {row}, {value_line}, {value};",
+                to[1]
             ));
             read(k, at.halved, to, cells);
         }
         k.line(format!("add.u32 {row}, {first}, {token};"));
         k.line(format!("min.u32 {row}, {row}, {end};"));
-        let from = wide(k, row, RATE_ROW as u32, rates_from);
+        let from = k.reg(RegClass::B64);
+        k.line(format!(
+            "mad.wide.u32 {from}, {row}, {}, {rates_from};",
+            at.rate_line
+        ));
         k.line(format!("ld.global.f32 {asked_rate}, [{from}];"));
     };
     let [normal_to, value_to, rate_to] = std::array::from_fn(|_| k.reg(RegClass::B32));
@@ -758,12 +848,33 @@ fn step_tiles(
         let to = k.reg(RegClass::B64);
         k.line(format!("xor.b32 {row}, {own}, {slot};"));
         k.line(format!("add.u32 {row}, {row}, {first};"));
+        if at.packed.is_some() {
+            // A record has the 64 rows of a key's column side by side.
+            k.line(format!("and.b32 {row}, {row}, 63;"));
+            k.line(format!("mad.lo.u32 {row}, {part}, 256, {row};"));
+            k.line(format!("mad.wide.u32 {to}, {row}, 4, {s};"));
+            k.line(format!(
+                "mad.wide.u32 {to}, {}, {}, {to};",
+                at.head,
+                heads::RECORD
+            ));
+            return to;
+        }
         k.line(format!("mad.lo.u32 {row}, {row}, 32, {part};"));
         k.line(format!("mad.wide.u32 {to}, {row}, 16, {s};"));
         to
     });
+    let column = |i: usize| 256 * (i / 4 * 32 + i % 4);
     for (cells, from) in cells.iter().zip(places) {
+        for (i, cell) in cells.iter().flatten().enumerate() {
+            if at.packed.is_some() {
+                k.line(format!("ld.global.f32 {cell}, [{from}+{}];", column(i)));
+            }
+        }
         for (i, [a, b, c, d]) in cells.iter().enumerate() {
+            if at.packed.is_some() {
+                break;
+            }
             k.line(format!(
                 "ld.global.v4.f32 {{{a}, {b}, {c}, {d}}}, [{from}+{}];",
                 128 * i
@@ -893,10 +1004,12 @@ fn step_tiles(
         }
         if plane == 0 {
             answer(k, waiting, held);
-            k.line(format!(
-                "@{held} add.u64 {result}, {result}, {};",
-                HEADS * 256
-            ));
+            k.line(if at.packed.is_some() {
+                let line = &at.result_line;
+                format!("@{held} mad.wide.u32 {result}, {line}, 1, {result};")
+            } else {
+                format!("@{held} add.u64 {result}, {result}, {};", at.result_line)
+            });
         }
         for ((cells, sum), values) in cells.iter().zip(sums).zip(values) {
             k.line(format!("sub.rn.f32 {sum}, {}, {sum};", values[plane]));
@@ -919,7 +1032,15 @@ fn step_tiles(
     meet(k, &[(waiting, cross)]);
     answer(k, waiting, leader);
     for (cells, to) in cells.iter().zip(places).filter(|_| keeps) {
+        for (i, cell) in cells.iter().flatten().enumerate() {
+            if at.packed.is_some() {
+                k.line(format!("st.global.f32 [{to}+{}], {cell};", column(i)));
+            }
+        }
         for (i, [a, b, c, d]) in cells.iter().enumerate() {
+            if at.packed.is_some() {
+                break;
+            }
             k.line(format!(
                 "st.global.v4.f32 [{to}+{}], {{{a}, {b}, {c}, {d}}};",
                 128 * i
@@ -1314,5 +1435,6 @@ pub fn nano_gate_single_reference(
     std::array::from_fn(|i| cells[i] * scale * gain[i])
 }
 
+pub mod heads;
 #[cfg(test)]
 mod tests;

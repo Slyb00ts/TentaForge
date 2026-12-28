@@ -922,7 +922,7 @@ impl NanoFeedForward {
             })
         };
         let layers = super::every_layer().end;
-        let scores = arenas.part.last().then_some(None);
+        let scores = arenas.scores().then_some(None);
         // whether a prompt block may multiply a matrix by rows of codes
         let integer = |name: &str| {
             let tensor = tensors.iter().find(|t| t.name == name);

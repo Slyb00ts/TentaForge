@@ -245,6 +245,11 @@ mod tests {
             );
             return None;
         }
+        assert!(
+            matches!(opens, Opens::Layers(_)) || !tenta_test_models::has_holes(&path),
+            "{} is a part of the model with the length of all of it",
+            path.display()
+        );
         if free < least {
             skipped!(
                 "nothing was compared, {stages} cards have {free} GiB free and the test takes {least}"
@@ -466,6 +471,47 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Writes the text that a tensor group is held to: the words behind a prompt as the span over all cards picks them, one row
+    /// a pass. The prompt's words stand in `whole/nano-group-prompt.txt`; the first number of what is written says where the own
+    /// words begin.
+    #[test]
+    #[ignore = "opens every card, loads the whole model (53 GB) and writes a text"]
+    fn a_text_for_the_group_is_written() {
+        use crate::nano_arena::{SpanRow, SpanToken};
+        const WORDS: usize = 256;
+        let known = |name: &str| std::path::PathBuf::from(tenta_test_models::path(name));
+        let prompt = std::fs::read_to_string(known("whole/nano-group-prompt.txt")).unwrap();
+        let mut words: Vec<u32> = prompt
+            .split_whitespace()
+            .map(|word| word.parse().unwrap())
+            .collect();
+        let begins = words.len();
+        let Some(mut span) = session(MXFP4, Opens::Spanned, [1, 2048], true) else {
+            return;
+        };
+        span.reset(0).unwrap();
+        let mut began = std::time::Instant::now();
+        for position in 0..begins + WORDS - 1 {
+            if position == begins {
+                began = std::time::Instant::now();
+            }
+            let row = SpanRow {
+                seat: 0,
+                position,
+                token: SpanToken::Id(words[position]),
+            };
+            let pick = span.step(&[row]).unwrap()[0][0];
+            if position + 1 >= begins {
+                words.push(pick);
+            }
+        }
+        let each = began.elapsed().as_secs_f64() * 1e3 / (WORDS - 1) as f64;
+        let line: Vec<_> = words.iter().map(u32::to_string).collect();
+        let line = format!("{begins} {}\n", line.join(" "));
+        std::fs::write(known("whole/nano-group-words.txt"), line).unwrap();
+        println!("the span's own rows: {each:.3} ms a pass");
     }
 
     /// The rows of a decode round have the picks and scores of rounds of their own, whatever the size of the round, which

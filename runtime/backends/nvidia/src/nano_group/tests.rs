@@ -1,0 +1,2052 @@
+// =============================================================================
+// File: tests.rs
+// Description: A Nano tensor group on real cards: its words along a text and the time of its passes.
+// Example: cargo test -p tenta-backend-nvidia --features nvidia nano_group::tests -- --ignored
+// =============================================================================
+
+use super::wide::{Seen, WideRun};
+use super::*;
+use crate::driver::Driver;
+use crate::nano_arena::{
+    NanoCopies, NanoSeatPlan, NanoTargetUpload, RowToken, SeatRows, SpanRow, SpanRun, SpanToken,
+};
+use std::ops::Range;
+use std::sync::atomic::Ordering;
+use std::time::Instant;
+use tenta_device::plugin::repr::{SampledPickRepr, SamplingParamsRepr};
+use tenta_execution_artifact as artifact;
+use tenta_execution_artifact::nemochonk_branches;
+use tenta_serving::producer::{ManifestProducer, OriginalModelProduction, WeightBridges};
+
+/// A load that takes the model's bytes.
+trait Upload: Sized {
+    fn chunk(
+        &mut self,
+        component: u32,
+        offset: u64,
+        bytes: &[u8],
+        hash: &tenta_core_types::ContentHash,
+    ) -> Result<(), EngineError>;
+}
+
+impl Upload for GroupLoad {
+    fn chunk(
+        &mut self,
+        component: u32,
+        offset: u64,
+        bytes: &[u8],
+        hash: &tenta_core_types::ContentHash,
+    ) -> Result<(), EngineError> {
+        self.put(component, offset, bytes, hash)
+    }
+}
+
+impl Upload for NanoTargetUpload {
+    fn chunk(
+        &mut self,
+        component: u32,
+        offset: u64,
+        bytes: &[u8],
+        hash: &tenta_core_types::ContentHash,
+    ) -> Result<(), EngineError> {
+        self.put(component, offset, bytes, hash)
+    }
+}
+
+/// Bring the model to the first `count` cards by `open`, and answer what `then` makes of the load. The rows of the output matrix
+/// go to `output` too, where there is one.
+fn loaded<L: Upload, T>(
+    count: usize,
+    mut output: Option<&mut Vec<u8>>,
+    open: impl FnOnce(
+        &artifact::ResidentMetadataContext<'_>,
+        &tenta_core_types::ContentHash,
+        &[u8],
+        &[Arc<Card>],
+    ) -> Result<L, EngineError>,
+    then: impl FnOnce(L, &artifact::ExecutionManifest, &[Arc<Card>]) -> T,
+) -> T {
+    let path = std::path::Path::new(tenta_test_models::path(
+        "whole/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf",
+    ));
+    let schema = ManifestProducer::decoder_binding_schema().unwrap();
+    let mut original = OriginalModelProduction::prepare(
+        tenta_serving::moe_artifact::RoutedEngine::Declared,
+        tenta_serving::products::ProductTable::of_backend(
+            tenta_serving::graph::NVIDIA_REALIZATION_ID,
+            WeightBridges::NONE,
+        ),
+    );
+    assert!(ManifestProducer::admit_and_produce(
+        &mut original,
+        path,
+        &schema
+    ));
+    let (model, produced) = (original.model().unwrap(), original.produced().unwrap());
+    let manifest = produced.manifest();
+    let source = artifact::AdmittedSourceDescriptor {
+        identity: model.source_artifact_hash().unwrap(),
+        length: model.source_artifact_length(),
+    };
+    let profiles = artifact::resident_profiles().unwrap();
+    let context = artifact::ResidentMetadataContext {
+        profile: profiles
+            .iter()
+            .find(|profile| profile.name == artifact::NEMOCHONK_PROFILE_NAME)
+            .unwrap(),
+        manifest: Some(manifest),
+        admitted_source: &source,
+        expected_model_snapshot: &manifest.model_snapshot_hash,
+        expected_binding_schema: &artifact::BindingSchemaExpectation {
+            id: manifest.binding_schema_id.clone(),
+            version: manifest.binding_schema_version,
+            hash: manifest.binding_schema_hash.clone(),
+        },
+    };
+    let driver = Driver::load().unwrap();
+    let cards: Vec<_> = (0..count).map(|n| driver.open(n as u32).unwrap()).collect();
+    let address = manifest.content_address().unwrap();
+    let began = Instant::now();
+    let mut load = open(&context, &address, produced.metadata(), &cards).unwrap();
+    produced
+        .upload::<tenta_serving::ServingRefusal>(model, |chunk| {
+            if let Some(output) = &mut output
+                && chunk.component == artifact::COMPONENT_WEIGHTS
+            {
+                let own = manifest
+                    .tensors
+                    .iter()
+                    .find(|own| own.name == "output.weight")
+                    .unwrap();
+                let end = own.offset + own.length;
+                let from = own.offset.max(chunk.offset);
+                let to = end.min(chunk.offset + chunk.bytes.len() as u64);
+                output.resize(own.length as usize, 0);
+                if from < to {
+                    let own = (from - own.offset) as usize;
+                    let bytes = (from - chunk.offset) as usize..(to - chunk.offset) as usize;
+                    output[own..own + bytes.len()].copy_from_slice(&chunk.bytes[bytes]);
+                }
+            }
+            if chunk.component != artifact::COMPONENT_METADATA {
+                load.chunk(chunk.component, chunk.offset, chunk.bytes, &chunk.hash)
+                    .unwrap();
+            }
+            Ok(())
+        })
+        .unwrap();
+    let made = then(load, manifest, &cards);
+    eprintln!(
+        "{count} cards loaded in {:.1} s",
+        began.elapsed().as_secs_f32()
+    );
+    for card in &cards {
+        eprintln!(
+            "card {}: {} MB free",
+            card.info().ordinal,
+            card.free_memory().unwrap() >> 20
+        );
+    }
+    made
+}
+
+fn seats_of(seats: usize, positions: usize) -> NanoSeatPlaces {
+    let window = positions / BLOCK_POSITIONS;
+    NanoSeatPlaces {
+        seats,
+        window,
+        blocks: seats * window,
+        copies: 2,
+        grows: false,
+    }
+}
+
+/// The blocks of a seat, which lie apart, as they do behind a server.
+fn blocks_of(places: &NanoSeatPlaces, seat: usize) -> Vec<u32> {
+    let blocks = (0..places.window).map(|block| (block * places.seats + seat) as u32);
+    blocks.collect()
+}
+
+/// The model over the first `count` cards, with seats of so many positions.
+fn group(count: usize, seats: usize, positions: usize) -> NanoGroup {
+    loaded(count, None, GroupLoad::open, |load, manifest, _| {
+        let places = seats_of(seats, positions);
+        let mut group = NanoGroup::new(load, manifest, places, true).unwrap();
+        for seat in 0..seats {
+            group.take(seat).unwrap();
+            group.place_seat(seat, &blocks_of(&places, seat)).unwrap();
+        }
+        group
+    })
+}
+
+/// The words of a text that another engine wrote, and where its own begin.
+fn text() -> (Vec<u32>, usize) {
+    text_of(tenta_test_models::path("whole/nano-group-words.txt"))
+}
+
+fn text_of(path: &str) -> (Vec<u32>, usize) {
+    let words = std::fs::read_to_string(path).unwrap();
+    let mut words = words
+        .split_whitespace()
+        .map(|word| word.parse::<u32>().unwrap());
+    let begins = words.next().unwrap() as usize;
+    (words.collect(), begins)
+}
+
+/// One row of a seat, which keeps it: the word and the bits of its score.
+fn next(group: &mut NanoGroup, seat: usize, token: u32) -> [u32; 4] {
+    let row = decode_row(group, seat, token);
+    group.step(&[row]).unwrap()[0]
+}
+
+fn decode_row(group: &NanoGroup, seat: usize, token: u32) -> SpanRow {
+    SpanRow {
+        seat,
+        position: group.position(seat),
+        token: SpanToken::Id(token),
+    }
+}
+
+/// The picks behind the chunks of a prompt that a seat reads from its start.
+fn read(
+    group: &mut NanoGroup,
+    seat: usize,
+    chunks: &[&[RowToken]],
+    budget: Option<std::time::Duration>,
+) -> Vec<[u32; 4]> {
+    group.reset(seat).unwrap();
+    let mut picks = Vec::new();
+    for tokens in chunks {
+        let chunk = [SeatRows { seat, tokens }];
+        while group.prompt(&chunk, &[0], budget).unwrap() {}
+        picks.extend(group.prompt_picks().unwrap());
+    }
+    picks
+}
+
+/// A prompt's words agree with those of decode rows, and its rows have the same bits in any cut, beside any other prompt and
+/// behind any budget, on both sides of the first choice of positions.
+#[test]
+#[ignore = "opens the first four cards and reads the whole MXFP4 model"]
+fn a_wide_prompt_has_the_words_of_decode_rows_and_its_own_bits_in_any_cut() {
+    let (words, _) = text();
+    let window = 32_768;
+    let mut group = group(4, 6, window);
+    assert!(group.wide.is_some());
+    let ids: Vec<_> = words.iter().map(|&token| RowToken::Id(token)).collect();
+    let ids: Vec<_> = ids.iter().copied().cycle().take(window - 64).collect();
+    // a chunk of any length ends in a decode row, which reads the states and the cache that the rows before it left
+    let ends: Vec<_> = (1..=words.len() / 16).map(|n| n * 16).collect();
+    let chunks: Vec<_> = ends.iter().map(|&end| &ids[end - 16..end]).collect();
+    let picks = read(&mut group, 0, &chunks, None);
+    let wide = group.wide.take();
+    let exact = read(&mut group, 1, &chunks, None);
+    let own = picks.iter().zip(&exact);
+    let agree = own
+        .clone()
+        .filter(|(own, exact)| own[0] == exact[0])
+        .count();
+    let apart = own.map(|(own, exact)| f32::from_bits(own[2]) - f32::from_bits(exact[2]));
+    let apart = apart.map(f32::abs).sum::<f32>() / exact.len() as f32;
+    eprintln!(
+        "{agree} of {} words agree, best scores {apart:.3} apart",
+        exact.len()
+    );
+    let long = &ids[..5000];
+    let decoded = read(&mut group, 1, &[long], None).pop().unwrap();
+    group.wide = wide;
+    let pick = |group: &mut NanoGroup, seat, chunks: &[&[RowToken]], budget| {
+        read(group, seat, chunks, budget).pop().unwrap()
+    };
+    let whole = pick(&mut group, 0, &[long], None);
+    let scores = [decoded, whole].map(|own| f32::from_bits(own[2]));
+    eprintln!(
+        "behind {} rows {decoded:?} and {whole:?}, scores {scores:?}",
+        long.len()
+    );
+    assert_eq!(whole, pick(&mut group, 0, &[long], None), "once more");
+    for cuts in [
+        &[1][..],
+        &[2047],
+        &[2048],
+        &[2049],
+        &[700, 1500, 4100],
+        &[4999],
+    ] {
+        let mut chunks = Vec::new();
+        let mut first = 0;
+        for &end in cuts.iter().chain([&long.len()]) {
+            chunks.push(&long[first..end]);
+            first = end;
+        }
+        let own = pick(&mut group, 2, &chunks[chunks.len() - 1..], None);
+        assert_ne!(own, whole, "a text without its beginning");
+        // the chunks before the last have no word, so all of their rows are wide
+        group.reset(2).unwrap();
+        for tokens in &chunks[..chunks.len() - 1] {
+            let chunk = SeatRows { seat: 2, tokens };
+            assert!(!group.prompt(&[chunk], &[], None).unwrap());
+            group.prompt_picks().unwrap();
+        }
+        let last = SeatRows {
+            seat: 2,
+            tokens: chunks[chunks.len() - 1],
+        };
+        assert!(!group.prompt(&[last], &[0], None).unwrap());
+        assert_eq!(group.prompt_picks().unwrap(), [whole], "cuts {cuts:?}");
+    }
+    let budget = Some(std::time::Duration::from_millis(30));
+    assert_eq!(whole, pick(&mut group, 3, &[long], budget), "a budget");
+    // a writer's rows between the layers of a pass that stopped, and a pass that nobody goes on with
+    let write = |group: &mut NanoGroup, position: usize| {
+        let token = SpanToken::Id(words[position]);
+        let row = SpanRow {
+            seat: 5,
+            token,
+            position,
+        };
+        group.step(&[row]).unwrap()[0]
+    };
+    group.reset(5).unwrap();
+    let alone: Vec<_> = (0..places::LAYERS)
+        .map(|at| write(&mut group, at))
+        .collect();
+    group.reset(5).unwrap();
+    group.reset(3).unwrap();
+    let chunk = SeatRows {
+        seat: 3,
+        tokens: long,
+    };
+    let over = Some(std::time::Duration::ZERO);
+    for _ in 0..places::LAYERS / 2 {
+        assert!(group.prompt(&[chunk], &[0], over).unwrap());
+    }
+    group.reset(3).unwrap();
+    let mut beside = Vec::new();
+    while group.prompt(&[chunk], &[0], over).unwrap() {
+        beside.push(write(&mut group, beside.len()));
+    }
+    assert_eq!(beside, alone, "a writer between the layers of a prompt");
+    assert_eq!(group.prompt_picks().unwrap(), [whole], "beside a writer");
+    for seat in 0..6 {
+        group.reset(seat).unwrap();
+    }
+    let several: Vec<_> = (0..6)
+        .map(|seat| SeatRows {
+            seat,
+            tokens: &long[..if seat == 4 {
+                long.len()
+            } else {
+                300 * seat + 9
+            }],
+        })
+        .collect();
+    assert!(!group.prompt(&several, &[4], None).unwrap());
+    assert_eq!(group.prompt_picks().unwrap(), [whole], "among others");
+    assert!(agree * 100 >= 90 * exact.len());
+}
+
+/// **The state that a prompt keeps on its way is that of a prompt which ends there**, inside a lane, at a lane's and a pass's end,
+/// in one walk and stopped in front of every layer, and the prompt's word is what it is where nothing is kept. A seat that goes
+/// on from it behind the same cache rows has the words of the seat that read everything, prompts and decode rows alike.
+#[test]
+#[ignore = "opens the first four cards and reads the whole MXFP4 model"]
+fn a_seat_goes_on_from_a_state_that_a_prompt_kept() {
+    let (words, _) = text();
+    let window = 32_768;
+    let mut group = group(4, 4, window);
+    let places = seats_of(4, window);
+    let ids: Vec<_> = words.iter().map(|&token| RowToken::Id(token)).collect();
+    let ids: Vec<_> = ids.iter().copied().cycle().take(20_000).collect();
+    let budgets = [None, Some(std::time::Duration::ZERO)];
+    for (rows, at) in [
+        (49, 32),
+        (1_100, 1_056),
+        (5_000, 32),
+        (5_000, 2_048),
+        (5_000, 4_096),
+        (5_000, 4_960),
+        (8_225, 8_192),
+        (17_000, 16_960),
+    ] {
+        let own = &ids[..rows];
+        group.keeps_at(0, None);
+        let whole = read(&mut group, 0, &[own], None);
+        assert!(!group.has_kept(0, at) && !group.stands_in_a_prompt(0));
+        // the rows up to there, none of which is a decode row
+        group.reset(1).unwrap();
+        let chunk = SeatRows {
+            seat: 1,
+            tokens: &own[..at],
+        };
+        assert!(!group.prompt(&[chunk], &[], None).unwrap());
+        assert!(group.stands_in_a_prompt(1));
+        let ended = group.page(1).unwrap();
+        for budget in budgets {
+            let case = format!("{at} of {rows} rows, {budget:?}");
+            group.keeps_at(2, Some(at));
+            assert_eq!(read(&mut group, 2, &[own], budget), whole, "{case}");
+            assert!(group.has_kept(2, at), "{case}");
+            assert!(group.kept_page(2, at).unwrap() == ended, "{case}");
+        }
+        // a page that nobody waits for, into a seat on the blocks that the prompt wrote
+        let card = Arc::clone(group.card(0).unwrap());
+        let page = Arc::new(card.alloc_pinned(group.page_bytes()).unwrap());
+        let out = group.read_kept_page((2, at), &page).unwrap();
+        group.place_seat(3, &blocks_of(&places, 2)).unwrap();
+        group.start_at(3, at).unwrap();
+        let back = group.write_page(3, &page).unwrap();
+        let rest = SeatRows {
+            seat: 3,
+            tokens: &own[at..],
+        };
+        assert!(!group.prompt(&[rest], &[0], None).unwrap());
+        assert_eq!(group.prompt_picks().unwrap(), whole, "{at} of {rows} rows");
+        out.wait().unwrap();
+        back.wait().unwrap();
+        assert!(out.is_complete() && page.as_slice() == ended);
+        for (step, &token) in words.iter().enumerate().take(8) {
+            let own = [0, 3].map(|seat| next(&mut group, seat, token));
+            assert_eq!(own[0], own[1], "row {step} behind {at} of {rows} rows");
+        }
+        // what is given up keeps nothing
+        group.reset(2).unwrap();
+        assert!(!group.has_kept(2, at));
+    }
+    // what it costs, in turns
+    for rows in [1_024, 7_168] {
+        let mut took = [const { Vec::new() }; 2];
+        for turn in 0..12 {
+            let at = (turn % 2 == 1).then_some(rows - 32);
+            group.keeps_at(0, at);
+            let began = Instant::now();
+            read(&mut group, 0, &[&ids[..rows]], None);
+            took[turn % 2].push(began.elapsed().as_secs_f64() * 1e3);
+        }
+        took.iter_mut()
+            .for_each(|took| took.sort_by(f64::total_cmp));
+        eprintln!(
+            "{rows} rows: {:.2?} ms with nothing kept, {:.2?} ms with a state",
+            took[0], took[1]
+        );
+    }
+}
+
+/// The times of wide passes, a diagnostic. The turns of the last pass of each length stand beside them, in nanoseconds of the
+/// clock that a trace has.
+#[test]
+#[ignore = "opens the first four cards and reads the whole MXFP4 model"]
+fn a_wide_prompt_is_timed() {
+    let (words, _) = text();
+    let window = 32_768;
+    let mut group = group(4, 1, window);
+    let ids: Vec<_> = words.iter().map(|&token| RowToken::Id(token)).collect();
+    let ids: Vec<_> = ids.iter().copied().cycle().take(window).collect();
+    for rows in [256, 512, 1024, 2048, 4096, 7168, 8192, 32_768] {
+        let mut times = Vec::new();
+        for _ in 0..4 {
+            group.reset(0).unwrap();
+            let chunk = SeatRows {
+                seat: 0,
+                tokens: &ids[..rows],
+            };
+            let began = Instant::now();
+            assert!(!group.prompt(&[chunk], &[], None).unwrap());
+            times.push(began.elapsed().as_secs_f64() * 1e3);
+            group.prompt_picks().unwrap();
+        }
+        let least = times.iter().copied().fold(f64::MAX, f64::min);
+        eprintln!(
+            "{rows} rows: {times:.2?} ms, {:.0} rows/s",
+            rows as f64 / least * 1e3
+        );
+        let turns = group.wide.as_ref().unwrap().turns.iter();
+        let turns = turns.map(|turn| turn.duration_since(std::time::UNIX_EPOCH).unwrap());
+        eprintln!(
+            "turns {rows} {:?}",
+            turns.map(|turn| turn.as_nanos()).collect::<Vec<_>>()
+        );
+    }
+}
+
+/// **Long prompts side by side in one call have their own words and bits**, and so has a prompt that begins in one call and ends
+/// in the next: three whole prompts of some 5,000 rows beside the beginning of a fourth, then its rest beside a fifth.
+#[test]
+#[ignore = "opens the first four cards and reads the whole MXFP4 model"]
+fn long_prompts_of_one_call_have_the_bits_of_prompts_alone() {
+    const LENGTHS: [usize; 5] = [5000, 5117, 4933, 4801, 5043];
+    const BEGUN: usize = 1024;
+    let (words, _) = text();
+    let mut group = group(4, LENGTHS.len(), 8192);
+    let ids = words.iter().map(|&token| RowToken::Id(token));
+    let ids: Vec<_> = ids.cycle().take(9000).collect();
+    let prompt = |seat: usize| &ids[701 * seat..][..LENGTHS[seat]];
+    let alone: Vec<_> = (0..LENGTHS.len())
+        .map(|seat| read(&mut group, seat, &[prompt(seat)], None)[0])
+        .collect();
+    let distinct = alone.iter().collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(distinct.len(), alone.len(), "prompts with other words");
+    let part = |seat, rows: Range<usize>| SeatRows {
+        seat,
+        tokens: &prompt(seat)[rows],
+    };
+    let calls = [
+        vec![
+            part(0, 0..LENGTHS[0]),
+            part(1, 0..LENGTHS[1]),
+            part(2, 0..LENGTHS[2]),
+            part(3, 0..BEGUN),
+        ],
+        vec![part(3, BEGUN..LENGTHS[3]), part(4, 0..LENGTHS[4])],
+    ];
+    for budget in [None, Some(std::time::Duration::ZERO)] {
+        (0..LENGTHS.len()).for_each(|seat| group.reset(seat).unwrap());
+        let mut picks = Vec::new();
+        for (call, scored) in calls.iter().zip([&[0, 1, 2][..], &[0, 1]]) {
+            let mut stops = 0;
+            while group.prompt(call, scored, budget).unwrap() {
+                stops += 1;
+            }
+            assert!(budget.is_none() == (stops == 0), "{stops} stops");
+            picks.extend(group.prompt_picks().unwrap());
+        }
+        assert_eq!(picks, alone, "{budget:?}");
+    }
+}
+
+/// The times of a call's rows as one client's run and as chunks of many clients, by turns, a diagnostic: with no row scored
+/// and with every client's last.
+#[test]
+#[ignore = "opens the first four cards and reads the whole MXFP4 model"]
+fn a_pass_of_one_client_is_timed_beside_one_of_many() {
+    let (words, _) = text();
+    let mut group = group(4, 32, 16_384);
+    let ids = words.iter().map(|&token| RowToken::Id(token));
+    let ids: Vec<_> = ids.cycle().take(3 * 16_384).collect();
+    for rows in [4096, 8192, 16_384] {
+        let clients = [1, 2, rows / 1024, rows / 512];
+        let mut times = vec![[Vec::new(), Vec::new()]; clients.len()];
+        for _ in 0..7 {
+            for (&clients, times) in clients.iter().zip(&mut times) {
+                for (scored, times) in [vec![], (0..clients).collect()].iter().zip(times) {
+                    (0..clients).for_each(|seat| group.reset(seat).unwrap());
+                    let chunks: Vec<_> = (0..clients)
+                        .map(|seat| SeatRows {
+                            seat,
+                            tokens: &ids[1021 * seat..][..rows / clients],
+                        })
+                        .collect();
+                    let began = Instant::now();
+                    assert!(!group.prompt(&chunks, scored, None).unwrap());
+                    group.prompt_picks().unwrap();
+                    times.push(began.elapsed().as_secs_f64() * 1e3);
+                }
+            }
+        }
+        for (clients, times) in clients.iter().zip(&mut times) {
+            for (times, name) in times.iter_mut().zip(["none", "every last"]) {
+                times.sort_by(f64::total_cmp);
+                let middle = times[times.len() / 2];
+                eprintln!(
+                    "{rows} rows of {clients} clients, {name} scored: {middle:.1} ms, {:.0} rows/s, all {times:.1?}",
+                    rows as f64 / middle * 1e3
+                );
+            }
+        }
+    }
+}
+
+/// The numbers of a seat's record in slot `slot`, layer by layer and head by head, from cards of so many heads.
+fn states(cards: &[(&DeviceBuffer, usize)], slot: usize) -> Vec<f32> {
+    let records: Vec<_> = cards
+        .iter()
+        .map(|&(records, heads)| {
+            let mut bytes = vec![0; record_bytes(heads)];
+            let own = records.view(slot * bytes.len(), bytes.len()).unwrap();
+            own.read(&mut bytes).unwrap();
+            bytes
+        })
+        .collect();
+    let layers = 0..places::LAYERS - places::SPARSE;
+    let rows = layers.flat_map(|layer| {
+        let cards = records.iter().zip(cards);
+        cards.flat_map(move |(bytes, (_, heads))| {
+            let row = heads * record_bytes(1) / (places::LAYERS - places::SPARSE);
+            bytes[layer * row..][..row].as_chunks().0
+        })
+    });
+    rows.map(|&bytes| f32::from_le_bytes(bytes)).collect()
+}
+
+/// The best word of each readout by the rows of the output matrix, and how far ahead of the next one it is.
+fn words_of(readouts: &[f32], output: &Embeddings) -> Vec<(u32, f32)> {
+    const WORDS: usize = places::VOCABULARY;
+    let rows: Vec<_> = readouts.as_chunks::<WIDTH>().0.iter().collect();
+    let threads = 16;
+    let parts: Vec<Vec<[(u32, f32); 2]>> = std::thread::scope(|scope| {
+        let work = (0..threads).map(|part| {
+            let rows = &rows;
+            scope.spawn(move || {
+                let mut best = vec![[(u32::MAX, f32::MIN); 2]; rows.len()];
+                let mut own = vec![0_f32; WIDTH];
+                for word in part * WORDS / threads..(part + 1) * WORDS / threads {
+                    output.row(word as u32, &mut own).unwrap();
+                    for (best, row) in best.iter_mut().zip(rows) {
+                        let mut sums = [0_f32; 16];
+                        let lines = own.as_chunks::<16>().0.iter().zip(row.as_chunks::<16>().0);
+                        for (a, b) in lines {
+                            for ((sum, a), b) in sums.iter_mut().zip(a).zip(b) {
+                                *sum += a * b;
+                            }
+                        }
+                        let score = sums.iter().sum::<f32>();
+                        if score > best[0].1 {
+                            *best = [(word as u32, score), best[0]];
+                        } else if score > best[1].1 {
+                            best[1] = (word as u32, score);
+                        }
+                    }
+                }
+                best
+            })
+        });
+        let work: Vec<_> = work.collect();
+        work.into_iter().map(|own| own.join().unwrap()).collect()
+    });
+    (0..rows.len())
+        .map(|row| {
+            let mut all: Vec<_> = parts.iter().flat_map(|part| part[row]).collect();
+            all.sort_by(|a, b| b.1.total_cmp(&a.1));
+            (all[0].0, all[0].1 - all[1].1)
+        })
+        .collect()
+}
+
+/// How far the rows of `own` lie from those of `equal`, each by its norm.
+fn rows_apart(own: &[f32], equal: &[f32], width: usize) -> Vec<f64> {
+    let square = |x: f32| f64::from(x) * f64::from(x);
+    let rows = own.chunks_exact(width).zip(equal.chunks_exact(width));
+    let rows = rows.map(|(own, equal)| {
+        let apart = own.iter().zip(equal).map(|(a, b)| square(a - b));
+        (apart.sum::<f64>() / equal.iter().map(|&x| square(x)).sum::<f64>()).sqrt()
+    });
+    rows.collect()
+}
+
+/// How far the rows of each routed layer lie from those of `equal`, with the most of the first such layer. Prints a line a layer.
+fn sums_apart(own: &Seen, equal: &Seen) -> (f64, Vec<(usize, Vec<f64>)>) {
+    // where the rows part: the sums of each routed layer by row, and the rows that pick other experts there
+    let mut first = f64::MAX;
+    let mut traces = Vec::new();
+    for (id, sums) in &own.sums {
+        let trace = rows_apart(sums, &equal.sums[id], places::LATENT);
+        let mut rows = trace.clone();
+        rows.sort_by(f64::total_cmp);
+        traces.push((*id, trace));
+        let picks = own.picks[id].iter().zip(&equal.picks[id]);
+        let others = picks.filter(|(own, other)| {
+            let sorted = |picks: &[usize; 10]| {
+                let mut picks = *picks;
+                picks.sort_unstable();
+                picks
+            };
+            sorted(own) != sorted(other)
+        });
+        let [middle, most] = [rows[rows.len() / 2], rows[rows.len() - 1]];
+        if first == f64::MAX {
+            first = most;
+        }
+        let far = rows.iter().filter(|&&apart| apart > 0.01).count();
+        let others = others.count();
+        eprintln!(
+            "layer {id}: sums {middle:.1e} apart in the middle row, {most:.1e} at most, {far} rows past 1 %, {others} with other picks"
+        );
+    }
+    (first, traces)
+}
+
+/// Three cards, and four of which one has fewer heads and fewer hidden units, leave the states of four equal ones behind a
+/// prompt: the same bits in front of the first experts, whose sums they round otherwise and no more than that. They leave the
+/// same bits in any cut of the prompt. How the rounding grows from layer to layer, and the words that it changes, stand beside
+/// those of decode rows.
+#[test]
+#[ignore = "opens the first four cards and reads the whole MXFP4 model three times"]
+fn cards_with_uneven_shares_leave_the_states_of_equal_ones() {
+    const ROWS: usize = 3000;
+    /// The rows whose words are compared.
+    const LAST: usize = 400;
+    let (words, _) = text();
+    let words: Vec<_> = words.iter().copied().cycle().take(ROWS).collect();
+    let positions = ROWS.next_multiple_of(BLOCK_POSITIONS);
+    let mut kept = None;
+    // the words behind the last rows as decode rows have them
+    let mut slow = Vec::new();
+    let [equal, decoded] = {
+        let mut group = group(4, 1, positions);
+        let ids: Vec<_> = words.iter().map(|&token| RowToken::Id(token)).collect();
+        let mut run = |wide: bool| {
+            match &mut group.wide {
+                Some(own) if wide => own.seen = Some(Seen::default()),
+                _ => group.wide = None,
+            }
+            group.reset(0).unwrap();
+            let chunk = SeatRows {
+                seat: 0,
+                tokens: &ids,
+            };
+            assert!(!group.prompt(&[chunk], &[], None).unwrap());
+            group.prompt_picks().unwrap();
+            if let Some(own) = &mut group.wide {
+                kept = own.seen.take();
+            }
+            let slot = group.seats().unwrap().slot(0).unwrap();
+            let cards: Vec<_> = group.ranks.iter().map(|rank| (&rank.records, 6)).collect();
+            let behind = states(&cards, slot);
+            if !wide {
+                group.reset(0).unwrap();
+                let first = SeatRows {
+                    seat: 0,
+                    tokens: &ids[..ROWS - LAST],
+                };
+                assert!(!group.prompt(&[first], &[], None).unwrap());
+                group.prompt_picks().unwrap();
+                for tokens in words[ROWS - LAST..].chunks(MOST_ROWS) {
+                    let position = group.position(0);
+                    let run = SpanRun {
+                        seat: 0,
+                        position,
+                        tokens,
+                    };
+                    let picks = group.verify(&[run]).unwrap();
+                    slow.extend(picks.iter().map(|pick| pick[0]));
+                    group.keep(&[(0, tokens.len())]).unwrap();
+                }
+            }
+            behind
+        };
+        [run(true), run(false)]
+    };
+    let kept = kept.unwrap();
+    let layer = equal.len() / (places::LAYERS - places::SPARSE);
+    // how far the states of each layer lie from those of four equal cards, by their norm
+    let apart = |own: &[f32]| {
+        let norm = |numbers: &mut dyn Iterator<Item = f32>| {
+            let squares = numbers.map(|x| f64::from(x) * f64::from(x));
+            squares.sum::<f64>().sqrt()
+        };
+        let layers = own.chunks(layer).zip(equal.chunks(layer));
+        let layers = layers.map(|(own, equal)| {
+            norm(&mut own.iter().zip(equal).map(|(a, b)| a - b)) / norm(&mut equal.iter().copied())
+        });
+        layers.collect::<Vec<_>>()
+    };
+    let decoded = apart(&decoded);
+    eprintln!("decode rows: {decoded:.4?} of the norm apart");
+    let routed = (0..places::LAYERS).position(|id| nemochonk_branches(id).unwrap().1 == 2);
+    let before = (0..=routed.unwrap()).filter(|&id| !nemochonk_branches(id).unwrap().0);
+    let before = before.count();
+    for shares in [
+        NanoPassShares::equal(3).unwrap(),
+        NanoPassShares::of(&[7, 7, 7, 3], &[1152, 1152, 1152, 640]).unwrap(),
+    ] {
+        let count = shares.ranks().len();
+        let heads: Vec<_> = shares.ranks().iter().map(|own| own.heads.len()).collect();
+        let mut alone = WideAlone::open(&shares, 2, positions);
+        let mut seen = None;
+        for (seat, cuts) in [(0, &[0, ROWS][..]), (1, &[0, 1, 700, 2300, ROWS])] {
+            for cut in cuts.windows(2) {
+                let whole = cut[1] - cut[0] == ROWS;
+                seen = alone
+                    .pass(seat, cut[0], &words[cut[0]..cut[1]], whole)
+                    .or(seen);
+            }
+        }
+        let seen = seen.unwrap();
+        let (first, traces) = sums_apart(&seen, &kept);
+        let last = (ROWS - LAST) * WIDTH;
+        let [met, equal_words] =
+            [&seen, &kept].map(|seen| words_of(&seen.readouts[last..], &alone.output));
+        let slow: Vec<_> = slow.iter().map(|&word| (word, 0.)).collect();
+        for (name, met) in [
+            (format!("{count} cards"), &met),
+            ("decode rows".into(), &slow),
+        ] {
+            let pairs = met.iter().zip(&equal_words).enumerate();
+            let others = pairs.filter(|(_, (a, b))| a.0 != b.0);
+            let others: Vec<_> = others.map(|(row, (_, b))| (row, b.1)).collect();
+            eprintln!(
+                "{name}: {} of {LAST} words differ, the row and how far the best was ahead: {others:.2?}",
+                others.len()
+            );
+            // the way of each such row through the layers of these cards, beside the row in the middle
+            for (row, _) in others {
+                let way = traces.iter().map(|(id, rows)| {
+                    let own = rows[ROWS - LAST + row];
+                    let below = rows.iter().filter(|&&other| other < own).count();
+                    format!(
+                        "{id}: {own:.1e} ({:.0} %)",
+                        below as f64 * 100. / ROWS as f64
+                    )
+                });
+                eprintln!("  row {row}: {}", way.collect::<Vec<_>>().join(", "));
+            }
+        }
+        assert!(
+            first < 1e-6,
+            "the first experts have another share: {first}"
+        );
+        let records: Vec<_> = alone
+            .own
+            .iter()
+            .zip(&heads)
+            .map(|(own, &n)| (&own.0, n))
+            .collect();
+        let [whole, cut] = [0, 1].map(|slot| states(&records, slot));
+        let same = whole
+            .iter()
+            .zip(&cut)
+            .all(|(a, b)| a.to_bits() == b.to_bits());
+        assert!(same, "{heads:?} heads: other bits in other cuts");
+        assert_eq!(whole.len(), equal.len());
+        let own = apart(&whole);
+        eprintln!("{heads:?} heads: {own:.4?} of the norm apart");
+        assert!(
+            own[..before].iter().all(|&apart| apart == 0.0),
+            "{heads:?} heads"
+        );
+    }
+}
+
+/// The wide pass of a prompt over shares of any size, with nothing that runs decode rows beside it.
+struct WideAlone {
+    wide: Wide,
+    held: Vec<load::WideHeld>,
+    embeddings: Embeddings,
+    /// The rows of the output matrix.
+    output: Embeddings,
+    /// The records, the cache and the stream of each card.
+    own: Vec<(DeviceBuffer, DeviceBuffer, crate::driver::Stream)>,
+    blocks: usize,
+}
+
+impl WideAlone {
+    fn open(shares: &NanoPassShares, seats: usize, positions: usize) -> Self {
+        let places = seats_of(seats, positions);
+        let mut output = Vec::new();
+        let (mut wide, held, embeddings, cards) = loaded(
+            shares.ranks().len(),
+            Some(&mut output),
+            |context, address, metadata, cards| {
+                GroupLoad::open_shares(context, address, metadata, cards, shares)
+            },
+            |load, manifest, cards| {
+                let (held, embeddings, rows) = load.finish_shares(manifest, shares).unwrap();
+                for (card, peer) in cards.iter().flat_map(|a| cards.iter().map(move |b| (a, b))) {
+                    if !Arc::ptr_eq(card, peer) {
+                        card.enable_peer_access(peer).unwrap();
+                    }
+                }
+                let tensors = &manifest.tensors;
+                let wide = Wide::bind(cards, shares.clone(), rows, tensors, &places).unwrap();
+                (wide, held, embeddings, cards.to_vec())
+            },
+        );
+        let zeroed = |card: &Arc<Card>, bytes: usize| {
+            let buffer = card.alloc(bytes).unwrap();
+            buffer.fill(0).unwrap();
+            buffer
+        };
+        let own = cards.iter().zip(shares.ranks()).map(|(card, share)| {
+            (
+                zeroed(card, seats * record_bytes(share.heads.len())),
+                zeroed(card, places.blocks * BLOCK),
+                card.create_stream(StreamKind::blocking()).unwrap(),
+            )
+        });
+        let own = own.collect();
+        for seat in 0..seats {
+            wide.place_seat(seat, &blocks_of(&places, seat)).unwrap();
+        }
+        Self {
+            wide,
+            held,
+            embeddings,
+            output: Embeddings::of_rows(output, 34 * WIDTH / 32),
+            own,
+            blocks: places.blocks,
+        }
+    }
+
+    /// One pass of a seat's rows from position `first` on, and what was seen inside it where that is asked for.
+    fn pass(&mut self, seat: usize, first: usize, tokens: &[u32], look: bool) -> Option<Seen> {
+        let cards = self.held.iter().zip(&self.own);
+        let cards = cards.map(|((layers, _), (records, cache, stream))| WideCard {
+            layers,
+            records,
+            cache,
+            stream,
+        });
+        let cards: Vec<_> = cards.collect();
+        let run = WideRun {
+            keeps: None,
+            seat,
+            first,
+            tokens: tokens.to_vec(),
+            from: seat,
+            to: seat,
+            left: Vec::new(),
+        };
+        self.wide.seen = look.then(Seen::default);
+        let given = (&cards[..], &self.embeddings, None);
+        assert!(self.wide.pass(given, &[run], self.blocks, None).unwrap());
+        self.wide.seen.take()
+    }
+}
+
+/// What a text's next word costs behind each row: the negative logarithm of its chance by the rows of the output matrix.
+fn losses_of(readouts: &[f32], next: &[u32], output: &Embeddings) -> Vec<f64> {
+    const WORDS: usize = places::VOCABULARY;
+    let rows: Vec<_> = readouts.as_chunks::<WIDTH>().0.iter().collect();
+    assert_eq!(rows.len(), next.len());
+    let threads = 32;
+    // by thread and row, the sum of the powers of its words' scores and the score of the text's word where it is one of them
+    let parts: Vec<Vec<(f64, f64)>> = std::thread::scope(|scope| {
+        let work = (0..threads).map(|part| {
+            let rows = &rows;
+            scope.spawn(move || {
+                let mut sums = vec![(0., 0.); rows.len()];
+                let mut own = vec![0_f32; WIDTH];
+                for word in part * WORDS / threads..(part + 1) * WORDS / threads {
+                    output.row(word as u32, &mut own).unwrap();
+                    for (index, row) in rows.iter().enumerate() {
+                        let mut lanes = [0_f32; 16];
+                        let lines = own.as_chunks::<16>().0.iter().zip(row.as_chunks::<16>().0);
+                        for (a, b) in lines {
+                            for ((sum, a), b) in lanes.iter_mut().zip(a).zip(b) {
+                                *sum += a * b;
+                            }
+                        }
+                        let score = f64::from(lanes.iter().sum::<f32>());
+                        sums[index].0 += score.exp();
+                        if next[index] as usize == word {
+                            sums[index].1 = score;
+                        }
+                    }
+                }
+                sums
+            })
+        });
+        let work: Vec<_> = work.collect();
+        work.into_iter().map(|own| own.join().unwrap()).collect()
+    });
+    let row = |row: usize| {
+        let sums = parts.iter().map(|part| part[row]);
+        let (all, own) = sums.fold((0., 0.), |(all, own), next| (all + next.0, own + next.1));
+        all.ln() - own
+    };
+    (0..rows.len()).map(row).collect()
+}
+
+/// [`losses_of`] a row whose scores a card has.
+fn loss_of(scores: &[f32], next: u32) -> f64 {
+    let all: f64 = scores.iter().map(|&score| f64::from(score).exp()).sum();
+    all.ln() - f64::from(scores[next as usize])
+}
+
+/// What the texts' own words cost behind the rows of a prompt pass and behind decode rows after a prompt, over equal shares,
+/// uneven ones and a span, each against rows that decode the same text one by one with `f32` activations.
+#[test]
+#[ignore = "opens the first four cards and reads the whole MXFP4 model four times"]
+fn the_loss_of_a_prompt_pass_stays_near_that_of_exact_rows() {
+    const ROWS: usize = 2560;
+    /// The rows of the prompt in front of decode rows.
+    const PROMPT: usize = 2048;
+    /// The rows of a prompt pass whose words are weighed.
+    const EVERY: usize = 3;
+    let kinds = [("usual", 5), ("code", 3)];
+    let texts = kinds.iter().flat_map(|&(kind, count)| {
+        (1..=count).map(move |index| {
+            let path = tenta_test_models::path(&format!("whole/nano-loss-{kind}-{index}.txt"));
+            let (words, _) = text_of(path);
+            assert!(words.len() > ROWS, "{path}");
+            (kind, words)
+        })
+    });
+    let texts: Vec<_> = texts.collect();
+    let next: Vec<Vec<u32>> = texts
+        .iter()
+        .map(|(_, words)| (0..ROWS).step_by(EVERY).map(|row| words[row + 1]).collect())
+        .collect();
+    let weighed = |seen: &Seen| -> Vec<f32> {
+        let rows = seen.readouts.as_chunks::<WIDTH>().0.iter().step_by(EVERY);
+        rows.flatten().copied().collect()
+    };
+    let positions = ROWS.next_multiple_of(BLOCK_POSITIONS);
+    // the exact rows, and equal shares: behind each row of the pass, and behind decode rows after a prompt
+    let mut output = Vec::new();
+    let mut group = loaded(
+        4,
+        Some(&mut output),
+        GroupLoad::open,
+        |load, manifest, _| {
+            let places = seats_of(1, positions);
+            let mut group = NanoGroup::new(load, manifest, places, true).unwrap();
+            group.take(0).unwrap();
+            group.place_seat(0, &blocks_of(&places, 0)).unwrap();
+            group
+        },
+    );
+    let output = Embeddings::of_rows(output, 34 * WIDTH / 32);
+    let (mut exact, mut equal, mut behind) = (Vec::new(), Vec::new(), Vec::new());
+    for ((_, words), next) in texts.iter().zip(&next) {
+        let rows = |group: &mut NanoGroup, from: usize| -> Vec<f64> {
+            let rows = (from..ROWS).map(|row| {
+                let own = decode_row(group, 0, words[row]);
+                group.step(&[own]).unwrap();
+                loss_of(&group.scores(0).unwrap(), words[row + 1])
+            });
+            rows.collect()
+        };
+        group.reset(0).unwrap();
+        exact.push(rows(&mut group, 0));
+        let ids: Vec<_> = words.iter().map(|&token| RowToken::Id(token)).collect();
+        let prompt = |group: &mut NanoGroup, tokens: &[RowToken]| {
+            group.reset(0).unwrap();
+            let chunk = SeatRows { seat: 0, tokens };
+            assert!(!group.prompt(&[chunk], &[], None).unwrap());
+            group.prompt_picks().unwrap();
+        };
+        group.wide.as_mut().unwrap().seen = Some(Seen::default());
+        prompt(&mut group, &ids[..ROWS]);
+        let seen = group.wide.as_mut().unwrap().seen.take().unwrap();
+        equal.push(losses_of(&weighed(&seen), next, &output));
+        prompt(&mut group, &ids[..PROMPT]);
+        behind.push(rows(&mut group, PROMPT));
+    }
+    drop(group);
+    let told = |name: &str, own: &[Vec<f64>], from: usize, every: usize| -> f64 {
+        let mut most = f64::MIN;
+        for (kind, _) in kinds {
+            let mut sums = [0.; 2];
+            let mut count = 0;
+            for (((of, _), own), exact) in texts.iter().zip(own).zip(&exact) {
+                if *of != kind {
+                    continue;
+                }
+                let exact: Vec<_> = exact[from..].iter().step_by(every).collect();
+                assert_eq!(own.len(), exact.len());
+                let own = own.iter().sum::<f64>();
+                let exact = exact.into_iter().sum::<f64>();
+                eprintln!("  {name}, {kind}: {own:.2} nats against {exact:.2}");
+                sums = [sums[0] + own, sums[1] + exact];
+                count += 1;
+            }
+            let more = (sums[0] / sums[1] - 1.) * 100.;
+            eprintln!(
+                "{name}, {kind}, {count} texts: {:.2} nats against {:.2}, {more:+.3} %",
+                sums[0], sums[1]
+            );
+            most = most.max(more);
+        }
+        most
+    };
+    let mut most = told("equal shares, rows of the pass", &equal, 0, EVERY);
+    most = most.max(told("equal shares, decode rows behind", &behind, PROMPT, 1));
+    for (name, shares) in [
+        ("three cards", NanoPassShares::equal(3).unwrap()),
+        (
+            "7, 7, 7 and 3 heads",
+            NanoPassShares::of(&[7, 7, 7, 3], &[1152, 1152, 1152, 640]).unwrap(),
+        ),
+    ] {
+        // a seat for each text: nothing gives a record back here
+        let mut alone = WideAlone::open(&shares, texts.len(), positions);
+        let own = texts.iter().zip(&next).enumerate();
+        let own = own.map(|(seat, ((_, words), next))| {
+            let seen = alone.pass(seat, 0, &words[..ROWS], true).unwrap();
+            losses_of(&weighed(&seen), next, &alone.output)
+        });
+        let own: Vec<_> = own.collect();
+        most = most.max(told(name, &own, 0, EVERY));
+    }
+    let given: Vec<_> = texts
+        .iter()
+        .map(|(_, words)| words[..ROWS].to_vec())
+        .collect();
+    let mut span = Vec::new();
+    rows_of_a_span(&given, ROWS - PROMPT, |text, row, _, scores| {
+        span.resize_with(text + 1, Vec::new);
+        span[text].push(loss_of(&scores, texts[text].1[PROMPT + row + 1]));
+    });
+    told("the span, decode rows behind", &span, PROMPT, 1);
+    assert!(most < 0.5, "{most} % over the exact rows");
+}
+
+/// Decode rows of a span by layers over four cards, the last `last` of each text behind a prompt of the others. `then` takes the
+/// text, the row, its best word and its scores.
+fn rows_of_a_span(
+    texts: &[Vec<u32>],
+    last: usize,
+    mut then: impl FnMut(usize, usize, u32, Vec<f32>),
+) {
+    let rows = texts.iter().map(Vec::len).max().unwrap();
+    let places = seats_of(1, rows.next_multiple_of(BLOCK_POSITIONS));
+    let mut span = loaded(
+        4,
+        None,
+        |context, address, metadata, cards| {
+            let free: Vec<_> = cards
+                .iter()
+                .map(|card| card.free_memory().unwrap())
+                .collect();
+            let plan = NanoSeatPlan {
+                places,
+                coded_prompt: true,
+                coded_turns: false,
+                copies: NanoCopies::default(),
+                tries: false,
+                ends: Some(vec![10, 20, 30, 40]),
+                slices: 1,
+            };
+            NanoTargetUpload::open(context, address, metadata, cards, &free, u64::MAX, plan)
+        },
+        |load, manifest, _| load.finish(manifest).unwrap(),
+    );
+    span.take(0).unwrap();
+    span.place_seat(0, &blocks_of(&places, 0)).unwrap();
+    for (index, text) in texts.iter().enumerate() {
+        span.reset(0).unwrap();
+        let (first, rest) = text.split_at(text.len() - last);
+        let tokens: Vec<_> = first.iter().map(|&token| RowToken::Id(token)).collect();
+        let chunk = SeatRows {
+            seat: 0,
+            tokens: &tokens,
+        };
+        assert!(!span.prompt(&[chunk], &[], None).unwrap());
+        for (row, &token) in rest.iter().enumerate() {
+            let own = SpanRow {
+                seat: 0,
+                position: span.position(0),
+                token: SpanToken::Id(token),
+            };
+            let word = span.step(&[own]).unwrap()[0][0];
+            then(index, row, word, span.scores(0).unwrap());
+        }
+    }
+}
+
+/// The best word behind each of the last `last` rows of the texts, and how far it is ahead, from [`rows_of_a_span`].
+fn words_of_a_span(texts: &[Vec<u32>], last: usize) -> Vec<Vec<(u32, f32)>> {
+    let mut words = vec![Vec::new(); texts.len()];
+    rows_of_a_span(texts, last, |text, _, word, scores| {
+        let others = scores.iter().enumerate();
+        let others = others.filter(|&(other, _)| other != word as usize);
+        let next = others.map(|(_, &score)| score).fold(f32::MIN, f32::max);
+        words[text].push((word, scores[word as usize] - next));
+    });
+    words
+}
+
+/// Four equal shares whose parts an owner adds in another order differ from the same shares in the order of the layout by
+/// rounding alone. How far that carries the rows of two texts, and which words it changes, is the measure of what shares of
+/// other sizes may move.
+#[test]
+#[ignore = "opens the first four cards and reads the whole MXFP4 model"]
+fn another_order_of_equal_shares_moves_rows_by_rounding_alone() {
+    const ROWS: usize = 3000;
+    const LAST: usize = 400;
+    let paths = ["whole/nano-group-words.txt", "whole/nano-group-page.txt"];
+    let texts = paths.map(|path| {
+        let (words, _) = text_of(tenta_test_models::path(path));
+        words.into_iter().cycle().take(ROWS).collect::<Vec<_>>()
+    });
+    let judge = words_of_a_span(&texts, LAST);
+    let positions = ROWS.next_multiple_of(BLOCK_POSITIONS);
+    let mut output = Vec::new();
+    let open = GroupLoad::open;
+    let mut group = loaded(4, Some(&mut output), open, |load, manifest, _| {
+        let places = seats_of(1, positions);
+        let mut group = NanoGroup::new(load, manifest, places, true).unwrap();
+        group.take(0).unwrap();
+        group.place_seat(0, &blocks_of(&places, 0)).unwrap();
+        group
+    });
+    let output = Embeddings::of_rows(output, 34 * WIDTH / 32);
+    for ((path, text), judge) in paths.iter().zip(&texts).zip(&judge) {
+        let ids: Vec<_> = text.iter().map(|&token| RowToken::Id(token)).collect();
+        // the three ways to add four numbers two and two
+        let mut runs = [[0, 1, 2, 3], [0, 2, 1, 3], [0, 3, 2, 1]].map(|order| {
+            let wide = group.wide.as_mut().unwrap();
+            (wide.order, wide.seen) = (order, Some(Seen::default()));
+            group.reset(0).unwrap();
+            let chunk = SeatRows {
+                seat: 0,
+                tokens: &ids,
+            };
+            assert!(!group.prompt(&[chunk], &[], None).unwrap());
+            group.prompt_picks().unwrap();
+            let seen = group.wide.as_mut().unwrap().seen.take().unwrap();
+            let words = words_of(&seen.readouts[(ROWS - LAST) * WIDTH..], &output);
+            (order, seen, words)
+        });
+        let (layout, others) = runs.split_first_mut().unwrap();
+        let pairs = layout.2.iter().zip(judge).enumerate();
+        let moved: Vec<_> = pairs.filter(|(_, (own, span))| own.0 != span.0).collect();
+        eprintln!("{path}: {} of {LAST} words are not the span's", moved.len());
+        for (row, (own, span)) in moved {
+            eprintln!("  row {row}: {own:.2?} here, {span:.2?} on the span");
+        }
+        for (order, seen, words) in others {
+            eprintln!("{path}, order {order:?}:");
+            let (first, _) = sums_apart(seen, &layout.1);
+            assert!(
+                first < 1e-6,
+                "another order moved more than rounding: {first}"
+            );
+            let pairs = layout.2.iter().zip(&*words).enumerate();
+            let moved: Vec<_> = pairs.filter(|(_, (a, b))| a.0 != b.0).collect();
+            eprintln!("{} of {LAST} words differ", moved.len());
+            for (row, (own, other)) in moved {
+                let span = judge[row];
+                eprintln!(
+                    "  row {row}: {own:.2?} in the layout's order, {other:.2?} here, {span:.2?} on the span"
+                );
+            }
+        }
+        group.wide.as_mut().unwrap().order = [0, 1, 2, 3];
+    }
+}
+
+/// The group's words along a text that a span of the same file wrote: decode rows, rows that a seat tries and keeps some of, and
+/// prompts have the same bits. Then the times of its passes, a diagnostic.
+#[test]
+#[ignore = "opens the first four cards and reads the whole MXFP4 model"]
+fn a_group_agrees_with_the_text_of_a_span_and_is_timed() {
+    let (words, begins) = text();
+    let words = &words[..words.len().min(places::ATTENDED)];
+    let given = &words[..words.len() - 1];
+    let mut group = group(4, MOST_ROWS, places::ATTENDED);
+    eprintln!("{:?} registers", group.registers());
+    let began = Instant::now();
+    let alone: Vec<_> = given
+        .iter()
+        .map(|&token| next(&mut group, 0, token))
+        .collect();
+    let each = began.elapsed().as_secs_f64() * 1e3 / alone.len() as f64;
+    let own = alone[begins - 1..].iter().zip(&words[begins..]);
+    let agree = own.filter(|(best, word)| best[0] == **word).count();
+    let of = words.len() - begins;
+    eprintln!("one row: {each:.3} ms a pass, {agree} of {of} words agree");
+    // the same text in rows that may be taken back: every third run keeps only its first rows
+    let mut tried = Vec::new();
+    for turn in 0.. {
+        let left = &given[tried.len()..];
+        if left.is_empty() {
+            break;
+        }
+        let run = &left[..left.len().min([1, 4, 32][turn % 3])];
+        let position = group.position(1);
+        let best = group
+            .verify(&[SpanRun {
+                seat: 1,
+                position,
+                tokens: run,
+            }])
+            .unwrap();
+        let kept = if turn % 3 == 2 {
+            run.len().div_ceil(2)
+        } else {
+            run.len()
+        };
+        group.keep(&[(1, kept)]).unwrap();
+        tried.extend_from_slice(&best[..kept]);
+    }
+    assert_eq!(tried, alone, "tried rows");
+    // as a prompt of two chunks, the first of which stops behind every pass and has a neighbour
+    let ids: Vec<_> = given.iter().map(|&token| RowToken::Id(token)).collect();
+    let (first, second) = ids.split_at(ids.len() / 2);
+    let chunks = [
+        SeatRows {
+            seat: 2,
+            tokens: first,
+        },
+        SeatRows {
+            seat: 3,
+            tokens: &ids[..37],
+        },
+    ];
+    let whole =
+        [first, &ids[..37]].map(|tokens| read(&mut group, 4, &[tokens], None).pop().unwrap());
+    // a scored chunk ends in a decode row, so the rows behind it are compared with those behind another such chunk
+    let last = read(&mut group, 4, &[first, second], None).pop().unwrap();
+    let mut stops = 0;
+    while group
+        .prompt(&chunks, &[0, 1], Some(std::time::Duration::ZERO))
+        .unwrap()
+    {
+        assert_eq!(group.position(2), 0);
+        stops += 1;
+    }
+    let picks = group.prompt_picks().unwrap();
+    assert_eq!(picks, whole, "a prompt");
+    // the prompts' first rows are one wide pass, and their last ones a pass of decode rows
+    assert_eq!(
+        stops,
+        places::LAYERS,
+        "a budget that is over stops behind each layer of the wide pass"
+    );
+    let chunk = SeatRows {
+        seat: 2,
+        tokens: second,
+    };
+    assert!(!group.prompt(&[chunk], &[0], None).unwrap());
+    assert_eq!(group.prompt_picks().unwrap(), [last]);
+    let scores = group.scores(0).unwrap();
+    assert_eq!(scores[last[0] as usize].to_bits(), last[2]);
+    // the cards draw what the host draws from the same scores
+    let params: Vec<_> = (0..8)
+        .map(|n| SamplingParamsRepr {
+            temperature: 0.7,
+            top_p: 0.95,
+            top_k: 0,
+            soft_cap: 0.,
+            seed: 5 + n,
+            position: 9,
+        })
+        .collect();
+    let own: Vec<_> = params.iter().map(|&params| (0, params)).collect();
+    for (drawn, params) in group.sampled(&own).unwrap().iter().zip(&params) {
+        assert_eq!(drawn[0], SampledPickRepr::of_row(&scores, params).token);
+    }
+    for rows in [1, 2, 4, 8, 16, 32] {
+        for seat in 0..rows {
+            group.reset(seat).unwrap();
+        }
+        let line = |group: &NanoGroup| -> Vec<_> {
+            (0..rows)
+                .map(|seat| decode_row(group, seat, words[seat]))
+                .collect()
+        };
+        let mut began = Instant::now();
+        for turn in 0..108 {
+            if turn == 8 {
+                began = Instant::now();
+            }
+            let rows = line(&group);
+            group.step(&rows).unwrap();
+        }
+        let each = began.elapsed().as_secs_f64() * 10.;
+        eprintln!("{rows} seats: {each:.3} ms a pass");
+    }
+    assert!(agree * 100 >= 90 * of);
+}
+
+/// The prediction head guesses the next word of a text that the model wrote, and the one after it from its own readout. A guess
+/// says nothing of the words, so the bar is one that a head of wrong rows is far from.
+#[test]
+#[ignore = "opens the first four cards and reads the whole MXFP4 model"]
+fn the_head_guesses_the_words_of_a_text() {
+    use tenta_pool_runtime::head_drafts::HeadSeat;
+    use tenta_serving::dflash::{CATALOGUE, SERVING_NEMOCHONK_MTP, drafter_by_id};
+    let entry = drafter_by_id(CATALOGUE, SERVING_NEMOCHONK_MTP).unwrap();
+    let place = format!("drafters/{SERVING_NEMOCHONK_MTP}");
+    let place = std::path::Path::new(tenta_test_models::cached(&place));
+    let image = tenta_serving::mtp::NanoMtpImage::load_pinned(entry, place).unwrap();
+    let (words, begins) = text();
+    let mut group = group(4, 2, places::ATTENDED);
+    group.attach_head(&image.head, &image.bytes).unwrap();
+    let drafts = group.drafts_mut().unwrap();
+    assert!(drafts.joins(0, &mut HeadSeat::default()));
+    let given = drafts.readouts(begins, 0);
+    drafts.leave(0, given.clone());
+    let ids: Vec<_> = words.iter().map(|&token| RowToken::Id(token)).collect();
+    let chunk = SeatRows {
+        seat: 0,
+        tokens: &ids[..begins],
+    };
+    assert!(!group.prompt(&[chunk], &[0], None).unwrap());
+    let rows = (0..begins).map(|row| (words[row], row.checked_sub(1).map(|own| &given[own])));
+    let began = Instant::now();
+    group.run_head(&[(0, 0, rows.collect())], false).unwrap();
+    let read = began.elapsed().as_secs_f64() * 1e3;
+    let mut last = given[begins - 1].clone();
+    let (mut right, mut both, mut shares) = (0, 0, [0.; 2]);
+    let mut each = std::time::Duration::ZERO;
+    let end = words.len() - 2;
+    for at in begins..end {
+        let mut asks = |group: &mut NanoGroup, at: usize, token: u32, before: &_| {
+            let began = Instant::now();
+            let row = (0, at, vec![(token, Some(before))]);
+            let (pick, own) = group.run_head(&[row], true).unwrap().remove(0);
+            each += began.elapsed();
+            (pick, own)
+        };
+        let (first, own) = asks(&mut group, at, words[at], &last);
+        let (second, _) = asks(&mut group, at + 1, first.record[0], &own);
+        let holds = first.record[0] == words[at + 1];
+        right += usize::from(holds);
+        both += usize::from(holds && second.record[0] == words[at + 2]);
+        shares[usize::from(holds)] += f64::from(first.share.unwrap());
+        let drafts = group.drafts_mut().unwrap();
+        let place = drafts.readouts(1, 0);
+        drafts.leave(0, place.clone());
+        last = place[0].clone();
+        next(&mut group, 0, words[at]);
+    }
+    let of = end - begins;
+    eprintln!(
+        "{right} of {of} next words are right, {both} with the one after; the head is {:.3} sure where it is right and {:.3} where not",
+        shares[1] / right as f64,
+        shares[0] / (of - right) as f64
+    );
+    eprintln!(
+        "a pass of one row {:.3} ms, {begins} rows read in {read:.3} ms",
+        each.as_secs_f64() * 1e3 / (2 * of) as f64
+    );
+    assert!(right * 10 > of * 4);
+}
+
+/// A diagnostic: what a pass takes once its rows choose their positions, and that a row has the same bits alone and among
+/// others there. The text is one over and over, which says nothing of the words.
+#[test]
+#[ignore = "opens the first four cards and reads the whole MXFP4 model"]
+fn rows_that_choose_their_positions_have_the_same_bits_alone_and_together() {
+    let (words, _) = text();
+    let window = 12_288;
+    let mut group = group(4, 9, window);
+    let ids: Vec<_> = words
+        .iter()
+        .cycle()
+        .map(|&token| RowToken::Id(token))
+        .take(window)
+        .collect();
+    let word = |position: usize| words[position % words.len()];
+    for length in [2030, 2100, 5000, 12_000] {
+        let began = Instant::now();
+        for seat in [0, 1] {
+            group.reset(seat).unwrap();
+            let chunk = SeatRows {
+                seat,
+                tokens: &ids[..length],
+            };
+            assert!(!group.prompt(&[chunk], &[0], None).unwrap());
+            group.prompt_picks().unwrap();
+        }
+        let prompt = 2. * length as f64 / began.elapsed().as_secs_f64();
+        let began = Instant::now();
+        let alone: Vec<_> = (length..length + 32)
+            .map(|at| next(&mut group, 0, word(at)))
+            .collect();
+        let each = began.elapsed().as_secs_f64() * 1e3 / 32.;
+        let run: Vec<_> = (length..length + 32).map(word).collect();
+        let together = group
+            .verify(&[SpanRun {
+                seat: 1,
+                position: length,
+                tokens: &run,
+            }])
+            .unwrap();
+        eprintln!(
+            "behind {length} positions: {each:.3} ms a row, prompts at {prompt:.0} rows a second"
+        );
+        assert_eq!(alone, together, "behind {length} positions");
+        assert!(alone.iter().all(|best| best[0] != u32::MAX));
+    }
+}
+
+/// A diagnostic for a look at a pass's inside: what every card's work holds behind the stages that `nano-group-stages.txt`
+/// names, each from a run of its own of the position it names, and the times of every job of a pass, as files in the
+/// folder of temporary files.
+#[test]
+#[ignore = "opens the first four cards, reads the whole MXFP4 model and writes what a pass left"]
+fn the_inside_of_a_pass_is_written() {
+    use crate::emitter::kernels::nano_chain::{TIMES, nano_chain_timed};
+    let folder = std::env::temp_dir();
+    let (words, _) = text();
+    let mut group = group(4, MOST_ROWS, places::ATTENDED);
+    eprintln!("{:?}", group.places);
+    eprintln!("{} jobs", group.ranks[0].passes[&1].count);
+    for (n, rank) in group.ranks.iter().enumerate() {
+        eprintln!("card {n}: work at {}", rank.work.address());
+    }
+    let wanted = std::fs::read_to_string(folder.join("nano-group-stages.txt")).unwrap();
+    for line in wanted.lines() {
+        let mut numbers = line.split_whitespace().map(|n| n.parse::<usize>().unwrap());
+        let (position, stage) = (numbers.next().unwrap(), numbers.next().unwrap());
+        // the rows of the pass: the words from the position on, one behind another in one seat
+        let rows = numbers.next().unwrap_or(1);
+        group.reset(0).unwrap();
+        for &token in &words[..position] {
+            next(&mut group, 0, token);
+        }
+        group.last_stage = Some(stage);
+        let line = SpanRun {
+            seat: 0,
+            position,
+            tokens: &words[position..position + rows],
+        };
+        group.verify(&[line]).unwrap();
+        group.last_stage = None;
+        for (n, rank) in group.ranks.iter().enumerate() {
+            for (name, from) in [("work", &rank.work), ("records", &rank.records)] {
+                let bytes = if name == "work" {
+                    group.places.bytes
+                } else {
+                    record_bytes(HEADS / group.ranks.len())
+                };
+                let mut to = vec![0; bytes];
+                from.view(0, bytes).unwrap().read(&mut to).unwrap();
+                let file = if rows == 1 {
+                    format!("group-{name}-{position}-{stage}-{n}.bin")
+                } else {
+                    format!("group-{name}-{position}-{stage}-{n}-of-{rows}.bin")
+                };
+                std::fs::write(folder.join(file), to).unwrap();
+            }
+        }
+    }
+    let modules = ModuleMap::new();
+    for rows in [1, 8, 32] {
+        let count = group.ranks[0].passes[&rows].count;
+        // the first card's jobs, and where its stages end
+        let pass = &group.ranks[0].passes[&rows];
+        let mut jobs = vec![0; pass.count * JOB];
+        pass.jobs.read(&mut jobs).unwrap();
+        std::fs::write(folder.join(format!("group-jobs-{rows}.bin")), jobs).unwrap();
+        let ends: Vec<_> = pass.ends.iter().map(usize::to_string).collect();
+        std::fs::write(
+            folder.join(format!("group-ends-{rows}.txt")),
+            ends.join(" "),
+        )
+        .unwrap();
+        for rank in &mut group.ranks {
+            let card = Arc::clone(rank.work.card());
+            let kernel = nano_chain_timed(target_of(&card).unwrap()).unwrap();
+            let chain = modules.load(&card, &kernel.descriptor, &kernel.image);
+            rank.timed = Some((chain.unwrap(), card.alloc(count * TIMES).unwrap()));
+        }
+        for seat in 0..rows {
+            group.reset(seat).unwrap();
+        }
+        let began = Instant::now();
+        for _ in 0..50 {
+            let line: Vec<_> = (0..rows)
+                .map(|seat| decode_row(&group, seat, words[seat]))
+                .collect();
+            group.step(&line).unwrap();
+        }
+        let each = began.elapsed().as_secs_f64() * 20.;
+        eprintln!("{rows} rows, with their times noted: {each:.3} ms a pass");
+        for (n, rank) in group.ranks.iter_mut().enumerate() {
+            let (_, buffer) = rank.timed.take().unwrap();
+            let mut times = vec![0; count * TIMES];
+            buffer.read(&mut times).unwrap();
+            std::fs::write(folder.join(format!("group-times-{rows}-{n}.bin")), times).unwrap();
+        }
+    }
+}
+
+/// Print what a pass of `rows` rows of each of `seats` seats takes behind a prompt of `length`, and by what its jobs do: how
+/// much later the last job of each stage ends than everything before it, and what the blocks were busy with.
+fn time_stages(group: &mut NanoGroup, words: &[u32], seats: usize, length: usize, rows: usize) {
+    use crate::emitter::kernels::nano_chain::{TIMES, nano_chain_timed};
+    const TURNS: usize = 40;
+    let modules = ModuleMap::new();
+    let all = seats * rows;
+    let mut each = [0.; 2];
+    for (timed, each) in each.iter_mut().enumerate() {
+        let count = group.ranks[0].passes[&all].count;
+        for rank in group.ranks.iter_mut().filter(|_| timed == 1) {
+            let card = Arc::clone(rank.work.card());
+            let kernel = nano_chain_timed(target_of(&card).unwrap()).unwrap();
+            let chain = modules.load(&card, &kernel.descriptor, &kernel.image);
+            rank.timed = Some((chain.unwrap(), card.alloc(count * TIMES).unwrap()));
+        }
+        let runs: Vec<_> = (0..seats)
+            .map(|seat| SpanRun {
+                seat,
+                position: length,
+                tokens: &words[seat..seat + rows],
+            })
+            .collect();
+        let began = Instant::now();
+        for _ in 0..TURNS {
+            group.verify(&runs).unwrap();
+            for seat in 0..seats {
+                group.drop_run(seat);
+            }
+        }
+        *each = began.elapsed().as_secs_f64() * 1e3 / TURNS as f64;
+    }
+    eprintln!(
+        "{seats} seats of {rows} rows behind {length}: {each:.3?} ms a pass, plain and timed"
+    );
+    let pass = &group.ranks[0].passes[&all];
+    let mut jobs = vec![0; pass.count * JOB];
+    pass.jobs.read(&mut jobs).unwrap();
+    let (count, ends) = (pass.count, pass.ends.clone());
+    for rank in &mut group.ranks {
+        let (_, buffer) = rank.timed.take().unwrap();
+        let mut times = vec![0; count * TIMES];
+        buffer.read(&mut times).unwrap();
+        let times: Vec<[u64; 4]> = times
+            .as_chunks::<TIMES>()
+            .0
+            .iter()
+            .map(|own| [0, 1, 2, 3].map(|n| u64::from_le_bytes(own.as_chunks().0[n])))
+            .collect();
+        // by kind: how much the pass grew behind its stages, and its blocks' busy time
+        let mut kinds = [[0_u64; 2]; 20];
+        let mut first = 0;
+        // jobs that a pass leaves out have no times
+        let begins = times.iter().map(|own| own[0]).filter(|&at| at > 0);
+        let mut ended = begins.min().unwrap();
+        for &end in &ends {
+            let kind = usize::from(jobs[first * JOB]);
+            let last = times[first..end].iter().map(|own| own[2]).max();
+            let last = last.unwrap_or(0);
+            kinds[kind][0] += last.saturating_sub(ended);
+            ended = ended.max(last);
+            for own in &times[first..end] {
+                kinds[kind][1] += own[2].saturating_sub(own[1]);
+            }
+            first = end;
+        }
+        let kinds = kinds.iter().enumerate().filter(|(_, own)| own[1] > 0);
+        let kinds = kinds
+            .map(|(kind, own)| format!("{kind}: {} us, busy {} us", own[0] / 1000, own[1] / 1000));
+        eprintln!("  {}", kinds.collect::<Vec<_>>().join("; "));
+    }
+}
+
+/// The times of a pass of rows behind texts of several lengths, by stage. A diagnostic.
+#[test]
+#[ignore = "opens the first four cards and reads the whole MXFP4 model"]
+fn a_pass_behind_a_long_text_is_timed_by_its_stages() {
+    let (words, _) = text();
+    let mut group = group(4, 1, 32_768);
+    let ids: Vec<_> = words.iter().map(|&token| RowToken::Id(token)).collect();
+    for length in [1024, 7168, 28_672] {
+        let prompt: Vec<_> = ids.iter().copied().cycle().take(length).collect();
+        read(&mut group, 0, &[&prompt], None);
+        for rows in [1, 3] {
+            time_stages(&mut group, &words, 1, length, rows);
+        }
+    }
+}
+
+/// The same of a pass of many seats.
+#[test]
+#[ignore = "opens the first four cards and reads the whole MXFP4 model"]
+fn a_pass_of_many_seats_is_timed_by_its_stages() {
+    const LENGTH: usize = 1024;
+    let (words, _) = text();
+    let mut group = group(4, 32, 2048);
+    let ids: Vec<_> = words.iter().map(|&token| RowToken::Id(token)).collect();
+    for seat in 0..32 {
+        let prompt: Vec<_> = ids
+            .iter()
+            .copied()
+            .cycle()
+            .skip(17 * seat)
+            .take(LENGTH)
+            .collect();
+        read(&mut group, seat, &[&prompt], None);
+    }
+    for (seats, rows) in [(8, 1), (16, 1), (32, 1), (8, 4)] {
+        time_stages(&mut group, &words, seats, LENGTH, rows);
+    }
+}
+
+/// The driver takes the programs of a group.
+#[test]
+#[ignore = "opens card 0"]
+fn a_card_builds_the_programs_of_a_group() {
+    use crate::emitter::kernels::nano_chain::nano_chain_arrange;
+    let card = Driver::load().unwrap().open(0).unwrap();
+    let target = target_of(&card).unwrap();
+    let modules = ModuleMap::new();
+    let kernels = [
+        nano_chain(target).unwrap(),
+        nano_chain_arrange(target, false).unwrap(),
+        nano_chain_arrange(target, true).unwrap(),
+    ];
+    for kernel in &kernels {
+        let text = std::env::temp_dir().join(format!("{}.ptx", kernel.descriptor.name));
+        std::fs::write(text, kernel.image.text()).unwrap();
+        let program = modules
+            .load(&card, &kernel.descriptor, &kernel.image)
+            .unwrap();
+        println!("{:?}", program.attributes());
+    }
+}
+
+/// Rounds that are queued behind one another have the picks of rounds that the host reads one by one, greedy rows and drawn
+/// ones, in one pass and in two. Then the time between two rounds of either kind, a diagnostic.
+#[test]
+#[ignore = "opens the first four cards and reads the whole MXFP4 model"]
+fn rounds_behind_one_another_have_the_picks_of_rounds_alone() {
+    const SEATS: usize = 40;
+    const TURNS: usize = 12;
+    let (words, _) = text();
+    let mut group = group(4, SEATS, 4 * BLOCK_POSITIONS);
+    assert!(group.chains(), "the cards wait for no word of the host");
+    let begins = |group: &mut NanoGroup| {
+        for seat in 0..SEATS {
+            group.reset(seat).unwrap();
+        }
+    };
+    let draw = |seat: usize, turn: usize| SamplingParamsRepr {
+        temperature: 0.7,
+        top_p: 0.95,
+        top_k: 20,
+        soft_cap: 0.,
+        seed: 11 + seat as u64,
+        position: turn as u64,
+    };
+    // one seat of `each` draws
+    let draws = |seats: usize, turn: usize, each: usize| -> Vec<_> {
+        let drawn = (0..seats).filter(|seat| seat % each == each / 2);
+        drawn.map(|seat| (seat as u32, draw(seat, turn))).collect()
+    };
+    let round = |group: &NanoGroup, tokens: &[SpanToken]| -> Vec<_> {
+        let rows = tokens.iter().enumerate();
+        rows.map(|(seat, &token)| SpanRow {
+            seat,
+            position: group.position(seat),
+            token,
+        })
+        .collect()
+    };
+    let each = |turn: usize| if turn.is_multiple_of(2) { 3 } else { 1 };
+    for seats in [1, 5, 32, SEATS] {
+        let first: Vec<_> = words[..seats]
+            .iter()
+            .map(|&word| SpanToken::Id(word))
+            .collect();
+        begins(&mut group);
+        let mut alone = Vec::new();
+        let mut tokens = first.clone();
+        for turn in 0..TURNS {
+            let rows = round(&group, &tokens);
+            let mut picks = group.step(&rows).unwrap();
+            let asked = draws(seats, turn, each(turn));
+            let drawn = group.sampled(&asked).unwrap();
+            for ((seat, _), drawn) in asked.iter().zip(drawn) {
+                picks[*seat as usize] = drawn;
+            }
+            tokens = picks.iter().map(|pick| SpanToken::Id(pick[0])).collect();
+            alone.push(picks);
+        }
+        begins(&mut group);
+        let picked: Vec<_> = (0..seats as u32).map(SpanToken::Picked).collect();
+        let mut behind = Vec::new();
+        for turn in 0..TURNS {
+            let tokens = if turn == 0 { &first } else { &picked };
+            let rows = round(&group, tokens);
+            group
+                .submit(&rows, &draws(seats, turn, each(turn)), turn % 2)
+                .unwrap();
+            if turn > 0 {
+                behind.push(group.collect((turn + 1) % 2).unwrap());
+            }
+        }
+        behind.push(group.collect((TURNS + 1) % 2).unwrap());
+        assert!(group.all_done().unwrap());
+        for (turn, (alone, behind)) in alone.iter().zip(&behind).enumerate() {
+            assert_eq!(alone, behind, "{seats} seats, round {turn}");
+        }
+        // the time of a round: read by the host, then behind one another
+        const TIMED: usize = 60;
+        for drawn in [None, Some(3), Some(1)] {
+            let asked = |turn| drawn.map_or_else(Vec::new, |each| draws(seats, turn, each));
+            begins(&mut group);
+            let mut tokens = first.clone();
+            let began = Instant::now();
+            for turn in 0..TIMED {
+                let rows = round(&group, &tokens);
+                let picks = group.step(&rows).unwrap();
+                group.sampled(&asked(turn)).unwrap();
+                tokens = picks.iter().map(|pick| SpanToken::Id(pick[0])).collect();
+            }
+            let alone = began.elapsed().as_secs_f64() * 1e3 / TIMED as f64;
+            begins(&mut group);
+            let began = Instant::now();
+            for turn in 0..TIMED {
+                let tokens = if turn == 0 { &first } else { &picked };
+                let rows = round(&group, tokens);
+                group.submit(&rows, &asked(turn), turn % 2).unwrap();
+                if turn > 0 {
+                    group.collect((turn + 1) % 2).unwrap();
+                }
+            }
+            group.collect((TIMED + 1) % 2).unwrap();
+            let behind = began.elapsed().as_secs_f64() * 1e3 / TIMED as f64;
+            eprintln!(
+                "{seats} seats, one of {drawn:?} draws: {alone:.3} ms a round alone, {behind:.3} behind one another"
+            );
+        }
+    }
+    // blocks that are named while the round before runs: the host waits for no card, and the rounds have the same picks
+    const NAMED: usize = 32;
+    const LONG: usize = 2 * BLOCK_POSITIONS + 2;
+    let places = seats_of(SEATS, 4 * BLOCK_POSITIONS);
+    let first: Vec<_> = words[..NAMED]
+        .iter()
+        .map(|&word| SpanToken::Id(word))
+        .collect();
+    let picked: Vec<_> = (0..NAMED as u32).map(SpanToken::Picked).collect();
+    let mut picks = [Vec::new(), Vec::new()];
+    for (late, picks) in picks.iter_mut().enumerate() {
+        begins(&mut group);
+        for seat in 0..NAMED {
+            let own = blocks_of(&places, seat);
+            // the names that lie behind the first one are of no use until they are written
+            let other: Vec<_> = own.iter().rev().copied().collect();
+            group.place_seat(seat, &other).unwrap();
+            let named = if late == 1 { &own[..1] } else { &own };
+            group.place_seat(seat, named).unwrap();
+        }
+        for turn in 0..LONG {
+            if late == 1 && turn > 0 && turn.is_multiple_of(BLOCK_POSITIONS) {
+                for seat in 0..NAMED {
+                    let own = blocks_of(&places, seat);
+                    let named = &own[..=turn / BLOCK_POSITIONS];
+                    group.place_seat(seat, named).unwrap();
+                }
+                assert!(!group.all_done().unwrap(), "a name waited for a round");
+            }
+            let rows = round(&group, if turn == 0 { &first } else { &picked });
+            group.submit(&rows, &[], turn % 2).unwrap();
+            if turn > 0 {
+                picks.push(group.collect((turn + 1) % 2).unwrap());
+            }
+        }
+        picks.push(group.collect((LONG + 1) % 2).unwrap());
+    }
+    assert_eq!(picks[0], picks[1]);
+}
+
+/// A group that is loaded, used and dropped several times in one process leaves the cards and the host the same memory every time, though
+/// their contexts stay ([`Card`]'s drop): what stays is the contexts' own, once.
+#[test]
+#[ignore = "opens the first four cards and reads the whole MXFP4 model six times"]
+fn a_group_that_is_loaded_again_leaves_the_cards_the_same_memory() {
+    const SEATS: usize = 4;
+    /// What the driver may keep more or less of a context between two loads.
+    const APART: u64 = 32 << 20;
+    const LOADS: usize = 6;
+    /// What the process may grow by at the load where it grows least. A leak grows at every load. The system's allocator does not:
+    /// it keeps freed memory in many areas, and a load that falls into others added 98, 145 and 193 MB, at one load in each of
+    /// three runs. Three runs of eight loads were flat to 2 MB from the third load on, or, with one area alone, ended below
+    /// the first.
+    /// A leak of less than this a load passes.
+    const EVERY: u64 = 8 << 20;
+    let (words, _) = text();
+    let at: Vec<_> = {
+        let driver = Driver::load().unwrap();
+        let cards = (0..4).map(|n| driver.open(n).unwrap());
+        let at = cards.map(|card| {
+            let info = card.info();
+            (info.pci_domain, info.pci_bus, info.pci_device)
+        });
+        at.collect()
+    };
+    let free = || -> Vec<u64> {
+        let free = at.iter().map(|&(domain, bus, device)| {
+            crate::driver::ffi::nvml_free_memory(domain, bus, device).unwrap()
+        });
+        free.collect()
+    };
+    let resident = || -> u64 {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let line = status.lines().find_map(|line| line.strip_prefix("VmRSS:"));
+        let number = line.and_then(|line| line.split_whitespace().next());
+        number.unwrap().parse::<u64>().unwrap() << 10
+    };
+    let before = free();
+    let (mut left, mut own) = (Vec::new(), Vec::new());
+    for turn in 0..LOADS {
+        let mut group = group(4, SEATS, 4096);
+        let prompt = words.iter().cycle().take(2048);
+        let prompt = prompt.map(|&word| RowToken::Id(word));
+        let prompt: Vec<_> = prompt.collect();
+        read(&mut group, 0, &[&prompt], None);
+        for &word in &words[..32] {
+            let rows: Vec<_> = (0..SEATS)
+                .map(|seat| decode_row(&group, seat, word))
+                .collect();
+            group.step(&rows).unwrap();
+        }
+        let held = free();
+        drop(group);
+        left.push(free());
+        own.push(resident());
+        eprintln!("load {turn}: the process has {} MB", own[turn] >> 20);
+        for card in 0..4 {
+            eprintln!(
+                "load {turn}, card {card}: {} MB free before the first, {} with the group, {} behind it",
+                before[card] >> 20,
+                held[card] >> 20,
+                left[turn][card] >> 20
+            );
+        }
+    }
+    for own in &left[1..] {
+        for (own, first) in own.iter().zip(&left[0]) {
+            assert!(own.abs_diff(*first) <= APART, "{left:?}");
+        }
+    }
+    let grown = own.windows(2).map(|own| own[1].saturating_sub(own[0]));
+    assert!(grown.min() <= Some(EVERY), "{own:?}");
+}
+
+/// A prompt call that stands between two passes keeps the sums of its chunks, whatever the seats beside it run: a round and a
+/// verify of more rows than a pass has, whose own sums stay as well.
+#[test]
+#[ignore = "opens the first four cards and reads the whole MXFP4 model"]
+fn a_call_that_stands_answers_its_own_scores_behind_rounds_and_verifies() {
+    const BESIDE: usize = 33;
+    let (words, _) = text();
+    let mut group = group(4, BESIDE + 2, 4 * BLOCK_POSITIONS);
+    // every row of the prompt is a decode row, so that a pass ends with a chunk
+    group.wide = None;
+    let chunks: [Vec<_>; 2] = [0, 40].map(|at| {
+        let own = words[at..at + MOST_ROWS].iter();
+        own.map(|&word| RowToken::Id(word)).collect()
+    });
+    // the scores behind both chunks, and those of the rows that ran beside them
+    let mut answers = Vec::new();
+    for beside in [None, Some(false), Some(true)] {
+        for seat in 0..BESIDE + 2 {
+            group.reset(seat).unwrap();
+        }
+        let call = chunks.iter().zip(BESIDE..);
+        let call = call.map(|(tokens, seat)| SeatRows { seat, tokens });
+        let call: Vec<_> = call.collect();
+        let budget = std::time::Duration::from_nanos(1);
+        assert!(group.prompt(&call, &[0, 1], Some(budget)).unwrap());
+        if let Some(verify) = beside {
+            let picks = if verify {
+                let runs = words[..2 * BESIDE].chunks(2).enumerate();
+                let runs = runs.map(|(seat, tokens)| SpanRun {
+                    seat,
+                    position: 0,
+                    tokens,
+                });
+                let runs: Vec<_> = runs.collect();
+                group.verify(&runs).unwrap()
+            } else {
+                let rows = (0..BESIDE).map(|seat| decode_row(&group, seat, words[seat]));
+                let rows: Vec<_> = rows.collect();
+                group.step(&rows).unwrap()
+            };
+            // every row's sums are its own still: their greatest is its pick
+            for (row, pick) in picks.iter().enumerate() {
+                let scores = group.scores(row).unwrap();
+                assert_eq!(scores[pick[0] as usize].to_bits(), pick[2], "row {row}");
+                assert!(scores.iter().all(|&score| score <= f32::from_bits(pick[2])));
+            }
+        }
+        while group.prompt(&call, &[0, 1], Some(budget)).unwrap() {}
+        let picks = group.prompt_picks().unwrap();
+        answers.push((picks, [0, 1].map(|row| group.scores(row).unwrap())));
+    }
+    for beside in &answers[1..] {
+        assert_eq!(answers[0].0, beside.0);
+        assert!(answers[0].1 == beside.1, "the scores are another request's");
+    }
+}
+
+/// A pass that fails ends the group: nobody goes on with its prompt, its round or a page of its states, no card has work on its way
+/// then, and what waits for the host's word got it.
+#[test]
+#[ignore = "opens the first four cards and reads the whole MXFP4 model"]
+fn a_pass_that_fails_ends_the_group() {
+    let (words, _) = text();
+    let places = seats_of(3, 4 * BLOCK_POSITIONS);
+    let mut group = group(4, 3, 4 * BLOCK_POSITIONS);
+    group.wide = None;
+    let again = |group: &mut NanoGroup| {
+        group.lost.store(false, Ordering::Release);
+        for rank in &group.ranks {
+            let lost = rank.work.view(group.places.lost, 4).unwrap();
+            lost.fill(0).unwrap();
+        }
+        // the cards may have flags of the pass that failed
+        group.stamp += 1000;
+        for seat in 0..3 {
+            group.reset(seat).unwrap();
+        }
+    };
+    let tokens: Vec<_> = words[..40].iter().map(|&word| RowToken::Id(word)).collect();
+    let call = [SeatRows {
+        seat: 0,
+        tokens: &tokens,
+    }];
+    for card in 0..4 {
+        group.ranks[card].refused.set(true);
+        assert!(group.prompt(&call, &[0], None).is_err());
+        assert!(group.prompt(&call, &[0], None).is_err(), "card {card}");
+        assert_eq!(group.position(0), 0);
+        assert!(group.page(0).is_err());
+        again(&mut group);
+        let first = [decode_row(&group, 1, words[0])];
+        group.submit(&first, &[], 0).unwrap();
+        let next = [SpanRow {
+            seat: 1,
+            position: 1,
+            token: SpanToken::Picked(0),
+        }];
+        group.ranks[card].refused.set(true);
+        assert!(group.submit(&next, &[], 1).is_err());
+        // the word that the cards waited for came, or this would not return
+        group.idle().unwrap();
+        assert!(group.submit(&next, &[], 1).is_err() && group.step(&first).is_err());
+        again(&mut group);
+        // a card that has not got a seat's new names would write to another seat's blocks
+        let own = blocks_of(&places, 1);
+        let other: Vec<_> = own.iter().rev().copied().collect();
+        group.ranks[card].refused.set(true);
+        assert!(group.place_seat(1, &other).is_err());
+        assert!(group.place_seat(1, &other).is_err() && group.step(&first).is_err());
+        again(&mut group);
+        group.place_seat(1, &own).unwrap();
+    }
+    // the cards themselves are whole
+    let picks = read(&mut group, 0, &[&tokens], None);
+    assert_eq!(picks, read(&mut group, 2, &[&tokens], None));
+}
+
+/// The numbers of the exchanges begin again before they come round, and every row has the bits that it has in a new group. Behind a
+/// number of zero a row that chooses its positions would find the word of a row that met no number.
+#[test]
+#[ignore = "opens the first four cards and reads the whole MXFP4 model"]
+fn the_exchanges_are_counted_anew_before_they_come_round() {
+    const LONG: usize = 2100;
+    let (words, _) = text();
+    let mut group = group(4, 2, 4096);
+    let tokens = words.iter().cycle().take(LONG);
+    let tokens: Vec<_> = tokens.map(|&word| RowToken::Id(word)).collect();
+    let mut texts = Vec::new();
+    let exchanges = group.ranks[0].passes[&1].exchanges as u32;
+    // the third pass behind the last of these would have the number zero
+    let late = [LAST_STAMP, 0_u32.wrapping_sub(2 * exchanges)];
+    for stamp in [None, Some(late[0]), Some(late[1])] {
+        read(&mut group, 0, &[&tokens], None);
+        if let Some(stamp) = stamp {
+            group.stamp = stamp;
+        }
+        let mut picks: Vec<_> = (0..8).map(|at| next(&mut group, 0, words[at])).collect();
+        for (turn, &word) in words[..8].iter().enumerate() {
+            let row = [decode_row(&group, 0, word)];
+            group.submit(&row, &[], turn % 2).unwrap();
+            picks.extend(group.collect(turn % 2).unwrap());
+        }
+        assert!(picks.iter().all(|pick| pick[0] != u32::MAX), "{stamp:?}");
+        assert!(group.stamp < LAST_STAMP);
+        texts.push(picks);
+    }
+    assert!(texts.iter().all(|own| *own == texts[0]));
+}

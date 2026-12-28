@@ -44,6 +44,7 @@ use tenta_device::plugin::repr::{GreedyPickRepr, SampledPickRepr, SamplingParams
 
 #[path = "nano_drafts.rs"]
 mod drafts;
+pub(crate) use drafts::{Drafts, READOUT};
 pub use drafts::{HeadInput, Readout};
 #[path = "nano_pages.rs"]
 mod pages;

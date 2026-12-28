@@ -6478,33 +6478,46 @@ impl PluginHost {
             return DrafterHold::Whole(0);
         }
         if enabled && ranks > 1 && !self.plans_a_drafter_for(&declared.name) {
+            let shares_of = |sizing: &crate::backend::DrafterSizing<'_>| {
+                crate::backend::drafter_group_device_bytes(
+                    self.chosen,
+                    sizing,
+                    seats,
+                    usize::try_from(ranks).unwrap_or(usize::MAX),
+                    crate::backend::DrafterTarget {
+                        window,
+                        shape: target,
+                        unified: crate::backend::card_shares_host_memory(
+                            self.chosen,
+                            self.drafter_card(),
+                        ),
+                    },
+                )
+            };
             let shares = self
                 .drafter_entry_for(draft_target_of(&declared.path).as_ref())
-                .filter(|entry| {
-                    entry.kind == tenta_serving::dflash::DrafterKind::DFlash
-                        && crate::backend::runs_drafter_kind(self.chosen, entry.kind)
-                })
+                .filter(|entry| crate::backend::runs_drafter_kind(self.chosen, entry.kind))
                 .and_then(|entry| {
-                    let directory = crate::drafter_cache::ensure(entry).ok()?;
-                    tenta_serving::dflash::pinned_shape(entry, &directory)
-                        .ok()
-                        .map(|shape| (shape, crate::backend::DFlashProducts::of(entry)))
-                })
-                .and_then(|(shape, products)| {
-                    crate::backend::drafter_group_device_bytes(
-                        self.chosen,
-                        &crate::backend::DrafterSizing::DFlash(&shape, products),
-                        seats,
-                        usize::try_from(ranks).unwrap_or(usize::MAX),
-                        crate::backend::DrafterTarget {
-                            window,
-                            shape: target,
-                            unified: crate::backend::card_shares_host_memory(
-                                self.chosen,
-                                self.drafter_card(),
-                            ),
-                        },
-                    )
+                    use tenta_serving::dflash::DrafterKind;
+                    let directory = || crate::drafter_cache::ensure(entry).ok();
+                    match entry.kind {
+                        DrafterKind::DFlash => {
+                            let shape =
+                                tenta_serving::dflash::pinned_shape(entry, &directory()?).ok()?;
+                            let products = crate::backend::DFlashProducts::of(entry);
+                            shares_of(&crate::backend::DrafterSizing::DFlash(&shape, products))
+                        }
+                        DrafterKind::Mtp if entry.pins_files() => {
+                            let head =
+                                tenta_serving::mtp::pinned_nano_head(entry, &directory()?).ok()?;
+                            shares_of(&crate::backend::DrafterSizing::NanoMtp {
+                                image_bytes: head.image_bytes(),
+                                window,
+                                head: Some(&head),
+                            })
+                        }
+                        _ => None,
+                    }
                 });
             if let Some(shares) = shares {
                 return DrafterHold::PerRank(shares);
@@ -6635,6 +6648,7 @@ impl PluginHost {
                             &crate::backend::DrafterSizing::NanoMtp {
                                 image_bytes: head.image_bytes(),
                                 window,
+                                head: Some(&head),
                             },
                             seats,
                             crate::backend::DrafterTarget {
@@ -6715,6 +6729,7 @@ impl PluginHost {
         let dflash_shape;
         let dspine_shape;
         let mtp_plan;
+        let nano_head;
         let (directory, sizing) = match entry.kind {
             tenta_serving::dflash::DrafterKind::DFlash => {
                 let directory = crate::drafter_cache::ensure(entry)?;
@@ -6739,13 +6754,14 @@ impl PluginHost {
             }
             tenta_serving::dflash::DrafterKind::Mtp if entry.pins_files() => {
                 let directory = crate::drafter_cache::ensure(entry)?;
-                let head = tenta_serving::mtp::pinned_nano_head(entry, &directory)
+                nano_head = tenta_serving::mtp::pinned_nano_head(entry, &directory)
                     .map_err(|refusal| refused("reading the pinned head", &refusal))?;
                 (
                     Some(directory),
                     crate::backend::DrafterSizing::NanoMtp {
-                        image_bytes: head.image_bytes(),
+                        image_bytes: nano_head.image_bytes(),
                         window,
+                        head: Some(&nano_head),
                     },
                 )
             }
@@ -6798,7 +6814,8 @@ impl PluginHost {
         // its share and this peak, else a split DSpine is given back as taking more than planned
         let mut split_peak = 0_u64;
         let mut rank_bytes = match &sizing {
-            crate::backend::DrafterSizing::DFlash(..) => crate::backend::drafter_group_device_bytes(
+            crate::backend::DrafterSizing::DFlash(..)
+            | crate::backend::DrafterSizing::NanoMtp { .. } => crate::backend::drafter_group_device_bytes(
                 self.chosen,
                 &sizing,
                 usize::try_from(seats).unwrap_or(usize::MAX),
@@ -6927,8 +6944,7 @@ impl PluginHost {
                 }
             }
             crate::backend::DrafterSizing::DSpine(_)
-            | crate::backend::DrafterSizing::Mtp { .. }
-            | crate::backend::DrafterSizing::NanoMtp { .. } => Vec::new(),
+            | crate::backend::DrafterSizing::Mtp { .. } => Vec::new(),
         };
         // **A tensor group of a backend that cuts the drafter by rank is never charged whole to the last card**: every NVIDIA rank holds its
         // share, so the whole drafter put on the last rank would charge one card for all of them. With no per-rank shares (the drafter or the head cannot be cut, or the
@@ -7344,6 +7360,7 @@ impl PluginHost {
                 DrafterImage::NanoMtp(image) => crate::backend::DrafterSizing::NanoMtp {
                     image_bytes: image.head.image_bytes(),
                     window: context,
+                    head: Some(&image.head),
                 },
             };
             // a DSpine drafter its group really split carries a share a rank in its plan (never the flag alone), and so

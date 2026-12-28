@@ -724,6 +724,10 @@ impl PrefixShares {
         if held != positions && interior.is_none() && (page_bytes != 0 || held < positions) {
             return Ok(0);
         }
+        // a longer prompt would go on from another state than the one the seat has
+        if page_bytes != 0 && interior.is_none() && !engine.stands_in_a_prompt(seat) {
+            return Ok(0);
+        }
         // a seat of ring lanes shares the window its own end reads, so it publishes only where it stands (ABI 73's
         // `prefix-at-own-end`; ADR-0069 amendment of 2026-12-05, decision 7)
         if seats.lanes() > 1 && held != positions {

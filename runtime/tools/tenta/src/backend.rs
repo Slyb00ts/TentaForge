@@ -1410,6 +1410,12 @@ pub(crate) enum DrafterSizing<'a> {
         image_bytes: u64,
         /// The positions of one seat's context, which the head's own sparse attention keeps.
         window: u64,
+        /// The head itself, whose tensors a tensor group cuts into shares.
+        #[cfg_attr(
+            not(all(feature = "nvidia", any(target_os = "linux", target_os = "windows"))),
+            expect(dead_code, reason = "an NVIDIA group alone cuts it")
+        )]
+        head: Option<&'a tenta_serving::mtp::NanoMtpHead>,
     },
 }
 
@@ -3250,7 +3256,9 @@ fn draft_rounds(
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
         (Backend::Nvidia, Some((12, 1)), 1, 1) => Some([31.7, 35.7, 39.9, 43.7, 47.6]),
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
-        (Backend::Nvidia, Some((8, 6)), 1, 3 | 4) => Some([10.8, 12.8, 15.0, 16.5, 18.1]),
+        (Backend::Nvidia, Some((8, 6)), 1, 3 | 4) | (Backend::Nvidia, Some((8, 6)), 2 | 4, 1) => {
+            Some([10.8, 12.8, 15.0, 16.5, 18.1])
+        }
         _ => None,
     }
 }
@@ -3388,15 +3396,22 @@ pub(crate) const fn span_run_word(
     }
 }
 
-/// **What a span by layers of `stages` cards changes in the rules of one card**, and the words that say so in the start
+/// **What several cards change in the rules of one**, a span by layers of `stages` cards or a tensor group of `cards` that
+/// serves NemoChonk Nano, whose prompts stop at a layer's end as a span's do, and the words that say so in the start
 /// line: the chunk run of a lone prompt ([`span_run_word`]) and, for NemoChonk Nano on NVIDIA, larger packed calls
 /// (`plugin::nano_prompt_call`) and a shorter decode gap ([`NVIDIA_NANO_SPAN_GAP`]).
 pub(crate) fn span_rules(
     backend: Backend,
-    stages: usize,
+    (stages, cards): (usize, u32),
     shape: &tenta_serving::plugin::ModelShapeRepr,
     rules: &mut tenta_serving::concurrent::BackendRules,
 ) -> String {
+    let group = backend.is_nvidia() && shape.gdp != [0; 4];
+    let stages = if group {
+        stages.max(cards as usize)
+    } else {
+        stages
+    };
     rules.run_word = rules.run_word.max(span_run_word(backend, stages, shape));
     #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
     if backend.is_nvidia() && stages >= 2 && shape.gdp != [0; 4] {
@@ -3628,6 +3643,8 @@ fn draft_break_even(
         (Backend::Nvidia, Some((8, 6)), 1) if nano_head && matches!(facts.stages, 3 | 4) => {
             Some(NVIDIA_SM86_NANO_HEAD)
         }
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        (Backend::Nvidia, Some((8, 6)), 2 | 4) if nano_head => Some(NVIDIA_SM86_NANO_HEAD),
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
         (Backend::Nvidia, Some((12, 1)), 1) if nano_head && facts.stages == 1 => {
             Some(NVIDIA_SM121A_NANO_HEAD)
@@ -4918,6 +4935,59 @@ fn weight_copy_scope_in(
     scope.filter(|scope| *scope != 0)
 }
 
+/// One row of [`GROUP_SPAN_ROWS`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GroupSpanRow {
+    /// The backend's CLI name.
+    pub(crate) backend: &'static str,
+    /// The target of every card, as [`device_targets`] names it.
+    pub(crate) target: &'static str,
+    /// How many cards `--devices` names.
+    pub(crate) cards: usize,
+    /// The model's family and the encoding of most of its weights.
+    pub(crate) family: tenta_serving::ModelFamily,
+    pub(crate) bulk: tenta_serving::QuantizationType,
+}
+
+/// **The spans that run as a tensor group where no `--span` was written** (ADR-0049 amendment of 2026-12-27 on Nano over N
+/// cards). A row lands once the group is ahead of the span by layers for one user, 8 and 16 clients and holds it at 32 on that
+/// row's cards (`evidence/TF-P02-142/nvidia-tensor-split-20261227.md`); `--span layers` keeps the span.
+pub(crate) const GROUP_SPAN_ROWS: &[GroupSpanRow] = &[GroupSpanRow {
+    backend: "nvidia",
+    target: "sm_86",
+    cards: 4,
+    family: tenta_serving::ModelFamily::NemoChonkNano,
+    bulk: tenta_serving::QuantizationType::Mxfp4,
+}];
+
+/// Whether a row of `rows` names a load of `class` over cards of these targets.
+fn a_group_is_the_default(
+    rows: &[GroupSpanRow],
+    backend: &str,
+    targets: &[String],
+    class: &tenta_serving::ModelClass,
+) -> bool {
+    rows.iter().any(|row| {
+        row.backend == backend
+            && (row.family, row.bulk) == (class.family, class.bulk)
+            && row.cards == targets.len()
+            && targets.iter().all(|target| target == row.target)
+    })
+}
+
+/// **Whether the model at `path` runs as a tensor group over `cards` where no `--span` was written** ([`GROUP_SPAN_ROWS`]). The
+/// file's header and the cards' targets are read only for a backend and a number of cards that a row names; a file or a card
+/// that does not answer keeps the span, whose load refuses it by name.
+pub(crate) fn spans_as_a_group(backend: Backend, cards: &[usize], path: &std::path::Path) -> bool {
+    let named = |row: &GroupSpanRow| row.backend == backend.as_str() && row.cards == cards.len();
+    GROUP_SPAN_ROWS.iter().any(named)
+        && tenta_serving::ModelClass::read(path).is_ok_and(|class| {
+            device_targets(backend, cards).is_ok_and(|targets| {
+                a_group_is_the_default(GROUP_SPAN_ROWS, backend.as_str(), &targets, &class)
+            })
+        })
+}
+
 /// **The target a model load on `backend` runs on, as the host's per-target tables key it**: NVIDIA's first card's
 /// compute capability mapped by the backend's own `Target::of_capability` and named by `Target::key`; `None` on every
 /// other backend (no row keys them yet) and where the capability cannot be read.
@@ -5371,6 +5441,7 @@ pub(crate) fn drafter_device_bytes(
     if let DrafterSizing::NanoMtp {
         image_bytes,
         window,
+        ..
     } = drafter
     {
         // the NVIDIA engine's rings are its own whatever the seats, beside the rest of its fixed work
@@ -5856,6 +5927,16 @@ pub(crate) fn drafter_group_device_bytes(
                 })
                 .collect()
         }
+        // **NemoChonk Nano's own head over an NVIDIA group**: every card its share of the matrices, the rings and the readouts
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        (
+            Backend::Nvidia,
+            DrafterSizing::NanoMtp {
+                head: Some(head), ..
+            },
+        ) if ranks > 1 => tenta_backend_nvidia::plugin::nano_group_head_bytes(head, ranks)
+            .ok()
+            .map(|own| vec![own; ranks]),
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
         (Backend::Nvidia, DrafterSizing::DFlash(shape, _)) => {
             tenta_backend_nvidia::engine::dflash_group_device_bytes(
@@ -10110,6 +10191,7 @@ pub(crate) mod drafter_sizing_tests {
         let sizing = DrafterSizing::NanoMtp {
             image_bytes: IMAGE,
             window: 32_768,
+            head: None,
         };
         let shape = qwen38_27b();
         let target = DrafterTarget {
@@ -10827,7 +10909,7 @@ mod pass_rules_tests {
         };
         let of = |stages, shape| {
             let mut rules = one;
-            let words = span_rules(Backend::Nvidia, stages, shape, &mut rules);
+            let words = span_rules(Backend::Nvidia, (stages, 1), shape, &mut rules);
             (rules, words)
         };
         assert_eq!(of(1, &nano), (one, String::new()));
@@ -12343,7 +12425,7 @@ mod pass_rules_tests {
 /// reads is zero.
 #[cfg(test)]
 pub(crate) mod release_classes {
-    use super::layout;
+    use super::{GROUP_SPAN_ROWS, a_group_is_the_default, layout};
     use tenta_serving::{
         ActivationFormat::{Mxfp4Block32, Working},
         ModelClass,
@@ -12378,6 +12460,43 @@ pub(crate) mod release_classes {
             vocabulary: [0; 32],
             class_prompt_computed: false,
         }
+    }
+
+    /// Four RTX 3090s run Nano's MXFP4 release as a tensor group where nothing is written, and nothing else does.
+    #[test]
+    fn a_group_is_the_default_where_its_row_says_so() {
+        let nano = class(
+            tenta_serving::ModelFamily::NemoChonkNano,
+            K::NemoChonkNano,
+            Mxfp4,
+            (40, 3072),
+            [0; 32],
+        );
+        let cards = |target: &str, count| vec![target.to_owned(); count];
+        let asked = |backend, targets: Vec<String>, class: &ModelClass| {
+            a_group_is_the_default(GROUP_SPAN_ROWS, backend, &targets, class)
+        };
+        assert!(asked("nvidia", cards("sm_86", 4), &nano));
+        assert!(!asked("nvidia", cards("sm_86", 3), &nano));
+        assert!(!asked("nvidia", cards("sm_86", 2), &nano));
+        assert!(!asked("nvidia", cards("sm_89", 4), &nano));
+        assert!(!asked("amd", cards("sm_86", 4), &nano));
+        let mut mixed = cards("sm_86", 3);
+        mixed.push("sm_89".to_owned());
+        assert!(!asked("nvidia", mixed, &nano));
+        let other = ModelClass { bulk: Q4K, ..nano };
+        assert!(!asked("nvidia", cards("sm_86", 4), &other));
+        let other = ModelClass {
+            family: tenta_serving::ModelFamily::Qwen4Exp,
+            ..nano
+        };
+        assert!(!asked("nvidia", cards("sm_86", 4), &other));
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        assert!(!super::spans_as_a_group(
+            super::Backend::Nvidia,
+            &[0, 1, 2, 3],
+            std::path::Path::new("no-such-file.gguf"),
+        ));
     }
 
     const fn qwen(

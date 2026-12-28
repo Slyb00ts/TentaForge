@@ -317,7 +317,7 @@ fn eight_lanes_meet_as_thirty_two_do() {
 
 /// Hardware run. Every other GPU process of the card must be stopped first.
 #[cfg(any(target_os = "linux", target_os = "windows"))]
-mod card {
+pub(super) mod card {
     use super::super::super::{
         nano_convolution, nano_convolution_grid, nano_delta_f32, nano_delta_grid, nano_gate_grid,
         nano_opening_grid, nano_rates_grid,
@@ -326,14 +326,17 @@ mod card {
     use crate::driver::{Arg, Card, DeviceBuffer, Driver, LoadedKernel, ModuleMap};
     use std::sync::Arc;
 
-    struct Bench {
-        card: Arc<Card>,
+    pub(in super::super) struct Bench {
+        pub(in super::super) card: Arc<Card>,
         modules: ModuleMap,
         seed: u32,
     }
 
     impl Bench {
-        fn load(&self, kernel: Result<PtxKernel, EmitError>) -> Arc<LoadedKernel> {
+        pub(in super::super) fn load(
+            &self,
+            kernel: Result<PtxKernel, EmitError>,
+        ) -> Arc<LoadedKernel> {
             let kernel = kernel.unwrap();
             let loaded = self
                 .modules
@@ -341,7 +344,7 @@ mod card {
             loaded.unwrap()
         }
 
-        fn noise(&mut self, count: usize, range: f32) -> Vec<f32> {
+        pub(in super::super) fn noise(&mut self, count: usize, range: f32) -> Vec<f32> {
             let mut next = || {
                 self.seed = self.seed.wrapping_mul(1664525).wrapping_add(1013904223);
                 ((self.seed >> 8) as f32 / (1 << 23) as f32 - 1.) * range
@@ -349,7 +352,7 @@ mod card {
             (0..count).map(|_| next()).collect()
         }
 
-        fn buffer(&self, values: &[f32]) -> DeviceBuffer {
+        pub(in super::super) fn buffer(&self, values: &[f32]) -> DeviceBuffer {
             let bytes: Vec<_> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
             let buffer = self.card.alloc(bytes.len()).unwrap();
             buffer.write(&bytes).unwrap();
@@ -357,14 +360,14 @@ mod card {
         }
     }
 
-    fn words(buffer: &DeviceBuffer) -> Vec<u32> {
+    pub(in super::super) fn words(buffer: &DeviceBuffer) -> Vec<u32> {
         let mut bytes = vec![0; buffer.len()];
         buffer.read(&mut bytes).unwrap();
         let words = bytes.as_chunks::<4>().0;
         words.iter().map(|b| u32::from_le_bytes(*b)).collect()
     }
 
-    fn same(rows: &DeviceBuffer, one: &DeviceBuffer, case: &str) {
+    pub(in super::super) fn same(rows: &DeviceBuffer, one: &DeviceBuffer, case: &str) {
         let [rows, one] = [rows, one].map(words);
         assert!(one.iter().all(|&v| f32::from_bits(v).is_finite()), "{case}");
         assert!(one.iter().any(|&v| v != 0), "{case}");
@@ -386,7 +389,7 @@ mod card {
         out
     }
 
-    fn bench() -> (Bench, Target) {
+    pub(in super::super) fn bench() -> (Bench, Target) {
         let card = Driver::load().unwrap().open(0).unwrap();
         let target = crate::engine::target_of(&card).unwrap();
         let modules = ModuleMap::new();

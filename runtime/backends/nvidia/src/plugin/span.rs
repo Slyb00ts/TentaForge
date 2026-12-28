@@ -1753,10 +1753,21 @@ impl NvidiaResidentEngine {
             | Self::PostNorm(_)
             | Self::Whisper(_)
             | Self::VoxCpm2(_)
-            | Self::Nano(_)
             | Self::Stream(_)
             | Self::StreamSpan(_)
             | Self::Vision(_) => crate::plugin::composition::of_one_card(),
+            // every card has the whole cache, as its placement answers
+            Self::Nano(engine) => match engine.group_ranks() {
+                Some(ranks) => TensorCompositionRepr {
+                    layout: TensorPlacementRepr::LAYOUT_WHOLE,
+                    ..crate::plugin::composition::of_group(
+                        ranks as u32,
+                        tenta_core_types::ModelShape::nemochonk_nano().hidden as u32,
+                        crate::tp::ExchangeWire::F32,
+                    )
+                },
+                None => crate::plugin::composition::of_one_card(),
+            },
             Self::StreamGroup(group) => crate::plugin::composition::of_group(
                 group.engine.ranks() as u32,
                 group.engine.shape().hidden,
@@ -3502,6 +3513,13 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Nano(engine) => StepEngine::interior_rows(&**engine, slot, position),
             Self::Group(group) => group.engine.interior_rows(slot, position),
             _ => None,
+        }
+    }
+
+    fn stands_in_a_prompt(&self, slot: usize) -> bool {
+        match self {
+            Self::Nano(engine) => StepEngine::stands_in_a_prompt(&**engine, slot),
+            _ => true,
         }
     }
 
@@ -5919,8 +5937,9 @@ extern "C" fn get_tensor_placement(
             return Status::INVALID;
         }
         let planned = plan.len != 0;
+        let nano = crate::plugin::nano::is_nano(&shape);
         if bytes.is_empty()
-            || shape.admit_for(function).is_err()
+            || !nano && shape.admit_for(function).is_err()
             || query.admit(planned).is_err()
             || !ffi::can_write(written)
         {
@@ -5948,7 +5967,27 @@ extern "C" fn get_tensor_placement(
             && !muse_glimmer
             && placement::engine_shape(&shape).is_ok_and(|engine| engine.is_dense());
         let routed_stream = shape.stream.stream_present != 0;
-        let answered = if routed_stream {
+        let answered = if nano {
+            let roles = if planned {
+                match core_ffi::with_slice_bounded(
+                    function,
+                    plan,
+                    tenta_device::plugin::repr::PRECISION_PLAN_MAX_ROLES,
+                    |borrowed| Ok(borrowed.to_vec()),
+                ) {
+                    Ok(roles) => roles,
+                    Err(_) => return Status::INVALID,
+                }
+            } else {
+                Vec::new()
+            };
+            tenta_execution_artifact::ExecutionManifest::decode(bytes)
+                .map_err(|error| format!("the manifest: {error}"))
+                .and_then(|manifest| {
+                    crate::plugin::nano::tensor_placement(&manifest, &query, &roles, capability)
+                        .map_err(|error| error.to_string())
+                })
+        } else if routed_stream {
             // the routed stream's ranks are the shared rule's cut of its resident metadata (ABI 83), which it is priced
             // beside or refused without
             let roles = if planned {
@@ -6073,7 +6112,15 @@ extern "C" fn get_tensor_placement(
         let answered = match answered {
             Ok(answered) => answered,
             Err(why) => {
-                eprintln!("tenta-backend-nvidia tensor placement refused: {why}");
+                // a host that weighs its plans asks for the same group many times over
+                static SAID: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+                let mut said = SAID
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if *said != why {
+                    eprintln!("tenta-backend-nvidia tensor placement refused: {why}");
+                    *said = why;
+                }
                 return Status::UNSUPPORTED;
             }
         };

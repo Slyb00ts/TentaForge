@@ -15,10 +15,12 @@ use crate::{TensorParallelError, TensorParallelResult};
 use std::ops::Range;
 use tenta_device::plugin::repr::PrecisionRoleRepr;
 
+pub mod group;
+pub mod pass;
 mod rank_layout;
 mod turned;
 mod upload;
-pub use rank_layout::NanoRankLayout;
+pub use rank_layout::{NanoRankLayout, NanoShare};
 pub use turned::nano_turns;
 pub use upload::NanoUpload;
 
@@ -48,8 +50,9 @@ pub struct NanoSeatState {
     pub index_elements: usize,
 }
 
-/// Partition GDP by whole output contraction steps and sparse KV and index
-/// rows by the same striped position. The result is indexed by physical rank.
+/// Partition GDP by its heads and sparse KV and index rows by striped
+/// position. Heads that end inside a contraction step of the output product
+/// share that step with the next rank ([`group::part_columns`]). The result is indexed by physical rank.
 /// Empty sparse slices retain their GDP heads. A truncated final row block
 /// contributes only the logical positions, before any allocator rounding.
 pub fn seat_state(positions: usize, ranks: usize) -> TensorParallelResult<Vec<NanoSeatState>> {
@@ -68,17 +71,11 @@ pub fn seat_state(positions: usize, ranks: usize) -> TensorParallelResult<Vec<Na
     let sparse = recurrence.attention_layers(shape.layers);
     let recurrent = shape.layers - sparse;
     let grid = grid_shares(shape.query_heads, shape.kv_heads, ranks)?;
-    let shares = crate::partition::recurrence_shares(
-        recurrence.value_heads,
-        recurrence.key_heads,
-        value,
-        ranks,
-    )?;
+    let shares = floor_partition(recurrence.value_heads, ranks)?;
     Ok(shares
         .into_iter()
         .zip(grid)
-        .map(|(share, place)| {
-            let heads = share.heads;
+        .map(|(heads, place)| {
             let mut start = 0;
             let channels = std::array::from_fn(|i| {
                 let width = if i < 4 { recurrence.state } else { value };
@@ -406,17 +403,12 @@ fn sparse_row(
     if position >= capacity || capacity > WINDOW || !(1..=MAX_TENSOR_RANKS).contains(&ranks) {
         return Err(refuse("invalid Nano sparse address"));
     }
-    // The GDP value projection must retain at least one whole
-    // contraction step per rank, just as in recurrence_shares.
+    // The ranks that stripe the positions also divide the GDP heads.
     let recurrence = tenta_core_types::ModelShape::nemochonk_nano()
         .recurrence
         .ok_or_else(|| refuse("missing Nano recurrence"))?;
-    let width = recurrence
-        .gdp
-        .ok_or_else(|| refuse("missing Nano GDP"))?
-        .words()[1] as usize;
-    if ranks > recurrence.value_heads / crate::partition::output_unit_heads(width) {
-        return Err(refuse("too few Nano GDP units for the sparse grid"));
+    if ranks > recurrence.value_heads {
+        return Err(refuse("too few Nano GDP heads for the sparse grid"));
     }
     let rank = block_slice(position / GRID_BLOCK_POSITIONS, ranks);
     let stride = slice_positions(capacity.next_multiple_of(GRID_BLOCK_POSITIONS), rank, ranks);
@@ -802,7 +794,7 @@ mod tests {
             }
             assert_eq!(heads, 24);
         }
-        for ranks in [0, 7, usize::MAX] {
+        for ranks in [0, 25, usize::MAX] {
             assert!(NanoGdpLayout::for_ranks(ranks).is_err());
         }
     }
@@ -865,7 +857,7 @@ mod tests {
         let draft = cache_request(PLAN_FP16);
         let ids = [3, 7, 12, 17, 22, 27, 32, 36];
         for ranks in 1..=MAX_TENSOR_RANKS {
-            if ranks > 6 {
+            if ranks > 24 {
                 assert!(seat_state(1, ranks).is_err());
                 assert!(target_sparse_row(3, 0, 1, ranks).is_err());
                 assert!(mtp_sparse_row(0, 1, ranks).is_err());
@@ -1029,7 +1021,7 @@ mod tests {
 
     #[test]
     fn gdp_contractions_and_striped_cache_cover_one_whole_seat() {
-        for ranks in 1..=6 {
+        for ranks in 1..=24 {
             for n in [1, 15, 16, 17, 47, 48, 49, 2047, 2048, 2049, 131072, WINDOW] {
                 let plan = seat_state(n, ranks).unwrap();
                 assert_eq!(plan.len(), ranks);
@@ -1037,7 +1029,7 @@ mod tests {
                 let mut seen = [false; 16896];
                 for (rank, part) in plan.iter().enumerate() {
                     assert_eq!(part.heads.start, next);
-                    assert!(part.heads.len().is_multiple_of(4));
+                    assert!((24 / ranks..=24usize.div_ceil(ranks)).contains(&part.heads.len()));
                     next = part.heads.end;
                     let first = rank * 16;
                     let full = n / (16 * ranks);
@@ -1070,7 +1062,7 @@ mod tests {
                 assert_eq!(plan.iter().map(|p| p.positions).sum::<usize>(), n);
             }
         }
-        for (n, ranks) in [(0, 1), (WINDOW + 1, 1), (1, 0), (1, 7), (1, usize::MAX)] {
+        for (n, ranks) in [(0, 1), (WINDOW + 1, 1), (1, 0), (1, 25), (1, usize::MAX)] {
             assert!(seat_state(n, ranks).is_err());
         }
     }
@@ -1204,7 +1196,7 @@ mod tests {
                 expected.truncate(TOP);
                 expected.sort_unstable();
                 assert_eq!(selected_positions(&refs, visible).unwrap(), expected);
-                if visible > 0 && ranks <= 6 {
+                if visible > 0 && ranks <= 24 {
                     let rows = selected_rows(&expected, visible, ranks).unwrap();
                     assert_eq!(rows.len(), ranks);
                     let mut global = Vec::new();

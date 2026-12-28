@@ -472,6 +472,19 @@ impl NanoOperators {
         Ok(())
     }
 
+    /// `open_rows` for a block whose embedded rows stand at the start of its scratch.
+    pub(super) fn open_embedded(&mut self, rows: usize) -> Result<(), EngineError> {
+        if self.failed || self.turn.is_some() {
+            return Err(invalid());
+        }
+        let pass = NanoTurn::Block(rows);
+        let source = self.products.rows(ROW_AT, pass)?;
+        self.queue_turn(0, pass, [&source; 2], 0)?;
+        self.failed = true;
+        self.turn = Some((0, pass));
+        Ok(())
+    }
+
     /// Queue one turn of a pass. The next operator inputs go to its scratch.
     fn queue_turn(
         &self,

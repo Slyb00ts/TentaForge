@@ -38,6 +38,7 @@ pub(crate) mod model_tables;
 mod models;
 pub(crate) mod nano;
 pub use crate::nano_arena::{nano_head_bytes, nano_head_ends_drafts};
+pub use crate::nano_group::nano_group_head_bytes;
 pub(crate) use models::kernel_block_indices;
 pub use models::workspace_pool_blocks;
 pub use nano::{NANO_BLOCK_ROWS, NANO_RUN_WORDS, nano_prompt_call, nano_verify_rows};

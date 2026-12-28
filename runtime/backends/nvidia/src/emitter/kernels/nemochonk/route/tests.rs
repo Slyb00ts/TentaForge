@@ -22,6 +22,9 @@ fn the_program_builds_and_joins_its_lanes() {
                 assert_eq!(text.matches("ld.shared.v4.u32").count(), 48);
             }
         }
+        let text = nano_route(target, Jobs::Picks, None).unwrap();
+        assert!(!text.image.text().contains("packet"));
+        assert!(nano_route(target, Jobs::Picks, Some(Int8Codes::Eight)).is_err());
     }
     assert_eq!([ROUTE_SCORES, ROUTE_GATES, ROUTE_BIAS], [5120, 80, 2048]);
     assert_eq!([false, true].map(route_packet), [[3392, 160], [3552, 320]]);

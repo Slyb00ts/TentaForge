@@ -2933,7 +2933,8 @@ impl ResidentServing {
                 chunk_run,
             },
         );
-        mixed_line += &crate::backend::span_rules(chosen, stages, &model_shape, &mut rules);
+        mixed_line +=
+            &crate::backend::span_rules(chosen, (stages, cards), &model_shape, &mut rules);
         if let Ok(mut executor) = executor.try_borrow_mut() {
             executor.set_pass_rules(&rules);
             // `W` of a pool of rings: the rows of one seat's prompt word, the chunk the configuration cuts and the

@@ -1014,6 +1014,60 @@ fn a_reduction_has_the_schedules_bits_for_any_owner() {
     }
 }
 
+/// A share's rows are weighted and added in gate order and nothing else, and [`nano_latent`] takes the shares of a token for
+/// its expert rows.
+#[test]
+fn shares_of_the_hidden_units_are_added_before_the_norm() {
+    let mut noise = Noise(31);
+    const SHARES: usize = 4;
+    for tokens in [1, 3] {
+        let gain = noise.row(LATENT as usize, 2.);
+        let gates: Vec<Vec<f32>> = (0..tokens).map(|_| noise.row(10, 0.4)).collect();
+        let heads = gates.iter().enumerate().flat_map(|(token, gates)| {
+            let slots = (0..10).map(move |gate| NANO_LOCAL_ROW + (10 * token + gate) as u32);
+            [bytes(gates), slots.flat_map(u32::to_le_bytes).collect()].concat()
+        });
+        let packet: Vec<u8> = heads.collect();
+        let mut sums: Vec<Vec<f32>> = Vec::new();
+        for _ in 0..SHARES {
+            let lines = noise.row(10 * tokens * LATENT as usize, 2.);
+            let mut memory = Memory::new(0);
+            let packet = memory.add(packet.clone());
+            let lines_at = memory.add(bytes(&lines));
+            let out = memory.add(vec![0xaa; tokens * LATENT_ROW]);
+            let views = [
+                tokens * NANO_PACKET_HEAD,
+                10 * tokens * LATENT_ROW,
+                tokens * LATENT_ROW,
+            ];
+            let grid = nano_latent_share_grid(views).unwrap();
+            let kernel = nano_latent_share(Target::Sm86).unwrap();
+            interpret(&kernel, &grid, &[packet, lines_at, out], &mut memory, false);
+            let found = memory.row(out, tokens * LATENT as usize);
+            let line = |token: usize, gate: usize, i: usize| lines[(10 * token + gate) * 768 + i];
+            let expected: Vec<f32> = (0..tokens * 768)
+                .map(|at| {
+                    let (token, i) = (at / 768, at % 768);
+                    (0..10).fold(0., |sum, gate| {
+                        sum + line(token, gate, i) * gates[token][gate]
+                    })
+                })
+                .collect();
+            assert_same(&found, &expected, &format!("{tokens} rows"));
+            sums.push(found);
+        }
+        let ones = std::array::from_fn(|i| if i < SHARES { 1. } else { 0. });
+        let rows: Vec<Picks> = (0..tokens)
+            .map(|token| std::array::from_fn(|i| sums[i % SHARES][768 * token..][..768].to_vec()))
+            .collect();
+        let expected: Vec<f32> = { rows.iter() }
+            .flat_map(|rows| reduced(rows, &ones, &gain).unwrap())
+            .collect();
+        let found = latent(&rows, &vec![ones; tokens], &gain, 0x3ff);
+        assert_same(&found, &expected, &format!("the shares of {tokens} rows"));
+    }
+}
+
 /// One nonfinite value or an energy past FP32 makes the whole row nonfinite, so its expansion cannot hide it.
 #[test]
 fn a_refused_reduction_leaves_no_finite_value() {

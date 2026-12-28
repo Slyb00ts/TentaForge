@@ -784,22 +784,27 @@ pub fn span_model(
     let nano = decoded.schedule_class == 7;
     if nano || shape.gdp != [0; 4] {
         use tenta_tensor_parallel::partition::AttentionLayout;
-        // no group is a span by layers
+        let pair = matches!(
+            groups,
+            [GroupFigures {
+                weights: 1..,
+                layout: AttentionLayout::Grid {
+                    key_groups: 1,
+                    slices: 2
+                }
+            }]
+        );
+        // no group is a span by layers, and a size that the backend does not cut keeps its place without weights
+        let whole = groups
+            .iter()
+            .all(|group| group.layout == AttentionLayout::Whole)
+            && groups.last().is_none_or(|group| group.weights > 0);
         if !nano
             || *shape != tenta_device::plugin::repr::ModelShapeRepr::nemochonk_nano()
-            || !matches!(
-                groups,
-                [] | [GroupFigures {
-                    weights: 1..,
-                    layout: AttentionLayout::Grid {
-                        key_groups: 1,
-                        slices: 2
-                    }
-                }]
-            )
+            || !(pair || whole)
         {
             return Err(io::Error::other(
-                "GDP requires the Nano tensor pair and its grid, or a span by layers",
+                "GDP requires the Nano tensor pair and its grid, a group whose cards hold the whole cache, or a span by layers",
             ));
         }
     }
@@ -1434,16 +1439,29 @@ mod tests {
         assert_eq!(plan(&shape, &[]).unwrap().served_degree, 1);
         assert!(plan(&shape, &[GroupFigures::UNSPLIT_DEGREE]).is_err());
         assert!(plan(&shape, &[pair, pair]).is_err());
-        assert!(
-            plan(
-                &shape,
-                &[GroupFigures {
-                    layout: AttentionLayout::Whole,
-                    ..pair
-                }]
+        // a group whose cards hold the whole cache, of the sizes that its backend cuts
+        let whole = GroupFigures {
+            layout: AttentionLayout::Whole,
+            ..pair
+        };
+        let four = [whole, GroupFigures::UNSPLIT_DEGREE, whole];
+        for (groups, cards_of_it) in [(&four[..1], 2), (&four[..], 4)] {
+            let model = plan(&shape, groups).unwrap();
+            assert_eq!(model.served_degree, cards_of_it);
+            let declared = span_parallel_plan(
+                span_topology(&cards(&vec![32 << 30; cards_of_it]), None).unwrap(),
+                model,
+                ContextTarget {
+                    positions: 2048,
+                    seats: 1,
+                },
+                &Declared::TensorGroup((0..cards_of_it as u32).collect()),
             )
-            .is_err()
-        );
+            .unwrap();
+            assert_eq!(declared.replicas[0].stages[0].degree(), cards_of_it);
+        }
+        assert!(plan(&shape, &four[..2]).is_err());
+        assert!(plan(&shape, &[whole, pair]).is_err());
         let model = plan(&shape, &[pair]).unwrap();
         assert_eq!(model.served_degree, 2);
         let declared = span_parallel_plan(

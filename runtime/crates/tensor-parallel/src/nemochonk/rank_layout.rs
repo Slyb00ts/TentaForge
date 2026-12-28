@@ -3,10 +3,13 @@
 // Description: Translate authenticated Nano target intervals to rank-local arenas.
 // Example: let layout = NanoRankLayout::new(target.manifest(), &[limit; 4])?;
 // =============================================================================
+use super::group::{NanoSplit, group_parts, nano_head_split, nano_split, part_columns};
+use super::pass::{NanoPassShare, NanoPassShares, PASS_UNITS, UNIT_SPAN};
 use super::{ExpertShares, refuse};
 use crate::TensorParallelResult;
 use crate::partition::MAX_TENSOR_RANKS;
 use std::collections::BTreeMap;
+use std::ops::Range;
 use tenta_execution_artifact::{
     ExecutionManifest, NEMOCHONK_PROFILE_NAME, NanoMtpHead, NanoRowGeometry,
 };
@@ -19,6 +22,62 @@ struct Cut {
     end: u64,
     /// The rank and the offset in its arena, or `None` for bytes that no rank holds.
     place: Option<(usize, u64)>,
+    /// What the ranks of a group hold of a divided tensor instead.
+    slices: Vec<Slice>,
+    /// The bytes that the slices repeat in.
+    period: u64,
+}
+
+/// The bytes that a rank holds of every period of a tensor. They lie together in its arena.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Slice {
+    rank: usize,
+    of: Range<u64>,
+    at: u64,
+}
+
+impl Slice {
+    /// All that it has of `bytes`, which lie `from` bytes into the tensor, and where that goes. The bytes are brought together
+    /// in `room` where other ranks' lie between them.
+    fn gather<'a>(
+        &self,
+        period: u64,
+        from: u64,
+        bytes: &'a [u8],
+        room: &'a mut Vec<u8>,
+    ) -> Result<Option<(u64, &'a [u8])>, String> {
+        let own = self.of.end - self.of.start;
+        if own == period {
+            return Ok(Some((self.at + from, bytes)));
+        }
+        room.clear();
+        let end = from + bytes.len() as u64;
+        let mut first = None;
+        for turn in from / period..end.div_ceil(period) {
+            let start = turn * period + self.of.start;
+            let (a, b) = (start.max(from), (start + own).min(end));
+            if a < b {
+                first.get_or_insert(self.at + turn * own + (a - start));
+                let range = usize::try_from(a - from)
+                    .ok()
+                    .zip(usize::try_from(b - from).ok());
+                let part = range.and_then(|(a, b)| bytes.get(a..b));
+                room.extend_from_slice(part.ok_or("a Nano slice outside its write")?);
+            }
+        }
+        Ok(first.map(|at| (at, room.as_slice())))
+    }
+}
+
+/// What a rank of a group holds of a matrix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NanoShare {
+    /// Where its first block lies in the rank's arena.
+    pub at: u64,
+    /// The rows of one block, as the rank stores them.
+    pub shape: NanoRowGeometry,
+    /// How many of them lie behind one another: the parts of the rank where the columns are divided, else one.
+    pub blocks: usize,
 }
 
 /// Who holds a tensor.
@@ -30,6 +89,10 @@ enum Holder {
     /// The first two ranks half of the rows each, the first half on the first.
     Halves,
     Nobody,
+    /// Every rank of a group its share by [`nano_split`].
+    Group,
+    /// Every rank its run of the experts' hidden units, which [`NanoRankLayout::of_units`] gives.
+    Units,
 }
 
 /// Physical destinations of a prepared Nano manifest. This maps bytes only.
@@ -38,6 +101,8 @@ enum Holder {
 pub struct NanoRankLayout {
     tensors: BTreeMap<(u32, u64), NanoRowGeometry>,
     cuts: BTreeMap<(u32, u64), Cut>,
+    /// What each rank of a group holds of a matrix, by the tensor's address.
+    shares: BTreeMap<(u32, u64), Vec<NanoShare>>,
     totals: Vec<u64>,
     /// The bytes of the arena beside the ranks', where a layout has one.
     aside: Option<u64>,
@@ -48,6 +113,7 @@ impl NanoRankLayout {
         Self {
             tensors: BTreeMap::new(),
             cuts: BTreeMap::new(),
+            shares: BTreeMap::new(),
             totals: vec![0; ranks],
             aside: None,
         }
@@ -137,6 +203,236 @@ impl NanoRankLayout {
         })
     }
 
+    /// The layout of a tensor group: every rank runs every layer over its share of the matrices ([`nano_split`]). The token
+    /// embeddings lie in the arena beside the ranks', as [`Self::with_shares`] has them.
+    ///
+    /// # Errors
+    /// A number of ranks that [`group_parts`] refuses, or as [`Self::new`].
+    pub fn of_group(manifest: &ExecutionManifest, limits: &[u64]) -> TensorParallelResult<Self> {
+        group_parts(limits.len())?;
+        let shares = ExpertShares::equal(limits.len())?;
+        Self::place(manifest, limits, &shares, Some(0), |name| {
+            Ok(match name {
+                TOKEN_ROWS => Holder::One(limits.len()),
+                _ => Holder::Group,
+            })
+        })
+    }
+
+    /// The layout of what every rank of a group holds whole for the rows of a prompt that are its own ([`super::pass`]): all but
+    /// the experts, the token embeddings and the output matrix, which the rank's share by [`Self::of_group`] serves.
+    ///
+    /// # Errors
+    /// As [`Self::new`].
+    pub fn of_rows(manifest: &ExecutionManifest, limit: u64) -> TensorParallelResult<Self> {
+        Self::place(manifest, &[limit], &ExpertShares::equal(1)?, None, |name| {
+            let elsewhere = [TOKEN_ROWS, "output.weight"].contains(&name);
+            Ok(if elsewhere || name.ends_with("_exps.weight") {
+                Holder::Nobody
+            } else {
+                Holder::One(0)
+            })
+        })
+    }
+
+    /// The layout of the experts alone, whose hidden units the ranks have by `shares`, which need not be equal. The token
+    /// embeddings lie in the arena beside the ranks'.
+    ///
+    /// # Errors
+    /// Shares of other ranks, or as [`Self::new`].
+    pub fn of_units(
+        manifest: &ExecutionManifest,
+        limits: &[u64],
+        shares: &NanoPassShares,
+    ) -> TensorParallelResult<Self> {
+        let experts = ExpertShares::equal(limits.len())?;
+        let mut layout = Self::place(manifest, limits, &experts, Some(0), |name| {
+            Ok(match name {
+                TOKEN_ROWS => Holder::One(limits.len()),
+                _ if name.ends_with("_exps.weight") => Holder::Units,
+                _ => Holder::Nobody,
+            })
+        })?;
+        for tensor in &manifest.tensors {
+            if tensor.name.ends_with("_exps.weight") {
+                let shape = tensor.nano_row_geometry();
+                let shape = shape.map_err(|e| refuse(&e.to_string()))?;
+                let columns = tensor.name.ends_with("ffn_down_exps.weight");
+                layout.divide_units((tensor.span, tensor.offset), shape, columns, shares)?;
+            }
+        }
+        let mut arenas = layout.totals.iter().zip(limits);
+        if arenas.any(|(need, available)| need > available) {
+            return Err(refuse("Nano rank exceeds arena allowance"));
+        }
+        Ok(layout)
+    }
+
+    #[cfg(test)]
+    pub(super) fn group_fixture(ranks: usize) -> Self {
+        Self::empty(ranks)
+    }
+
+    /// Give every rank of the group its share of the tensor at `address`.
+    pub(super) fn divide(
+        &mut self,
+        address: (u32, u64),
+        shape: NanoRowGeometry,
+        split: NanoSplit,
+    ) -> TensorParallelResult<()> {
+        let ranks = self.totals.len();
+        let parts = group_parts(ranks)?;
+        let invalid = || refuse("a Nano tensor that its group cannot divide");
+        let bytes = shape.bytes();
+        let (period, runs) = match split {
+            NanoSplit::Every => (bytes, vec![vec![0..bytes]; ranks]),
+            NanoSplit::Rows { of } => {
+                let count = ranks as u64;
+                if of == 0 || !shape.rows.is_multiple_of(of) || !of.is_multiple_of(count) {
+                    return Err(invalid());
+                }
+                let own = of / count * shape.stride;
+                let run = |rank: u64| std::iter::once(rank * own..(rank + 1) * own).collect();
+                (of * shape.stride, (0..count).map(run).collect())
+            }
+            NanoSplit::Columns => {
+                let columns = usize::try_from(shape.columns).map_err(|_| invalid())?;
+                let cuts = part_columns(columns)?;
+                // a stride has whole blocks of the encoding, and so has a column step
+                let at = |column: usize| {
+                    let bytes = column as u64 * shape.stride;
+                    let whole = bytes.is_multiple_of(shape.columns);
+                    whole.then_some(bytes / shape.columns).ok_or_else(invalid)
+                };
+                let run = |part: usize| {
+                    let stored = &cuts.get(part).ok_or_else(invalid)?.stored;
+                    Ok(at(stored.start)?..at(stored.end)?)
+                };
+                let own = |parts: Range<usize>| parts.map(run).collect::<TensorParallelResult<_>>();
+                let runs = parts.into_iter().map(own);
+                (
+                    shape.stride,
+                    runs.collect::<TensorParallelResult<Vec<_>>>()?,
+                )
+            }
+        };
+        let columns = split == NanoSplit::Columns;
+        self.lay(address, shape, (period, columns), runs)
+    }
+
+    /// Give the ranks of `shares` their hidden units of the experts' tensor at `address`: rows of every expert, or `columns` of
+    /// every row, one of a rank's runs behind another.
+    fn divide_units(
+        &mut self,
+        address: (u32, u64),
+        shape: NanoRowGeometry,
+        columns: bool,
+        shares: &NanoPassShares,
+    ) -> TensorParallelResult<()> {
+        let all = PASS_UNITS as u64;
+        let (bytes, whole) = if columns {
+            (shape.stride, shape.columns == all)
+        } else {
+            (all * shape.stride, shape.rows.is_multiple_of(all))
+        };
+        // a span of units has whole blocks of the encoding
+        let unit = bytes * UNIT_SPAN as u64 / all;
+        if !whole
+            || shares.ranks().len() != self.totals.len()
+            || unit * all != bytes * UNIT_SPAN as u64
+        {
+            return Err(refuse("a Nano tensor that its group cannot divide"));
+        }
+        let at = |units: usize| (units / UNIT_SPAN) as u64 * unit;
+        let own = |share: &NanoPassShare| {
+            let runs = share.units.iter();
+            runs.map(|run| at(run.start)..at(run.end)).collect()
+        };
+        let runs = shares.ranks().iter().map(own).collect();
+        self.lay(address, shape, (bytes, columns), runs)
+    }
+
+    /// Give every rank its `runs` of each `period` bytes of a tensor. The runs of a rank are equally long.
+    fn lay(
+        &mut self,
+        address: (u32, u64),
+        shape: NanoRowGeometry,
+        (period, columns): (u64, bool),
+        runs: Vec<Vec<Range<u64>>>,
+    ) -> TensorParallelResult<()> {
+        let bytes = shape.bytes();
+        let turns = bytes / period;
+        let mut slices = Vec::new();
+        let mut shares = Vec::with_capacity(runs.len());
+        for (rank, runs) in runs.into_iter().enumerate() {
+            let block = runs.first().map_or(0, |of| of.end - of.start);
+            if block == 0 || runs.iter().any(|of| of.end - of.start != block) {
+                return Err(refuse("a Nano rank with runs of different lengths"));
+            }
+            let blocks = runs.len();
+            let length = turns
+                .checked_mul(block)
+                .and_then(|n| n.checked_mul(blocks as u64))
+                .ok_or_else(|| refuse("Nano arena overflow"))?;
+            let at = self.reserve(rank, length)?;
+            let shape = if columns {
+                NanoRowGeometry {
+                    columns: shape.columns * block / shape.stride,
+                    stride: block,
+                    ..shape
+                }
+            } else {
+                NanoRowGeometry {
+                    rows: turns * block / shape.stride,
+                    ..shape
+                }
+            };
+            shares.push(NanoShare { at, shape, blocks });
+            slices.extend(runs.into_iter().enumerate().map(|(index, of)| Slice {
+                rank,
+                of,
+                at: at + index as u64 * turns * block,
+            }));
+        }
+        let (span, start) = address;
+        self.insert(span, start, bytes, |end| Cut {
+            end,
+            place: None,
+            slices,
+            period,
+        })?;
+        self.shares.insert(address, shares);
+        Ok(())
+    }
+
+    /// What `rank` of a group holds of the tensor that starts at `start`.
+    ///
+    /// # Errors
+    /// An address that starts no divided tensor, or a rank outside the group.
+    pub fn share(&self, rank: usize, span: u32, start: u64) -> TensorParallelResult<NanoShare> {
+        let own = self.shares.get(&(span, start)).and_then(|s| s.get(rank));
+        own.copied()
+            .ok_or_else(|| refuse("no share of this Nano tensor"))
+    }
+
+    /// Where in its arena `rank` holds the whole of the tensor that starts at `start`, divided or not.
+    ///
+    /// # Errors
+    /// An address that starts no tensor, or a rank that has a part of it or nothing.
+    pub fn whole(&self, rank: usize, span: u32, start: u64) -> TensorParallelResult<u64> {
+        let geometry = self.geometry(span, start)?;
+        if self.shares.contains_key(&(span, start)) {
+            let own = self.share(rank, span, start)?;
+            return (own.shape == geometry && own.blocks == 1)
+                .then_some(own.at)
+                .ok_or_else(|| refuse("a part of a Nano tensor"));
+        }
+        let (holder, at, bytes) = self.locate(span, start)?;
+        (holder == rank && bytes >= geometry.bytes())
+            .then_some(at)
+            .ok_or_else(|| refuse("no whole Nano tensor on this rank"))
+    }
+
     /// The layout of the model's prediction head on the one card that has it: every tensor of its image at its own place in the
     /// image, as span 0.
     ///
@@ -150,6 +446,21 @@ impl NanoRankLayout {
             if layout.locate(0, offset)?.1 != offset {
                 return Err(refuse("a Nano head's tensor has moved"));
             }
+        }
+        Ok(layout)
+    }
+
+    /// The layout of the prediction head over a tensor group, whose ranks hold their shares of it as they do of a layer: its image
+    /// as span 0.
+    ///
+    /// # Errors
+    /// A number of ranks that [`group_parts`] refuses.
+    pub fn of_head_group(head: &NanoMtpHead, ranks: usize) -> TensorParallelResult<Self> {
+        group_parts(ranks)?;
+        let mut layout = Self::empty(ranks);
+        for (name, offset, geometry) in head.tensors() {
+            layout.tensors.insert((0, offset), geometry);
+            layout.divide((0, offset), geometry, nano_head_split(name, &geometry))?;
         }
         Ok(layout)
     }
@@ -192,7 +503,12 @@ impl NanoRankLayout {
             let experts = tensor.name.ends_with("_exps.weight");
             banks += usize::from(experts);
             let holder = holder(&tensor.name)?;
-            if holder == Holder::Shares {
+            if holder == Holder::Group {
+                let split = nano_split(&tensor.name, &geometry)?;
+                layout.divide((tensor.span, tensor.offset), geometry, split)?;
+            } else if holder == Holder::Units {
+                // given behind the check of all of them
+            } else if holder == Holder::Shares {
                 let rows = match tensor.dimensions.as_slice() {
                     [4096, 768, 512] | [4096, 768, 512, 1] => 768,
                     [768, 4096, 512] | [768, 4096, 512, 1] => 4096,
@@ -236,6 +552,22 @@ impl NanoRankLayout {
         length: u64,
         rank: Option<usize>,
     ) -> TensorParallelResult<()> {
+        // A refused interval must not advance its rank.
+        self.check(span, start, length)?;
+        let place = match rank {
+            Some(rank) => Some((rank, self.reserve(rank, length)?)),
+            None => None,
+        };
+        self.insert(span, start, length, |end| Cut {
+            end,
+            place,
+            slices: Vec::new(),
+            period: 0,
+        })
+    }
+
+    /// The end of a source interval that is new to the layout.
+    fn check(&self, span: u32, start: u64, length: u64) -> TensorParallelResult<u64> {
         let end = start
             .checked_add(length)
             .filter(|&v| v > start)
@@ -248,26 +580,36 @@ impl NanoRankLayout {
         {
             return Err(refuse("overlapping Nano source intervals"));
         }
-        let place = match rank {
-            Some(rank) => {
-                let beside = rank == self.totals.len();
-                let cursor = self
-                    .totals
-                    .get_mut(rank)
-                    .or(self.aside.as_mut().filter(|_| beside))
-                    .ok_or_else(|| refuse("invalid Nano rank"))?;
-                let local = cursor
-                    .checked_next_multiple_of(256)
-                    .ok_or_else(|| refuse("Nano alignment overflow"))?;
-                *cursor = local
-                    .checked_add(length)
-                    .ok_or_else(|| refuse("Nano arena overflow"))?;
-                Some((rank, local))
-            }
-            None => None,
-        };
-        self.cuts.insert((span, start), Cut { end, place });
+        Ok(end)
+    }
+
+    fn insert(
+        &mut self,
+        span: u32,
+        start: u64,
+        length: u64,
+        cut: impl FnOnce(u64) -> Cut,
+    ) -> TensorParallelResult<()> {
+        let end = self.check(span, start, length)?;
+        self.cuts.insert((span, start), cut(end));
         Ok(())
+    }
+
+    /// The next `length` bytes of a rank's arena.
+    fn reserve(&mut self, rank: usize, length: u64) -> TensorParallelResult<u64> {
+        let beside = rank == self.totals.len();
+        let cursor = self
+            .totals
+            .get_mut(rank)
+            .or(self.aside.as_mut().filter(|_| beside))
+            .ok_or_else(|| refuse("invalid Nano rank"))?;
+        let local = cursor
+            .checked_next_multiple_of(256)
+            .ok_or_else(|| refuse("Nano alignment overflow"))?;
+        *cursor = local
+            .checked_add(length)
+            .ok_or_else(|| refuse("Nano arena overflow"))?;
+        Ok(local)
     }
 
     #[must_use]
@@ -300,19 +642,27 @@ impl NanoRankLayout {
             .ok_or("Nano transfer offset overflow")?;
         let mut cursor = offset;
         while cursor < end {
-            let (_, remaining) = self.find(span, cursor).map_err(|e| e.to_string())?;
-            cursor += remaining.min(end - cursor);
+            let (_, cut) = self.cut(span, cursor).map_err(|e| e.to_string())?;
+            cursor = cut.end.min(end);
         }
         let mut cursor = offset;
         let mut rest = data;
+        let mut room = Vec::new();
         while !rest.is_empty() {
-            let (place, remaining) = self.find(span, cursor).map_err(|e| e.to_string())?;
+            let (start, cut) = self.cut(span, cursor).map_err(|e| e.to_string())?;
             let n = rest
                 .len()
-                .min(usize::try_from(remaining).unwrap_or(usize::MAX));
+                .min(usize::try_from(cut.end - cursor).unwrap_or(usize::MAX));
             let (part, tail) = rest.split_at(n);
-            if let Some((rank, local)) = place {
-                put(rank, local, part)?;
+            if let Some((rank, local)) = cut.place {
+                put(rank, local + (cursor - start), part)?;
+            }
+            for slice in &cut.slices {
+                if let Some((local, own)) =
+                    slice.gather(cut.period, cursor - start, part, &mut room)?
+                {
+                    put(slice.rank, local, own)?;
+                }
             }
             cursor += n as u64;
             rest = tail;
@@ -357,18 +707,23 @@ impl NanoRankLayout {
         Ok((rank, local, remaining))
     }
 
-    /// Rank and local offset of a byte, where a rank holds it, and the contiguous bytes left in its interval.
+    /// Rank and local offset of a byte, where one rank holds it, and the contiguous bytes left in its interval.
     fn find(&self, span: u32, offset: u64) -> TensorParallelResult<(Option<(usize, u64)>, u64)> {
-        let (&(_, start), cut) = self
-            .cuts
-            .range((span, 0)..=(span, offset))
-            .next_back()
-            .filter(|(_, c)| offset < c.end)
-            .ok_or_else(|| refuse("unmapped Nano byte"))?;
+        let (start, cut) = self.cut(span, offset)?;
         let place = cut
             .place
             .map(|(rank, local)| (rank, local + (offset - start)));
         Ok((place, cut.end - offset))
+    }
+
+    /// The interval of a byte and where it starts.
+    fn cut(&self, span: u32, offset: u64) -> TensorParallelResult<(u64, &Cut)> {
+        self.cuts
+            .range((span, 0)..=(span, offset))
+            .next_back()
+            .filter(|(_, cut)| offset < cut.end)
+            .map(|(&(_, start), cut)| (start, cut))
+            .ok_or_else(|| refuse("unmapped Nano byte"))
     }
 }
 
@@ -378,7 +733,9 @@ fn runs(holder: Holder, tensor: &NanoRowGeometry) -> Vec<(u64, Option<usize>)> {
     match holder {
         Holder::Halves => vec![(half, Some(0)), (tensor.bytes() - half, Some(1))],
         Holder::One(rank) => vec![(tensor.bytes(), Some(rank))],
-        Holder::Shares | Holder::Nobody => vec![(tensor.bytes(), None)],
+        Holder::Shares | Holder::Group | Holder::Units | Holder::Nobody => {
+            vec![(tensor.bytes(), None)]
+        }
     }
 }
 
@@ -404,6 +761,64 @@ fn stage_of(name: &str, ends: &[usize], layers: usize) -> TensorParallelResult<H
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Ranks with unequal runs of the hidden units have every byte of a pair of banks once, each rank's units side by side.
+    #[test]
+    fn unequal_ranks_divide_the_hidden_units() {
+        // rows of 32 bytes for 512 columns, and 512 columns that a row of 256 bytes has a sixteenth of a byte for
+        let bank = |columns: u64, rows: u64| NanoRowGeometry {
+            ggml_type: 0,
+            columns,
+            rows,
+            stride: columns / 16,
+        };
+        let (up, down) = (bank(512, 2 * 4096), bank(4096, 2 * 768));
+        let bytes = |seed: usize, count: u64| -> Vec<u8> {
+            (0..count as usize)
+                .map(|at| (at * seed + at / 251) as u8)
+                .collect()
+        };
+        let source = [bytes(7, up.bytes()), bytes(13, down.bytes())];
+        for (heads, units) in [
+            (&[8, 8, 8][..], &[1408, 1408, 1280][..]),
+            (&[7, 7, 7, 3], &[1152, 1152, 1152, 640]),
+        ] {
+            let shares = NanoPassShares::of(heads, units).unwrap();
+            let mut layout = NanoRankLayout::empty(units.len());
+            layout.divide_units((0, 0), up, false, &shares).unwrap();
+            layout.divide_units((1, 0), down, true, &shares).unwrap();
+            let arenas = layout.arena_bytes().iter();
+            let mut cards: Vec<_> = arenas.map(|&n| vec![0_u8; n as usize]).collect();
+            for (span, source) in source.iter().enumerate() {
+                for (index, chunk) in source.chunks(9_973).enumerate() {
+                    let put = |rank: usize, at: u64, part: &[u8]| {
+                        cards[rank][at as usize..][..part.len()].copy_from_slice(part);
+                        Ok(())
+                    };
+                    let at = (index * 9_973) as u64;
+                    layout.write_verified(span as u32, at, chunk, put).unwrap();
+                }
+            }
+            let mut first = 0;
+            for (rank, &own) in units.iter().enumerate() {
+                let share = layout.share(rank, 0, 0).unwrap();
+                assert_eq!((share.shape.rows, share.blocks), (2 * own as u64, 1));
+                for expert in 0..2 {
+                    let from = (expert * 4096 + first) * 32;
+                    let at = share.at as usize + expert * own * 32;
+                    assert_eq!(cards[rank][at..][..own * 32], source[0][from..][..own * 32]);
+                }
+                let share = layout.share(rank, 1, 0).unwrap();
+                assert_eq!((share.shape.columns, share.blocks), (own as u64, 1));
+                for row in [0, 1, 767, 768, 1535] {
+                    let from = row * 256 + first / 16;
+                    let at = share.at as usize + row * own / 16;
+                    assert_eq!(cards[rank][at..][..own / 16], source[1][from..][..own / 16]);
+                }
+                first += own;
+            }
+        }
+    }
 
     #[test]
     fn row_requests_stay_inside_one_tensor_and_one_owner() {
@@ -579,6 +994,7 @@ mod tests {
         let mut layout = NanoRankLayout {
             tensors: BTreeMap::new(),
             cuts: BTreeMap::new(),
+            shares: BTreeMap::new(),
             totals: vec![u64::MAX, u64::MAX - 255],
             aside: None,
         };

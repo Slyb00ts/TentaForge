@@ -2456,11 +2456,15 @@ impl Models {
             .session
             .as_ref()
             .ok_or(NvidiaRefusal::ModelLoadPoisoned)?;
-        if session.runs_nano() {
-            return Err(NvidiaRefusal::NotComputed(
-                "NemoChonk Nano runs whole on one card: a tensor group of it has no road here"
-                    .to_owned(),
-            ));
+        // its upload writes every rank's card as the chunks arrive
+        if let Some(nano) = record.nano.as_mut() {
+            if nano.spans() {
+                return Err(NvidiaRefusal::NotComputed(
+                    "a second span of a NemoChonk Nano load".to_owned(),
+                ));
+            }
+            let ranks = crate::plugin::span::admit_ranks(device, ranks)?;
+            return nano.share(session.manifest(), ranks);
         }
         // Gemma 4's and Muse Glimmer's programs are the dense engine's: their groups cut their ranks by the same residency
         // model of the manifest
@@ -2621,10 +2625,8 @@ impl Models {
             return Err(NvidiaRefusal::LifecycleOutOfOrder);
         }
         if let Some(nano) = record.nano.as_mut() {
-            let answers = match crate::plugin::nano::resolve_plan(
-                plan,
-                Some(record.card.info().compute_capability),
-            ) {
+            let target = Some(record.card.info().compute_capability);
+            let answers = match nano.resolve(plan, target) {
                 Ok(answers) => answers,
                 Err(why) => return Ok(Err(why)),
             };

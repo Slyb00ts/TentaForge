@@ -43,11 +43,17 @@ const _: () = assert!(10 * MOST_TOKENS <= NANO_LOCAL_ROW as usize);
 
 /// One workgroup of `lanes` for each token.
 fn launch(tokens: usize, lanes: u32) -> Option<LaunchConfig> {
-    (1..=MOST_TOKENS).contains(&tokens).then_some(LaunchConfig {
+    (1..=MOST_TOKENS)
+        .contains(&tokens)
+        .then(|| grid(tokens, lanes))
+}
+
+const fn grid(tokens: usize, lanes: u32) -> LaunchConfig {
+    LaunchConfig {
         grid: [tokens as u32, 1, 1],
         block: [lanes, 1, 1],
         dynamic_shared_bytes: 0,
-    })
+    }
 }
 
 /// How the residual streams of a token lie between two turns, `[3, 3072]`. A turn computes in FP32 either way.
@@ -646,15 +652,48 @@ pub fn nano_latent_grid(bytes: [usize; 4]) -> Option<LaunchConfig> {
 /// # Errors
 /// Invalid PTX or unsupported target.
 pub fn nano_latent(target: Target) -> Result<PtxKernel, EmitError> {
-    let mut k = KernelBuilder::new(target, "nano_latent")?;
+    latent(target, false)
+}
+
+/// Byte views for one share of a routed reduction, in binding order: the packet's gates and places, the expert rows of one
+/// share of the hidden units, which may hold more than these tokens', and the weighted rows, whose bytes give the token count.
+pub fn nano_latent_share_grid(bytes: [usize; 3]) -> Option<LaunchConfig> {
+    let row = 4 * LATENT as usize;
+    let tokens = bytes[2] / row;
+    let holds = bytes[1] >= tokens * 10 * row && bytes[1].is_multiple_of(row);
+    let needs = [tokens * NANO_PACKET_HEAD, bytes[1], tokens * row];
+    (holds && bytes == needs && (1..=super::block::heads::MOST_ROWS).contains(&tokens))
+        .then(|| grid(tokens, 256))
+}
+
+/// Weight each token's ten expert rows in gate order as [`nano_latent`] does, and leave the sum as it is: what one share of the
+/// hidden units adds to a token whose shares lie on several cards. Behind them [`nano_latent`] itself takes the shares of a
+/// token for its expert rows, each with a gate of one.
+/// # Errors
+/// Invalid PTX or unsupported target.
+pub fn nano_latent_share(target: Target) -> Result<PtxKernel, EmitError> {
+    latent(target, true)
+}
+
+fn latent(target: Target, share: bool) -> Result<PtxKernel, EmitError> {
+    let name = if share {
+        "nano_latent_share"
+    } else {
+        "nano_latent"
+    };
+    let mut k = KernelBuilder::new(target, name)?;
     k.exact_block([256, 1, 1])?;
-    k.shared(4 * LATENT + PARTS, 0);
+    if !share {
+        k.shared(4 * LATENT + PARTS, 0);
+    }
     for name in ["packet", "local", "gain", "out"] {
-        k.param(name, ArgKind::Ptr)?;
+        if name != "gain" || !share {
+            k.param(name, ArgKind::Ptr)?;
+        }
     }
     let packet = k.ld_param("packet")?;
     let local = k.ld_param("local")?;
-    let gain = k.ld_param("gain")?;
+    let gain = k.ld_param(if share { "out" } else { "gain" })?;
     let out = k.ld_param("out")?;
     let [lane, slot, token] = std::array::from_fn(|_| k.reg(RegClass::B32));
     let [shared, own, peers, at] = std::array::from_fn(|_| k.reg(RegClass::B64));
@@ -663,8 +702,10 @@ pub fn nano_latent(target: Target) -> Result<PtxKernel, EmitError> {
     // Three columns a lane, 256 apart.
     let sums: [Reg; 3] = std::array::from_fn(|_| k.reg(RegClass::F32));
     k.line(format!("mov.u32 {lane}, %tid.x;"));
-    k.line(format!("mov.u64 {shared}, smem;"));
-    k.line(format!("mad.wide.u32 {own}, {lane}, 4, {shared};"));
+    if !share {
+        k.line(format!("mov.u64 {shared}, smem;"));
+        k.line(format!("mad.wide.u32 {own}, {lane}, 4, {shared};"));
+    }
     // The peers' rows start behind the head of the last token.
     k.line(format!("mov.u32 {token}, %nctaid.x;"));
     k.line(format!(
@@ -692,6 +733,13 @@ pub fn nano_latent(target: Target) -> Result<PtxKernel, EmitError> {
             k.line(format!("mul.rn.f32 {value}, {value}, {weight};"));
             k.line(format!("add.rn.f32 {sum}, {sum}, {value};"));
         }
+    }
+    if share {
+        for (j, sum) in sums.iter().enumerate() {
+            k.line(format!("st.global.f32 [{out}+{}], {sum};", 1024 * j));
+        }
+        k.line("ret;");
+        return k.finish();
     }
     for (j, sum) in sums.iter().enumerate() {
         k.line(format!("mul.rn.f32 {value}, {sum}, {sum};"));

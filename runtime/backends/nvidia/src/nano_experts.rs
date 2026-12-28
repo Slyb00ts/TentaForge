@@ -612,6 +612,18 @@ fn price(left: &mut u64, bytes: usize) -> Result<(), EngineError> {
 }
 
 impl NanoExperts {
+    /// The experts of weights that hold none, which run nothing.
+    pub(super) const fn elsewhere(arenas: Arc<NanoArenas>) -> Self {
+        Self {
+            cache: None,
+            beside: None,
+            arenas,
+            ranks: Vec::new(),
+            rows: 0,
+            failed: false,
+        }
+    }
+
     pub(super) fn bind(
         arenas: Arc<NanoArenas>,
         tensors: &[ManifestTensorDescriptor],

@@ -63,6 +63,17 @@ struct OutPart {
 }
 
 impl PageCopy {
+    /// A copy whose parts are all queued, by the end of each.
+    pub(crate) fn queued(ends: Vec<Event>) -> Self {
+        let (_, due) = mpsc::channel();
+        Self {
+            due,
+            parts: ends.len(),
+            queued: RefCell::new(ends),
+            stages: Weak::new(),
+        }
+    }
+
     /// Wait until every card is through with its part.
     ///
     /// # Errors

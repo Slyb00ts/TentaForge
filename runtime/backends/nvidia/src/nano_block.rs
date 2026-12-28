@@ -47,6 +47,7 @@ use crate::emitter::kernels::nemochonk::join::NANO_JOINED;
 use crate::emitter::kernels::nemochonk::residual::{
     CODE_ROW, HALF_ROW, NANO_PACKET_BYTES, ResidualRows,
 };
+use crate::emitter::kernels::nemochonk::route::ROUTE_SCORES;
 use crate::emitter::kernels::nemochonk::router::{ROUTER_TOKENS, nano_router_rows_grid};
 use crate::emitter::kernels::nemochonk::small::{RATE_ROWS, SmallRows, nano_small_rows_grid};
 use crate::emitter::kernels::nemochonk::sparse as index;
@@ -147,6 +148,22 @@ impl PromptShape {
         match self.codes {
             Some(Int8Codes::Eight) => ResidualRows::Bf16,
             Some(Int8Codes::Sixteen) | None => ResidualRows::F32,
+        }
+    }
+
+    /// The blocks of a card of a tensor group, whose own rows of a prompt pass are one in each of two lanes ([`super::super::owned`]).
+    /// All cards' rows of a lane go through the experts together, and more than those of two whole blocks hardly pick more of
+    /// them.
+    pub(in crate::nano_arena) const fn owned(ranks: usize) -> Self {
+        let rows = 2 * MOST_TOKENS / ranks;
+        Self {
+            rows: if rows < MOST_TOKENS {
+                rows
+            } else {
+                MOST_TOKENS
+            },
+            slices: 2,
+            ..Self::CODED
         }
     }
 
@@ -1272,19 +1289,26 @@ impl NanoFeedForward {
         pass: NanoTurn,
     ) -> Result<(), EngineError> {
         let block = &self.several[pass.place()];
-        let tokens = pass.tokens();
-        let routed = Some((layer, Projection::Router, tokens));
-        let own = block.waits_at(block.slice, 1);
-        let (Some(own), true) = (own, block.staged[block.slice] == routed) else {
+        let routed = Some((layer, Projection::Router, pass.tokens()));
+        if block.staged[block.slice] != routed {
             return Err("no Nano slice that waits for its experts".into());
-        };
+        }
+        self.code_latents(pass)?;
+        self.failed = false;
+        Ok(())
+    }
+
+    /// Queue the coding of the latent rows that the router of a slice has left, into the slice's own place.
+    pub(in crate::nano_arena) fn code_latents(&self, pass: NanoTurn) -> Result<(), EngineError> {
+        let block = &self.several[pass.place()];
+        let tokens = pass.tokens();
+        let own = block.waits_at(block.slice, 1);
+        let own = own.ok_or("a Nano block that waits for nothing")?;
         let (plane, coding) = self
             .latents(tokens)?
             .ok_or("Nano latent rows without codes")?;
         let codes = block.scratch.view(own, tokens * WAITS[1])?;
-        coding.queue(LATENT_ROW as usize, &plane, &codes, None)?;
-        self.failed = false;
-        Ok(())
+        coding.queue(LATENT_ROW as usize, &plane, &codes, None)
     }
 
     /// The codes of the latent rows of a slice that waits, `rows` of them.
@@ -1411,6 +1435,23 @@ impl NanoFeedForward {
         latents: bool,
     ) -> Result<(), EngineError> {
         let tokens = pass.tokens();
+        let at = self.queue_routes(layer, pass)?;
+        let read = match latents {
+            true => handoff_bytes(tokens),
+            false => tokens * 4 * ROUTER_ROWS[0] as usize,
+        };
+        self.failed = true;
+        let block = &self.several[pass.place()];
+        self.handoff.send(&block.scratch.view(at, read)?)?;
+        self.several[pass.place()].scored = Some((layer, tokens, read));
+        self.failed = false;
+        Ok(())
+    }
+
+    /// Queue the router over the rows that wait for it, and answer where in the scratch its scores lie, one row behind
+    /// another. The latent rows lie behind them.
+    fn queue_routes(&mut self, layer: usize, pass: NanoTurn) -> Result<usize, EngineError> {
+        let tokens = pass.tokens();
         let router = self
             .projections
             .get(&(layer, Projection::Router))
@@ -1426,13 +1467,48 @@ impl NanoFeedForward {
         let router = Planes::resolve(router, arena, block, kept, at, tokens)?;
         self.failed = true;
         router.submit()?;
-        let read = match latents {
-            true => handoff_bytes(tokens),
-            false => tokens * 4 * ROUTER_ROWS[0] as usize,
-        };
-        self.handoff.send(&block.scratch.view(at, read)?)?;
-        self.several[pass.place()].scored = Some((layer, tokens, read));
         self.failed = false;
+        Ok(at)
+    }
+
+    /// [`Self::queue_routes`], behind which `pick` queues the choice of every row's experts from [`ROUTE_SCORES`] bytes a row.
+    pub(in crate::nano_arena) fn pick_routes(
+        &mut self,
+        layer: usize,
+        pass: NanoTurn,
+        pick: impl FnOnce(&DeviceView<'_>) -> Result<(), EngineError>,
+    ) -> Result<(), EngineError> {
+        let at = self.queue_routes(layer, pass)?;
+        let scratch = &self.several[pass.place()].scratch;
+        self.failed = true;
+        pick(&scratch.view(at, pass.tokens() * ROUTE_SCORES)?)?;
+        self.failed = false;
+        Ok(())
+    }
+
+    /// Queue the shared branch of a routed block over the rows at the scratch start. Only `expand_rows` for the same layer and
+    /// row count may follow.
+    pub(in crate::nano_arena) fn queue_pair(
+        &mut self,
+        layer: usize,
+        pass: NanoTurn,
+    ) -> Result<(), EngineError> {
+        let tokens = pass.tokens();
+        let [up, down] = self
+            .blocks
+            .get(&layer)
+            .filter(|[up, _]| self.admits(pass) && up.list[0].rows == SHARED_ROWS)
+            .ok_or("invalid Nano routed block")?;
+        let mid = routed_places(tokens)[0];
+        let input = self.input((layer, true), pass);
+        let block = &self.several[pass.place()];
+        let places = [mid, block.shared_at(tokens)];
+        let arena = &self.arenas.buffers[0];
+        let [up, down] = pair([up, down], arena, block, input, places, tokens)?;
+        self.failed = true;
+        up.submit()?;
+        down.submit()?;
+        self.several[pass.place()].stage((layer, Projection::Router, tokens));
         Ok(())
     }
 
@@ -1449,20 +1525,7 @@ impl NanoFeedForward {
             Some((scored, rows, read)) if (scored, rows) == (layer, tokens) => read,
             _ => return Err("unscored Nano routed block".into()),
         };
-        let [up, down] = self
-            .blocks
-            .get(&layer)
-            .filter(|[up, _]| self.admits(pass) && up.list[0].rows == SHARED_ROWS)
-            .ok_or("invalid Nano routed block")?;
-        let mid = routed_places(tokens)[0];
-        let input = self.input((layer, true), pass);
-        let block = &self.several[pass.place()];
-        let places = [mid, block.shared_at(tokens)];
-        let arena = &self.arenas.buffers[0];
-        let [up, down] = pair([up, down], arena, block, input, places, tokens)?;
-        self.failed = true;
-        up.submit()?;
-        down.submit()?;
+        self.queue_pair(layer, pass)?;
         let row = 4 * ROUTER_ROWS[0] as usize;
         let (rows, latent) = self.handoff.take(read)?.split_at(tokens * row);
         let threads = match std::thread::available_parallelism() {
@@ -1478,7 +1541,6 @@ impl NanoFeedForward {
             expert_route(&scores, bias).ok_or_else(|| "invalid Nano route".into())
         })?;
         let latent = (!latent.is_empty()).then(|| values_of(latent));
-        self.several[pass.place()].stage((layer, Projection::Router, tokens));
         Ok((routes, latent))
     }
 
@@ -1738,6 +1800,22 @@ impl NanoFeedForward {
         Ok(views)
     }
 
+    /// Let the other slices of a pass run between [`Self::stage_gdp_rows`] of this one and its [`Self::finish_gdp_rows`]. The
+    /// caller has taken away all that it needs of the planes.
+    pub(in crate::nano_arena) fn wait_for_heads(&mut self) {
+        self.failed = false;
+    }
+
+    /// Where the results of a staged GDP block go, and behind the gate its gated rows, once its slice goes on.
+    pub(in crate::nano_arena) fn gdp_end(
+        &self,
+        pass: NanoTurn,
+    ) -> Result<[DeviceView<'_>; 2], EngineError> {
+        let scratch = &self.several[pass.place()].scratch;
+        let rows = |at: usize| scratch.view(pass.tokens() * at, pass.tokens() * RESULT);
+        Ok([rows(ROW_AT)?, rows(GATED_AT)?])
+    }
+
     /// `finish_gdp` for a block. The update takes the place of the rows.
     pub(in crate::nano_arena) fn finish_gdp_rows(
         &mut self,
@@ -1814,6 +1892,15 @@ impl NanoFeedForward {
         let block = &self.several[pass.place()];
         let bytes = pass.tokens() * block.shape.streams().bytes();
         Ok(block.scratch.view(block.streams_at(), bytes)?)
+    }
+
+    /// Rows at the start of a block's scratch as a buffer, which must not outlive this one.
+    pub(in crate::nano_arena) fn block_rows(
+        &self,
+        rows: Range<usize>,
+    ) -> Result<DeviceBuffer, EngineError> {
+        let scratch = &self.several[BLOCK].scratch;
+        Ok(scratch.alias(ROW_AT + rows.start * ROW_BYTES, rows.len() * ROW_BYTES)?)
     }
 
     /// [`Self::streams`] as a buffer, which must not outlive this one.

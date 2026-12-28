@@ -121,7 +121,7 @@ impl Arenas {
 }
 
 /// The layers of the model.
-const fn every_layer() -> Range<usize> {
+pub(crate) const fn every_layer() -> Range<usize> {
     0..tenta_core_types::ModelShape::nemochonk_nano().layers
 }
 
@@ -351,6 +351,7 @@ impl NanoArenaUpload {
                     experts: experts.take(),
                     address: self.address.clone(),
                     narrowed: Mutex::default(),
+                    owned: false,
                 })
             })
             .collect()
@@ -384,6 +385,9 @@ pub struct NanoArenas {
     copies: NanoCopies,
     /// Where the coordinator's F32 matrices that a binding asked about lie, and whether each holds BF16 values since.
     narrowed: Mutex<BTreeMap<u64, bool>>,
+    /// Whether they are what a card of a tensor group holds whole for its own rows of a prompt: neither the embeddings, nor
+    /// the experts, nor the scores.
+    owned: bool,
 }
 
 /// The tensors of the model's prediction head as its image has them, under the names that a file gives them. The host has
@@ -461,7 +465,44 @@ impl NanoArenas {
             turned,
             copies: NanoCopies::default(),
             narrowed: Mutex::default(),
+            owned: false,
         })
+    }
+
+    /// The matrices that a card of a group of `ranks` holds whole for its own rows of a prompt, which `layout`
+    /// ([`NanoRankLayout::of_rows`]) has put into `buffer`. `address` is the manifest's.
+    fn of_rows(
+        layout: &Arc<NanoRankLayout>,
+        address: &ContentHash,
+        buffer: DeviceBuffer,
+        ranks: usize,
+    ) -> Self {
+        Self {
+            layout: Arc::clone(layout),
+            part: NanoPart {
+                origin: 0,
+                ranks: 1,
+                layers: every_layer(),
+            },
+            address: address.clone(),
+            buffers: vec![buffer],
+            experts: None,
+            prompt: PromptShape::owned(ranks),
+            turns: None,
+            turned: false,
+            copies: NanoCopies::default(),
+            narrowed: Mutex::default(),
+            owned: true,
+        }
+    }
+
+    /// Whether these weights embed the tokens, and whether they score the words.
+    const fn embeds(&self) -> bool {
+        self.part.first() && !self.owned
+    }
+
+    const fn scores(&self) -> bool {
+        self.part.last() && !self.owned
     }
 
     pub fn layout(&self) -> &NanoRankLayout {
@@ -737,7 +778,7 @@ mod tables;
 
 #[path = "nano_operators.rs"]
 mod operators;
-pub(crate) use operators::PageCopy;
+pub(crate) use operators::{Drafts, HeadPick, LANES, NanoOwner, PLANES, PageCopy, READOUT};
 pub use operators::{
     GROUP_ROWS, HEAD_ROWS, HeadInput, NanoOperators, NanoSession, NanoSpan, ROUND_ROWS, Readout,
     RowToken, SeatRows, SpanRow, SpanRun, SpanToken, nano_head_bytes, nano_head_ends_drafts,

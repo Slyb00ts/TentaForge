@@ -130,6 +130,13 @@ fn picked(jobs: &[(usize, usize)], size: usize, step: usize, rows: &[u8]) -> (Ve
     (packet, cut.len() + 1)
 }
 
+/// Bytes of a stored row of whole units, an odd number of spans too: a card's share in tiles may be one.
+fn row_bytes(weights: Int8Weights, columns: usize) -> usize {
+    let [unit, bytes] = weights.unit().map(|n| n as usize);
+    assert!(columns.is_multiple_of(unit));
+    columns / unit * bytes
+}
+
 /// Reproducible noise.
 struct Noise(u64);
 
@@ -168,7 +175,7 @@ impl Noise {
             Int8Weights::Q6K => (208, 210),
             _ => (0, weights.unit()[1] as usize),
         };
-        let bytes = rows * weights.stride(columns as u32).unwrap() as usize;
+        let bytes = rows * row_bytes(weights, columns);
         let mut bank: Vec<u8> = (0..bytes).map(|_| self.next() as u8).collect();
         bank[..length].fill(0xff);
         bank[length..2 * length].fill(0);
@@ -196,7 +203,7 @@ impl Noise {
 /// The codes of every row of a bank of `columns`.
 fn all_groups(weights: Int8Weights, bank: &[u8], columns: usize) -> Vec<Vec<Group>> {
     let grid = weights.tabled().then(|| table(weights).split_off(4224));
-    bank.chunks_exact(weights.stride(columns as u32).unwrap() as usize)
+    bank.chunks_exact(row_bytes(weights, columns))
         .map(|row| groups(weights, row, grid.as_deref().unwrap_or_default()))
         .collect()
 }
@@ -933,4 +940,88 @@ fn a_turned_bank_answers_what_the_files_rows_do() {
         ..routed(weights)
     };
     assert!(int8_product(Target::Sm121a, halved, columns as u32, out).is_err());
+}
+
+/// A matrix of the file's rows in the tiles of a tensor group's chain, as `nano_chain_arrange` lays them.
+fn in_tiles(rows: &[u8], columns: usize) -> Vec<u8> {
+    let (blocks, stride) = (columns / 32, columns / 32 * 17);
+    let mut tiles = vec![0; rows.len()];
+    for (index, block) in rows.as_chunks::<17>().0.iter().enumerate() {
+        let (row, tile) = (index / blocks, index % blocks);
+        let to = &mut tiles[row / 16 * 16 * stride + tile * 272..][..272];
+        let code = |column: usize| block[1 + column % 16] >> (4 * (column / 16)) & 15;
+        for column in (0..32).step_by(2) {
+            let at = row % 8 * 32 + column % 16 / 4 * 8 + column / 16 * 4;
+            let at = at + row % 16 / 8 * 2 + column % 4 / 2;
+            to[at] = code(column) | code(column + 1) << 4;
+        }
+        to[256 + row % 16] = block[0].max(1);
+    }
+    tiles
+}
+
+/// The tiles of a card's share of the experts give every token the line that the file's rows give it, whatever number of
+/// spans the share has: a third of the hidden units is no power of two.
+#[test]
+fn a_share_in_tiles_answers_what_the_files_rows_do() {
+    let weights = Int8Weights::Mxfp4Tiles;
+    for units in [1024, 1280, 1408, 2048] {
+        for (columns, rows, out) in [
+            (768, units, Int8Out::Activated),
+            (units, 768, Int8Out::Plain),
+        ] {
+            let mut noise = Noise::new();
+            let bank = noise.matrix(Int8Weights::Mxfp4, [2 * rows, columns]);
+            let own = all_groups(Int8Weights::Mxfp4, &bank, columns);
+            let x = noise.row(11 * columns);
+            let input = coded(&x, columns);
+            for target in [Target::Sm86, Target::Sm121a] {
+                let matrix = routed(weights);
+                let kernel = int8_product(target, matrix, columns as u32, out).unwrap();
+                let jobs: Vec<_> = (0..11).map(|t| (1, t)).chain([(0, 4)]).collect();
+                let header = int8_header(matrix, &jobs);
+                let mut packet = vec![0; header];
+                let line = out.line(Int8Codes::Eight, rows);
+                let sizes = [input.len(), jobs.len() * line];
+                let from = (matrix, [columns, rows].map(|n| n as u32));
+                let bytes = bank.len() as u64;
+                let grid = int8_descriptors(from, bytes, &jobs, out, header, sizes, &mut packet);
+                packet.extend(&input);
+                let mut memory = Memory::default();
+                let data = [in_tiles(&bank, columns), packet, vec![0xa5; sizes[1]]];
+                let [bank, packet, to] = data.map(|data| memory.add(data));
+                let args = [bank, packet, to, rows as u64];
+                run(&kernel, &grid.unwrap(), &args, &mut memory);
+                for (&(id, t), line) in jobs.iter().zip(memory.bytes(to).chunks_exact(line)) {
+                    let case = format!("[{columns}, {rows}] expert {id} token {t}");
+                    let token = &x[t * columns..][..columns];
+                    let stored = (Int8Weights::Mxfp4, out);
+                    holds(line, stored, &own[id * rows..][..rows], token, &case);
+                }
+                let mut asked: Vec<u64> = memory.asked().iter().map(|at| at - bank).collect();
+                asked.sort_unstable();
+                let all = (0..bytes / 32).map(|sector| 32 * sector);
+                assert!(asked.into_iter().eq(all), "the asks of [{columns}, {rows}]");
+            }
+        }
+    }
+    let halved = Int8Matrix {
+        codes: Int8Codes::Sixteen,
+        ..routed(weights)
+    };
+    assert!(int8_product(Target::Sm86, halved, 1024, Int8Out::Plain).is_err());
+}
+
+/// A card with one span of an expert's hidden units has fewer stages in a block of rows than the ring holds, and is refused.
+#[test]
+fn a_tiled_product_over_one_span_is_refused() {
+    for target in [Target::Sm86, Target::Sm89, Target::Sm121a] {
+        let weights = Int8Weights::Mxfp4Tiles;
+        let matrix = picking(weights, weights.picked(target));
+        let build = |columns| int8_product(target, matrix, columns, Int8Out::Plain);
+        assert!(build(SPAN).is_err());
+        for columns in [768, 1024, 1280, 2048, 4096] {
+            build(columns).unwrap();
+        }
+    }
 }

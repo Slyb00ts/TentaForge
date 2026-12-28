@@ -1,0 +1,369 @@
+// =============================================================================
+// File: places.rs
+// Description: Where a card of a Nano tensor group keeps its share of the model and the work of a pass.
+// Example: let work = Work::new(ranks)?; let place = base + work.streams as u64;
+// =============================================================================
+
+use crate::emitter::kernels::nano_chain::jobs::Steps;
+use crate::emitter::kernels::nano_chain::{
+    ANSWER, CACHE_ROW, CHOICE, CHUNK, CUTS, FLAG, GROUP, HEAD, LAYER_BLOCK, MOST_ROWS, PICK_ROW,
+    PICKS, READ, RECORD, ROW, RUN, ReadPlaces, SEEN, STREAMS, TILE, TILE_CODES, TILE_FP4, TILE_Q8,
+    TILE_SCALES,
+};
+use crate::engine::EngineError;
+use tenta_core_types::ModelShape;
+use tenta_tensor_parallel::nemochonk::group::SUM_PARTS;
+pub(super) use tenta_tensor_parallel::nemochonk::group::{LATENT, QUERY_HEADS, WIDTH};
+/// The heads of the recurrence, and the hidden units of an expert or a shared pair.
+pub(super) use tenta_tensor_parallel::nemochonk::pass::{
+    PASS_HEADS as HEADS, PASS_UNITS as HIDDEN,
+};
+
+pub(super) const LAYERS: usize = ModelShape::nemochonk_nano().layers;
+pub(super) const VOCABULARY: usize = 262_144;
+pub(super) const EXPERTS: usize = 512;
+/// The hidden units of a dense pair.
+pub(super) const DENSE: usize = 12_288;
+/// The channels of a head of the recurrence, and those of a sparse layer's.
+pub(super) const VALUE: usize = 64;
+pub(super) const KEY: usize = 128;
+pub(super) const CHANNELS: usize = 256;
+/// The sparse layers, and the bytes of a block of the cache over all of them.
+pub(super) const SPARSE: usize = 8;
+const _: () = assert!(LAYERS == 32 + SPARSE && SPARSE == CUTS);
+pub(super) const BLOCK: usize = SPARSE * LAYER_BLOCK;
+/// The rows whose sums a card keeps for the host, those of all passes of a call.
+pub(super) const KEPT_ROWS: usize = 128;
+/// The positions that a row attends to, all that it sees or its choice of them.
+pub(super) const ATTENDED: usize = SEEN;
+/// The numbers of a row's queries for that choice.
+pub(super) const ASKED: usize = 512;
+/// The pieces of a product over the streams' columns: a job of all of them would wait for one read after another.
+pub(super) use crate::emitter::kernels::nano_chain::PIECES;
+/// The rows of a job of a product.
+pub(super) const JOB_ROWS: usize = 32;
+
+/// A matrix, or one of the parts of its columns, as a card holds it: tiles of 16 rows and 32 columns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Matrix {
+    pub at: u64,
+    pub rows: usize,
+    pub tiles: usize,
+    pub fp4: bool,
+}
+
+impl Matrix {
+    /// The bytes of a tile.
+    pub const fn tile(&self) -> usize {
+        if self.fp4 { TILE_FP4 } else { TILE_Q8 }
+    }
+
+    /// The bytes of the tiles of 16 rows.
+    pub const fn unit(&self) -> usize {
+        self.tiles * self.tile()
+    }
+
+    #[cfg(test)]
+    pub const fn bytes(&self) -> usize {
+        self.rows / 16 * self.unit()
+    }
+
+    /// The address of a tile of a job's first row.
+    pub const fn job(&self, job: usize, tile: usize) -> u64 {
+        self.at + (job * JOB_ROWS / 16 * self.unit() + tile * self.tile()) as u64
+    }
+
+    pub const fn jobs(&self) -> usize {
+        self.rows / JOB_ROWS
+    }
+}
+
+/// Codes of the rows of a pass with their scales, by group of rows.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Codes {
+    pub at: usize,
+    pub tiles: usize,
+}
+
+impl Codes {
+    const GROUPS: usize = MOST_ROWS / GROUP;
+
+    const fn bytes(tiles: usize) -> usize {
+        Self::GROUPS * tiles * (TILE_CODES + TILE_SCALES)
+    }
+
+    pub const fn steps(&self) -> Steps {
+        Steps {
+            codes: self.tiles * TILE_CODES,
+            scales: self.tiles * TILE_SCALES,
+        }
+    }
+
+    /// Where the codes of a tile and their scales lie, those of the first row of the first group.
+    pub const fn tile(&self, tile: usize) -> [usize; 2] {
+        [
+            self.at + tile * TILE_CODES,
+            self.at + Self::GROUPS * self.tiles * TILE_CODES + tile * TILE_SCALES,
+        ]
+    }
+
+    /// [`Self::tile`] for one row of the pass.
+    pub const fn row(&self, tile: usize, row: usize) -> [usize; 2] {
+        let [codes, scales] = self.tile(tile);
+        let steps = self.steps();
+        [
+            codes + row / GROUP * steps.codes + row % GROUP * TILE_CODES / GROUP,
+            scales + row / GROUP * steps.scales + row % GROUP * 4,
+        ]
+    }
+}
+
+/// Where the parts of a sum lie: each a flag, then rows of numbers.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Slot {
+    pub at: usize,
+    pub columns: usize,
+}
+
+impl Slot {
+    /// The bytes from one part to the next.
+    pub const fn apart(&self) -> usize {
+        (FLAG + MOST_ROWS * self.columns * 4).next_multiple_of(256)
+    }
+
+    const fn bytes(&self) -> usize {
+        SUM_PARTS * self.apart()
+    }
+
+    /// A part, which begins with its flag.
+    pub const fn part(&self, part: usize) -> usize {
+        self.at + part * self.apart()
+    }
+
+    /// The numbers of a row of a part.
+    pub const fn row(&self, part: usize, row: usize) -> usize {
+        self.part(part) + FLAG + row * self.columns * 4
+    }
+}
+
+/// The work of a pass in a card's buffer, by offset. A place is used again in every layer: what fills it anew waits for
+/// everybody who reads it, by way of the exchange between them.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Work {
+    /// What the host writes before a pass.
+    pub header: usize,
+    pub embeddings: usize,
+    /// What it reads behind one: the word of a lost pass, then the answer of every row.
+    pub lost: usize,
+    pub best: usize,
+    pub counters: usize,
+    pub peers: usize,
+    pub streams: usize,
+    /// The two reads of a turn, [`ReadPlaces`] each.
+    pub reads: usize,
+    /// The products in front of a mixer, a pair's, the latent row's, each by piece and row.
+    pub mixer: usize,
+    pub pair: usize,
+    pub down: usize,
+    pub mixed: Codes,
+    pub hidden: Codes,
+    pub latent: Codes,
+    pub routed: Codes,
+    pub up: usize,
+    pub scores: usize,
+    pub picks: usize,
+    /// The hidden units of a row's experts, [`PICKS`] sets of codes, and their answers by part, row and pick.
+    pub units: [usize; PICKS],
+    pub unit_tiles: usize,
+    pub answers: usize,
+    pub records: usize,
+    /// For the choice of a row that sees more: its input, its queries by piece and row, what the jobs know of it and its scores,
+    /// `window` numbers a row.
+    pub asked: Codes,
+    pub queries: usize,
+    pub choices: usize,
+    pub seen: usize,
+    pub window: usize,
+    /// What rows of the prediction head read, both sides, and the products of it by piece and row. Its sums over the vocabulary
+    /// leave those of the model's last pass alone.
+    pub joined: Codes,
+    pub projected: usize,
+    pub drafted: usize,
+    pub logits: usize,
+    /// The sums of [`KEPT_ROWS`] rows.
+    pub kept: usize,
+    pub candidates: usize,
+    /// The slots of the sums that go to the streams and of those of the experts, two each in turn.
+    pub sums: [Slot; 2],
+    pub latents: [Slot; 2],
+    pub bytes: usize,
+}
+
+/// The counters of a pass at most.
+pub(super) const COUNTERS: usize = 4096;
+/// The bytes of a pass's header: the runs, then the rows.
+pub(super) const HEADER: usize = MOST_ROWS * (RUN + ROW);
+
+impl Work {
+    /// The work of passes whose seats have at most `window` positions.
+    pub fn new(ranks: usize, window: usize) -> Result<Self, EngineError> {
+        if ranks == 0 || !SUM_PARTS.is_multiple_of(ranks) {
+            return Err("a Nano group has one, two or four ranks".into());
+        }
+        let mut end = 0_usize;
+        let mut take = |bytes: usize| {
+            let at = end;
+            end = (at + bytes).next_multiple_of(256);
+            at
+        };
+        let codes = |take: &mut dyn FnMut(usize) -> usize, tiles: usize| Codes {
+            at: take(Codes::bytes(tiles)),
+            tiles,
+        };
+        let parts = SUM_PARTS / ranks;
+        let row = |columns: usize| MOST_ROWS * 4 * columns;
+        let most = mixer_columns(ranks, false).max(mixer_columns(ranks, true));
+        let unit_tiles = HIDDEN / ranks / TILE;
+        let slot = |take: &mut dyn FnMut(usize) -> usize, columns: usize| {
+            let mut slot = Slot { at: 0, columns };
+            slot.at = take(slot.bytes());
+            slot
+        };
+        Ok(Self {
+            header: take(HEADER),
+            embeddings: take(row(WIDTH)),
+            lost: take(4),
+            best: take(ANSWER * MOST_ROWS),
+            counters: take(4 * COUNTERS),
+            peers: take(8 * SUM_PARTS),
+            streams: take(MOST_ROWS * STREAMS),
+            reads: take(2 * ReadPlaces::BYTES),
+            mixer: take(PIECES * row(most)),
+            pair: take(PIECES * row(DENSE / ranks)),
+            down: take(PIECES * row(LATENT)),
+            mixed: codes(&mut take, QUERY_HEADS * CHANNELS / ranks / TILE),
+            hidden: codes(&mut take, DENSE / ranks / TILE),
+            latent: codes(&mut take, LATENT / TILE),
+            routed: codes(&mut take, LATENT / TILE),
+            up: take(row(WIDTH)),
+            scores: take(row(EXPERTS)),
+            picks: take(MOST_ROWS * PICK_ROW),
+            units: std::array::from_fn(|_| take(Codes::bytes(unit_tiles))),
+            unit_tiles,
+            answers: take(parts * PICKS * row(LATENT)),
+            records: take(MOST_ROWS * QUERY_HEADS / ranks * (ATTENDED / CHUNK) * RECORD),
+            asked: codes(&mut take, WIDTH / TILE),
+            queries: take(PIECES * row(ASKED)),
+            choices: take(MOST_ROWS * CHOICE),
+            seen: take(row(window)),
+            window,
+            joined: codes(&mut take, 2 * WIDTH / TILE),
+            projected: take(PIECES * row(WIDTH)),
+            drafted: take(row(VOCABULARY / ranks)),
+            logits: take(row(VOCABULARY / ranks)),
+            kept: take(KEPT_ROWS * 4 * VOCABULARY / ranks),
+            candidates: take(MOST_ROWS * candidates(ranks) * 8),
+            sums: std::array::from_fn(|_| slot(&mut take, WIDTH)),
+            latents: std::array::from_fn(|_| slot(&mut take, LATENT)),
+            bytes: end,
+        })
+    }
+
+    pub const fn units(&self, pick: usize) -> Codes {
+        Codes {
+            at: self.units[pick],
+            tiles: self.unit_tiles,
+        }
+    }
+}
+
+/// The words of a row that the output matrix's jobs offer: one of every sixteen.
+pub(super) const fn candidates(ranks: usize) -> usize {
+    VOCABULARY / ranks / 16
+}
+
+/// The numbers of a row's products in front of a mixer.
+pub(super) const fn mixer_columns(ranks: usize, sparse: bool) -> usize {
+    if sparse {
+        CACHE_ROW + QUERY_HEADS / ranks * CHANNELS
+    } else {
+        HEADS / ranks * (4 * KEY + 4 * VALUE) + 4 * HEADS
+    }
+}
+
+/// The constants of a turn: the writer's weights and gains, then those of two reads.
+pub(super) const TURN: usize = 64 + 2 * READ;
+
+/// A card's share of a layer.
+#[derive(Clone, Debug)]
+pub(super) struct Layer {
+    pub mixer: Mixer,
+    pub feed: Option<Feed>,
+    /// The constants of the turns behind the mixer and behind the feed-forward pair.
+    pub turns: [u64; 2],
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum Mixer {
+    /// The recurrence: its query, keys, values, gate and rates, the parts of its output, the constants of the card's heads and
+    /// its place in a seat's record.
+    Heads {
+        inputs: [Matrix; 5],
+        output: Vec<Matrix>,
+        constants: u64,
+        record: usize,
+    },
+    /// A sparse layer: its key, value and selection key, its query, the parts of its output, the norm of the selection key,
+    /// the queries of the selection with the constants of their input, and its number among its kind.
+    Sparse {
+        inputs: [Matrix; 4],
+        output: Vec<Matrix>,
+        norm: u64,
+        queries: Matrix,
+        asks: u64,
+        number: usize,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct Feed {
+    pub up: Matrix,
+    pub down: Vec<Matrix>,
+    pub routed: Option<Routed>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct Routed {
+    pub router: u64,
+    pub biases: u64,
+    pub down: Matrix,
+    pub up: Matrix,
+    pub gains: u64,
+    /// Every expert's hidden units one expert behind another, and the parts of their answers.
+    pub units: Matrix,
+    pub answers: Vec<Matrix>,
+}
+
+/// A card's share of the model.
+#[derive(Clone, Debug)]
+pub(super) struct Share {
+    pub ranks: usize,
+    pub rank: usize,
+    pub layers: Vec<Layer>,
+    /// The constants of the turn that begins a pass.
+    pub first: u64,
+    pub output: Matrix,
+}
+
+/// What stands in front of the prediction head's layer: the gains of the embedding and of the readout, and the matrix that takes
+/// both to the streams' width.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Join {
+    pub gains: [u64; 2],
+    pub matrix: Matrix,
+}
+
+/// The bytes of a seat's record on a card of so many heads.
+pub(super) const fn record_bytes(heads: usize) -> usize {
+    (LAYERS - SPARSE) * heads * HEAD
+}

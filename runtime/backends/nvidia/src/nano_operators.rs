@@ -309,7 +309,11 @@ impl NanoOperators {
             )
         });
         let tables = tables.collect::<Result<Vec<_>, _>>()?;
-        let (experts, mut left) = NanoExperts::bind(weights.clone(), m, &left, &tables)?;
+        let (experts, mut left) = if weights.owned {
+            (NanoExperts::elsewhere(Arc::clone(&weights)), left)
+        } else {
+            NanoExperts::bind(weights.clone(), m, &left, &tables)?
+        };
         let recurrence = Recurrence::bind(&weights, m, &gains, &mut left[0])?;
         let residual = Residual::bind(
             recurrence.residual_room()?,
@@ -317,14 +321,14 @@ impl NanoOperators {
             weights.layers(),
             weights.prompt().codes.is_some(),
         )?;
-        let lookup = if weights.part.first() {
+        let lookup = if weights.embeds() {
             Some(Lookup::bind(&weights, m, &mut left[0], &tables[0])?)
         } else {
             None
         };
         let (products, remainder) = NanoFeedForward::bind(weights.clone(), m, left[0], &tables[0])?;
         left[0] = remainder;
-        let picks = if weights.part.last() {
+        let picks = if weights.scores() {
             debit(&mut left[0], picks::WORK)?;
             Some(CardPicks::bind(
                 products.scores()?,
@@ -580,15 +584,20 @@ impl Drop for NanoOperators {
 
 #[path = "nano_context.rs"]
 mod context;
+#[path = "nano_owned.rs"]
+mod owned;
+pub(crate) use owned::{LANES, NanoOwner, PLANES};
 #[path = "nano_passes.rs"]
 mod passes;
 #[path = "nano_session.rs"]
 mod session;
 pub(in crate::nano_arena) use session::HEAD_TOKENS;
+pub(crate) use session::HeadPick;
 pub use session::{HEAD_ROWS, NanoSession, SeatRows, nano_head_bytes, nano_head_ends_drafts};
 #[path = "nano_span.rs"]
 mod span;
 pub(crate) use span::PageCopy;
+pub(crate) use span::{Drafts, READOUT};
 pub use span::{GROUP_ROWS, HeadInput, NanoSpan, ROUND_ROWS, Readout, SpanRow, SpanRun, SpanToken};
 pub(super) use span::{GROUP_SLOTS, beside, pinned_bytes};
 

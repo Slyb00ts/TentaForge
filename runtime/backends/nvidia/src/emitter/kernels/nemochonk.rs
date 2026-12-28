@@ -13,6 +13,8 @@ pub mod block;
 pub mod int8;
 #[cfg(any(test, target_os = "linux", target_os = "windows"))]
 pub(crate) mod join;
+#[cfg(any(test, target_os = "linux", target_os = "windows"))]
+pub mod lists;
 pub mod residual;
 #[cfg(any(test, target_os = "linux", target_os = "windows"))]
 pub mod route;
@@ -727,7 +729,7 @@ mod tests {
         use crate::emitter::kernels::{nano_prefill, nano_product};
         use sparse::partial::{units as attend, whole};
         const COLUMNS: u32 = 3072;
-        let plain: [fn(Target) -> Result<PtxKernel, EmitError>; 34] = [
+        let plain: [fn(Target) -> Result<PtxKernel, EmitError>; 39] = [
             nano_rates,
             nano_opening,
             nano_gate,
@@ -741,7 +743,12 @@ mod tests {
             block::nano_rates_rows,
             block::nano_gate_rows,
             block::nano_gate_single,
+            block::heads::nano_recurrence_heads,
+            block::heads::nano_history_heads,
+            block::heads::nano_heads_pack,
+            block::heads::nano_heads_unpack,
             residual::nano_latent,
+            residual::nano_latent_share,
             |target| residual::nano_residual(target, residual::TurnRows::Coded),
             router::nano_router_rows,
             |target| small::nano_small_rows(target, small::SmallRows::Rates),
@@ -792,6 +799,16 @@ mod tests {
                 holds(route::shared::nano_expert_tiles(target, codes));
             }
             holds(route::nano_route(target, route::Jobs::OwnTurned, None));
+            holds(route::nano_route(target, route::Jobs::Picks, None));
+            for step in lists::ListStep::ALL {
+                holds(
+                    lists::NanoLists {
+                        parts: 4,
+                        tokens: 64,
+                    }
+                    .program(target, step),
+                );
+            }
             holds(int8::coarse_planes(target, COLUMNS));
             holds(int8::coarse_scan(target, COLUMNS));
             for weights in [int8::Int8Weights::Q8_0, int8::Int8Weights::Mxfp4] {

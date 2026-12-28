@@ -552,6 +552,7 @@ impl Driver {
             copy_batch: std::sync::Mutex::new(super::CopyWindow::default()),
             stream_wait: std::sync::OnceLock::new(),
             steps: super::CardSteps::default(),
+            met: std::sync::atomic::AtomicBool::new(false),
         }))
     }
 }
@@ -1083,6 +1084,8 @@ pub struct Card {
     stream_wait: std::sync::OnceLock<Result<(), String>>,
     /// **Which served models on this card hold a step in flight** ([`super::CardSteps`]).
     steps: super::CardSteps,
+    /// Whether the card's context ever worked with another card's ([`Self::meet`]).
+    met: std::sync::atomic::AtomicBool,
 }
 
 /// **What each card that shares the host's memory had before this process's backend took anything**
@@ -1275,7 +1278,24 @@ unsafe impl Send for Card {}
 unsafe impl Sync for Card {}
 
 impl Drop for Card {
+    /// **A context that worked with another card's stays until the process ends.** The driver (615.78.08) crashed
+    /// or never came back inside the release of such a context, behind that of the first of them, in five of ten ends of a tensor
+    /// group of Nano on four RTX 3090s, with every stream waited for. Every buffer, stream and event of the
+    /// card is gone by now, and a card that is opened again gets the same context. One hold a device keeps it, so what stays of a
+    /// process that opens cards many times is what stays of the first time.
     fn drop(&mut self) {
+        static HELD: std::sync::Mutex<std::collections::BTreeSet<CuDevice>> =
+            std::sync::Mutex::new(std::collections::BTreeSet::new());
+        let met = *self.met.get_mut();
+        let mut held = HELD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if met && held.insert(self.device) {
+            // the context's threads run the driver's code, so the library stays as well
+            std::mem::forget(Arc::clone(&self.driver));
+            return;
+        }
+        drop(held);
         // SAFETY: the context was retained by `open` and every child value holds an `Arc<Card>`.
         unsafe { (self.driver.entries.primary_release)(self.device) };
     }
@@ -1753,8 +1773,16 @@ impl Card {
         }))
     }
 
+    /// Note that the contexts of two cards work with each other, so that neither is released.
+    fn meet(&self, peer: &Card) {
+        for card in [self, peer] {
+            card.met.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
     /// Lets this card address `peer`'s memory.
     pub fn enable_peer_access(&self, peer: &Card) -> Result<(), DriverError> {
+        self.meet(peer);
         self.bind()?;
         // SAFETY: both contexts are live; flags must be zero.
         let code = unsafe { (self.driver.entries.enable_peer_access)(peer.context, 0) };
@@ -2573,6 +2601,11 @@ impl DeviceBuffer {
 }
 
 impl DeviceView<'_> {
+    /// Copy another view of as many bytes into this one, ordered with the work of both cards.
+    pub(crate) fn copy_from(&self, source: &DeviceView<'_>) -> Result<(), DriverError> {
+        self.write_peer(0, &source.buffer.alias(source.offset, source.len)?)
+    }
+
     /// Copy the source into a bounded part of this view, ordered with both cards' work.
     pub(crate) fn write_peer(
         &self,
@@ -2946,6 +2979,11 @@ impl Function {
 /// states while the default stream runs the prediction head, which reads no state. Whoever reads or writes a state lets the
 /// default stream wait for the road's event first (`join_kept`). The stage's own wait and its drop wait for this stream too
 /// (`settle_kept`), for the card's wait leaves it out.
+///
+/// **The streams of a group's wide prompt pass** (`nano_group/wide.rs`), two for copies and two for the recurrence on a card,
+/// run beside the experts on its default stream. A prompt call waits first for all that the cards were told. Inside a pass every
+/// reader waits for an event of the writer, on whichever card and stream it is. A pass that ends, stops or fails waits for all
+/// of these streams before it returns (`Wide::rest`), and the drop of the pass's memory waits too, for one that a panic left.
 ///
 /// **The compiler holds the rule past this crate**: the non-blocking kind is made only by
 /// [`StreamKind::non_blocking`], which is `pub(crate)`, so no example, integration test or other crate can ask for
@@ -3390,6 +3428,13 @@ impl PinnedBuffer {
         // SAFETY: `pointer` is `bytes` initialised, live bytes (zeroed at allocation); the caller has waited for
         // any copy that wrote them.
         unsafe { std::slice::from_raw_parts(self.pointer.cast::<u8>(), self.bytes) }
+    }
+
+    /// The buffer's bytes to write. **Only while no queued copy reads them**, as [`Self::copy_in`].
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: the allocation is live, has `self.bytes` bytes that were zeroed or written, and this value owns it
+        // exclusively (`&mut self`).
+        unsafe { std::slice::from_raw_parts_mut(self.pointer.cast::<u8>(), self.bytes) }
     }
 
     /// Copies `bytes` into the buffer at `offset`. **Only while no queued copy reads that range** (the event recorded
@@ -4215,6 +4260,17 @@ impl Event {
         })
     }
 
+    /// **Makes later work on the default stream of `card` wait for this event, which may be another card's**
+    /// ([`Stream::wait_peer_event`]).
+    pub fn hold_default_of(&self, card: &Arc<Card>) -> Result<(), DriverError> {
+        card.bind()?;
+        let lane = default_lane(card);
+        // SAFETY: the default stream of a live context and a live event; the driver accepts an event of another context.
+        card.driver.check("cuStreamWaitEvent", unsafe {
+            (card.driver.entries.stream_wait_event)(lane, self.handle, 0)
+        })
+    }
+
     pub fn synchronize(&self) -> Result<(), DriverError> {
         self.card.bind()?;
         // SAFETY: live event.
@@ -4670,6 +4726,9 @@ impl Stream {
     /// **Makes later work on this stream wait for `event` of another card** (a span's stage waiting for the stage before's
     /// hand-off): the driver takes an event of another context in `cuStreamWaitEvent`.
     pub fn wait_peer_event(&self, event: &Event) -> Result<(), DriverError> {
+        if !Arc::ptr_eq(&self.card, &event.card) {
+            self.card.meet(&event.card);
+        }
         self.card.bind()?;
         // SAFETY: live stream of this card's context and a live event; the driver accepts an event of another context.
         self.card.driver.check("cuStreamWaitEvent", unsafe {
@@ -5150,6 +5209,7 @@ mod stream_kind_tests {
         let driver = root.join("driver").join("ffi.rs");
         let named = [
             "engine/copy_queue.rs",
+            "nano_group/wide.rs",
             "nano_handoff.rs",
             "nano_head.rs",
             "nano_side.rs",
@@ -5216,6 +5276,61 @@ mod stream_kind_tests {
         drop(streams);
         assert_eq!(card.live_streams(), before, "every drop left the registry");
         card.synchronize().expect("a wait over no stream");
+    }
+
+    /// **Cards whose streams waited for one another are dropped in any order and opened again**, and have their contexts still. It
+    /// is no proof of what the driver does otherwise: with released contexts these few turns passed as well, where a tensor
+    /// group of Nano crashed or hung at its end in five of ten runs ([`Card`]'s drop).
+    #[test]
+    #[ignore = "opens the first four cards"]
+    fn cards_that_waited_for_one_another_are_dropped_in_any_order() {
+        const BYTES: usize = 1 << 20;
+        let driver = Driver::load().expect("the driver");
+        let mut contexts = Vec::new();
+        for turn in 0..4 {
+            let cards: Vec<_> = (0..4).map(|id| driver.open(id).expect("a card")).collect();
+            for (a, b) in (0..16).map(|n| (&cards[n / 4], &cards[n % 4])) {
+                if !Arc::ptr_eq(a, b) {
+                    a.enable_peer_access(b).expect("peer access");
+                }
+            }
+            let own = cards.iter().map(|card| {
+                let stream = card
+                    .create_stream(StreamKind::blocking())
+                    .expect("a stream");
+                let event = card.create_event().expect("an event");
+                (stream, event, card.alloc(4 * BYTES).expect("a buffer"))
+            });
+            let own: Vec<_> = own.collect();
+            for _ in 0..200 {
+                for (n, (stream, event, from)) in own.iter().enumerate() {
+                    for (_, _, to) in &own {
+                        let to = to.alias(n * BYTES, BYTES).expect("a part");
+                        to.copy_from_async(from, BYTES, stream).expect("a copy");
+                    }
+                    event.record(Some(stream)).expect("recorded");
+                }
+                for (stream, ..) in &own {
+                    for (_, event, _) in &own {
+                        stream.wait_peer_event(event).expect("a wait");
+                    }
+                }
+            }
+            let mut cards: Vec<_> = cards.into_iter().zip(own).collect();
+            contexts.push(
+                cards
+                    .iter()
+                    .map(|(card, _)| card.context as usize)
+                    .collect(),
+            );
+            cards.rotate_left(turn);
+            for (card, own) in cards {
+                assert!(card.met.load(std::sync::atomic::Ordering::Acquire));
+                drop((own, card));
+            }
+        }
+        let same = |pair: &[Vec<usize>]| pair[0] == pair[1];
+        assert!(contexts.windows(2).all(same), "{contexts:x?}");
     }
 
     /// **A stream dropped with work queued is waited for at its drop** (the 3090's case: `cuCtxSynchronize` waited

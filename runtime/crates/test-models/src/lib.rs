@@ -192,6 +192,24 @@ pub fn cached(relative: &str) -> &'static str {
     kept(joined(cache_root(), relative))
 }
 
+/// **Whether a file has large holes**: less than half of its length lies on the disk, as in a copy that keeps the first layers of
+/// a model and its whole length. A test that reads such a model whole computes with zeros and proves nothing, so it asks this
+/// first. A file that is not there has none, and neither has any on a system that does not say.
+#[must_use]
+pub fn has_holes(file: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        file.metadata()
+            .is_ok_and(|found| found.blocks().saturating_mul(512) < found.len() / 2)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -270,5 +288,24 @@ mod tests {
         assert!(std::ptr::eq(file, path("bench/some-model.gguf")));
         assert_eq!(Path::new(path("")), root());
         assert!(Path::new(cached("some-model/file.gguf")).starts_with(cache_root()));
+    }
+
+    /// A length without content is a hole, and written bytes are none.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_of_holes_is_known_from_a_whole_one() {
+        let place = std::env::temp_dir().join(format!("tenta-holes-{}", std::process::id()));
+        std::fs::File::create(&place)
+            .and_then(|file| file.set_len(64 << 20))
+            .unwrap();
+        assert!(has_holes(&place));
+        let bytes: Vec<u8> = (0..1u32 << 18)
+            .flat_map(|i| i.wrapping_mul(0x9E37_79B9).to_le_bytes())
+            .collect();
+        std::fs::write(&place, bytes).unwrap();
+        std::fs::File::open(&place).unwrap().sync_all().unwrap();
+        assert!(!has_holes(&place));
+        std::fs::remove_file(&place).unwrap();
+        assert!(!has_holes(&place));
     }
 }

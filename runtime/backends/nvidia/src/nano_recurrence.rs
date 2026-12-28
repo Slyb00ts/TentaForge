@@ -464,4 +464,57 @@ impl NanoOperators {
         }
         Ok(Update { at, extra: None })
     }
+
+    /// Queue what the heads of a GDP layer need of a block's rows, for a pass whose heads are on several cards: the planes in
+    /// FP16 and the rates, which `pack` takes away. The gate waits in a place of its own, so other blocks may run until
+    /// [`Self::finish_heads`].
+    pub(super) fn queue_heads(
+        &mut self,
+        id: usize,
+        pass: NanoTurn,
+        gate: &DeviceView<'_>,
+        pack: impl FnOnce([&DeviceView<'_>; 2]) -> Result<(), EngineError>,
+    ) -> Result<(), EngineError> {
+        let tokens = pass.tokens();
+        let invalid = || EngineError::from("invalid Nano heads");
+        let r = &self.recurrence;
+        let layer = r.layers.get(id).copied().flatten().ok_or_else(invalid)?;
+        let scales = r.work.view(layer.gains, SCALES)?;
+        let b = self.products.stage_gdp_rows(id, pass, None)?;
+        let bytes = [b.projected.len(), scales.len(), b.rates.len()];
+        let grid = nano_rates_rows_grid(tokens, bytes).filter(|_| b.halved);
+        let views = [&b.projected, &scales, &b.rates].map(Arg::View);
+        let args = [views.as_slice(), &[Arg::U32(tokens as u32)]].concat();
+        let queued = r.rates_rows.launch(&grid.ok_or_else(invalid)?, &args, None);
+        queued.map_err(error)?;
+        pack([&b.qkv, &b.rates])?;
+        gate.copy_from(&b.gate)?;
+        self.products.wait_for_heads();
+        Ok(())
+    }
+
+    /// Queue the rest of [`Self::queue_heads`]: `unpack` brings the results of all heads, `[rows, 24, 64]`.
+    pub(super) fn finish_heads(
+        &mut self,
+        id: usize,
+        pass: NanoTurn,
+        gate: &DeviceView<'_>,
+        unpack: impl FnOnce(&DeviceView<'_>) -> Result<(), EngineError>,
+    ) -> Result<Update, EngineError> {
+        let invalid = || EngineError::from("invalid Nano gate");
+        let r = &self.recurrence;
+        let layer = r.layers.get(id).copied().flatten().ok_or_else(invalid)?;
+        let norm = r.work.view(layer.gains + SCALES, RESULT)?;
+        let [result, gated] = self.products.gdp_end(pass)?;
+        unpack(&result)?;
+        let views = [&result, gate, &norm, &gated];
+        let grid = nano_gate_single_grid(pass.tokens(), views.map(DeviceView::len));
+        let mut args = views.map(Arg::View).to_vec();
+        args.push(Arg::U32(pass.tokens() as u32));
+        let program = r.gate_single.as_ref().ok_or_else(invalid)?;
+        let queued = program.launch(&grid.ok_or_else(invalid)?, &args, None);
+        queued.map_err(error)?;
+        let at = self.products.finish_gdp_rows(id, pass)?;
+        Ok(Update { at, extra: None })
+    }
 }

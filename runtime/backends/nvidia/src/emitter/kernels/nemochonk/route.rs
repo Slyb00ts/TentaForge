@@ -60,6 +60,8 @@ pub enum Jobs {
     OwnTurned,
     /// Tiles that the rows of a pass share, which `shared` cuts from the picks.
     Shared,
+    /// Lists of a wide pass, which `lists` makes on every card from the heads alone. The latent rows stay where they are.
+    Picks,
 }
 
 /// One block for every decode row of a pass.
@@ -177,6 +179,8 @@ fn emit_rank(k: &mut KernelBuilder, from: Reg, count: u32, [key, own, rank]: [Re
 ///
 /// Where the banks read `codes`, it leaves the latent rows in them, where `shared` has them, and its own descriptors are
 /// `shared`'s tiles, one for each pick. Under [`Jobs::OwnTurned`] the exact down descriptors are such tiles too.
+///
+/// Under [`Jobs::Picks`] it writes the heads alone, with the experts' names for places, and binds `scores`, `bias` and `gates`.
 /// # Errors
 /// Invalid PTX or unsupported target.
 pub fn nano_route(
@@ -184,10 +188,14 @@ pub fn nano_route(
     jobs: Jobs,
     codes: Option<Int8Codes>,
 ) -> Result<PtxKernel, EmitError> {
+    if jobs == Jobs::Picks && codes.is_some() {
+        return Err(EmitError::BadOperand("Nano picks with latent rows"));
+    }
     let name = match jobs {
         Jobs::Own => "nano_route",
         Jobs::OwnTurned => "nano_route_turned",
         Jobs::Shared => "nano_route_shared",
+        Jobs::Picks => "nano_route_picks",
     };
     let latent_at = match (jobs, codes) {
         (Jobs::Own | Jobs::OwnTurned, None) => LATENT_AT,
@@ -201,14 +209,25 @@ pub fn nano_route(
     let mut k = KernelBuilder::new(target, &format!("{name}{bits}"))?;
     k.exact_block(route_grid(1).block)?;
     k.shared(SHARED, 0);
-    for name in ["scores", "bias", "packet", "gates"] {
-        k.param(name, ArgKind::Ptr)?;
-    }
-    for name in ["up", "down"] {
-        k.param(name, ArgKind::U64)?;
+    let heads_alone = jobs == Jobs::Picks;
+    let absent = |name: &str| heads_alone && matches!(name, "packet" | "up" | "down");
+    for (name, kind) in [
+        ("scores", ArgKind::Ptr),
+        ("bias", ArgKind::Ptr),
+        ("packet", ArgKind::Ptr),
+        ("gates", ArgKind::Ptr),
+        ("up", ArgKind::U64),
+        ("down", ArgKind::U64),
+    ] {
+        if !absent(name) {
+            k.param(name, kind)?;
+        }
     }
     let [scores, bias, packet, gates, up, down] = {
-        let mut of = |name: &str| k.ld_param(name);
+        let mut of = |name: &str| match absent(name) {
+            true => Ok(k.reg(RegClass::B64)),
+            false => k.ld_param(name),
+        };
         [
             of("scores")?,
             of("bias")?,
@@ -260,7 +279,8 @@ pub fn nano_route(
     k.line(format!("mad.wide.u32 {plane}, {below}, 1, {plane};"));
     k.line(format!("ld.global.f32 {value}, [{plane}];"));
     k.line(format!("testp.finite.f32 {good}, {value};"));
-    if codes.is_none() {
+    let copied = codes.is_none() && !heads_alone;
+    if copied {
         k.line(format!("mad.wide.u32 {to}, {lane}, 4, {packet};"));
         k.line(format!("mad.wide.u32 {to}, {latent}, 1, {to};"));
         k.line(format!("st.global.f32 [{to}], {value};"));
@@ -273,7 +293,7 @@ pub fn nano_route(
     k.line(format!("ld.global.f32 {value}, [{plane}+{}];", 4 * EXPERTS));
     k.line(format!("testp.finite.f32 {finite}, {value};"));
     k.line(format!("and.pred {good}, {good}, {finite};"));
-    if codes.is_none() {
+    if copied {
         k.line(format!("st.global.f32 [{to}+{}], {value};", 4 * EXPERTS));
     }
     k.label("scored")?;
@@ -349,7 +369,7 @@ pub fn nano_route(
     k.line(format!("mad.lo.u32 {job}, {row}, {PICKS}, {lane};"));
     match jobs {
         Jobs::Own | Jobs::OwnTurned => k.line(format!("add.u32 {place}, {job}, {NANO_LOCAL_ROW};")),
-        Jobs::Shared => k.line(format!("mov.b32 {place}, {expert};")),
+        Jobs::Shared | Jobs::Picks => k.line(format!("mov.b32 {place}, {expert};")),
     };
     k.line(format!(
         "mad.wide.u32 {gates}, {row}, {ROUTE_GATES}, {gates};"
@@ -358,7 +378,7 @@ pub fn nano_route(
     k.line(format!("st.global.f32 [{gates}], {p};"));
     k.line(format!("st.global.u32 [{gates}+{}], {place};", 4 * PICKS));
 
-    if jobs == Jobs::Shared {
+    if matches!(jobs, Jobs::Shared | Jobs::Picks) {
         k.label("done")?;
         k.line("ret;");
         return k.finish();

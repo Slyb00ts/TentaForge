@@ -51,6 +51,7 @@ pub mod muse_glimmer_kernels;
 pub mod mxfp4_gemm;
 pub mod mxfp4_gemm_s8;
 pub mod mxfp4_quantize;
+pub mod nano_chain;
 pub mod nano_prefill;
 pub mod nano_product;
 // the engine that runs it is Linux and Windows only
