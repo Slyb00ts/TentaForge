@@ -4150,6 +4150,9 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             if matches!(cut, Ok(crate::execute::PrefillCut::Cut)) {
                 self.open_prefill_spans(&call, call_started);
                 self.gap_counts.2 = self.gap_counts.2.saturating_add(1);
+                // a segment went ahead of the run that stands as a whole call does: the call goes on first while it is held,
+                // and one whose client leaves gives the run its turn, not the next prompt
+                self.a_prompt_went_ahead();
                 let head = call.first().map(|(slot, _)| *slot);
                 let turn = slice.last.or_else(|| {
                     self.seated
@@ -5417,7 +5420,8 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
         self.held_run.as_ref().is_some_and(|held| held.owed) && self.held_run_seat().is_some()
     }
 
-    /// **A prompt's call was taken beside the run that stands**: the run's segment comes next.
+    /// **A prompt's call was taken beside the run that stands**, or a segment of one: the run's segment comes next, behind
+    /// the rest of a call that is held.
     fn a_prompt_went_ahead(&mut self) {
         if let Some(held) = &mut self.held_run {
             held.owed = true;

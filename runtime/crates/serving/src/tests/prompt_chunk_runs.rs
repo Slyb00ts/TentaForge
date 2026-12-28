@@ -458,6 +458,112 @@ fn a_run_that_stands_ends_where_a_request_waits_for_it() {
     assert_eq!(from.expect("the follower's first row").1, 256);
 }
 
+/// A backend's rules as the Apple GPU's are for NemoChonk Nano: runs that stop between two layers, packed calls that are cut
+/// too, and a decode gap.
+fn cut_rules() -> crate::concurrent::BackendRules {
+    crate::concurrent::BackendRules {
+        chunk_run: true,
+        run_word: 2_048,
+        run_segment: Some(Duration::from_millis(250)),
+        decode_gap: Some(Duration::from_millis(250)),
+        prefill_call_rows: 512,
+        packed_runs: Some(crate::concurrent::PackedRuns {
+            entry: usize::MAX,
+            pass_ends: 0,
+            rounds: 0,
+        }),
+        packed_cut: Some(tenta_schedule::planner::PackedCut {
+            runs: 4,
+            least: 32,
+            seats: 4,
+            burst_lead: 0,
+            led_whole: 0,
+        }),
+        ..crate::concurrent::BackendRules::UNBATCHED
+    }
+}
+
+/// A world under [`cut_rules`] whose seats answer `scripts`, whose runs take `segments` segments of 60 ms and whose packed
+/// calls take three.
+fn cut_world(segments: usize, scripts: Vec<Vec<u32>>) -> ConcurrentWorld {
+    let clients = u32::try_from(scripts.len()).expect("a few");
+    let mut steps = ScriptedSteps::new(Vec::new())
+        .holding(scripts)
+        .pausing_prefill_per_token(Duration::from_micros(150))
+        .pausing_decode(Duration::from_millis(2))
+        .on_virtual_time()
+        .packing_prefill()
+        .cutting_passes(3)
+        .cutting_packed_passes()
+        .stopping_runs(segments);
+    steps.segment_pause = Duration::from_millis(60);
+    let mut world = ConcurrentWorld::wide(steps, false, clients).expect("a world");
+    world.serving.set_rules(&cut_rules());
+    world
+}
+
+/// Turns until `done`, and no more than a thousand: a world that never gets there fails instead of hanging.
+fn until(world: &mut ConcurrentWorld, what: &str, done: impl Fn(&ConcurrentWorld) -> bool) {
+    for _ in 0..1_000 {
+        if done(world) {
+            return;
+        }
+        world.advance().expect("a turn");
+    }
+    let steps = world.steps.borrow();
+    panic!(
+        "{what}: never; cuts {}, runs {:?}, decoder waits {}",
+        steps.cuts_answered,
+        steps.run_offers,
+        world.serving.a_decoder_waits()
+    );
+}
+
+/// The script of a seat that writes `tokens` tokens and ends.
+fn writes(tokens: usize) -> Vec<u32> {
+    let words = [0, 1].into_iter().cycle().take(tokens);
+    words.chain([super::SCRIPT_END_OF_SEQUENCE]).collect()
+}
+
+/// **A run that stands moves though the prompts ahead of it leave between two segments of their calls**: a call that was cut
+/// went ahead of the run as a whole one does, so when its client is gone the run has a segment before the next shorter prompt.
+///
+/// **Mutation caught.** The run owed nothing behind a cut call: six prompts whose clients leave go ahead one behind the other,
+/// and the run stands where it stood.
+#[test]
+fn a_run_moves_while_the_calls_ahead_of_it_are_cancelled() {
+    let mut world = cut_world(20, vec![writes(0), writes(200), writes(0)]);
+    world.seat(&prompt_of(120)).expect("the long prompt");
+    world.advance().expect("the run's first segment");
+    world.seat(&prompt_of(10)).expect("the decoding request");
+    until(&mut world, "its prompt", |world| {
+        world.serving.a_decoder_waits()
+    });
+    let began = world.steps.borrow().run_offers.len();
+    assert!(began > 0, "the run began before the client decoded");
+    let mut segments = Vec::new();
+    for client in 0..6 {
+        // (each of another length: the scripted backend goes on with a cut whose chunks it is offered again)
+        let short = world.seat(&prompt_of(60 - client));
+        let short = short.expect("a shorter prompt");
+        let cuts = world.steps.borrow().cuts_answered;
+        until(&mut world, "a cut call", |world| {
+            world.steps.borrow().cuts_answered > cuts
+        });
+        assert!(world.serving.a_decoder_waits(), "the decoder still writes");
+        segments.push(world.steps.borrow().run_offers.len());
+        let gone = ServingRefusal::ExecutorRefused {
+            subject: "a client",
+            reason: "left".to_owned(),
+        };
+        let left = world.serving.abandon(short, gone, &world.runtime);
+        assert!(matches!(left, Ok(true)), "{left:?}");
+    }
+    let moved: Vec<_> = segments.iter().map(|now| now - began).collect();
+    assert_eq!(moved, [0, 1, 2, 3, 4, 5]);
+    drain(&mut world);
+}
+
 /// **A run whose request leaves is not offered again** (ABI 93): the late prompt goes on alone, and the seat of the run is
 /// given back whole, as one that wrote nothing.
 ///
