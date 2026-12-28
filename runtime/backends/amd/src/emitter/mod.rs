@@ -394,6 +394,8 @@ mod nano_int8_q8_up;
 mod nano_int8_quantize;
 mod nano_lone_combine;
 mod nano_lone_visit;
+mod nano_pick_greedy;
+mod nano_pick_peaks;
 mod nano_product;
 mod nano_product_tiles;
 mod nano_rows_combine;
@@ -988,6 +990,8 @@ pub enum Instruction {
     NanoRowsJoinProgram,
     NanoRowsMixProgram,
     NanoRowsFoldProgram,
+    NanoPickPeaksProgram,
+    NanoPickGreedyProgram,
     NanoStepRouteProgram,
     NanoStepRatesProgram,
     NanoStepStoreProgram,
@@ -9854,6 +9858,14 @@ impl Emitter {
                 output.extend_from_slice(&nano_rows_fold::program());
                 return Ok(());
             }
+            Instruction::NanoPickPeaksProgram => {
+                output.extend_from_slice(&nano_pick_peaks::program());
+                return Ok(());
+            }
+            Instruction::NanoPickGreedyProgram => {
+                output.extend_from_slice(&nano_pick_greedy::program());
+                return Ok(());
+            }
             Instruction::NanoStepRouteProgram => {
                 output.extend_from_slice(&nano_step_route::program());
                 return Ok(());
@@ -12432,6 +12444,12 @@ impl Emitter {
     pub fn emit_nano_rows_fold(self) -> Result<NativeModule, EmitterError> {
         object::build_nano_rows_fold(self)
     }
+    pub fn emit_nano_pick_peaks(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_pick_peaks(self)
+    }
+    pub fn emit_nano_pick_greedy(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_pick_greedy(self)
+    }
     pub fn emit_nano_step_route(self) -> Result<NativeModule, EmitterError> {
         object::build_nano_step_route(self)
     }
@@ -14622,6 +14640,12 @@ fn nano_rows_mix_program() -> [Instruction; 1] {
 }
 fn nano_rows_fold_program() -> [Instruction; 1] {
     [Instruction::NanoRowsFoldProgram]
+}
+fn nano_pick_peaks_program() -> [Instruction; 1] {
+    [Instruction::NanoPickPeaksProgram]
+}
+fn nano_pick_greedy_program() -> [Instruction; 1] {
+    [Instruction::NanoPickGreedyProgram]
 }
 fn nano_step_route_program() -> [Instruction; 1] {
     [Instruction::NanoStepRouteProgram]

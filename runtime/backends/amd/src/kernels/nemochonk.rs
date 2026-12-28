@@ -56,6 +56,7 @@ mod landings;
 mod lead;
 mod loan;
 mod matrix;
+mod pick;
 mod plan;
 mod price;
 mod prompt;
@@ -88,6 +89,8 @@ mod head_device_tests;
 pub(crate) mod host_tests;
 #[cfg(test)]
 mod matrix_device_tests;
+#[cfg(test)]
+mod pick_device_tests;
 #[cfg(test)]
 mod plan_tests;
 #[cfg(test)]

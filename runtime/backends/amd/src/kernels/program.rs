@@ -233,7 +233,7 @@ pub const MODULE_BYTES: u64 = 36_864;
 /// Allocation and
 /// placement both read this constant; [`load_every_program`] refuses a list that outgrows it rather
 /// than writing past its end.
-pub const CODE_BYTES: u64 = 247 * 65_536; // Includes the Nano programs and the 48-token products, 437 slots.
+pub const CODE_BYTES: u64 = 247 * 65_536; // Includes the Nano programs and the 48-token products, 439 slots.
 
 const _: () = assert!(
     MODULE_BYTES * Program::COUNT as u64 <= CODE_BYTES,
@@ -1241,6 +1241,10 @@ pub enum Program {
     NanoRowsMix,
     /// One head of an attention row folded over the cards.
     NanoRowsFold,
+    /// The maximum and counts of each group of 2,048 readout words on one Nano card.
+    NanoPickPeaks,
+    /// The greedy selection and record from both cards' readout peaks.
+    NanoPickGreedy,
     /// The ten experts of a token row, their weights, and where each card finds their matrices.
     NanoStepRoute,
     /// The exponents of a token row's decays from its router weights.
@@ -1309,7 +1313,7 @@ pub enum Program {
 
 impl Program {
     /// How many programs there are. A forty-seventh joins [`Self::ALL`] or the count refuses to match.
-    pub const COUNT: usize = 437;
+    pub const COUNT: usize = 439;
 
     /// Every program, in the order their code objects sit in the shared buffer.
     ///
@@ -1716,6 +1720,8 @@ impl Program {
         Self::NanoRowsJoin,
         Self::NanoRowsMix,
         Self::NanoRowsFold,
+        Self::NanoPickPeaks,
+        Self::NanoPickGreedy,
         Self::NanoStepRoute,
         Self::NanoStepRates,
         Self::NanoStepStore,
@@ -1980,6 +1986,8 @@ impl Program {
             Self::NanoRowsJoin => "emit_nano_rows_join",
             Self::NanoRowsMix => "emit_nano_rows_mix",
             Self::NanoRowsFold => "emit_nano_rows_fold",
+            Self::NanoPickPeaks => "emit_nano_pick_peaks",
+            Self::NanoPickGreedy => "emit_nano_pick_greedy",
             Self::NanoStepRoute => "emit_nano_step_route",
             Self::NanoStepRates => "emit_nano_step_rates",
             Self::NanoStepStore => "emit_nano_step_store",
@@ -2471,6 +2479,8 @@ impl Program {
             Self::NanoRowsJoin => emitter.emit_nano_rows_join(),
             Self::NanoRowsMix => emitter.emit_nano_rows_mix(),
             Self::NanoRowsFold => emitter.emit_nano_rows_fold(),
+            Self::NanoPickPeaks => emitter.emit_nano_pick_peaks(),
+            Self::NanoPickGreedy => emitter.emit_nano_pick_greedy(),
             Self::NanoStepRoute => emitter.emit_nano_step_route(),
             Self::NanoStepRates => emitter.emit_nano_step_rates(),
             Self::NanoStepStore => emitter.emit_nano_step_store(),
@@ -2972,6 +2982,8 @@ impl Program {
             Self::NanoRowsJoin => Some("nano_rows_join_gfx1201_v1.s"),
             Self::NanoRowsMix => Some("nano_rows_mix_gfx1201_v1.s"),
             Self::NanoRowsFold => Some("nano_rows_fold_gfx1201_v1.s"),
+            Self::NanoPickPeaks => Some("nano_pick_peaks_gfx1201_v1.s"),
+            Self::NanoPickGreedy => Some("nano_pick_greedy_gfx1201_v1.s"),
             Self::NanoStepRoute => Some("nano_step_route_gfx1201_v1.s"),
             Self::NanoStepRates => Some("nano_step_rates_gfx1201_v1.s"),
             Self::NanoStepStore => Some("nano_step_store_gfx1201_v1.s"),
@@ -3474,6 +3486,8 @@ impl Program {
             Self::NanoRowsJoin => 32,
             Self::NanoRowsMix => 32,
             Self::NanoRowsFold => 32,
+            Self::NanoPickPeaks => 32,
+            Self::NanoPickGreedy => 32,
             Self::NanoStepRoute => 32,
             Self::NanoStepRates => 32,
             Self::NanoStepStore => 32,
@@ -3929,6 +3943,8 @@ impl Program {
             Self::NanoRowsJoin => 0,
             Self::NanoRowsMix => 0,
             Self::NanoRowsFold => 0,
+            Self::NanoPickPeaks => 0,
+            Self::NanoPickGreedy => 0,
             Self::NanoStepRoute => 0,
             Self::NanoStepRates => 0,
             Self::NanoStepStore => 0,

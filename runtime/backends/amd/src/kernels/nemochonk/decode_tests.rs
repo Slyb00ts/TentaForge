@@ -147,6 +147,7 @@ fn exact(chosen: bool) -> StepForm {
         rows: 1,
         chosen: scored(chosen),
         coded: false,
+        peaks: false,
         unsure: None,
     }
 }
@@ -747,6 +748,7 @@ fn the_queues_of_a_step_never_wait_for_ever() {
                 rows,
                 chosen: scored(chosen),
                 coded,
+                peaks: false,
                 unsure: None,
             };
             let written = world.scripts(1, kind).unwrap().into_iter();
@@ -967,6 +969,72 @@ fn one_reordered_bank_keeps_both_quantizers_behind_their_gathers() {
             );
             assert!(up.barrier);
             assert_eq!(up.arguments[1].1, codes.arguments[1].1);
+        }
+    }
+}
+
+/// Both local scans follow the readouts and precede the same join. Reuse the scripts under two
+/// different sets of requests, with the second card's scratch occupied by position scores or free.
+#[test]
+fn the_readout_scans_have_room_and_reuse_the_script() {
+    use super::pick::{GreedyRows, HALF, greedy};
+    use crate::kernels::program::Program;
+
+    let spread = Spread {
+        coded: true,
+        code: 39,
+        ..HALVED
+    };
+    for chosen in [false, true] {
+        let window = if chosen {
+            NANO_CHOSEN_POSITIONS + 16
+        } else {
+            NANO_CHOSEN_POSITIONS
+        };
+        let world = World::of(&[0], spread, window);
+        let planes = &world.bench.planes;
+        for (rank, step) in planes.iter().enumerate() {
+            let width = if rank == 0 { NANO.vocabulary } else { HALF };
+            assert!(step.near.logits + (MOST_STEP_ROWS * width * 4) as u64 <= step.hidden(0));
+        }
+        let first = planes[0].near.logits;
+        for rows in [1, 64, 96, MOST_STEP_ROWS] {
+            let kind = StepForm {
+                rows,
+                coded: true,
+                peaks: true,
+                ..exact(chosen)
+            };
+            let steps = world.scripts(1, kind).unwrap();
+            let mut scripts = steps
+                .into_iter()
+                .flat_map(|step| step.scripts)
+                .collect::<Vec<_>>();
+            for at in [0, rows - 1] {
+                let mask = GreedyRows::over((0..rows).map(|row| row == at));
+                let packet = greedy(rows, planes[0].near.shares, 0, 0, mask).unwrap();
+                scripts.iter_mut().for_each(|script| script.select(mask));
+                for (rank, step) in planes.iter().enumerate() {
+                    let script = &scripts[rank * 2];
+                    let index = script
+                        .plan
+                        .iter()
+                        .position(|p| p.program == Program::NanoPickPeaks)
+                        .unwrap();
+                    let peak = &script.plan[index];
+                    assert!(peak.barrier);
+                    assert_eq!(peak.workgroups as usize, rows * 64);
+                    assert_eq!(peak.arguments[0].1, step.near.logits);
+                    assert_eq!(peak.arguments[1].1, planes[0].near.shares);
+                    assert_eq!(peak.arguments[3].1, first + (HALF * 4) as u64);
+                    assert_eq!(&peak.arguments[4..], &packet.arguments[3..]);
+                    assert_eq!(peak.arguments[4 + at / 64].1, 1u64 << (at % 64));
+                }
+                scripts[0].ask([vec![packet]]);
+                for ahead in 0..scripts.len() {
+                    walked(&scripts, ahead, None);
+                }
+            }
         }
     }
 }

@@ -21,6 +21,7 @@ use super::decode::{
     constants,
 };
 use super::drafts::head_bytes;
+use super::pick::{self, GreedyRows};
 use super::plan::{ProductMatrix, copied_quads, past};
 use super::price::mapped_bytes;
 use super::script::{Joint, Room, Script, Shelf, Signals, finished, ran, signal_at, submitted};
@@ -33,8 +34,7 @@ use super::unsure::{Run, UNSURE_ROWS, UnsurePlanes};
 use super::{NANO, PAIR_CARDS, STREAM_WORDS, WINDOW, refused};
 use crate::kernels::program::{Dispatch, Program};
 use crate::kernels::qwen::{
-    JudgedProposal, PICK_SHARE_BYTES, SubmittedPlan, argmax_pick_spread, sampled_pick_arguments,
-    speculative_pick_arguments,
+    JudgedProposal, SubmittedPlan, sampled_pick_arguments, speculative_pick_arguments,
 };
 use crate::kernels::schedule::{CHAIN_ROWS, CHAIN_SOURCE_NONE, SAMPLED_PICK_MOST_ELEMENTS};
 use crate::kernels::selection::{SELECTION_PAGE_BYTES, SELECTION_PAGES, SelectionBuffer};
@@ -427,6 +427,7 @@ impl Rounds {
                         rows,
                         chosen,
                         coded,
+                        peaks: false,
                         unsure: None,
                     };
                     let slot = rounds.scripted(kind, bound)?;
@@ -592,7 +593,10 @@ impl Rounds {
         }
         let longest = rows.iter().map(|row| row.position + 1).max().unwrap_or(0);
         let choice = self.room.planes.iter().find_map(|planes| planes.choice);
+        let greedy = GreedyRows::over(rows.iter().map(|row| matches!(row.ask, StepAsk::Greedy)));
+        let split = coded && pick::halved(bound.readout) && greedy.any();
         let kind = StepForm {
+            peaks: split,
             bank,
             rows: rows.len(),
             chosen: choice
@@ -603,7 +607,13 @@ impl Rounds {
         };
         let slot = self.scripted(kind, bound)?;
         self.room.picks.set_page(bank)?;
-        let mut asked = self.asked(rows, bank)?;
+        let local = if greedy.any() && !split {
+            let near = self.room.planes[0].near;
+            pick::local(rows.len(), near.logits, near.shares, greedy)?
+        } else {
+            Vec::new()
+        };
+        let mut asked = self.asked(rows, bank, greedy)?;
         for (at, to, count) in left_runs(rows.iter().map(|row| row.left)) {
             let from = self.room.planes[0].hidden(at);
             asked.push(copied_quads(to, from, count * STREAM_WORDS / 4)?);
@@ -616,11 +626,13 @@ impl Rounds {
         let scripts = &mut kept
             .ok_or_else(|| refused("a step without its packets"))?
             .scripts;
-        let set =
-            |script: &mut Script| script.set(|row| rows.get(row).map_or(0, |row| row.position + 1));
+        let set = |script: &mut Script| {
+            script.select(greedy);
+            script.set(|row| rows.get(row).map_or(0, |row| row.position + 1))
+        };
         scripts.iter_mut().try_for_each(set)?;
         if let Some(first) = scripts.first_mut() {
-            first.ask([asked]);
+            first.ask([local, asked]);
             if let Some(to) = told {
                 let from = self.room.picks.va();
                 let words = copied_quads(to, from, rows.len().div_ceil(4))?;
@@ -848,12 +860,18 @@ impl Rounds {
 
     /// The packets that leave the host what is asked of the rows of the bank whose page the picks name: beside each other,
     /// behind the vocabulary rows.
-    fn asked(&self, rows: &[NextToken], bank: usize) -> io::Result<Vec<Dispatch>> {
+    fn asked(
+        &self,
+        rows: &[NextToken],
+        bank: usize,
+        greedy: GreedyRows,
+    ) -> io::Result<Vec<Dispatch>> {
         let near = self.room.planes[0].near;
         let logits = self.room.host.buffer.va() + self.room.left.logits[bank] as u64;
         let page = self.room.picks.va();
         let mut whole = 0;
-        let packets = rows.iter().enumerate().map(|(at, row)| {
+        let mut asked = Vec::with_capacity(rows.len());
+        for (at, row) in rows.iter().enumerate() {
             let from = past(near.logits, at * NANO.vocabulary);
             let word = page + (at * 4) as u64;
             let absent = || refused("more picks than a page of them holds");
@@ -862,13 +880,10 @@ impl Rounds {
                 StepAsk::Row => {
                     let to = past(logits, whole * NANO.vocabulary);
                     whole += 1;
-                    return copied_quads(to, from, NANO.vocabulary / 4);
+                    asked.push(copied_quads(to, from, NANO.vocabulary / 4)?);
+                    continue;
                 }
-                StepAsk::Greedy => {
-                    let shares = near.shares + (at * PICK_SHARE_BYTES) as u64;
-                    let pick = argmax_pick_spread(word, from, NANO.vocabulary, record, shares);
-                    (Program::F32ArgmaxPick, pick)
-                }
+                StepAsk::Greedy => continue,
                 StepAsk::Sampled(params) => {
                     let pick = sampled_pick_arguments(word, from, NANO.vocabulary, record, params);
                     (Program::F32SampledPick, (1, pick))
@@ -885,14 +900,26 @@ impl Rounds {
                     (Program::F32SpeculativePick, (1, pick))
                 }
             };
-            Ok(Dispatch {
+            asked.push(Dispatch {
                 program,
                 barrier: true,
                 workgroups,
                 arguments,
-            })
-        });
-        packets.collect()
+            });
+        }
+        if greedy.any() {
+            let record = self
+                .room
+                .picks
+                .pick_va(0)
+                .ok_or_else(|| refused("no greedy pick records"))?;
+            self.room
+                .picks
+                .pick_va(rows.len() - 1)
+                .ok_or_else(|| refused("more picks than a page of them holds"))?;
+            asked.push(pick::greedy(rows.len(), near.shares, page, record, greedy)?);
+        }
+        Ok(asked)
     }
 
     /// Writes what the packets read of the rows, and raises every signal.

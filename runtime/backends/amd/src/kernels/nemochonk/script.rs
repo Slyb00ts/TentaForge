@@ -145,6 +145,8 @@ pub(super) struct Script {
     placed: Vec<(usize, usize, RecordPoint)>,
     /// How many packets there are up to the end of each layer.
     ends: Vec<usize>,
+    /// The packet that takes the row mask for the local vocabulary scan, if any.
+    peak: Option<usize>,
     /// How many there are without those of [`Self::ask`].
     own: Option<usize>,
 }
@@ -219,6 +221,18 @@ impl Script {
                 .map(|&(packet, signal)| (packet - start, signal))
                 .collect(),
             plan: &self.plan[packets],
+        }
+    }
+
+    /// Both readouts take their row mask anew at every submission, like the visible positions.
+    pub(super) fn peak(&mut self, packet: Dispatch) {
+        self.peak = Some(self.plan.len());
+        self.stage([packet]);
+    }
+
+    pub(super) fn select(&mut self, rows: super::pick::GreedyRows) {
+        if let Some(at) = self.peak {
+            rows.set(&mut self.plan[at]);
         }
     }
 

@@ -38,6 +38,7 @@ use super::matrix::{
     CodeWidth, Leaves, PART_WORDS, ProductParts, Records, SourceRows, TILE_ROWS, list_bytes,
     listing, picked_ups, picks, quantized, recorded_products, turned_products,
 };
+use super::pick;
 use super::plan::{
     DECAYS, DELTA_WORDS, HEAD_WORDS, HeadPlanes, LISTED_BYTES, Lines, ONES, ProductMatrix,
     ProductPair, RecurrentHome, Sheet, TILE_LIMIT, TILE_RECORD, copied_quads, listed_products,
@@ -70,7 +71,6 @@ use super::{
     WINDOW, refused,
 };
 use crate::kernels::program::{Dispatch, MAX_DISPATCHES};
-use crate::kernels::qwen::PICK_SHARE_BYTES;
 use crate::kernels::schedule::{CHAIN_ROWS, chain_ids_dispatch};
 use std::collections::VecDeque;
 use std::io;
@@ -123,6 +123,8 @@ pub(super) struct StepForm {
     pub(super) chosen: Option<usize>,
     /// Whether the products read codes.
     pub(super) coded: bool,
+    /// Whether both halves of the vocabulary are read on their own cards.
+    pub(super) peaks: bool,
     /// Where its rows wait among those of [`UnsurePlanes`], if they may be taken back.
     pub(super) unsure: Option<usize>,
 }
@@ -422,8 +424,8 @@ impl StepPlanes {
             sums,
             attended: bytes(near(rows(QUERY_WORDS))),
             attended_tiles: bytes(near(tiles(QUERY_WORDS, TILES))),
-            logits: if rank == 0 { shared } else { 0 },
-            shares: keep(near(capacity * PICK_SHARE_BYTES)),
+            logits: shared,
+            shares: keep(near(capacity * pick::ROW_BYTES)),
         };
         let choice = chooses.then(|| ChoiceRows {
             queries: bytes(rows(INDEX_WORDS)),
@@ -434,9 +436,15 @@ impl StepPlanes {
         });
         // The vocabulary rows come behind the last layer. So they lie over all but the rows they are made from and what the
         // host asks of those.
-        if rank == 0 {
+        // The second card of a coded step can keep its own half in the same way. Both readouts
+        // follow the joins of the experts and the final visit. The constant ones stay in front.
+        if rank == 0 || coded {
             let mut again = Shelf(shared);
-            again.take(rows(NANO.vocabulary));
+            again.take(rows(if rank == 0 {
+                NANO.vocabulary
+            } else {
+                pick::HALF
+            }));
             scratch.0 = scratch.0.max(again.0);
         }
         let own = OwnRows {
@@ -517,10 +525,6 @@ pub(super) fn constants(planes: &StepPlanes) -> Vec<(u64, Vec<u8>)> {
     if planes.near.gates != 0 {
         let gates = (0..GATES as u32).map(u32::to_le_bytes);
         all.push((planes.near.gates, little(gates)));
-        all.push((
-            planes.near.shares,
-            vec![0; planes.capacity * PICK_SHARE_BYTES],
-        ));
     }
     all
 }
@@ -685,6 +689,9 @@ impl StepBench<'_> {
         let placed = self.readout.iter().enumerate();
         if rows != NANO.vocabulary || !{ placed }.all(|(rank, matrix)| matrix.rank == rank) {
             return Err(refused("a readout of another vocabulary"));
+        }
+        if self.kind.peaks && !(self.kind.coded && pick::halved(self.readout)) {
+            return Err(refused("a local scan requires two equal coded readouts"));
         }
         let mut scripts = vec![self.first_card()?];
         if cards > 1 {
@@ -940,8 +947,7 @@ impl StepBench<'_> {
             desk.script
                 .step_post(self.signal(NANO.layers, StepEvent::Read))?;
         }
-        let logits = self.read_out(&mut desk, 0)?;
-        desk.script.stage(logits);
+        self.read_out(&mut desk, 0)?;
         if shared {
             desk.script
                 .wait(self.signal(NANO.layers, StepEvent::Headed))?;
@@ -951,16 +957,26 @@ impl StepBench<'_> {
     }
 
     /// A card's rows of the readout over the last hidden rows.
-    fn read_out(&self, desk: &mut Desk, rank: usize) -> io::Result<Option<Dispatch>> {
+    fn read_out(&self, desk: &mut Desk, rank: usize) -> io::Result<()> {
         let matrix = self.readout.get(rank);
         let matrix = *matrix.ok_or_else(|| refused("a card without its readout"))?;
-        let before = self.readout[..rank].iter().map(|matrix| matrix.rows);
-        let to = close(
-            past(self.near().logits, before.sum::<usize>()),
-            NANO.vocabulary,
-        );
-        let fed = self.fed(rank);
-        self.product(desk, &[matrix], fed, to)
+        let first = self.near().logits;
+        let second = (self.kind.peaks && rank == 1).then(|| self.planes[rank].near.logits);
+        let to = match second {
+            Some(there) => close(there, pick::HALF),
+            None => {
+                let before = self.readout[..rank].iter().map(|matrix| matrix.rows);
+                close(past(first, before.sum::<usize>()), NANO.vocabulary)
+            }
+        };
+        let product = self.product(desk, &[matrix], self.fed(rank), to)?;
+        desk.script.stage(product);
+        if self.kind.peaks {
+            let source = second.map_or(pick::PeakSource::Lower, pick::PeakSource::Peer);
+            desk.script
+                .peak(pick::peaks(self.rows(), first, self.near().shares, source)?);
+        }
+        Ok(())
     }
 
     /// The rows the matrix unit reads on a card, and where they lie in FP32 for a matrix that it does not take.
@@ -1635,8 +1651,7 @@ impl StepBench<'_> {
             desk.script
                 .wait(self.signal(NANO.layers, StepEvent::Read))?;
             desk.script.stage(self.sourced()?);
-            let logits = self.read_out(&mut desk, 1)?;
-            desk.script.stage(logits);
+            self.read_out(&mut desk, 1)?;
             desk.script
                 .step_post(self.signal(NANO.layers, StepEvent::Headed))?;
         }
