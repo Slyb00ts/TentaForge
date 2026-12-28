@@ -746,6 +746,8 @@ fn lose(
 pub const FLAG: usize = 256;
 /// The bytes of a load or store of a whole block, 16 a thread.
 const LINE: usize = 16 * THREADS as usize;
+/// The [`LINE`]s that a sender has on their way at once: a row of the streams.
+const TURN_LINES: usize = 12;
 
 /// The jobs of a part have stored it in the card's own work, `lines` times [`LINE`] bytes a row. They count themselves (a counter, and how many
 /// they are), and the last of them sends it: to one card after another, the one behind its own first, each time the rows, a
@@ -799,27 +801,38 @@ fn send(
     put!(k, "mad.wide.u32 {out}, {}, 16, {peer};", at.thread);
     put!(k, "mov.b64 {from}, {own};");
     put!(k, "mov.u32 {left}, {};", at.rows);
-    k.label(&format!("copy_{name}"))?;
-    let held: Vec<[Reg; 4]> = (0..lines).map(|_| regs(k, RegClass::B32)).collect();
-    for (i, [a, b, c, d]) in held.iter().enumerate() {
-        put!(
-            k,
-            "ld.global.v4.u32 {{{a}, {b}, {c}, {d}}}, [{from}+{}];",
-            FLAG + LINE * i
-        );
+    // a turn waits for its loads once, so short rows go several at a time
+    let several = (TURN_LINES / lines).max(1);
+    let held: Vec<[Reg; 4]> = (0..lines * several)
+        .map(|_| regs(k, RegClass::B32))
+        .collect();
+    let mut turns = vec![several, 1];
+    turns.dedup();
+    for rows in turns {
+        k.label(&format!("copy_{name}_{rows}"))?;
+        put!(k, "setp.lt.u32 {test}, {left}, {rows};");
+        put!(k, "@{test} bra.uni copied_{name}_{rows};");
+        let held = &held[..lines * rows];
+        for (i, [a, b, c, d]) in held.iter().enumerate() {
+            put!(
+                k,
+                "ld.global.v4.u32 {{{a}, {b}, {c}, {d}}}, [{from}+{}];",
+                FLAG + LINE * i
+            );
+        }
+        for (i, [a, b, c, d]) in held.iter().enumerate() {
+            put!(
+                k,
+                "st.global.v4.u32 [{out}+{}], {{{a}, {b}, {c}, {d}}};",
+                FLAG + LINE * i
+            );
+        }
+        put!(k, "add.u64 {from}, {from}, {};", LINE * held.len());
+        put!(k, "add.u64 {out}, {out}, {};", LINE * held.len());
+        put!(k, "sub.u32 {left}, {left}, {rows};");
+        put!(k, "bra.uni copy_{name}_{rows};");
+        k.label(&format!("copied_{name}_{rows}"))?;
     }
-    for (i, [a, b, c, d]) in held.iter().enumerate() {
-        put!(
-            k,
-            "st.global.v4.u32 [{out}+{}], {{{a}, {b}, {c}, {d}}};",
-            FLAG + LINE * i
-        );
-    }
-    put!(k, "add.u64 {from}, {from}, {};", LINE * lines);
-    put!(k, "add.u64 {out}, {out}, {};", LINE * lines);
-    put!(k, "sub.u32 {left}, {left}, 1;");
-    put!(k, "setp.ne.u32 {test}, {left}, 0;");
-    put!(k, "@{test} bra.uni copy_{name};");
     k.line("bar.sync 0;");
     put!(k, "@!{leads} bra flagged_{name};");
     k.line("fence.acq_rel.sys;");
