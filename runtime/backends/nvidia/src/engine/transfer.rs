@@ -389,6 +389,8 @@ impl CardLender<'_> {
     /// has not registered is refused here, before the table takes the job: refused at its submission it would lose the
     /// card's queue and fail every job on it.
     ///
+    /// The job's copies run behind all that the engine's stream has queued by now, a published page's copy among it.
+    ///
     /// # Errors
     /// A copy naming an unregistered region range, a ticket in flight on this card, a queue that was lost.
     pub(crate) fn enqueue(
@@ -403,6 +405,8 @@ impl CardLender<'_> {
             regions.holds_range(region, offset, bytes)
         }) {
             self.with_queue(|jobs, queue| {
+                // an export reads what the engine's stream still writes, an import lands behind it
+                queue.after_compute()?;
                 jobs.enqueue(
                     queue,
                     BatchAt::Elsewhere,
@@ -1142,5 +1146,125 @@ mod tests {
         assert!(!regions_named(&[copy(unknown, card, 16)], held));
         assert!(!regions_named(&[copy(card, past, 200)], held));
         assert!(regions_named(&[copy(card, card, 16)], held));
+    }
+
+    /// **A job's copies run behind what the engine's stream had queued before it**, both ways: an export reads the block and the
+    /// page as the stream's last write leaves them, and an import stays over the zeros that were queued before it. The stream is
+    /// held back by fills of a buffer of its own, so that copies in no order would be done first.
+    ///
+    /// **Mutation.** Take `after_compute` out of [`CardLender::enqueue`]: the export brings the bytes from before the write.
+    #[test]
+    #[ignore = "a GPU process: opens card 0 of CUDA_VISIBLE_DEVICES"]
+    fn a_job_runs_behind_what_the_engines_stream_has_queued() {
+        use tenta_pool_runtime::HostRegions as _;
+        const BLOCK: usize = 1 << 20;
+        const PAGE: usize = 2 << 20;
+        const HELD_BACK: usize = 256 << 20;
+        const FILLS: usize = 200;
+        let driver = crate::driver::Driver::load().expect("the driver");
+        let card = driver.open(0).expect("a card");
+        let compute = card
+            .create_stream(crate::driver::StreamKind::blocking())
+            .expect("a stream");
+        let [block, page, slow] =
+            [BLOCK, PAGE, HELD_BACK].map(|bytes| card.alloc(bytes).expect("room on the card"));
+        let mut transfer = TransferJobs::new(&card, false).expect("the card's jobs");
+        let mut lender = CardLender {
+            transfer: &mut transfer,
+            card: &card,
+            compute: &compute,
+            resolve: NvidiaResolve {
+                pools: vec![block.address()],
+                block_bytes: BLOCK as u64,
+                arena_block_bytes: Vec::new(),
+                resident: 1,
+                store: None,
+                pages: Vec::new(),
+                mapped: 1,
+                disk: None,
+            },
+        };
+        let region = lender
+            .regions()
+            .register(crate::driver::leaked_host_pages(BLOCK + PAGE))
+            .expect("a region");
+        let places = [&block, &page];
+        let queue_fill = |byte: u8| {
+            let fill = |buffer: &crate::driver::DeviceBuffer| {
+                let whole = buffer.view(0, buffer.len()).expect("the whole buffer");
+                whole.fill_async(byte, &compute).expect("a queued fill");
+            };
+            (0..FILLS).for_each(|_| fill(&slow));
+            places.into_iter().for_each(fill);
+            let end = card.create_event().expect("an event");
+            end.record(Some(&compute)).expect("the end of the fills");
+            end
+        };
+        for (ticket, toward) in [(1, CopyDirection::Out), (2, CopyDirection::In)] {
+            // what stood on the card before: neither the export's bytes nor the import's
+            for place in places {
+                place.fill(0x11).expect("the bytes before");
+            }
+            card.synchronize().expect("the card at rest");
+            let brought = if toward == CopyDirection::Out {
+                0
+            } else {
+                0x77
+            };
+            let all = 0..(BLOCK + PAGE) as u64;
+            let held = lender.regions().host_slice(region, all.clone());
+            held.expect("the region").fill(brought);
+            let written = queue_fill(0xa5);
+            let slot = lender.name_pages(ticket, &[(page.address(), PAGE as u64)])[0];
+            let arena = tenta_pool_runtime::ArenaId(0);
+            let on_card = [
+                Loc::Block {
+                    arena,
+                    block: 0,
+                    offset: 0,
+                },
+                Loc::Record {
+                    arena: super::super::pool_device::SNAPSHOT_PAGES,
+                    slot,
+                    offset: 0,
+                },
+            ];
+            let on_host = [0, BLOCK as u64].map(|offset| Loc::Region { region, offset });
+            let copies = (0..2).map(|at| {
+                let (src, dst) = match toward {
+                    CopyDirection::Out => (on_card[at], on_host[at]),
+                    CopyDirection::In => (on_host[at], on_card[at]),
+                };
+                copy(src, dst, [BLOCK, PAGE][at] as u64)
+            });
+            lender
+                .enqueue(ticket, toward, copies.collect(), Vec::new())
+                .expect("the job");
+            assert!(
+                !written.is_done().expect("the fills' state"),
+                "the stream was done before the job was queued: the test shows nothing"
+            );
+            while lender.retire(ticket).expect("the job").state == JobState::Pending {
+                std::thread::yield_now();
+            }
+            card.synchronize().expect("the card at rest");
+            if toward == CopyDirection::Out {
+                let held = lender.regions().host_slice(region, all);
+                let held = held.expect("the region");
+                assert!(
+                    held.iter().all(|&byte| byte == 0xa5),
+                    "an export from before the write"
+                );
+            } else {
+                for place in places {
+                    let mut seen = vec![0; place.len()];
+                    place.read(&mut seen).expect("the card's bytes");
+                    assert!(
+                        seen.iter().all(|&byte| byte == 0x77),
+                        "an import under what was queued before it"
+                    );
+                }
+            }
+        }
     }
 }
