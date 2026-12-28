@@ -106,6 +106,67 @@ fn a_prefix_a_queued_request_would_attach_stays() {
     assert_eq!(seated(1, &[0]), (vec![2, 0], vec![]));
 }
 
+/// **A request's own room comes from the prefixes a queued one would attach last**: the oldest, awaited, goes behind the others, and it
+/// still goes where the others do not close the gap or where there is no other.
+///
+/// **Mutations.** Leave the order by age: the first look names the oldest. Leave the awaited out: the second look names one prefix less.
+#[test]
+fn a_requests_room_takes_an_awaited_prefix_last() {
+    let (world, published) = first_turns_beside_a_live_request(3);
+    world.steps.borrow_mut().card_blocks = None;
+    let looked = |gap| {
+        let room = world.runtime.cached_room_for_test(gap);
+        room.into_iter()
+            .map(|(handle, _)| handle)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(looked(1), published[..1]);
+    let awaiting = |prompts: &[usize]| {
+        let queued = prompts.iter().map(|prompt| asked_again(*prompt));
+        let queued = queued.map(|request| world.waiting_prompt(&request));
+        let queued: Vec<_> = queued.collect();
+        world.runtime.note_requests_behind(queued.len(), queued);
+    };
+    awaiting(&[0]);
+    assert_eq!(looked(1), published[1..2]);
+    assert_eq!(
+        looked(usize::MAX),
+        [published[1], published[2], published[0]]
+    );
+    awaiting(&[0, 1, 2]);
+    assert_eq!(looked(usize::MAX), published);
+}
+
+/// **A queued prompt is looked up once until the tree changes**: asked again it costs no lookup, a prompt that joins the queue costs its
+/// own, one told again its first; a prefix dropped is awaited no longer, and every prompt is looked up again then.
+///
+/// **Mutations.** Look up at every ask: the second ask counts four. Leave a drop out of the tree's changes: the dropped prefix is
+/// still awaited. Look only for new prompts: the same.
+#[test]
+fn a_queued_prompt_is_looked_up_again_only_once_the_tree_changed() {
+    let (world, published) = first_turns_beside_a_live_request(3);
+    let prompts = [0, 1, 2].map(|prompt| world.waiting_prompt(&asked_again(prompt)));
+    let queue = |queued: &[usize]| {
+        let queued: Vec<_> = queued
+            .iter()
+            .map(|prompt| prompts[*prompt].clone())
+            .collect();
+        world.runtime.note_requests_behind(queued.len(), queued);
+    };
+    let awaited = || world.runtime.prefixes_awaited_for_test();
+    queue(&[0, 1]);
+    assert_eq!(awaited(), (published[..2].to_vec(), 2));
+    assert_eq!(awaited(), (published[..2].to_vec(), 2));
+    queue(&[0, 1, 2]);
+    assert_eq!(awaited(), (published.clone(), 3));
+    queue(&[2]);
+    assert_eq!(awaited(), (published[2..].to_vec(), 3));
+    queue(&[0, 1, 2]);
+    assert_eq!(awaited(), (published.clone(), 5));
+    world.runtime.drop_prefix_for_test(published[1]);
+    assert_eq!(awaited(), (vec![published[0], published[2]], 8));
+}
+
 /// **What is awaited is read when room is looked for**, not when the queue was told: a prompt queued before its beginning was
 /// cached keeps the prefix published since, though the runtime was told of it once.
 ///

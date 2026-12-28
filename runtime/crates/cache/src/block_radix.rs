@@ -41,6 +41,8 @@ struct Node {
     block: Vec<u32>,
     children: BTreeMap<Vec<u32>, usize>,
     holders: BTreeSet<u64>,
+    /// How many of the holders end here ([`HandleEntry::node`]): only where there is one are they looked through.
+    ending: u32,
     /// **The block's content address**, when the caller keyed it: a digest of every block of the
     /// path and of the scope's pins (the serving road's `prefix_cache::block_keys`). What a tier
     /// below the device — host memory, a disk, a remote cache server — will name a block by.
@@ -274,6 +276,7 @@ impl<S: Ord + Clone> BlockRadix<S> {
                     block: Vec::new(),
                     children: BTreeMap::new(),
                     holders: BTreeSet::new(),
+                    ending: 0,
                     key: None,
                 });
                 self.roots.insert(scope.clone(), root);
@@ -294,6 +297,7 @@ impl<S: Ord + Clone> BlockRadix<S> {
                         block: block.to_vec(),
                         children: BTreeMap::new(),
                         holders: BTreeSet::new(),
+                        ending: 0,
                         key,
                     });
                     if let Some(key) = key {
@@ -308,29 +312,21 @@ impl<S: Ord + Clone> BlockRadix<S> {
             path.push(at);
         }
         let deepest = at;
+        // a handle whose own deepest node is on the path is one whose whole path is a prefix of this one's
         let mut subsumed = BTreeSet::new();
         for node in &path {
+            let asked = subsumption == Subsumption::Prefixes || *node == deepest;
+            if asked && let Some(held) = self.node(*node).filter(|held| held.ending > 0) {
+                let ends = |other: &&u64| {
+                    (self.handles.get(other)).is_some_and(|entry| entry.node == *node)
+                };
+                subsumed.extend(held.holders.iter().filter(ends).copied());
+            }
             if let Some(held) = self.node_mut(*node) {
-                for other in &held.holders {
-                    subsumed.insert(*other);
-                }
                 held.holders.insert(handle);
+                held.ending = held.ending.saturating_add(u32::from(*node == deepest));
             }
         }
-        // A holder of a node on the path whose own deepest node is on the path is a handle whose
-        // whole path is a prefix of this one's.
-        let on_path: BTreeSet<usize> = match subsumption {
-            Subsumption::Prefixes => path.iter().copied().collect(),
-            Subsumption::SameEnd => std::iter::once(deepest).collect(),
-        };
-        let subsumed = subsumed
-            .into_iter()
-            .filter(|other| {
-                self.handles
-                    .get(other)
-                    .is_some_and(|entry| on_path.contains(&entry.node))
-            })
-            .collect();
         self.tick = self.tick.saturating_add(1);
         self.handles.insert(
             handle,
@@ -342,7 +338,7 @@ impl<S: Ord + Clone> BlockRadix<S> {
                 pins: 0,
             },
         );
-        Ok(subsumed)
+        Ok(subsumed.into_iter().collect())
     }
 
     /// **The handle holding the most of `tokens`' whole blocks in `scope`, and how many**, or
@@ -350,36 +346,9 @@ impl<S: Ord + Clone> BlockRadix<S> {
     /// the one used most recently.
     #[must_use]
     pub fn longest(&self, scope: &S, tokens: &[u32]) -> Option<BlockRadixHit> {
-        let mut at = *self.roots.get(scope)?;
-        let mut best = None;
-        for (depth, block) in tokens.chunks_exact(self.block_tokens).enumerate() {
-            let Some(child) = self
-                .node(at)
-                .and_then(|node| node.children.get(block).copied())
-            else {
-                break;
-            };
-            at = child;
-            let holder = self.node(at).and_then(|node| {
-                node.holders
-                    .iter()
-                    .filter_map(|handle| {
-                        self.handles.get(handle).map(|entry| (entry.used, *handle))
-                    })
-                    .max()
-                    .map(|(_, handle)| handle)
-            });
-            match holder {
-                Some(handle) => {
-                    best = Some(BlockRadixHit {
-                        handle,
-                        blocks: depth + 1,
-                    });
-                }
-                None => break,
-            }
-        }
-        best
+        let (blocks, deepest) = self.walk(scope, tokens, usize::MAX).last()?;
+        let handle = self.used_last(&deepest.holders, |_| true)?;
+        Some(BlockRadixHit { handle, blocks })
     }
 
     /// **The deepest handle that ends on `tokens`' path, at most `most_blocks` deep**, and how many
@@ -392,45 +361,44 @@ impl<S: Ord + Clone> BlockRadix<S> {
         tokens: &[u32],
         most_blocks: usize,
     ) -> Option<BlockRadixHit> {
-        let mut at = *self.roots.get(scope)?;
-        let mut best = None;
-        for (depth, block) in tokens
-            .chunks_exact(self.block_tokens)
-            .take(most_blocks)
-            .enumerate()
-        {
-            let Some(child) = self
-                .node(at)
-                .and_then(|node| node.children.get(block).copied())
-            else {
-                break;
-            };
-            at = child;
-            let Some(node) = self.node(at) else {
-                break;
-            };
-            if node.holders.is_empty() {
-                break;
-            }
-            let ending = node
-                .holders
-                .iter()
-                .filter_map(|handle| {
-                    self.handles
-                        .get(handle)
-                        .filter(|entry| entry.node == at)
-                        .map(|entry| (entry.used, *handle))
-                })
-                .max()
-                .map(|(_, handle)| handle);
-            if let Some(handle) = ending {
-                best = Some(BlockRadixHit {
-                    handle,
-                    blocks: depth + 1,
-                });
-            }
-        }
-        best
+        let path = self.walk(scope, tokens, most_blocks);
+        let (blocks, end) = path.filter(|(_, node)| node.ending > 0).last()?;
+        let handle = self.used_last(&end.holders, |entry| entry.blocks == blocks)?;
+        Some(BlockRadixHit { handle, blocks })
+    }
+
+    /// The nodes of `tokens`' whole blocks that some handle of `scope` holds, `most_blocks` at most, each with how many blocks
+    /// deep it lies. **No holder is looked at on the way**: behind 900 prefixes that begin alike, a look through them at every
+    /// step made the lookups of 32 prompts 15 ms.
+    fn walk<'a>(
+        &'a self,
+        scope: &S,
+        tokens: &'a [u32],
+        most_blocks: usize,
+    ) -> impl Iterator<Item = (usize, &'a Node)> {
+        let mut at = self.roots.get(scope).and_then(|root| self.node(*root));
+        let blocks = tokens.chunks_exact(self.block_tokens).take(most_blocks);
+        blocks.enumerate().map_while(move |(depth, block)| {
+            let child = self.node(*at?.children.get(block)?);
+            at = child.filter(|node| !node.holders.is_empty());
+            Some((depth + 1, at?))
+        })
+    }
+
+    /// The handle of `holders` used most recently, of those `counts` takes.
+    fn used_last(
+        &self,
+        holders: &BTreeSet<u64>,
+        counts: impl Fn(&HandleEntry<S>) -> bool,
+    ) -> Option<u64> {
+        let entries = holders
+            .iter()
+            .filter_map(|handle| Some((self.handles.get(handle)?, *handle)));
+        let counted = entries.filter(|(entry, _)| counts(entry));
+        counted
+            .map(|(entry, handle)| (entry.used, handle))
+            .max()
+            .map(|(_, handle)| handle)
     }
 
     /// **The content address of the deepest block `handle` holds**, when it was keyed: the name a
@@ -634,6 +602,12 @@ impl<S: Ord + Clone> BlockRadix<S> {
             .map(|(handle, _)| *handle)
     }
 
+    /// **A number that moves whenever a lookup could answer otherwise**: at a publication, a use and a removal.
+    #[must_use]
+    pub const fn changes(&self) -> u64 {
+        self.tick
+    }
+
     /// **Forgets `handle`**, and every node only it held. Refused for a handle the tree does not
     /// hold.
     pub fn remove(&mut self, handle: u64) -> Result<(), BlockRadixRefusal> {
@@ -641,12 +615,14 @@ impl<S: Ord + Clone> BlockRadix<S> {
             .handles
             .remove(&handle)
             .ok_or(BlockRadixRefusal::UnknownHandle { handle })?;
+        self.tick = self.tick.saturating_add(1);
         let mut at = Some(entry.node);
         while let Some(index) = at {
             let Some(node) = self.node_mut(index) else {
                 break;
             };
             node.holders.remove(&handle);
+            node.ending = node.ending.saturating_sub(u32::from(index == entry.node));
             let parent = node.parent;
             let empty = node.holders.is_empty() && node.children.is_empty();
             if empty && parent.is_some() {
@@ -943,6 +919,128 @@ mod tests {
         );
         assert_eq!(tree.handles(), 1);
         assert_eq!(tree.nodes(), 2);
+    }
+
+    /// The handle a prompt finds and how deep, by the definition: every holder of every node on the path looked at; `end` for a handle
+    /// that counts only where it ends.
+    fn found_by_the_whole_walk(
+        tree: &BlockRadix<u64>,
+        scope: u64,
+        tokens: &[u32],
+        most: usize,
+        end: bool,
+    ) -> Option<BlockRadixHit> {
+        let mut found = None;
+        let mut at = *tree.roots.get(&scope)?;
+        for (depth, block) in tokens
+            .chunks_exact(tree.block_tokens)
+            .take(most)
+            .enumerate()
+        {
+            let child = tree.node(at).unwrap().children.get(block);
+            let Some(child) = child.filter(|child| !tree.node(**child).unwrap().holders.is_empty())
+            else {
+                break;
+            };
+            at = *child;
+            let entries = tree
+                .node(at)
+                .unwrap()
+                .holders
+                .iter()
+                .map(|handle| (&tree.handles[handle], *handle));
+            let counted = entries.filter(|(entry, _)| !end || entry.node == at);
+            let last = counted.map(|(entry, handle)| (entry.used, handle)).max();
+            found = last
+                .map(|(_, handle)| BlockRadixHit {
+                    handle,
+                    blocks: depth + 1,
+                })
+                .or(found);
+        }
+        found
+    }
+
+    /// **A lookup that passes the holders by answers the walk that looks at each, and so does a publication's list of what it
+    /// subsumes**, over random trees of two scopes: prefixes that begin alike, handles valid at their own ends beside others, several
+    /// that end at one node, drops, a dropped handle back at another place, uses, and prompts cut and grown. (A node is one block: none
+    /// is ever split or joined.) Every node's count of ends is the number of handles that end there after every step.
+    ///
+    /// **Mutations caught:** an end counted at every node of a path, or not taken back at a drop (a shorter prefix is missed); the
+    /// last holder looked for among those that pass through; a publication that asks its own end alone.
+    #[test]
+    fn a_lookup_answers_the_walk_that_looks_at_every_holder() {
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move |bound: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % bound
+        };
+        let (mut hits, mut lookups) = (0, 0);
+        for _round in 0..400 {
+            let mut tree = BlockRadix::<u64>::new(4).unwrap();
+            let (mut held, mut gone) = (Vec::<u64>::new(), Vec::<u64>::new());
+            for step in 0..40_u64 {
+                let scope = next(2);
+                let values: Vec<u32> = (0..=next(7)).map(|_| next(2) as u32).collect();
+                let tokens = blocks(&values);
+                match next(4) {
+                    0 if !held.is_empty() => {
+                        gone.push(held.remove(next(held.len() as u64) as usize));
+                        tree.remove(*gone.last().unwrap()).unwrap();
+                    }
+                    1 if !held.is_empty() => tree.touch(held[next(held.len() as u64) as usize]),
+                    kind => {
+                        let ends = |entry: &HandleEntry<u64>, path: &[u32]| {
+                            entry.scope == scope && path.len() == entry.blocks * 4
+                        };
+                        let own_end = kind == 2;
+                        let expected: Vec<u64> =
+                            (held.iter().copied().collect::<BTreeSet<_>>().into_iter())
+                                .filter(|other| {
+                                    let path = tree.path_of(*other).unwrap();
+                                    ends(&tree.handles[other], &path)
+                                        && tokens.starts_with(&path)
+                                        && (!own_end || path == tokens)
+                                })
+                                .collect();
+                        let handle =
+                            if next(2) == 0 { gone.pop() } else { None }.unwrap_or(step + 1);
+                        let subsumed = if own_end {
+                            tree.insert_ending(&scope, &tokens, &[], handle)
+                        } else {
+                            tree.insert(&scope, &tokens, handle)
+                        };
+                        assert_eq!(subsumed.unwrap(), expected);
+                        held.push(handle);
+                    }
+                }
+                for (index, node) in tree.nodes.iter().enumerate() {
+                    let Some(node) = node else { continue };
+                    let ending = node
+                        .holders
+                        .iter()
+                        .filter(|handle| tree.handles[handle].node == index);
+                    assert_eq!(
+                        node.ending as usize,
+                        ending.count(),
+                        "the ends of node {index}"
+                    );
+                }
+                let asked: Vec<u32> = (0..=next(9)).map(|_| next(2) as u32).collect();
+                let (asked, most) = (blocks(&asked), next(9) as usize);
+                let whole = |most, end| found_by_the_whole_walk(&tree, scope, &asked, most, end);
+                assert_eq!(tree.longest(&scope, &asked), whole(usize::MAX, false));
+                assert_eq!(tree.longest_ending(&scope, &asked, most), whole(most, true));
+                lookups += 1;
+                hits += usize::from(tree.longest_ending(&scope, &asked, most).is_some());
+            }
+        }
+        assert!(
+            4 * hits > lookups,
+            "too few prompts find a prefix: {hits} of {lookups}"
+        );
     }
 
     /// **The whole walk a chain weighing must answer**: every node on a path of `handles` whose holders are all among

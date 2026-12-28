@@ -20490,6 +20490,28 @@ enum Leaving {
 /// **The prompt of a request that holds no seat yet**: who asks and its tokens, shared with the queue that holds the request.
 pub(crate) type WaitingPrompt = (RequestIdentity, std::sync::Arc<[u32]>);
 
+/// **The prefix each queued prompt would attach, kept until the tree changes** ([`ExecutorFlowRuntime::prefixes_awaited`]): a request
+/// that waits asks for its room again at every round, and a lookup reads a prompt from its beginning.
+#[derive(Default)]
+struct Awaited {
+    /// The tree's own count of changes at these lookups ([`crate::prefix_cache::SharedPrefixes::changes`]).
+    changes: u64,
+    /// By the address of a prompt's tokens and the tree it is looked up in: the tokens, held so that no other prompt gets their
+    /// address, and the prefix.
+    prompts: std::collections::BTreeMap<AwaitedKey, (std::sync::Arc<[u32]>, Option<u64>)>,
+    /// The lookups made, for a test.
+    #[cfg(test)]
+    looked_up: usize,
+}
+
+type AwaitedKey = (
+    usize,
+    (
+        crate::prefix_cache::PrefixScope,
+        crate::prefix_cache::BlockKey,
+    ),
+);
+
 /// **What the room road makes the card's room for** (`SharedRuntime::reserve_or_evict`, `give_the_card_room`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RoomFor {
@@ -23587,6 +23609,8 @@ pub struct ExecutorFlowRuntime {
     requests_behind: std::cell::Cell<usize>,
     /// The prompts of the queued requests, those put off for a leader too ([`Self::note_requests_behind`]).
     prompts_behind: RefCell<Vec<WaitingPrompt>>,
+    /// What each queued prompt would attach, as last looked up ([`Self::prefixes_awaited`]).
+    awaited: RefCell<Awaited>,
     /// Whether a prompt is put off for its model's side table ([`Self::put_prompts_off_for_the_side_table`]).
     puts_off_for_the_table: std::cell::Cell<bool>,
     /// **The ring rule's asks** ([`Self::reserve_for_request`]): how many requests asked room for a drafter ring
@@ -24435,6 +24459,7 @@ impl ExecutorFlowRuntime {
             leader_hold_waived: std::cell::Cell::new(false),
             requests_behind: std::cell::Cell::new(0),
             prompts_behind: RefCell::new(Vec::new()),
+            awaited: RefCell::new(Awaited::default()),
             puts_off_for_the_table: std::cell::Cell::new(false),
             ring_asks: std::cell::Cell::new((0, 0)),
             room_given_now: std::cell::Cell::new(false),
@@ -24659,6 +24684,11 @@ impl ExecutorFlowRuntime {
     pub fn note_requests_behind(&self, behind: usize, prompts: Vec<WaitingPrompt>) {
         self.requests_behind
             .set(behind.min(SeatContextRepr::MOST_WAITING as usize));
+        if prompts.is_empty()
+            && let Ok(mut kept) = self.awaited.try_borrow_mut()
+        {
+            kept.prompts.clear();
+        }
         self.prompts_behind.replace(prompts);
     }
 
@@ -26391,7 +26421,8 @@ impl ExecutorFlowRuntime {
         }
     }
 
-    /// **The cached prefixes that would close `gap` blocks of room**, oldest first, each with the
+    /// **The cached prefixes that would close `gap` blocks of room**, oldest first and for a request ([`RoomFor::Request`])
+    /// those a queued one would attach behind all others ([`Self::prefixes_awaited`]), each with the
     /// blocks it is the last holder of; only those that free a block, and no more of them than the
     /// gap needs. Empty when the cache is not live or the backend cannot say what a handle frees.
     /// `room_for` says whether the room road spills them ([`RoomFor::Request`]) or exports them ([`RoomFor::Import`]).
@@ -26399,7 +26430,7 @@ impl ExecutorFlowRuntime {
         if gap == 0 || !self.cache_live() {
             return Vec::new();
         }
-        let candidates = self
+        let mut candidates = self
             .shared
             .try_borrow()
             .map(|shared| shared.room_candidates())
@@ -26408,9 +26439,15 @@ impl ExecutorFlowRuntime {
             return Vec::new();
         };
         let awaited = match room_for {
-            RoomFor::BesideTheWaiting if !candidates.is_empty() => self.prefixes_awaited(),
+            RoomFor::BesideTheWaiting | RoomFor::Request if !candidates.is_empty() => {
+                self.prefixes_awaited()
+            }
             _ => std::collections::BTreeSet::new(),
         };
+        // (last and not never: a request that found no room at all would wait behind the ones the prefix is kept for)
+        if room_for == RoomFor::Request {
+            candidates.sort_by_key(|handle| awaited.contains(handle));
+        }
         let staged_open = self.a_staged_request_is_open();
         // **a spill is weighed only within the store's room for it** (the 106K Qwen 3.8 27B turn of 2026-12-09: a store of
         // one window has none past a live request's window, so [`Self::spill_cached_prefixes`] spilled nothing, while a
@@ -27629,6 +27666,19 @@ impl ExecutorFlowRuntime {
             .expect("the spill was asked")
     }
 
+    /// Gives one cached prefix back, for a test.
+    #[cfg(test)]
+    pub(crate) fn drop_prefix_for_test(&self, handle: u64) {
+        (self.give_back_unkept(&[(handle, 0)])).expect("the prefix goes");
+    }
+
+    /// The prefixes awaited and how many lookups have been made for them in all, for a test ([`Self::prefixes_awaited`]).
+    #[cfg(test)]
+    pub(crate) fn prefixes_awaited_for_test(&self) -> (Vec<u64>, usize) {
+        let awaited = self.prefixes_awaited().into_iter().collect();
+        (awaited, self.awaited.borrow().looked_up)
+    }
+
     /// [`Self::give_cached_room_for_a_busy_step`], for a test.
     #[cfg(test)]
     pub(crate) fn give_cached_room_for_a_busy_step_for_test(&self, gap: usize) -> bool {
@@ -28815,17 +28865,43 @@ impl ExecutorFlowRuntime {
         Ok(())
     }
 
-    /// The cached prefixes the queued requests would attach were each seated now ([`Self::note_requests_behind`]). Looked up
-    /// when a gap is to be closed and never kept: a seating or a publication before it changes the answer.
+    /// The cached prefixes the queued requests would attach were each seated now ([`Self::note_requests_behind`]). A prompt is
+    /// looked up when a gap is to be closed, and again only once the tree has changed: a seating, a publication and a drop
+    /// before it change the answer.
     fn prefixes_awaited(&self) -> std::collections::BTreeSet<u64> {
-        let (Ok(prompts), Ok(shared)) =
-            (self.prompts_behind.try_borrow(), self.shared.try_borrow())
-        else {
+        let (Ok(prompts), Ok(shared), Ok(mut kept)) = (
+            self.prompts_behind.try_borrow(),
+            self.shared.try_borrow(),
+            self.awaited.try_borrow_mut(),
+        ) else {
             return std::collections::BTreeSet::new();
         };
-        prompts
-            .iter()
-            .filter_map(|(asking, tokens)| shared.would_attach(self.prefix_key(*asking)?, tokens))
+        let mut before = std::mem::take(&mut kept.prompts);
+        if kept.changes != shared.changes() {
+            before.clear();
+            kept.changes = shared.changes();
+        }
+        for (asking, tokens) in prompts.iter() {
+            let Some(key) = self.prefix_key(*asking) else {
+                continue;
+            };
+            let at = (tokens.as_ptr().addr(), key);
+            let known = before.remove(&at);
+            let prompt = known.unwrap_or_else(|| {
+                #[cfg(test)]
+                {
+                    kept.looked_up += 1;
+                }
+                (
+                    std::sync::Arc::clone(tokens),
+                    shared.would_attach(key, tokens),
+                )
+            });
+            kept.prompts.insert(at, prompt);
+        }
+        kept.prompts
+            .values()
+            .filter_map(|(_, prefix)| *prefix)
             .collect()
     }
 

@@ -1987,7 +1987,8 @@ impl SharedPrefixes {
     /// **The positions `handle` holds**, `None` for a handle the tree does not hold.
     #[must_use]
     pub fn positions_of(&self, handle: u64) -> Option<usize> {
-        self.tree.path_of(handle).map(|path| path.len())
+        let blocks = self.tree.blocks_of(handle)?;
+        Some(blocks.saturating_mul(self.tree.block_tokens()))
     }
 
     /// **The request `handle`'s scope admits**, as a word naming no request asks for it (a demotion's export, a spill into
@@ -2067,6 +2068,12 @@ impl SharedPrefixes {
     #[must_use]
     pub fn would_attach(&self, key: (PrefixScope, BlockKey), tokens: &[u32]) -> Option<u64> {
         self.longest(key, tokens).map(|(handle, _)| handle)
+    }
+
+    /// **A number that moves whenever [`Self::would_attach`] could answer otherwise** ([`BlockRadix::changes`]).
+    #[must_use]
+    pub const fn changes(&self) -> u64 {
+        self.tree.changes()
     }
 
     /// **How many tokens of a prompt this cache holds for `scope`, without touching it** (data-
