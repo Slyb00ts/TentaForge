@@ -8248,6 +8248,89 @@ fn a_partial_batched_prefill_abandons_its_seats_and_a_refused_one_does_not() {
     fixture.shutdown();
 }
 
+/// **Every word that steps a seat tells a device lost inside it as the loss**, not as its own request's fault (the review
+/// of the 3090's threads, 2026-12-28: a packed prompt call asked the device after a `PARTIAL`, a lone prompt's chunk run and
+/// a decode did not, so their requests were told 500 and the loss was found by a later word). The word cut short, and
+/// the next word on its seat, answer [`crate::error::ServingRefusal::DeviceLost`]; with the device standing they answer
+/// the backend's own refusal.
+///
+/// **Mutation.** Ask the device in the packed call alone, or give the seats up as a word's fault: each fails.
+#[test]
+fn a_word_the_device_was_lost_in_is_the_loss_on_every_road() {
+    use crate::error::ServingRefusal;
+    use crate::execute::{BatchedStep, PrefillChunk};
+    use tenta_device::plugin::Status;
+    use tenta_device::plugin::groups::GroupFunction;
+    type Road = fn(&mut AdapterModelStepExecutor, [RequestSlotId; 2]) -> ServingRefusal;
+    let roads: [(&str, GroupFunction, Road); 3] = [
+        (
+            "a chunk run",
+            GroupFunction::PrefillChunkRun,
+            |executor, [slot, _]| {
+                assert!(executor.runs_chunk_runs(), "the fixture runs no chunk run");
+                let chunk = |from: u64, decides| PrefillChunk {
+                    slot,
+                    first_position: from,
+                    tokens: vec![1; fixture::FIXTURE_BLOCK_POSITIONS as usize],
+                    decides,
+                    prompt_end: 2 * fixture::FIXTURE_BLOCK_POSITIONS,
+                };
+                let run = [
+                    chunk(0, false),
+                    chunk(fixture::FIXTURE_BLOCK_POSITIONS, true),
+                ];
+                executor.prepare_chunk_run(&run, &[]).expect_err("the run")
+            },
+        ),
+        (
+            "a lone step",
+            GroupFunction::StepRows,
+            |executor, [slot, _]| {
+                ModelStepExecutor::decode(executor, slot, 5, 0).expect_err("the step")
+            },
+        ),
+        (
+            "a batched step",
+            GroupFunction::StepRows,
+            |executor, seats| {
+                let steps = seats.map(|slot| BatchedStep {
+                    slot,
+                    token: 5,
+                    position: 0,
+                });
+                executor.decode_batched(&steps).expect_err("the batch")
+            },
+        ),
+    ];
+    for (road, function, word) in roads {
+        for lost in [false, true] {
+            let (mut fixture, mut executor, _binding) =
+                create_model_bound_executor_with_seats(8, 2);
+            let seats = [0, 1].map(RequestSlotId::new);
+            for slot in seats {
+                assert_eq!(executor.reserve_seat(slot, 64).expect("an answer"), None);
+            }
+            if lost {
+                fixture::refuse_and_lose_with(function, Status::PARTIAL);
+            } else {
+                fixture::refuse_only_with(function, Status::PARTIAL);
+            }
+            let told = word(&mut executor, seats);
+            let next = ModelStepExecutor::decode(&mut executor, seats[0], 5, 0)
+                .expect_err("a cut word's seat stepped on");
+            for (which, refusal) in [("the word", &told), ("its seat's next word", &next)] {
+                assert_eq!(
+                    matches!(refusal, ServingRefusal::DeviceLost { .. }),
+                    lost,
+                    "{road}, {which}, device lost {lost}: {refusal:?}"
+                );
+            }
+            fixture::refuse_only(None);
+            fixture.shutdown();
+        }
+    }
+}
+
 /// **A seat marked for the argmax is answered with the device's pick in a batch that answers the
 /// other seats their rows** (ADR-0063): the pick equals the scan of the row the plain word answers,
 /// the unmarked seat's row is unchanged, and the pick is taken once.

@@ -5653,6 +5653,11 @@ impl AdapterModelStepExecutor {
     /// staged request), the cut was for room, [`ServingRefusal::StepCutForRoom`]: not the caller's fault, answered
     /// "not now". Any other record, or none, is the backend's refusal in its own words. `None` for a refusal that
     /// is not a plugin's `PARTIAL`.
+    ///
+    /// **A word cut short by the device's loss is the loss** ([`ServingRefusal::DeviceLost`], whatever the record says; the
+    /// 3090's F4 check of 2026-11-16: a tensor group fenced inside a prefill answered `PARTIAL`, and the request was told
+    /// 400 while every later one was told 503): the device is asked once ([`Self::device_lost_now`]), here for every word
+    /// that steps a seat, where a packed prompt call alone asked before 2026-12-28.
     fn step_cut_short(
         &self,
         subject: &'static str,
@@ -5678,6 +5683,10 @@ impl AdapterModelStepExecutor {
             .as_ref()
             .is_some_and(|record| names_room(record.code, record.text().unwrap_or("")));
         let reason = refusal_with_reason(refusal, record);
+        // (the record is read before this question, whose own answer may write another)
+        if self.device_lost_now() {
+            return Some(ServingRefusal::DeviceLost { subject, reason });
+        }
         Some(if for_room {
             self.tell(&ExecutorEvent::StepCutForRoom { subject });
             ServingRefusal::StepCutForRoom { subject, reason }
@@ -5700,10 +5709,7 @@ impl AdapterModelStepExecutor {
         if self.last_word_cut.borrow().as_deref() != Some(cause.as_str()) {
             return;
         }
-        let by = match refused {
-            ServingRefusal::StepCutForRoom { .. } => PoisonedBy::Room,
-            _ => PoisonedBy::Word,
-        };
+        let by = PoisonedBy::of(refused);
         for slot in slots {
             self.poison_causes
                 .borrow_mut()
@@ -10306,12 +10312,15 @@ impl AdapterModelStepExecutor {
         }
     }
 
-    /// **Whether the device is lost now**: the session fenced, or a read of `slot`'s capacity answered the device's loss. Asked
-    /// once after a call cut short (`PARTIAL`), so a fence inside the call is told as the loss it is.
-    fn device_lost_now(&self, slot: RequestSlotId) -> bool {
+    /// **Whether the device is lost now**: the session fenced, or a read of the workspace seat's capacity answered the
+    /// device's loss. Asked once after a word cut short (`PARTIAL`, [`Self::step_cut_short`]), so a fence inside the word is
+    /// told as the loss it is.
+    fn device_lost_now(&self) -> bool {
         if self.resources.execution().terminally_fenced() {
             return true;
         }
+        // (no seat is acquired for the question: the workspace's own, held since the load)
+        let slot = RequestSlotId::new(self.anchor.get().unwrap_or(0));
         let Ok(seat) = self.seat_context(slot) else {
             return false;
         };
@@ -15215,7 +15224,7 @@ impl AdapterModelStepExecutor {
                 self.poisoned.borrow_mut().push(slot);
                 self.poison_causes
                     .borrow_mut()
-                    .insert(slot.get(), (refused.to_string(), PoisonedBy::Word));
+                    .insert(slot.get(), (refused.to_string(), PoisonedBy::of(&refused)));
                 return Err(refused);
             }
             if completed == 0 {
@@ -15589,7 +15598,7 @@ impl AdapterModelStepExecutor {
                 // **A failure after the call began to run leaves its seats where nothing can say**
                 // (ADR-0058 amendment, `Status::PARTIAL`): none of them steps again until it is
                 // released. Any other refusal moved nothing and is the caller's to fall back from.
-                let mut refused = self.plugin_step_refusal(subject, &refusal);
+                let refused = self.plugin_step_refusal(subject, &refusal);
                 if matches!(
                     refusal,
                     tenta_device::plugin::PluginRefusal::PluginRefused {
@@ -15599,26 +15608,9 @@ impl AdapterModelStepExecutor {
                     }
                 ) {
                     self.poisoned.borrow_mut().extend(slots.iter().copied());
-                    // **a call cut short by the device's loss is the loss** (the 3090's F4 check, 2026-11-16: a tensor group
-                    // fenced inside a prefill answered `PARTIAL`, and the request was told 400 while every later one was told
-                    // 503): the device is asked once, and a fence it answers makes this refusal and every later word on these
-                    // seats the device's loss
-                    let lost = slots
-                        .first()
-                        .is_some_and(|slot| self.device_lost_now(*slot));
-                    if lost {
-                        refused = ServingRefusal::DeviceLost {
-                            subject,
-                            reason: refused.to_string(),
-                        };
-                    }
                     // the backend's own refusal (its group 39 reason included) is what a later word on these seats names
                     let cause = refused.to_string();
-                    let by = match &refused {
-                        ServingRefusal::DeviceLost { .. } => PoisonedBy::Loss,
-                        ServingRefusal::StepCutForRoom { .. } => PoisonedBy::Room,
-                        _ => PoisonedBy::Word,
-                    };
+                    let by = PoisonedBy::of(&refused);
                     let mut causes = self.poison_causes.borrow_mut();
                     for slot in &slots {
                         causes.insert(slot.get(), (cause.clone(), by));
@@ -16070,6 +16062,17 @@ enum PoisonedBy {
     Loss,
     /// A word cut short for want of room ([`ServingRefusal::StepCutForRoom`]).
     Room,
+}
+
+impl PoisonedBy {
+    /// What `refused`, the answer of a word cut short after it began, gives its seats up for.
+    const fn of(refused: &ServingRefusal) -> Self {
+        match refused {
+            ServingRefusal::DeviceLost { .. } => Self::Loss,
+            ServingRefusal::StepCutForRoom { .. } => Self::Room,
+            _ => Self::Word,
+        }
+    }
 }
 
 /// **Whether an open's first promise was priced over the context its seat is about to drop** (the GB10's served cell of
