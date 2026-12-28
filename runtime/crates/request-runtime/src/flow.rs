@@ -775,9 +775,10 @@ impl<S: StepCommitStore, B: FlowBackend> RequestFlow<S, B> {
     /// pinned chunks in order, each cut where [`Self::prefill_chunks`] would cut it, as the backend spells them; fewer
     /// where the prompt ends first or the backend cannot name one, empty where [`Self::pending_prefill`] is `None`. The
     /// run ends with the chunk ending where the backend publishes a handle ([`crate::stub::FlowBackend::publishes_at`]):
-    /// the seat stands exactly there when that chunk lands.
+    /// the seat stands exactly there when that chunk lands. With `past` it goes on behind one: a run that a device has begun
+    /// is named as it was, whatever has been asked of the backend since.
     #[must_use]
-    pub fn pending_prefill_run(&self, most: usize) -> Vec<crate::stub::PendingPrefill> {
+    pub fn pending_prefill_run(&self, most: usize, past: bool) -> Vec<crate::stub::PendingPrefill> {
         let mut run = Vec::new();
         if self.cancelled || self.outcome.is_some() {
             return run;
@@ -791,7 +792,7 @@ impl<S: StepCommitStore, B: FlowBackend> RequestFlow<S, B> {
             };
             run.push(chunk);
             from = to;
-            if self.backend.publishes_at(to as u64) {
+            if !past && self.backend.publishes_at(to as u64) {
                 break;
             }
         }

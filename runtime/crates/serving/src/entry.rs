@@ -4215,16 +4215,18 @@ impl<R: FlowRuntime> InFlightGeneration<R> {
 
     /// **What this request's next `most` prefill chunks would ask the device for** (ABI 72, group 48): its own next
     /// pinned chunks in order, as the backend spells them, for one prompt chunk run
-    /// ([`crate::ports::FlowRuntime::prepare_chunk_run`]); each is then taken by [`Self::prefill_slice`] as before.
+    /// ([`crate::ports::FlowRuntime::prepare_chunk_run`]); each is then taken by [`Self::prefill_slice`] as before. The run
+    /// ends where a handle is published, and with `past` goes on behind it.
     #[must_use]
     pub fn pending_prefill_run(
         &self,
         most: usize,
+        past: bool,
     ) -> Vec<tenta_request_runtime::stub::PendingPrefill> {
         if self.picture().is_some() {
             return Vec::new();
         }
-        self.flow.pending_prefill_run(most)
+        self.flow.pending_prefill_run(most, past)
     }
 
     /// **Steps 11 and 12 for at most `most` chunks**, resuming where the last slice stopped.

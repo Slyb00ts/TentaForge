@@ -370,6 +370,266 @@ fn a_run_whose_request_leaves_lapses() {
     assert_eq!(left.given_back, stays.given_back + 1);
 }
 
+/// A prompt that shares its first `shared` tokens with [`prompt_of`]`(120)`, up to a few, and goes on alone.
+fn sharing(shared: usize) -> ServingRequest {
+    let content = "Hello ".repeat(shared / 6) + &"other ".repeat(70);
+    ServingRequest::generation(credential(), MODEL, vec![PromptTurn::of("user", &content)])
+}
+
+/// What happens behind a segment of [`a_wanted_run`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Then {
+    /// A prompt arrives that shares so many tokens with the long one: it is asked again behind every turn until it is seated.
+    Shares(usize),
+    /// The long prompt's client leaves.
+    Leaves,
+    /// The long prompt goes out to host memory.
+    GoesOut,
+}
+
+/// What [`a_wanted_run`] left.
+struct Wanted {
+    /// The first position and the chunks of each run of the long prompt that ended.
+    ended: Vec<(u64, usize)>,
+    /// The segments offered up to the end of the long prompt's last run.
+    offers: usize,
+    /// The prompt calls made before the last of them, and in all.
+    calls: (usize, usize),
+    /// The answers of the long prompt and of those that share its beginning, by their arrival, and the tokens that each
+    /// attached.
+    answers: Vec<(Vec<u32>, usize)>,
+    /// The end of every handle that was published.
+    published: Vec<usize>,
+}
+
+impl Wanted {
+    /// The long prompt's segments waited for one call each, its runs for as many as the guard against starvation lets pass,
+    /// and more calls came behind the last.
+    fn ends_beside_the_stream(&self) {
+        let (ahead, all) = self.calls;
+        let most = self.offers + self.ended.len() * crate::concurrent::PREFILL_STARVATION_SLICES;
+        assert!(
+            ahead <= most,
+            "{ahead} calls before {} segments",
+            self.offers
+        );
+        assert!(
+            ahead + 3 < all,
+            "{ahead} calls of {all}: the stream ended first"
+        );
+    }
+}
+
+/// **A prompt of six chunks in runs of at most `word` tokens and four segments of 100 ms, over a model of snapshots, beside
+/// a prompt of one chunk that arrives behind every turn**, 60 of them. `then` says what else happens behind which segment. With
+/// `known` another prompt of that length has gone first, so the server knows what a run takes.
+fn a_wanted_run(word: usize, known: bool, then: &[(usize, Then)]) -> Wanted {
+    const STREAM: usize = 60;
+    let clients = 1 + STREAM + then.len();
+    // the long prompt's answer has two tokens, every other ends with its first: beside a seat that writes, no run starts
+    let own = u32::from(known);
+    let answer = |seat: usize| {
+        if seat == own as usize {
+            [1, 2, super::SCRIPT_END_OF_SEQUENCE].repeat(STREAM)
+        } else {
+            vec![super::SCRIPT_END_OF_SEQUENCE; STREAM]
+        }
+    };
+    let scripts = (0..clients).map(answer).collect();
+    let mut steps = ScriptedSteps::new(Vec::new())
+        .holding(scripts)
+        .parking()
+        .packing_prefill()
+        .stopping_runs(4)
+        .not_rewinding()
+        .snapshotting(8)
+        .on_virtual_time();
+    steps.segment_pause = Duration::from_millis(100);
+    let clients = u32::try_from(clients).expect("a few");
+    let mut world = ConcurrentWorld::wide(steps, false, clients).expect("a world");
+    world.serving.set_prefill_slice(Duration::from_secs(3600));
+    world.serving.set_rules(&crate::concurrent::BackendRules {
+        chunk_run: true,
+        run_word: word,
+        run_segment: Some(Duration::from_millis(250)),
+        ..crate::concurrent::BackendRules::UNBATCHED
+    });
+    if known {
+        let other = "world ".repeat(120);
+        let other =
+            ServingRequest::generation(credential(), MODEL, vec![PromptTurn::of("user", &other)]);
+        world.seat(&other).expect("another long prompt");
+        drain(&mut world);
+        world.serving.take_answers();
+        let mut steps = world.steps.borrow_mut();
+        steps.chunk_run_calls.clear();
+        steps.run_offers.clear();
+        steps.share_calls.clear();
+    }
+    let long = world.seat(&prompt_of(120)).expect("the long prompt");
+    let mut asked: Vec<(ServingRequest, Option<tenta_core_types::RequestId>)> = Vec::new();
+    let (mut answers, mut seen, mut runs, mut offers) = (Vec::new(), 0, 0, 0);
+    for turn in 1..=2_000 {
+        world.advance().expect("a turn");
+        let segments = world.steps.borrow().run_offers.len();
+        let now = seen + 1..=segments;
+        seen = segments;
+        for (_, what) in then.iter().filter(|(at, _)| now.contains(at)) {
+            match what {
+                Then::Shares(tokens) => asked.push((sharing(*tokens), None)),
+                Then::Leaves => {
+                    let gone = ServingRefusal::ExecutorRefused {
+                        subject: "a client",
+                        reason: "left".to_owned(),
+                    };
+                    let left = world.serving.abandon(long, gone, &world.runtime);
+                    assert!(matches!(left, Ok(true)), "{left:?}");
+                }
+                Then::GoesOut => {
+                    let gone = world
+                        .serving
+                        .swap_a_prompt_out_for_test(&world.runtime, own);
+                    assert!(gone, "the long prompt went out");
+                }
+            }
+        }
+        for (request, seated) in asked.iter_mut().filter(|(_, seated)| seated.is_none()) {
+            match world.seat(request) {
+                Ok(identifier) => *seated = Some(identifier),
+                // (nobody is seated while a prompt that went out waits for its room)
+                Err(
+                    ServingRefusal::PrefixLeaderPrefilling { .. }
+                    | ServingRefusal::KvPoolExhausted { .. },
+                ) => {}
+                Err(refusal) => panic!("refused: {refusal}"),
+            }
+        }
+        if turn <= STREAM {
+            match world.seat(&prompt_of(1 + turn % 10)) {
+                Ok(_) | Err(ServingRefusal::KvPoolExhausted { .. }) => {}
+                Err(refusal) => panic!("refused: {refusal}"),
+            }
+        }
+        answers.extend(world.serving.take_answers());
+        let steps = world.steps.borrow();
+        let ended = steps.chunk_run_calls.iter();
+        let ended = ended.filter(|run| run[0].0 == own).count();
+        if ended > runs && answers.iter().all(|answer| answer.request() != long) {
+            (runs, offers) = (ended, steps.run_offers.len());
+        }
+        drop(steps);
+        if turn > STREAM && world.serving.in_flight() == 0 {
+            break;
+        }
+    }
+    let failures = world.serving.take_failures();
+    assert!(failures.is_empty(), "{failures:?}");
+    let named = std::iter::once(Some(long)).chain(asked.iter().map(|(_, seated)| *seated));
+    let answers = named
+        .filter_map(|request| {
+            let own = answers.iter().find(|own| Some(own.request()) == request)?;
+            Some((own.committed_tokens().to_vec(), own.reused_prefix_tokens()))
+        })
+        .collect();
+    let published = super::share_words(&world, "publish");
+    let steps = world.steps.borrow();
+    let ahead = steps.run_offers.get(offers.wrapping_sub(1));
+    let own = steps.chunk_run_calls.iter().filter(|run| run[0].0 == own);
+    Wanted {
+        ended: own.take(runs).map(|run| (run[0].1, run.len())).collect(),
+        offers,
+        calls: (ahead.map_or(0, |own| own.0), steps.prefill_calls.len()),
+        answers,
+        published: published.iter().map(|(_, _, at)| *at).collect(),
+    }
+}
+
+/// **A boundary wanted inside a run that stands gives the run up, and its prompt is answered beside prompts that keep
+/// arriving** (ABI 93): a prompt that shares three chunks arrives between two segments and waits for the snapshot there.
+/// The next run ends at it, and the prompt attaches it. It is the first run of its server, so nothing says how far it was.
+///
+/// **Mutation.** Leave the run as it stands while its chunks no longer count as offered: its seat rides no call and has no
+/// segment, both prompts wait until the stream has ended, and this fails.
+#[test]
+fn a_run_that_a_newcomer_wants_a_boundary_of_ends_there() {
+    let plain = a_wanted_run(2_048, false, &[]);
+    assert_eq!(plain.ended[0].0, 0);
+    assert!(plain.ended[0].1 > 3, "{:?}", plain.ended);
+    let wanted = a_wanted_run(2_048, false, &[(1, Then::Shares(400))]);
+    assert_eq!(wanted.ended[0], (0, 3), "{:?}", wanted.ended);
+    wanted.ends_beside_the_stream();
+    assert_eq!(wanted.published[0], 384, "{:?}", wanted.published);
+    assert_eq!(wanted.answers.len(), 2);
+    assert_eq!(wanted.answers[1].1, 384, "the newcomer attached it");
+    assert_eq!(wanted.answers[0].0, plain.answers[0].0);
+}
+
+/// **A run that has had most of its time ends as it began** (ABI 93), once the server knows what one takes. The boundary
+/// that it wrote past is not published by it, and the newcomer is seated without.
+///
+/// **Mutation.** Give every such run up: it begins anew behind three of four segments, and this fails.
+#[test]
+fn a_run_that_is_half_done_is_not_given_up() {
+    let plain = a_wanted_run(2_048, true, &[]);
+    let late = a_wanted_run(2_048, true, &[(3, Then::Shares(400))]);
+    assert_eq!(late.ended[0], plain.ended[0]);
+    assert_eq!(late.offers, plain.offers);
+    // its own end first; the newcomer, seated without, publishes what it wrote itself
+    assert_eq!(late.published[0], 640, "{:?}", late.published);
+    assert_eq!(late.answers.len(), 2);
+    assert_eq!(late.answers[1].1, 0, "there was nothing to attach");
+    assert_eq!(late.answers[0].0, plain.answers[0].0);
+    let early = a_wanted_run(2_048, true, &[(1, Then::Shares(400))]);
+    assert_eq!(early.ended[0], (0, 3), "{:?}", early.ended);
+}
+
+/// **Boundaries that keep changing cost a prompt one beginning** (ABI 93): a second newcomer wants an earlier one of the run
+/// that began anew, and that run goes on.
+///
+/// **Mutation.** Forget the run that was given up: the third run ends at the first chunk, and this fails.
+#[test]
+fn a_run_is_given_up_once_at_a_position() {
+    let twice = a_wanted_run(
+        2_048,
+        false,
+        &[(1, Then::Shares(400)), (3, Then::Shares(150))],
+    );
+    assert_eq!(twice.ended[0], (0, 3), "{:?}", twice.ended);
+    twice.ends_beside_the_stream();
+    assert_eq!(twice.answers.len(), 3);
+}
+
+/// **A run whose boundary is wanted leaves with its seat** (ABI 93): its client goes, or its seat is swapped out, between
+/// two segments. The newcomer is answered; a prompt that comes back begins its run anew and answers what it always did.
+///
+/// A run that had two of its four segments when it went out has had none of them when it comes back, so a boundary wanted
+/// behind its next segment still ends it.
+///
+/// **Mutation.** Keep the record of a run whose seat went out: it comes back as half done, writes past the boundary, and this
+/// fails.
+#[test]
+fn a_run_whose_boundary_is_wanted_leaves_with_its_seat() {
+    let left = a_wanted_run(2_048, false, &[(1, Then::Shares(400)), (1, Then::Leaves)]);
+    assert_eq!(left.answers.len(), 1, "the newcomer alone");
+    assert_eq!(left.answers[0].1, 0, "nobody published for it");
+    let plain = a_wanted_run(384, false, &[]);
+    let second = |runs: &Wanted| runs.ended.iter().any(|run| run.0 == 384);
+    assert!(second(&plain), "{:?}", plain.ended);
+    let out = a_wanted_run(384, false, &[(5, Then::Shares(530)), (5, Then::GoesOut)]);
+    assert_eq!(out.answers.len(), 2);
+    assert_eq!(out.answers[0].0, plain.answers[0].0);
+    let back = a_wanted_run(384, false, &[(6, Then::GoesOut), (7, Then::Shares(530))]);
+    // (one chunk is left up to the boundary, and that is no run)
+    assert!(
+        back.ended.iter().all(|run| run.0 != 384),
+        "{:?}",
+        back.ended
+    );
+    assert_eq!(back.answers.len(), 2);
+    assert_eq!(back.answers[1].1, 512, "the newcomer attached it");
+    assert_eq!(back.answers[0].0, plain.answers[0].0);
+}
+
 /// **A prompt beside another seat stays one chunk a word** (ABI 72, the coordinator's rule: the decode gap never
 /// grows): two seated prompts, one short and one long, are never written as a run while both are seated, and the
 /// answers are those of the road with no run.

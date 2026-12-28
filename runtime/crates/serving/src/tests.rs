@@ -3388,6 +3388,8 @@ struct ScriptedSteps {
     /// **The segments that a run under a budget takes** (ABI 93; zero or one: it is written whole), the run held between two
     /// of them and the segments it had, and for every segment the prompt calls made before it and its budget.
     run_segments: usize,
+    /// What each segment of a run takes.
+    segment_pause: Duration,
     held_run: Option<(Vec<(u32, u64)>, usize)>,
     run_offers: Vec<(usize, u16)>,
     /// **Its prompt passes cut by their layers** (ABI 80, [`Self::cutting_passes`]): the segments a pass of one chunk
@@ -3813,6 +3815,7 @@ impl ScriptedSteps {
             chunk_run_stop: None,
             chunk_run_overcount: 0,
             run_segments: 0,
+            segment_pause: Duration::ZERO,
             held_run: None,
             run_offers: Vec::new(),
             cut_segments: 0,
@@ -5671,6 +5674,9 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
         handle: u64,
     ) -> crate::error::ServingResult<bool> {
         self.park_calls.push(("park", handle));
+        // a word that moves a run's seat gives the run up (ABI 93)
+        let run = self.held_run.take();
+        self.held_run = run.filter(|(run, _)| run.iter().all(|(of, _)| *of != slot.get()));
         // **No seat is parked while a riding row is held** (TF-P02-128): its seat stands a
         // position ahead of its flow on a real device until it claims the row.
         if !self.mixed_held.is_empty() {
@@ -7288,6 +7294,9 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
             _ => 1,
         };
         self.run_offers.push((self.prefill_calls.len(), cut_ms));
+        if !self.segment_pause.is_zero() {
+            self.spend(self.segment_pause);
+        }
         if cut_ms > 0 && ran < self.run_segments {
             self.held_run = Some((key, ran));
             return Ok(crate::execute::PrefillCut::Cut);
