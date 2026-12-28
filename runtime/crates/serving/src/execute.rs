@@ -20658,6 +20658,8 @@ pub(crate) struct CopiedBeside {
 struct CopyFootprint {
     freed: usize,
     held: u64,
+    /// A reservation needs this copy's blocks once its submitted work drains.
+    yield_to_request: bool,
 }
 
 /// **How a copy ahead of need stands in the tier below** ([`ExecutorFlowRuntime::ask_a_copy_below`]).
@@ -27242,6 +27244,27 @@ impl ExecutorFlowRuntime {
                 .try_borrow_mut()
                 .ok()
                 .and_then(|mut copies| copies.remove(&handle));
+            // Collection runs before the watermark and before a displaced writer
+            // retries its reservation. Leave the cancelled prefix eligible for
+            // copying here and the watermark can pin it again at every boundary.
+            // A successful export still takes the normal path. An unrelated
+            // failed export is no reason to discard a cached prefix.
+            if image.is_none()
+                && pending.is_some()
+                && copy.is_some_and(|cost| cost.yield_to_request)
+                && self.never_come_back(handle)
+                && self
+                    .shared
+                    .try_borrow()
+                    .is_ok_and(|shared| shared.room_candidates().contains(&handle))
+                && !executor.moving_prefix(handle)
+                && let Some((freed, _)) =
+                    executor.prefix_holding(RequestSlotId::new(0), Some(handle))
+            {
+                drop(executor);
+                self.reclaim_cached(&[(handle, freed)], "reserve")?;
+                continue;
+            }
             let (Some(image), Some((entry, freed))) = (image, pending) else {
                 continue;
             };
@@ -29321,7 +29344,14 @@ impl ExecutorFlowRuntime {
         let moving = leaving == Leaving::Moving;
         if moving && let Ok(mut copies) = self.copies_below.try_borrow_mut() {
             let held = crate::tier_moves::held_in_grains(asked.unwrap_or(0));
-            copies.insert(handle, CopyFootprint { freed, held });
+            copies.insert(
+                handle,
+                CopyFootprint {
+                    freed,
+                    held,
+                    yield_to_request: false,
+                },
+            );
         }
         Ok((moving, asked))
     }
@@ -29490,8 +29520,13 @@ impl ExecutorFlowRuntime {
         if copying.is_empty() || frees < short {
             return None;
         }
-        if let Ok(mut executor) = self.executor.try_borrow_mut() {
-            for (handle, _) in copying {
+        let mut executor = self.executor.try_borrow_mut().ok()?;
+        let mut copies = self.copies_below.try_borrow_mut().ok()?;
+        for (handle, _) in copying {
+            if let Some(copy) = copies.get_mut(&handle)
+                && !copy.yield_to_request
+            {
+                copy.yield_to_request = true;
                 executor.give_up_copy(handle);
             }
         }

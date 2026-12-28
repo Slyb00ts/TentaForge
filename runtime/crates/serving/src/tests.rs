@@ -26218,14 +26218,9 @@ fn one_dear_ask_for_a_copy_does_not_end_the_copies() {
     );
 }
 
-/// **A request that needs a first turn's blocks before its copy landed gives the copy up** (the same amendment): it is told
-/// that room is coming, the copy ends with no image and the tier finds nothing of it, and asked again the request is
-/// answered, the prefix dropped as one never copied.
-///
-/// **Mutation.** Leave the copy running (`give_up_first_turns` answering `None`): the request waits as for a full pool.
-/// Keep a given-up image: the tier finds it.
-#[test]
-fn a_request_short_of_a_copying_first_turns_blocks_gives_the_copy_up() {
+/// A request needs a first turn's blocks. The copy has been asked to stop but
+/// the device still holds it, so the request must retry after collection.
+fn copy_asked_to_yield() -> (ConcurrentWorld, u64, ServingRequest) {
     let (mut world, published) = first_turns_beside_a_live_request(1);
     crate::ports::FlowRuntime::move_tiers(&world.runtime).expect("tiers moved");
     let copying = share_words(&world, "enqueue-export");
@@ -26243,18 +26238,98 @@ fn a_request_short_of_a_copying_first_turns_blocks_gives_the_copy_up() {
         matches!(refused, Err(ServingRefusal::TierRoomComing { .. })),
         "{refused:?}"
     );
-    assert_eq!(share_words(&world, "give-up")[0].0, copying[0].0);
+    assert_eq!(published, [copying[0].0]);
+    assert!(matches!(
+        world.seat(&asking),
+        Err(ServingRefusal::TierRoomComing { .. })
+    ));
+    assert_eq!(share_words(&world, "give-up"), [(published[0], 0, 0)]);
+    assert!(share_words(&world, "drop").is_empty());
+    (world, published[0], asking)
+}
+
+/// A request that needs a first turn's blocks can take them as soon as the
+/// cancelled copy has drained (ADR-0052, 26 December, decision 2).
+#[test]
+fn a_request_short_of_a_copying_first_turns_blocks_gives_the_copy_up() {
+    let (mut world, published, asking) = copy_asked_to_yield();
+    let copying = share_words(&world, "enqueue-export");
     for _ in 0..8 {
-        crate::ports::FlowRuntime::move_imports(&world.runtime).expect("moves collected");
+        // A real boundary collects the cancelled copy, then runs the watermark
+        // before retrying the reservation that needs these blocks.
+        crate::ports::FlowRuntime::move_tiers(&world.runtime).expect("tiers moved");
     }
+    assert_eq!(
+        share_words(&world, "enqueue-export"),
+        copying,
+        "the watermark started another copy before the waiting request could run"
+    );
     let tiers = world.runtime.prefix_tier_counts().expect("tiers below");
     assert_eq!(tiers.demoted, 0, "half an image was kept: {tiers:?}");
     world.seat(&asking).expect("the room came");
-    let dropped = share_words(&world, "drop");
-    assert!(
-        published
-            .iter()
-            .all(|handle| dropped.iter().any(|(gone, ..)| gone == handle))
+    assert_eq!(share_words(&world, "drop").len(), 1);
+    assert_eq!(share_words(&world, "drop")[0].0, published);
+}
+
+/// The request to cancel is not a licence to drop a prefix that was reused
+/// while the device finished its outstanding copies.
+#[test]
+fn a_copying_first_turn_reused_before_collection_keeps_its_blocks() {
+    let (world, handle, _) = copy_asked_to_yield();
+    world.runtime.treat_prefixes_as_come_back_for_test(true);
+    for _ in 0..8 {
+        crate::ports::FlowRuntime::move_imports(&world.runtime).expect("moves collected");
+    }
+    assert!(share_words(&world, "drop").is_empty());
+    assert_eq!(world.runtime.cached_room_for_test(1)[0].0, handle);
+    assert_eq!(
+        world
+            .runtime
+            .prefix_tier_counts()
+            .expect("tiers below")
+            .demoted,
+        0
+    );
+}
+
+/// The adapter may finish the whole copy before receiving its cancellation.
+#[test]
+fn a_copying_first_turn_that_lands_despite_cancellation_keeps_its_image() {
+    let (world, handle, _) = copy_asked_to_yield();
+    assert!(world.steps.borrow_mut().given_up.remove(&handle));
+    for _ in 0..8 {
+        crate::ports::FlowRuntime::move_imports(&world.runtime).expect("moves collected");
+    }
+    assert!(share_words(&world, "drop").is_empty());
+    assert_eq!(
+        world
+            .runtime
+            .prefix_tier_counts()
+            .expect("tiers below")
+            .demoted,
+        1
+    );
+    assert!(world.runtime.reclaim_copied_for_test() > 0);
+}
+
+/// An unrelated failure gives no waiter a claim on the prefix.
+#[test]
+fn a_copying_first_turn_lost_without_a_reservation_stays_on_the_card() {
+    let (world, published) = first_turns_beside_a_live_request(1);
+    crate::ports::FlowRuntime::move_tiers(&world.runtime).expect("tiers moved");
+    assert!(world.steps.borrow_mut().given_up.insert(published[0]));
+    for _ in 0..8 {
+        crate::ports::FlowRuntime::move_imports(&world.runtime).expect("moves collected");
+    }
+    assert!(share_words(&world, "drop").is_empty());
+    assert_eq!(world.runtime.cached_room_for_test(1)[0].0, published[0]);
+    assert_eq!(
+        world
+            .runtime
+            .prefix_tier_counts()
+            .expect("tiers below")
+            .demoted,
+        0
     );
 }
 
