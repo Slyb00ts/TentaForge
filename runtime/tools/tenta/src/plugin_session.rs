@@ -2854,6 +2854,8 @@ pub(crate) struct PluginHost {
     /// device's free memory fell by past the bytes a probe held there (a CUDA context made at the
     /// first allocation), which the server holds at the least once it loads.
     first_readings: std::cell::RefCell<Vec<FirstReading>>,
+    /// The default share of each discrete card read under an unwritten `--vram` ([`Self::note_default_share`]).
+    default_shares: std::cell::RefCell<Vec<(u64, u64)>>,
     /// **The seat state each card's loaded models still cut at `acquire_seat`**, `(ordinal, bytes)`:
     /// a seat's measured cost times the seats the model counts, which no reading at load shows
     /// ([`Self::charge_seat_state`]).
@@ -4662,6 +4664,37 @@ impl PluginHost {
         self.memory_ceiling.set(Some(ceiling));
     }
 
+    /// **`ceiling` as card `ordinal` holds it**: a written one as it is, an unwritten one at the card's own default share.
+    fn ceiling_of_card(
+        &self,
+        ceiling: crate::memory_ceiling::MemoryCeiling,
+        ordinal: u64,
+    ) -> crate::memory_ceiling::MemoryCeiling {
+        self.default_shares
+            .borrow()
+            .iter()
+            .find(|(card, _)| *card == ordinal)
+            .map_or(ceiling, |(_, percent)| {
+                ceiling.defaulting_to_percent(*percent)
+            })
+    }
+
+    /// **Settles discrete card `ordinal`'s default share at its first reading** and says it with its reason
+    /// ([`crate::memory_ceiling::default_share`]): each card its own, so one of a pair may drive a monitor.
+    fn note_default_share(&self, ordinal: u64) {
+        let Some(facts) = crate::backend::discrete_card(self.chosen, ordinal) else {
+            return;
+        };
+        let devices = std::path::Path::new("/sys/bus/pci/devices");
+        let outputs = crate::memory_ceiling::outputs_of(devices, &facts.address);
+        let (percent, why) = crate::memory_ceiling::default_share(facts.row, &outputs);
+        println!(
+            "tenta vram_default card={ordinal} address={} target={} percent={percent} reason={why}",
+            facts.address, facts.target
+        );
+        self.default_shares.borrow_mut().push((ordinal, percent));
+    }
+
     /// **The ceiling on device `ordinal`**, `(ceiling, its bytes, what the device had available at
     /// this server's first reading, the device's total, what this server held there at its latest
     /// reading)`, or `None` with no ceiling or no reading of that device yet.
@@ -4684,6 +4717,7 @@ impl PluginHost {
                     )
                 },
             )?;
+        let ceiling = self.ceiling_of_card(ceiling, ordinal);
         let bytes = crate::memory_ceiling::device_bytes(ceiling, (started, total), unified).ok()?;
         // (the ceiling as it binds: on a unified device an unwritten --vram beside a written --ram N% is its share)
         let ceiling = if unified {
@@ -4882,6 +4916,8 @@ impl PluginHost {
                         );
                     }
                     crate::memory_ceiling::note_unified_device_read();
+                } else if !ceiling.written() {
+                    self.note_default_share(ordinal);
                 }
                 let overhead = self.process_overhead_on(ordinal);
                 // **a unified device's percentage ceiling is a share of the host's memory at the server's start**
@@ -4926,6 +4962,7 @@ impl PluginHost {
                 }
             }
         }
+        let ceiling = self.ceiling_of_card(ceiling, ordinal);
         // a share of what the device had available before this server took anything (`--vram` alone: on a device whose
         // memory is the host's own the host tiers are --ram's and the two never sum past the memory)
         let bytes = crate::memory_ceiling::device_bytes(ceiling, (started, total), unified)
@@ -6170,6 +6207,7 @@ impl PluginHost {
             tower_ordinal: std::cell::Cell::new(None),
             memory_ceiling: std::cell::Cell::new(None),
             first_readings: std::cell::RefCell::new(Vec::new()),
+            default_shares: std::cell::RefCell::new(Vec::new()),
             seat_states: std::cell::RefCell::new(Vec::new()),
             seat_slopes: std::cell::RefCell::new(Vec::new()),
         })
@@ -11785,6 +11823,7 @@ mod tests {
             tower_ordinal: std::cell::Cell::new(None),
             memory_ceiling: std::cell::Cell::new(None),
             first_readings: std::cell::RefCell::new(Vec::new()),
+            default_shares: std::cell::RefCell::new(Vec::new()),
             seat_states: std::cell::RefCell::new(Vec::new()),
             seat_slopes: std::cell::RefCell::new(Vec::new()),
         };
@@ -11916,6 +11955,7 @@ mod tests {
             tower_ordinal: std::cell::Cell::new(None),
             memory_ceiling: std::cell::Cell::new(None),
             first_readings: std::cell::RefCell::new(Vec::new()),
+            default_shares: std::cell::RefCell::new(Vec::new()),
             seat_states: std::cell::RefCell::new(Vec::new()),
             seat_slopes: std::cell::RefCell::new(Vec::new()),
         };
@@ -12073,6 +12113,7 @@ mod tests {
             tower_ordinal: std::cell::Cell::new(None),
             memory_ceiling: std::cell::Cell::new(None),
             first_readings: std::cell::RefCell::new(Vec::new()),
+            default_shares: std::cell::RefCell::new(Vec::new()),
             seat_states: std::cell::RefCell::new(Vec::new()),
             seat_slopes: std::cell::RefCell::new(Vec::new()),
         };
@@ -12197,6 +12238,7 @@ mod tests {
             tower_ordinal: std::cell::Cell::new(None),
             memory_ceiling: std::cell::Cell::new(None),
             first_readings: std::cell::RefCell::new(Vec::new()),
+            default_shares: std::cell::RefCell::new(Vec::new()),
             seat_states: std::cell::RefCell::new(Vec::new()),
             seat_slopes: std::cell::RefCell::new(Vec::new()),
         };
@@ -12530,6 +12572,7 @@ mod tests {
             tower_ordinal: std::cell::Cell::new(None),
             memory_ceiling: std::cell::Cell::new(None),
             first_readings: std::cell::RefCell::new(Vec::new()),
+            default_shares: std::cell::RefCell::new(Vec::new()),
             seat_states: std::cell::RefCell::new(Vec::new()),
             seat_slopes: std::cell::RefCell::new(Vec::new()),
         };
@@ -12653,6 +12696,33 @@ mod tests {
         assert!(bytes <= 94_286_064_844, "{bytes}");
         assert_eq!(base, available);
         assert_eq!(holding, held);
+    }
+
+    /// **Each card of a group is held to its own default share** (the owner, 2026-12-28: more on a card without a monitor): of a
+    /// pair with a monitor on its first card, that card stays at 90 % and the other takes 98 %, in what its reading leaves
+    /// and in what the start line and the check after the load read; `--vram` written is one figure for both.
+    ///
+    /// **Mutations caught:** one card's share on both; the share left out of either reading; a share over a written `--vram`.
+    #[test]
+    fn each_card_of_a_group_is_held_to_its_own_default_share() {
+        use crate::memory_ceiling::{MemoryAsk, MemoryCeiling};
+        const GIB: u64 = 1 << 30;
+        let _lock = behaviour_lock();
+        let (_host, plugin) = fixture_host();
+        plugin
+            .default_shares
+            .borrow_mut()
+            .extend([(7, 90), (9, 98)]);
+        let read = |card| {
+            let free = plugin.free_under_ceiling(card, (100 * GIB, 100 * GIB, 0), false);
+            let (_, bytes, ..) = plugin.ceiling_on(card).expect("a card read");
+            assert_eq!(free.expect("a reading"), bytes, "card {card}");
+            bytes / GIB
+        };
+        plugin.hold_under(MemoryCeiling::device(None));
+        assert_eq!([read(7), read(9)], [90, 98]);
+        plugin.hold_under(MemoryCeiling::device(Some(MemoryAsk::Percent(70))));
+        assert_eq!([read(7), read(9)], [70, 70]);
     }
 
     /// **The ceiling holds each card of a group by what that card had available at its own first
@@ -12996,6 +13066,7 @@ mod tests {
             tower_ordinal: std::cell::Cell::new(None),
             memory_ceiling: std::cell::Cell::new(None),
             first_readings: std::cell::RefCell::new(Vec::new()),
+            default_shares: std::cell::RefCell::new(Vec::new()),
             seat_states: std::cell::RefCell::new(Vec::new()),
             seat_slopes: std::cell::RefCell::new(Vec::new()),
         };

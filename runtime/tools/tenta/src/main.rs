@@ -208,7 +208,9 @@ tenta --model <m> <command> ... [--backend <amd|apple-gpu>] [--diagnostics <name
                      together: weights, working sets, the drafter, a vision tower and the key and
                      value pool, as a size (`24GiB`) or a percentage of what the device had
                      available when the server started (`70%`), 90% when it is not written (as
-                     vLLM's gpu_memory_utilization; a cap, not a reservation). The weights, the
+                     vLLM's gpu_memory_utilization; a cap, not a reservation), more on a discrete
+                     card with no monitor plugged in whose model of card has been tried so (the
+                     line `tenta vram_default` names the share and why). The weights, the
                      working set of the slots it counts, the drafter and the tower are placed
                      first; a part that does not fit goes to host memory or disk where the backend
                      offers a tier (weights the AMD backend streams, the drafter's embedding in host
@@ -900,9 +902,9 @@ struct Arguments {
     /// `TF-P02-054` stage two. Only `serve` and `agreement` take it; the mixed engine has no pool.
     kv_positions: Option<usize>,
     /// **The ceiling over everything `serve` holds on each device** (`--vram 24GiB` or
-    /// `--vram 70%` of the device's total; owner decision of 2026-11-12): weights, working sets,
-    /// drafter, tower and key and value pool together. `None` is the default, 90 % of the total
-    /// ([`memory_ceiling::DEFAULT_PERCENT`]).
+    /// `--vram 70%` of what the device had available; owner decision of 2026-11-12): weights, working
+    /// sets, drafter, tower and key and value pool together. `None` is the default, 90 % of what was
+    /// available, or the card's own share ([`memory_ceiling::default_share`]).
     vram: Option<memory_ceiling::MemoryAsk>,
     /// **The ceiling over everything `serve` holds in host memory** (`--ram 32GiB` or `--ram 40%`
     /// of the host memory available at the start; owner decision of 2026-11-12): weights and pool

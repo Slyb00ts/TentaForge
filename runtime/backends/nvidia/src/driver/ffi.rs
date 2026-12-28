@@ -494,6 +494,17 @@ impl Driver {
         Ok((self.attribute(device, 75)?, self.attribute(device, 76)?))
     }
 
+    /// **Card `ordinal`'s PCI address** as the system's own directories spell it (`0000:01:00.0`), read without opening it.
+    pub fn pci_address(&self, ordinal: u32) -> Result<String, DriverError> {
+        let device = self.device(ordinal)?;
+        let (domain, bus, slot) = (
+            self.attribute(device, 50)?,
+            self.attribute(device, 33)?,
+            self.attribute(device, 34)?,
+        );
+        Ok(format!("{domain:04x}:{bus:02x}:{slot:02x}.0"))
+    }
+
     /// Opens card `ordinal` and retains its primary context.
     pub fn open(self: &Arc<Self>, ordinal: u32) -> Result<Arc<Card>, DriverError> {
         let device = self.device(ordinal)?;

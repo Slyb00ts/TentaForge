@@ -15,7 +15,8 @@
 //! 24.1 GB. Now `--vram <size|N%>` is the most this server may hold on each device it uses and
 //! `--ram <size|N%>` the most it holds in host memory; a percentage is a share of what was
 //! **available** when the server started (free before it took anything), a size is absolute. The
-//! defaults are [`DEVICE_DEFAULT_PERCENT`] of each device and [`RAM_DEFAULT_PERCENT`] of the host.
+//! defaults are [`DEVICE_DEFAULT_PERCENT`] of each device ([`default_share`]: more on a discrete card that drives no display)
+//! and [`RAM_DEFAULT_PERCENT`] of the host.
 //! Every figure the host plans with comes off readings held under them ([`free_under_holding`]), so the
 //! weights, the working sets of the slots it counts, the drafter and the tower are placed first, a
 //! part that does not fit goes to the next tier where the backend offers one, the host stores'
@@ -24,7 +25,8 @@
 
 use std::fmt;
 
-/// The device ceiling without `--vram`: this share of what each device had available.
+/// The device ceiling without `--vram`: this share of what each device had available, but for a discrete card without a monitor
+/// whose target has a row ([`default_share`], `backend::DEVICE_DEFAULT_PERCENT_BY_TARGET`).
 pub(crate) const DEVICE_DEFAULT_PERCENT: u64 = 90;
 
 /// The host ceiling without `--ram`: this share of the host memory available at the start.
@@ -191,6 +193,18 @@ impl MemoryCeiling {
         }
     }
 
+    /// **The same ceiling at another default share**, `percent` (an unwritten ceiling only: a written one is every card's).
+    pub(crate) const fn defaulting_to_percent(self, percent: u64) -> Self {
+        if self.written {
+            self
+        } else {
+            Self {
+                ask: MemoryAsk::Percent(percent),
+                ..self
+            }
+        }
+    }
+
     /// Where it came from, as the start line names it: the flag, or `default`.
     pub(crate) const fn source(self) -> &'static str {
         if self.written { self.flag } else { "default" }
@@ -240,6 +254,60 @@ impl MemoryCeiling {
             }
         };
         format!("{bytes} ({share}% of {available} available of {total})")
+    }
+}
+
+/// **What the system says of a card's outputs.**
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Outputs {
+    /// It lists some, and nothing is plugged into any.
+    Free,
+    /// Something is plugged into this one.
+    Monitor(String),
+    /// It lists none for the card, or one of them says neither: a monitor for all a start knows.
+    Unread,
+}
+
+/// **The outputs of the card at PCI address `address`**, under `root` (`/sys/bus/pci/devices`, where the kernel's display driver
+/// lists each output of a card as `<address>/drm/card<N>/card<N>-<output>` with a `status`): the same road for every maker's
+/// card, no driver library, nothing opened. A `Writeback` entry is no output: it draws into memory, and always reads
+/// `unknown`.
+pub(crate) fn outputs_of(root: &std::path::Path, address: &str) -> Outputs {
+    let entries = |directory: &std::path::Path| {
+        let entries = std::fs::read_dir(directory).into_iter().flatten().flatten();
+        let named = |entry: std::fs::DirEntry| Some((entry.file_name().into_string().ok()?, entry));
+        entries.filter_map(named).collect::<Vec<_>>()
+    };
+    let mut answer = Outputs::Unread;
+    for (card, own) in entries(&root.join(address).join("drm")) {
+        for (name, output) in entries(&own.path()) {
+            let of_the_card = name.strip_prefix(card.as_str());
+            let Some(output_name) = of_the_card.and_then(|rest| rest.strip_prefix('-')) else {
+                continue;
+            };
+            if output_name.starts_with("Writeback") {
+                continue;
+            }
+            let status = std::fs::read_to_string(output.path().join("status"));
+            match status.as_deref().map(str::trim) {
+                Ok("connected") => return Outputs::Monitor(output_name.to_owned()),
+                Ok("disconnected") => answer = Outputs::Free,
+                _ => return Outputs::Unread,
+            }
+        }
+    }
+    answer
+}
+
+/// **The default share of a discrete card and why**: its target's `row` where nothing is plugged into its outputs, and
+/// [`DEVICE_DEFAULT_PERCENT`] everywhere else. A fit keeps the driver's headroom free whatever the share ([`free_under_holding`]),
+/// so a small card is left that much too.
+pub(crate) fn default_share(row: Option<u64>, outputs: &Outputs) -> (u64, String) {
+    match (outputs, row) {
+        (Outputs::Monitor(output), _) => (DEVICE_DEFAULT_PERCENT, format!("a-monitor-on-{output}")),
+        (Outputs::Unread, _) => (DEVICE_DEFAULT_PERCENT, "outputs-unread".to_owned()),
+        (Outputs::Free, None) => (DEVICE_DEFAULT_PERCENT, "no-row".to_owned()),
+        (Outputs::Free, Some(row)) => (row, "no-monitor".to_owned()),
     }
 }
 
@@ -2753,6 +2821,83 @@ mod tests {
                 .expect_err("refused")
                 .starts_with("--ram abc")
         );
+    }
+
+    /// **A card's outputs are read by its own PCI address, and a monitor is what one start cannot rule out**: a tree as the
+    /// R9700 pair's and the RTX 3090s' hosts have it (2026-12-28). Another card's monitor says nothing of this one, a
+    /// `Writeback` entry is no output, and a card that lists none, an output that says neither and an address the system does
+    /// not know are unread.
+    ///
+    /// **Mutations caught:** the outputs of every card read; `Writeback` counted; an unknown output or an empty list free.
+    // (a system that takes a colon in a file's name)
+    #[cfg(unix)]
+    #[test]
+    fn a_cards_outputs_are_read_by_its_own_address() {
+        let root = std::env::temp_dir().join(format!("tenta-outputs-{}", std::process::id()));
+        for (output, status) in [
+            ("0000:03:00.0/drm/card1/card1-DP-1", "disconnected\n"),
+            ("0000:03:00.0/drm/card1/card1-HDMI-A-1", "connected\n"),
+            ("0000:07:00.0/drm/card0/card0-DP-4", "disconnected\n"),
+            ("0000:07:00.0/drm/card0/card0-HDMI-A-2", "disconnected\n"),
+            ("0000:07:00.0/drm/card0/card0-Writeback-2", "unknown\n"),
+            ("0000:08:00.0/drm/card4/card4-DP-9", "unknown\n"),
+            ("0000:09:00.0/drm/card5/power", "auto\n"),
+            ("0000:09:00.0/drm/renderD129", ""),
+        ] {
+            let output = root.join(output);
+            std::fs::create_dir_all(&output).expect("a directory");
+            std::fs::write(output.join("status"), status).expect("a status");
+        }
+        let read = [
+            "0000:03:00.0",
+            "0000:07:00.0",
+            "0000:08:00.0",
+            "0000:09:00.0",
+            "0000:0a:00.0",
+        ]
+        .map(|address| outputs_of(&root, address));
+        std::fs::remove_dir_all(&root).expect("the directory goes");
+        let monitor = Outputs::Monitor("HDMI-A-1".to_owned());
+        let unread = || Outputs::Unread;
+        assert_eq!(read, [monitor, Outputs::Free, unread(), unread(), unread()]);
+    }
+
+    /// **A discrete card's default share is its target's row only where no monitor is plugged in**, and the driver's headroom
+    /// stays free under any share: 98 % of an 8 GiB card would leave 164 MiB of it.
+    ///
+    /// **Mutations caught:** the row taken beside a monitor or an unread output; a written ceiling moved by a share; the
+    /// headroom not kept past the ceiling.
+    #[test]
+    fn a_default_share_is_the_targets_row_where_no_monitor_is_plugged_in() {
+        let monitor = Outputs::Monitor("DP-1".to_owned());
+        let is = |percent: u64, why: &str| (percent, why.to_owned());
+        assert_eq!(
+            default_share(Some(98), &monitor),
+            is(90, "a-monitor-on-DP-1")
+        );
+        assert_eq!(
+            default_share(Some(98), &Outputs::Unread),
+            is(90, "outputs-unread")
+        );
+        assert_eq!(default_share(None, &Outputs::Free), is(90, "no-row"));
+        assert_eq!(
+            default_share(Some(98), &Outputs::Free),
+            is(98, "no-monitor")
+        );
+        // an unwritten ceiling takes it and stays the default, a written one is as written
+        let own = MemoryCeiling::device(None).defaulting_to_percent(98);
+        assert_eq!(own.source(), "default");
+        assert_eq!(own.bytes_on(100 * GIB, 100 * GIB), Ok(98 * GIB));
+        let written = MemoryCeiling::device(Some(MemoryAsk::Percent(70)));
+        assert_eq!(written.defaulting_to_percent(98), written);
+        // what a fit may place: the smaller of the ceiling and the card less the headroom
+        let headroom = 256 << 20;
+        let placed = |gib: u64| {
+            let bytes = own.bytes_on(gib * GIB, gib * GIB).expect("a ceiling");
+            free_under_holding(bytes, headroom, (gib * GIB, gib * GIB), 0) - headroom
+        };
+        assert_eq!(placed(8), 8 * GIB - headroom);
+        assert_eq!(placed(32), 32 * GIB * 98 / 100);
     }
 
     /// **The defaults are 90 % of what each device had available and 90 % of the host's available

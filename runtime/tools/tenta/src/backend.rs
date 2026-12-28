@@ -752,6 +752,65 @@ pub(crate) fn mapped_host_cost(backend: Backend, card: u64) -> u64 {
     0
 }
 
+/// **The share of a card's free memory a start takes where no `--vram` is written, by backend and target**: discrete cards that
+/// drive no display alone (the owner, 2026-12-28; `decisions/ADR-0067-amendment-2026-12-28-a-card-without-a-monitor.md`).
+/// Every other device takes [`crate::memory_ceiling::DEVICE_DEFAULT_PERCENT`]: a card with a monitor or one whose outputs
+/// cannot be read, a target without a row, and a device whose memory is the host's own.
+///
+/// A row is written once its target's starts have held it by `--vram` with a full pool, long answers, a 200K prompt, the
+/// drafter, a client that leaves and a second start, at least 256 MiB free on every card at the worst moment.
+const DEVICE_DEFAULT_PERCENT_BY_TARGET: &[(&str, &str, u64)] = &[];
+
+/// The row of `table` for `backend` on `target`.
+pub(crate) fn default_percent_in(
+    table: &[(&str, &str, u64)],
+    backend: &str,
+    target: &str,
+) -> Option<u64> {
+    table
+        .iter()
+        .find(|(word, listed, _)| *word == backend && *listed == target)
+        .map(|(.., percent)| *percent)
+}
+
+/// **What a discrete card is to its default share**: the target its row is keyed by, the row, and its PCI address.
+pub(crate) struct DiscreteCard {
+    pub(crate) target: String,
+    pub(crate) row: Option<u64>,
+    pub(crate) address: String,
+}
+
+/// [`DiscreteCard`] of the host's card number `card`: an AMD card by the `gpu_id` its KFD topology reports, an NVIDIA card by the
+/// driver ([`nvidia_driver_ordinal`]), before a load opens either. `None` on every other backend, and where one of them cannot be read.
+pub(crate) fn discrete_card(backend: Backend, card: u64) -> Option<DiscreteCard> {
+    let (word, target, address) = match backend {
+        Backend::Amd => {
+            let device = Device::present()
+                .into_iter()
+                .find(|device| discovered_gpu_id(*device).is_ok_and(|id| u64::from(id) == card))?;
+            let profile = tenta_backend_amd::discovery::probe(device).ok()?;
+            let target = gfx_target_name(profile.gfx_target_version);
+            ("amd", target, device.bdf().to_owned())
+        }
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        Backend::Nvidia => {
+            let ordinal = nvidia_driver_ordinal(card)?;
+            let driver = tenta_backend_nvidia::driver::Driver::load().ok()?;
+            let capability = driver.compute_capability(ordinal).ok()?;
+            let target = tenta_backend_nvidia::kernel::Target::of_capability(capability)?;
+            let address = driver.pci_address(ordinal).ok()?;
+            ("nvidia", target.key().to_owned(), address)
+        }
+        _ => return None,
+    };
+    let row = default_percent_in(DEVICE_DEFAULT_PERCENT_BY_TARGET, word, &target);
+    Some(DiscreteCard {
+        target,
+        row,
+        address,
+    })
+}
+
 /// Whether `table` lists `arch` on `os` as on: a row is its architecture's on its own system alone.
 fn target_row(table: &[(&str, &str, bool)], arch: &str, os: &str) -> bool {
     table
@@ -7241,6 +7300,32 @@ mod tests {
         assert!(!target_row(&apple, "aarch64", "linux"));
         assert!(!target_row(&apple, "x86_64", "macos"));
         assert!(target_row(&apple, "aarch64", "macos"));
+    }
+
+    /// **A default share is its own backend's and target's** (`default_percent_in`), and every row of the build's table is a
+    /// share past the 90 % of every other card, of a target the discrete backends name.
+    ///
+    /// **Mutations caught:** the backend or the target not compared.
+    #[test]
+    fn a_default_share_is_its_own_targets() {
+        use super::default_percent_in;
+        let table = [("amd", "gfx1201", 98), ("nvidia", "sm86", 97)];
+        assert_eq!(default_percent_in(&table, "amd", "gfx1201"), Some(98));
+        assert_eq!(default_percent_in(&table, "nvidia", "sm86"), Some(97));
+        for (backend, target) in [
+            ("nvidia", "gfx1201"),
+            ("amd", "gfx1200"),
+            ("nvidia", "sm89"),
+        ] {
+            assert_eq!(default_percent_in(&table, backend, target), None);
+        }
+        for (backend, target, percent) in super::DEVICE_DEFAULT_PERCENT_BY_TARGET {
+            assert!(matches!(
+                (*backend, *target),
+                ("amd", "gfx1200" | "gfx1201") | ("nvidia", "sm86" | "sm89")
+            ));
+            assert!((crate::memory_ceiling::DEVICE_DEFAULT_PERCENT + 1..100).contains(percent));
+        }
     }
 
     /// **The mapped host cost is sm_121a's alone, at 75 bytes a 4 KiB page** (`MAPPED_HOST_COST_BY_TARGET`, the coordinator's
