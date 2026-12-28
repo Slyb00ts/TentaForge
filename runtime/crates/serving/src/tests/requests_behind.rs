@@ -36,7 +36,7 @@ fn seated_beside(
     let (mut world, published) = first_turns_beside_a_live_request(cached);
     assert_eq!(published.len(), cached);
     if came_back {
-        world.runtime.treat_prefixes_as_come_back_for_test();
+        world.runtime.treat_prefixes_as_come_back_for_test(true);
     }
     {
         let mut steps = world.steps.borrow_mut();

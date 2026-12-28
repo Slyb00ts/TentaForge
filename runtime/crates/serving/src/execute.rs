@@ -20652,15 +20652,27 @@ pub(crate) struct CopiedBeside {
     pub(crate) bytes: u64,
 }
 
+/// A copy ahead of need. The reservation charges whole grains in flight and the landed image
+/// charges its actual backing regions. Neither is a multiple of another image's size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CopyFootprint {
+    freed: usize,
+    held: u64,
+}
+
 /// **How a copy ahead of need stands in the tier below** ([`ExecutorFlowRuntime::ask_a_copy_below`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Copying {
-    /// How many copies the tier has to go on holding beside it.
-    beside: usize,
+    /// Bytes of earlier landed images to keep. All in-flight copies are charged separately.
+    beside: u64,
     /// **A prompt nobody came back for yet**: it takes a place that pushes nothing out but its like
     /// ([`crate::prefix_cache::PrefixBlockTier::place_for_a_first_turn`]). For any other the tier's least recently used
     /// images go.
     first_turn: bool,
+    /// **Its card blocks go next**: the tier's images go for it before the pool is asked for its chunks, which they fill. A
+    /// copy made ahead of that ([`ExecutorFlowRuntime::copy_cached_below`]) takes only what is free, or every quiet boundary
+    /// would push out what the one before it copied.
+    goes_next: bool,
 }
 
 /// **How long past its timer an idle session's demotion from the device yields to a prompt being written** (the
@@ -23639,12 +23651,12 @@ pub struct ExecutorFlowRuntime {
         RefCell<std::collections::BTreeMap<u64, (crate::prefix_cache::TierEntry, usize)>>,
     /// **The exports in flight that are copies ahead of need** ([`Self::copy_cached_below`]): their landing keeps the
     /// handle's card blocks.
-    copies_below: RefCell<std::collections::BTreeMap<u64, usize>>,
+    copies_below: RefCell<std::collections::BTreeMap<u64, CopyFootprint>>,
     /// **The cached prefixes a copy ahead of need landed for**, by handle, with the blocks they free ([`Self::copied_room`]).
-    copied: RefCell<std::collections::BTreeMap<u64, usize>>,
-    /// **The images' lengths of the pages that go next**, by handle, once a copy was asked and declined
-    /// ([`Self::copy_a_page_below`]).
-    page_images: RefCell<std::collections::BTreeMap<u64, u64>>,
+    copied: RefCell<std::collections::BTreeMap<u64, CopyFootprint>>,
+    /// **The images' lengths of the prefixes that go next**, by handle, once a copy was asked and declined
+    /// ([`Self::copy_next_below`]).
+    next_images: RefCell<std::collections::BTreeMap<u64, u64>>,
     /// The cached prefixes given back with no copy below since the start ([`Self::note_dropped_uncopied`]).
     dropped_uncopied: Cell<u64>,
     /// [`COPIED_BESIDE_A_PROMPT`] unless a test sets it.
@@ -23660,7 +23672,7 @@ pub struct ExecutorFlowRuntime {
     /// **A test's word that every cached prefix was come back for** ([`Self::treat_prefixes_as_come_back_for_test`]): the
     /// tests of decision 9's ladder run it over prefixes it still governs.
     #[cfg(test)]
-    prefixes_come_back: Cell<bool>,
+    prefixes_come_back: Cell<Option<bool>>,
     /// **The card blocks reclaimed from the cache for seatings, by road**: those whose image a tier below held, and those
     /// dropped ([`Self::reclaim_cached`]).
     cache_reclaims: RefCell<std::collections::BTreeMap<&'static str, (u64, u64)>>,
@@ -24633,14 +24645,14 @@ impl ExecutorFlowRuntime {
             pending_demotions: RefCell::new(std::collections::BTreeMap::new()),
             copies_below: RefCell::new(std::collections::BTreeMap::new()),
             copied: RefCell::new(std::collections::BTreeMap::new()),
-            page_images: RefCell::new(std::collections::BTreeMap::new()),
+            next_images: RefCell::new(std::collections::BTreeMap::new()),
             dropped_uncopied: Cell::new(0),
             beside_a_prompt: COPIED_BESIDE_A_PROMPT,
             priced_images: RefCell::new(std::collections::BTreeMap::new()),
             gap_left: Cell::new(None),
             copy_asks: Cell::new(([std::time::Duration::ZERO; 2], None)),
             #[cfg(test)]
-            prefixes_come_back: Cell::new(false),
+            prefixes_come_back: Cell::new(None),
             cache_reclaims: RefCell::new(std::collections::BTreeMap::new()),
             demotions_since: RefCell::new(std::collections::BTreeMap::new()),
             prefix_spills: RefCell::new(std::collections::BTreeMap::new()),
@@ -26897,35 +26909,30 @@ impl ExecutorFlowRuntime {
         if short == 0 || awaited {
             return Ok(());
         }
-        if let Ok(mut images) = self.page_images.try_borrow_mut() {
-            images.retain(|handle, _| next.contains(handle));
-        }
         let writing = self.prompt_being_written(std::time::Instant::now());
-        let mut ready = 0;
+        let mut pages = 0;
+        let mut ready = 0_u64;
         for handle in next {
-            if ready == short {
+            if pages == short {
                 break;
             }
-            let moving = self
-                .executor
-                .try_borrow()
-                .is_ok_and(|executor| executor.moving_prefix(handle));
-            if moving || self.copied_below(handle) {
-                ready += 1;
+            if let Some(held) = self.landed_bytes(handle) {
+                ready = ready.saturating_add(held);
+                pages += 1;
                 continue;
             }
             if writing && !self.goes_beside_a_prompt(handle) {
                 continue;
             }
             let _cause = LoopCause::of("snapshot-page");
-            if !self.copy_a_page_below(handle, ready)? {
+            if !self.copy_next_below(handle, None, ready)? {
                 // (a prompt nobody came back for with no place below keeps no other from its copy)
                 if self.never_come_back(handle) {
                     continue;
                 }
                 break;
             }
-            ready += 1;
+            pages += 1;
         }
         Ok(())
     }
@@ -27235,30 +27242,30 @@ impl ExecutorFlowRuntime {
                 .try_borrow_mut()
                 .ok()
                 .and_then(|mut copies| copies.remove(&handle));
-            if let Some(copied_freed) = copy
-                && image.is_some()
-                && let Ok(mut copied) = self.copied.try_borrow_mut()
-            {
-                copied.insert(handle, copied_freed);
-            }
-            let copy = copy.is_some();
             let (Some(image), Some((entry, freed))) = (image, pending) else {
                 continue;
             };
-            let first_turn = copy && self.never_come_back(handle);
+            let first_turn = copy.is_some() && self.never_come_back(handle);
             if let Ok(mut tree) = self.shared.try_borrow_mut() {
                 tree.below_mut().note_export(took);
                 let key = entry.key;
-                let _kept = tree.below_mut().demote_shared(entry, image);
-                if first_turn {
+                let held = image.held_bytes() as u64;
+                let kept = tree.below_mut().demote_shared(entry, image);
+                if kept
+                    && let Some(cost) = copy
+                    && let Ok(mut copied) = self.copied.try_borrow_mut()
+                {
+                    copied.insert(handle, CopyFootprint { held, ..cost });
+                }
+                if kept && first_turn {
                     tree.below_mut().kept_a_first_turn(&key);
                 }
-                if !copy {
+                if copy.is_none() {
                     tree.evict(handle, freed);
                 }
             }
             // a copy ahead of need keeps its card blocks: the handle stays cached and attaches on the card
-            if !copy {
+            if copy.is_none() {
                 give_back_prefix(&mut *executor, &self.shared, handle);
             }
         }
@@ -27572,23 +27579,18 @@ impl ExecutorFlowRuntime {
                 .filter(|(handle, _)| self.goes_beside_a_prompt(*handle))
                 .collect();
         }
-        let mut copied_any = false;
-        for (handle, freed) in copying {
-            if self.copy_cached_below(handle, freed)? {
-                copied_any = true;
-            } else if self.copied_below(handle) {
-                continue;
-            } else {
-                break;
-            }
-        }
+        // **the prefixes whose blocks go next take the tier's oldest places** (the amendment of 2026-12-28): asked with no
+        // room made, a full tier kept its first images for good and took none of theirs
+        let mut ready = 0;
+        let mut copied_any = self.copy_those_that_go_next(copying, &mut ready)?;
         // **prompts seen once come after them, one at a time, within what nobody misses** (the amendment of 2026-12-26)
         if !copied_any {
             for (handle, freed) in first_turns {
-                if self.copied_below(handle) {
+                if let Some(held) = self.landed_bytes(handle) {
+                    ready = ready.saturating_add(held);
                     continue;
                 }
-                match self.copy_within_the_gap(handle, freed)? {
+                match self.copy_within_the_gap(handle, freed, ready)? {
                     Some(false) => {}
                     taken => {
                         copied_any = taken.is_some();
@@ -27626,12 +27628,41 @@ impl ExecutorFlowRuntime {
                     self.enqueue_seat_spill(victim, crate::tier_moves::MoveClass::Background)?;
             }
         }
-        for (handle, freed) in chosen {
-            if !self.copy_cached_below(handle, freed)? {
+        self.copy_those_that_go_next(chosen, &mut 0)?;
+        Ok(())
+    }
+
+    /// Copies the prefixes whose card blocks go next, in order. `ready` accounts for the bytes
+    /// of earlier landed copies. Pending copies are counted once at admission. A
+    /// prompt nobody came back for with no place below keeps no other from its copy; any other ends the boundary's.
+    fn copy_those_that_go_next(
+        &self,
+        next: Vec<(u64, usize)>,
+        ready: &mut u64,
+    ) -> ServingResult<bool> {
+        let mut copied_any = false;
+        for (handle, freed) in next {
+            if let Some(held) = self.landed_bytes(handle) {
+                *ready = ready.saturating_add(held);
+            } else if self.copy_next_below(handle, Some(freed), *ready)? {
+                copied_any = true;
+            } else if !self.never_come_back(handle) {
                 break;
             }
         }
-        Ok(())
+        Ok(copied_any)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn copy_in_order_for_test(&self, handles: &[u64]) {
+        let candidates = handles.iter().map(|&handle| (handle, 1)).collect();
+        self.copy_those_that_go_next(candidates, &mut 0)
+            .expect("a copy request");
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_copy_for_test(&self, handle: u64) -> bool {
+        self.copied_below(handle)
     }
 
     /// **Idle sessions leave their tier at `now`** (the owner's order of 2026-11-17): a cached prefix no request used for
@@ -28939,20 +28970,43 @@ impl ExecutorFlowRuntime {
         // **the chunks an import chain's reads need are no export's** ([`ExportRoom`]): a whole image past them waits, a
         // stream's windows are held to them as they go ([`Self::enqueue_stream_window`])
         let room = self.export_room();
+        // the copies on their way hold chunks of the pool and land in the tier: a place is made beside them
+        let coming = self.copies_below.try_borrow().map_or(u64::MAX, |copies| {
+            copies
+                .values()
+                .fold(0_u64, |total, copy| total.saturating_add(copy.held))
+        });
         let mut accept = move |image_bytes: u64| {
             asking_bytes.set(Some(image_bytes));
             shared.try_borrow_mut().is_ok_and(|mut tree| {
                 // (an image holds whole grains of the move pool)
                 let held = crate::tier_moves::held_in_grains(image_bytes);
-                let beside = copy.map_or(0, |copying| copying.beside as u64);
-                if beside > 0 && held.saturating_mul(beside + 1) > tree.below_mut().memory_budget()
+                // No eviction for an impossible copy. Pending reservations may include
+                // handles outside this boundary's list. The landed bytes stay in the tier.
+                let reserve = held.saturating_add(coming);
+                if let Some(copying) = copy
+                    && reserve
+                        > tree
+                            .below_mut()
+                            .memory_budget()
+                            .saturating_sub(copying.beside)
                 {
                     return false;
                 }
                 if tree.below_mut().keeps_whole(&deciding, image_bytes) {
-                    return room.admits(image_bytes)
-                        && (!copy.is_some_and(|copying| copying.first_turn)
-                            || tree.below_mut().place_for_a_first_turn(held));
+                    if !room.admits(image_bytes) {
+                        return false;
+                    }
+                    return match copy {
+                        Some(copying) if copying.first_turn => {
+                            tree.below_mut().place_for_a_first_turn(reserve)
+                        }
+                        Some(copying) if copying.goes_next => {
+                            tree.below_mut().make_room_for(reserve);
+                            true
+                        }
+                        _ => true,
+                    };
                 }
                 if tree.below_mut().streams_to_disk(&deciding, image_bytes) {
                     streaming.set(Some(image_bytes));
@@ -29073,8 +29127,8 @@ impl ExecutorFlowRuntime {
     /// seating may drop at once.
     fn never_come_back(&self, handle: u64) -> bool {
         #[cfg(test)]
-        if self.prefixes_come_back.get() {
-            return false;
+        if let Some(come_back) = self.prefixes_come_back.get() {
+            return !come_back;
         }
         self.shared
             .try_borrow()
@@ -29090,7 +29144,7 @@ impl ExecutorFlowRuntime {
             .copied
             .borrow()
             .iter()
-            .map(|(handle, freed)| (*handle, *freed))
+            .map(|(handle, cost)| (*handle, cost.freed))
             .collect();
         self.reclaim_cached(&chosen, "test")
             .expect("the copied prefixes are reclaimed");
@@ -29103,10 +29157,10 @@ impl ExecutorFlowRuntime {
         (self.shared.borrow_mut().below_mut()).cut_memory_budget(bytes);
     }
 
-    /// Treats every cached prefix as come back for, for a test of decision 9's ladder ([`Self::never_come_back`]).
+    /// Treats every cached prefix as come back for, or none, for a test of decision 9's ladder ([`Self::never_come_back`]).
     #[cfg(test)]
-    pub(crate) fn treat_prefixes_as_come_back_for_test(&self) {
-        self.prefixes_come_back.set(true);
+    pub(crate) fn treat_prefixes_as_come_back_for_test(&self, come_back: bool) {
+        self.prefixes_come_back.set(Some(come_back));
     }
 
     /// **Gives a promise its room from the cache where the requests behind it need the idle memory it would take** (ABI 95):
@@ -29218,6 +29272,29 @@ impl ExecutorFlowRuntime {
             .is_ok_and(|mut tree| tree.copied_below(handle))
     }
 
+    /// Bytes already landed for an earlier candidate. A transfer in flight has its own
+    /// reservation, so it stands in the order but contributes no landed bytes. A restored
+    /// entry without a local receipt can occupy at most the tier's resident bytes.
+    fn landed_bytes(&self, handle: u64) -> Option<u64> {
+        if self
+            .executor
+            .try_borrow()
+            .is_ok_and(|executor| executor.moving_prefix(handle))
+        {
+            return Some(0);
+        }
+        let mut shared = self.shared.try_borrow_mut().ok()?;
+        if !shared.copied_below(handle) {
+            return None;
+        }
+        let held = self
+            .copied
+            .try_borrow()
+            .ok()
+            .and_then(|copies| copies.get(&handle).map(|copy| copy.held));
+        Some(held.unwrap_or_else(|| shared.below_mut().counts().memory_bytes))
+    }
+
     /// **Copies a cached prefix to the tier below ahead of need, keeping its card blocks** (ADR-0052 amendment of
     /// 2026-12-11): an export enqueued as a background move whose landing keeps the image below and gives nothing back,
     /// so a hit still attaches on the card and a seating short of room later reclaims the blocks at once. Only a whole
@@ -29243,13 +29320,14 @@ impl ExecutorFlowRuntime {
         let (leaving, asked) = self.enqueue_demotion_once(handle, 0, class, Some(copying))?;
         let moving = leaving == Leaving::Moving;
         if moving && let Ok(mut copies) = self.copies_below.try_borrow_mut() {
-            copies.insert(handle, freed);
+            let held = crate::tier_moves::held_in_grains(asked.unwrap_or(0));
+            copies.insert(handle, CopyFootprint { freed, held });
         }
         Ok((moving, asked))
     }
 
-    /// **[`Self::copy_cached_below`] for a prefix whose page goes next, in a tier that may be full**: the tier's least
-    /// recently used image goes for it, as for a move ([`Self::enqueue_demotion`]). Nothing where the tier cannot hold this
+    /// **[`Self::copy_cached_below`] for a prefix whose page or card blocks go next, in a tier that may be full**: the tier's
+    /// least recently used image goes for it, as for a move ([`Self::enqueue_demotion`]). Nothing where the tier cannot hold this
     /// image beside the `ready` copied for the pages before it: each would push the other out at every boundary.
     ///
     /// Without it the copies ended with the tier's sixteenth image and the prompts behind them were dropped: of 40 people in
@@ -29259,39 +29337,48 @@ impl ExecutorFlowRuntime {
     /// declined at every boundary costs every round its overlap with the next (39 for 37 ms on that card).
     ///
     /// **For a prompt nobody came back for only the images of its like go** (ADR-0052 amendment of 2026-12-26): where they make
-    /// no place its page is taken with no copy below.
-    fn copy_a_page_below(&self, handle: u64, ready: usize) -> ServingResult<bool> {
+    /// no place it goes with no copy below. `freed`: the card blocks it frees, read here where the caller does not know them.
+    fn copy_next_below(
+        &self,
+        handle: u64,
+        freed: Option<usize>,
+        ready: u64,
+    ) -> ServingResult<bool> {
         let copying = Copying {
             beside: ready,
             first_turn: self.never_come_back(handle),
+            goes_next: true,
         };
         let told =
-            (self.page_images.try_borrow().ok()).and_then(|images| images.get(&handle).copied());
+            (self.next_images.try_borrow().ok()).and_then(|images| images.get(&handle).copied());
         if let Some(bytes) = told {
             if self.tier_moves_in_flight() || self.tier_disk_busy() {
                 return Ok(false);
             }
             let image = crate::tier_moves::held_in_grains(bytes);
-            let held = image.saturating_mul(ready as u64 + 1);
+            // The checks above exclude a move in flight at this boundary.
             let Ok(mut tree) = self.shared.try_borrow_mut() else {
                 return Ok(false);
             };
-            if held > tree.below_mut().memory_budget() {
+            if image > tree.below_mut().memory_budget().saturating_sub(ready) {
                 return Ok(false);
             }
-            if !copying.first_turn {
-                tree.below_mut().make_room_for(image);
-            } else if !tree.below_mut().place_for_a_first_turn(image) {
+            // (the ask itself makes the room of any other)
+            if copying.first_turn && !tree.below_mut().place_for_a_first_turn(image) {
                 return Ok(false);
             }
         }
-        let holding = (self.executor.try_borrow().ok())
-            .and_then(|executor| executor.prefix_holding(RequestSlotId::new(0), Some(handle)));
-        let freed = holding.map_or(0, |(freed, _)| freed);
+        let freed = freed.unwrap_or_else(|| {
+            (self.executor.try_borrow().ok())
+                .and_then(|executor| executor.prefix_holding(RequestSlotId::new(0), Some(handle)))
+                .map_or(0, |(freed, _)| freed)
+        });
         let (moving, asked) = self.ask_a_copy_below(handle, freed, copying)?;
         if let Some(bytes) = asked.filter(|_| !moving)
-            && let Ok(mut images) = self.page_images.try_borrow_mut()
+            && let Ok(shared) = self.shared.try_borrow()
+            && let Ok(mut images) = self.next_images.try_borrow_mut()
         {
+            images.retain(|told, _| shared.positions_of(*told).is_some());
             images.insert(handle, bytes);
         }
         Ok(moving)
@@ -29314,7 +29401,14 @@ impl ExecutorFlowRuntime {
     /// an ask tells what the next costs: one that took 280 ms stood above every round's rest of the 125 ms gap, nothing was
     /// copied for 17 s and three beginnings were dropped (40 people in chats, one RTX 3090, 2026-12-27). So the lesser of the
     /// last two asks prices the next, and where both were dear one is asked again after a hundred times that.
-    fn copy_within_the_gap(&self, handle: u64, freed: usize) -> ServingResult<Option<bool>> {
+    ///
+    /// `ready`: as [`Self::copy_next_below`]'s.
+    fn copy_within_the_gap(
+        &self,
+        handle: u64,
+        freed: usize,
+        ready: u64,
+    ) -> ServingResult<Option<bool>> {
         let ([last, before], asked_last) = self.copy_asks.get();
         let cost = last.min(before);
         let stale = asked_last.is_some_and(|at| at.elapsed() >= cost * 100);
@@ -29334,19 +29428,17 @@ impl ExecutorFlowRuntime {
             let held = crate::tier_moves::held_in_grains(bytes);
             let place = self.shared.try_borrow_mut().is_ok_and(|mut tree| {
                 let tier = tree.below_mut();
-                if first_turn {
-                    tier.place_for_a_first_turn(held)
-                } else {
-                    held <= tier.memory_budget()
-                }
+                held <= tier.memory_budget().saturating_sub(ready)
+                    && (!first_turn || tier.place_for_a_first_turn(held))
             });
             if !place {
                 return Ok(Some(false));
             }
         }
         let copying = Copying {
-            beside: 0,
+            beside: ready,
             first_turn,
+            goes_next: true,
         };
         let asked_at = std::time::Instant::now();
         let (moving, asked) = self.ask_a_copy_below(handle, freed, copying)?;
@@ -29383,7 +29475,7 @@ impl ExecutorFlowRuntime {
             .map(|copies| {
                 (copies.iter())
                     .filter(|(handle, _)| self.never_come_back(**handle))
-                    .map(|(handle, freed)| (*handle, *freed))
+                    .map(|(handle, copy)| (*handle, copy.freed))
                     .collect()
             })
             .unwrap_or_default()
@@ -29417,8 +29509,16 @@ impl ExecutorFlowRuntime {
         self.copied
             .try_borrow_mut()
             .map(|mut copied| {
-                copied.retain(|handle, _| candidates.contains(handle));
-                copied.values().sum()
+                // A pinned handle cannot free room today. Keep its receipt until it
+                // leaves the tree, so its eventual copy is priced at its own length.
+                if let Ok(shared) = self.shared.try_borrow() {
+                    copied.retain(|handle, _| shared.holds(*handle));
+                }
+                copied
+                    .iter()
+                    .filter(|(handle, _)| candidates.contains(handle))
+                    .map(|(_, copy)| copy.freed)
+                    .sum()
             })
             .unwrap_or(0)
     }

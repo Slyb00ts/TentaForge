@@ -3312,6 +3312,13 @@ struct ScriptedSteps {
     pub(crate) one_move_at_a_time: bool,
     /// **A move pool that takes no export at all** (its chunks short): the image's length is read, then nothing moves.
     pub(crate) refuses_exports: bool,
+    /// **A move pool of so many places, one an image**: an export is refused, its length read, while the images it handed over
+    /// and those on their way hold them all.
+    move_places: Option<usize>,
+    /// Image lengths by handle, to exercise a mixture of transfer sizes and a partial last grain.
+    move_lengths: std::collections::BTreeMap<u64, usize>,
+    /// The images handed over from those places, each while the tier holds it.
+    lent_places: Vec<std::sync::Weak<tenta_device::plugin::ffi::RegionPart>>,
     /// How often a whole export was asked for and its image's length read, taken or not.
     export_asks: usize,
     /// **Handles that move no image** (an AMD tensor group's before its group image): an export's query answers no length,
@@ -3780,6 +3787,9 @@ impl ScriptedSteps {
             virtual_time: None,
             one_move_at_a_time: false,
             refuses_exports: false,
+            move_places: None,
+            move_lengths: std::collections::BTreeMap::new(),
+            lent_places: Vec::new(),
             export_asks: 0,
             exports_no_image: false,
             short_steps: 0,
@@ -6430,10 +6440,31 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
             .share_handles
             .iter()
             .any(|(held, held_positions, ..)| *held == handle && *held_positions == positions);
-        let image = Self::transfer_image(positions);
+        let mut image = Self::transfer_image(positions);
+        if let Some(&bytes) = self.move_lengths.get(&handle) {
+            image.resize(bytes, 0);
+        }
         self.export_asks += usize::from(held);
         if !held || !accept(image.len() as u64) || self.refuses_exports {
             return Ok(false);
+        }
+        self.lent_places.retain(|image| image.strong_count() > 0);
+        if let Some(places) = self.move_places {
+            let grains = |bytes: u64| bytes.div_ceil(crate::tier_moves::MOVE_GRAIN_BYTES);
+            let held: u64 = self
+                .lent_places
+                .iter()
+                .filter_map(std::sync::Weak::upgrade)
+                .map(|part| grains(part.len()))
+                .sum();
+            let coming: u64 = self
+                .async_moves
+                .iter()
+                .map(|(_, _, bytes, _)| grains(bytes.len() as u64))
+                .sum();
+            if held + coming + grains(image.len() as u64) > places as u64 {
+                return Ok(false);
+            }
         }
         self.share_calls
             .push(("enqueue-export", handle, 0, positions));
@@ -6780,15 +6811,24 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
             }
             self.share_calls
                 .push(("collect-export", handle, 0, positions));
-            // the image in regions of one page each, whole but the last, as a move pool lays it
+            // the image in regions of one page each, whole but the last, as a move pool lays it; a pool of places lays it in one
+            let page = if self.move_places.is_some() {
+                crate::tier_moves::held_in_grains(image.len() as u64)
+            } else {
+                4096
+            };
             let regions: Vec<std::sync::Arc<RegionPart>> = image
-                .chunks(4096)
+                .chunks(usize::try_from(page).expect("a length"))
                 .map(|part| {
-                    let mut region = TransferRegion::zeroed(4096).expect("a region");
+                    let mut region = TransferRegion::zeroed(page).expect("a region");
                     region.bytes_mut()[..part.len()].copy_from_slice(part);
                     std::sync::Arc::new(RegionPart::whole(region))
                 })
                 .collect();
+            if self.move_places.is_some() {
+                self.lent_places
+                    .extend(regions.iter().map(std::sync::Arc::downgrade));
+            }
             let image = crate::prefix_cache::TierBytes::in_regions(regions, image.len())
                 .filter(|_| !self.given_up.remove(&handle))
                 .map(std::sync::Arc::new);
@@ -25901,6 +25941,196 @@ fn first_turns_are_copied_beside_a_live_request_within_the_gap() {
     assert_eq!(boundary(Some(std::time::Duration::from_secs(1))), 2);
 }
 
+/// [`first_turns_beside_a_live_request`] with twelve prompts over a tier and a move pool of `places` images, every one come
+/// back for or none. Not `live`: the request has ended, and nobody is.
+fn prompts_over_a_full_tier(
+    places: usize,
+    live: bool,
+    came_back: bool,
+) -> (ConcurrentWorld, Vec<u64>) {
+    let (mut world, published) = first_turns_beside_a_live_request(12);
+    // (said first: the boundaries of the request's own rounds copy too)
+    (world.runtime).treat_prefixes_as_come_back_for_test(came_back);
+    world.steps.borrow_mut().move_places = Some(places);
+    (world.runtime).cut_tier_memory_for_test(places as u64 * crate::tier_moves::MOVE_GRAIN_BYTES);
+    if !live {
+        while world.serving.in_flight() > 0 {
+            world.advance().expect("the request goes on");
+        }
+    }
+    (world, published)
+}
+
+/// How often each prefix's image was copied below.
+fn times_copied(world: &ConcurrentWorld, published: &[u64]) -> Vec<usize> {
+    let copies = share_words(world, "enqueue-export");
+    (published.iter())
+        .map(|handle| copies.iter().filter(|(of, ..)| of == handle).count())
+        .collect()
+}
+
+/// Each handle needs its own number of grains. The last grain has one unused byte.
+fn mixed_transfers(sizes: &[usize]) -> (ConcurrentWorld, Vec<u64>) {
+    let (world, published) = prompts_over_a_full_tier(10, true, true);
+    let grain = crate::tier_moves::MOVE_GRAIN_BYTES as usize;
+    for (&handle, &grains) in published.iter().zip(sizes) {
+        world
+            .steps
+            .borrow_mut()
+            .move_lengths
+            .insert(handle, grains * grain - 1);
+    }
+    (world, published)
+}
+
+fn land_transfers(world: &ConcurrentWorld) {
+    for _ in 0..2 {
+        world.runtime.collect_finished_moves_for_test();
+    }
+}
+
+#[test]
+fn a_large_earlier_copy_is_not_evicted_by_a_smaller_successor() {
+    let (world, h) = mixed_transfers(&[8, 3]);
+    world.runtime.copy_in_order_for_test(&h[..1]);
+    land_transfers(&world);
+    for _ in 0..3 {
+        world.runtime.copy_in_order_for_test(&h[..2]);
+        land_transfers(&world);
+    }
+    assert_eq!(times_copied(&world, &h[..2]), [1, 0]);
+    assert!(world.runtime.has_copy_for_test(h[0]));
+}
+
+#[test]
+fn a_small_earlier_copy_leaves_room_for_a_large_successor() {
+    for pending in [false, true] {
+        let (world, h) = mixed_transfers(&[1, 9]);
+        world.runtime.copy_in_order_for_test(&h[..1]);
+        if !pending {
+            land_transfers(&world);
+        }
+        world.runtime.copy_in_order_for_test(&h[..2]);
+        land_transfers(&world);
+        assert_eq!(times_copied(&world, &h[..2]), [1, 1], "pending {pending}");
+        assert!(world.runtime.has_copy_for_test(h[0]));
+        assert!(world.runtime.has_copy_for_test(h[1]));
+    }
+}
+
+#[test]
+fn a_pending_copy_and_an_oversized_ask_leave_the_existing_image_alone() {
+    let (world, h) = mixed_transfers(&[2, 8, 3]);
+    world.runtime.copy_in_order_for_test(&h[..1]);
+    land_transfers(&world);
+    world.runtime.copy_in_order_for_test(&h[1..2]);
+    assert_eq!(world.steps.borrow().async_moves.len(), 1);
+    // New demand sees neither earlier handle in its list. Eight grains are still on the way.
+    world.runtime.copy_in_order_for_test(&h[2..3]);
+    assert!(world.runtime.has_copy_for_test(h[0]));
+    land_transfers(&world);
+    assert_eq!(times_copied(&world, &h[..3]), [1, 1, 0]);
+    assert!(world.runtime.has_copy_for_test(h[0]));
+    assert!(world.runtime.has_copy_for_test(h[1]));
+}
+
+/// **A full tier takes the prefixes that leave the card next, each before it leaves** (ADR-0052 amendment of 2026-12-28 on a
+/// full tier; two R9700s, 130 chats one after another: the tier kept the first 52, and the 39 behind them went with no copy):
+/// twelve prompts over three places, the card full, each leaving once the boundaries behind the one before it had their
+/// turn. Every one is copied, and once. Three ways: nobody live and nobody came back for one; a request live and
+/// everybody came back; the same with a prompt being written, where the decode gap weighs the copy.
+///
+/// **Mutation.** Leave `goes_next` out of the ask: the fourth goes with no copy, in every way. Leave it out in
+/// `copy_within_the_gap` alone: in the third.
+#[test]
+fn a_full_tier_takes_the_prefixes_that_leave_the_card_next() {
+    for (live, came_back, writing) in [
+        (false, false, false),
+        (true, true, false),
+        (true, true, true),
+    ] {
+        let way = format!("live {live}, came back {came_back}, writing {writing}");
+        let (world, published) = prompts_over_a_full_tier(3, live, came_back);
+        crate::ports::FlowRuntime::note_prompts_writing(&world.runtime, writing);
+        for (left, handle) in published.iter().enumerate() {
+            for _ in 0..6 {
+                crate::ports::FlowRuntime::move_tiers(&world.runtime).expect("tiers moved");
+            }
+            assert_eq!(
+                times_copied(&world, &published)[left],
+                1,
+                "prefix {left} left, {way}"
+            );
+            world.runtime.drop_prefix_for_test(*handle);
+            // another chat took its blocks
+            let mut steps = world.steps.borrow_mut();
+            let used = steps.pool_used();
+            steps.card_blocks = Some(used);
+        }
+        assert_eq!(times_copied(&world, &published), vec![1; 12], "{way}");
+        if live {
+            // an ask waits for the round in flight: two find three copies standing before them and read their image's length,
+            // and none goes that is known to fail
+            let asks = world.steps.borrow().export_asks;
+            assert!(asks <= 14, "{asks} asks for twelve copies, {way}");
+        }
+    }
+}
+
+/// **Quiet boundaries over more prefixes than the tier holds move no image twice** (the same amendment): twelve on the card,
+/// one, two or three places below, fifty boundaries.
+///
+/// **Mutation.** Count no copy that stands for the prefixes before (`ready`): with one place the first two push each other out
+/// at every boundary. Let the quiet pass over all prefixes make room too: all twelve go round.
+#[test]
+fn quiet_boundaries_over_a_full_tier_move_no_image_twice() {
+    for places in 1..=3 {
+        let (world, published) = prompts_over_a_full_tier(places, false, false);
+        for _ in 0..50 {
+            crate::ports::FlowRuntime::move_tiers(&world.runtime).expect("tiers moved");
+        }
+        let copied = times_copied(&world, &published);
+        assert!(
+            copied.iter().all(|times| *times <= 1),
+            "{places}: {copied:?}"
+        );
+        assert_eq!(copied.iter().sum::<usize>(), places, "{copied:?}");
+    }
+}
+
+/// **A prompt nobody came back for pushes out no image somebody came back for** (the same amendment, as the pages' copies): the
+/// tier's two places hold images somebody came back for, the next prefix to leave was seen once. It is not copied, with
+/// nobody live and beside a live request, and both images stay.
+///
+/// **Mutation.** Ask for it as for one somebody came back for (`first_turn: false` in `copy_next_below`, or in
+/// `copy_within_the_gap`): an image goes.
+#[test]
+fn a_first_turn_that_leaves_the_card_pushes_out_no_image_somebody_came_back_for() {
+    for live in [false, true] {
+        let (world, published) = prompts_over_a_full_tier(2, live, true);
+        for _ in 0..6 {
+            crate::ports::FlowRuntime::move_tiers(&world.runtime).expect("tiers moved");
+        }
+        let two = times_copied(&world, &published);
+        assert_eq!(two.iter().sum::<usize>(), 2, "live {live}: {two:?}");
+        world.runtime.treat_prefixes_as_come_back_for_test(false);
+        for handle in &published[..2] {
+            world.runtime.drop_prefix_for_test(*handle);
+        }
+        let mut steps = world.steps.borrow_mut();
+        let used = steps.pool_used();
+        steps.card_blocks = Some(used);
+        drop(steps);
+        for _ in 0..10 {
+            crate::ports::FlowRuntime::move_tiers(&world.runtime).expect("tiers moved");
+        }
+        assert_eq!(times_copied(&world, &published), two, "live {live}");
+        let steps = world.steps.borrow();
+        let kept = { steps.lent_places.iter() }.filter(|image| image.strong_count() > 0);
+        assert_eq!(kept.count(), 2, "live {live}");
+    }
+}
+
 /// **A copy goes beside a prompt being written where its prefix holds few positions or few bytes** (ADR-0052 amendment of
 /// 2026-12-28): a prefix past the positions goes by its bytes (NemoChonk Nano's 27,000 positions take 0.19 GB with their
 /// page), one past the bytes by its positions (Bielik 7B's 16,384 positions take 2 GB), and one past both waits until nobody's
@@ -26047,7 +26277,7 @@ fn tiered_world(
         .expect("the move pool is reserved");
     // these worlds test decision 9's ladder, which governs a prefix somebody came back for (ADR-0052 amendment of
     // 2026-12-11); a prompt nobody came back for is dropped under pressure, held by its own tests
-    world.runtime.treat_prefixes_as_come_back_for_test();
+    world.runtime.treat_prefixes_as_come_back_for_test(true);
     world
 }
 
