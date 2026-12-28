@@ -163,6 +163,9 @@ impl NanoEngine {
                 if self.aside.is_empty() {
                     self.set_aside(device)?;
                 }
+                if self.aside.is_empty() && self.call_the_loan_in()? {
+                    self.set_aside(device)?;
+                }
                 match self.aside.pop() {
                     Some(own) => vec![own],
                     None => return Ok(()),
@@ -194,7 +197,9 @@ impl NanoEngine {
     pub(crate) fn take_kept(&mut self, seat: usize, positions: usize) -> Option<MetalBuffer> {
         let own = self.seats.get_mut(seat)?;
         let kept = own.kept.take_if(|own| own.written && own.at == positions)?;
-        kept.page.into_iter().next()
+        let page = kept.page.into_iter().next()?;
+        self.handle_pages += self.snapshot_record_bytes().unwrap_or(0);
+        Some(page)
     }
 
     // ---- a handle --------------------------------------------------------------------------------
@@ -216,10 +221,13 @@ impl NanoEngine {
         device: &MetalDevice,
         bytes: u64,
     ) -> AppleResult<()> {
-        take_record(&mut self.pool, device, bytes, &[]).map(drop)
+        self.take_from_the_loan(device, bytes, &[]).map(drop)?;
+        self.handle_pages += bytes;
+        Ok(())
     }
 
     pub(crate) fn release_snapshot_record(&mut self, bytes: u64) -> AppleResult<()> {
+        self.handle_pages = self.handle_pages.saturating_sub(bytes);
         self.pool.release_record(bytes)
     }
 
@@ -288,7 +296,7 @@ impl NanoEngine {
                 "a handle that is not the beginning of this empty seat".to_owned(),
             ));
         }
-        self.give_up(seat);
+        self.give_up(seat)?;
         self.drop_kept(seat)?;
         self.own_state(device, seat)?;
         // those it was promised hold nothing

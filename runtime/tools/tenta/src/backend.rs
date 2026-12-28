@@ -2618,7 +2618,9 @@ pub(crate) const fn chunk_run_feeds_drafter(
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
         Backend::Nvidia => shape.stream.stream_present == 1 || shape.gdp[0] != 0,
         #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
-        Backend::AppleGpu => shape.stream.stream_present == 1 || shape.recurrence_present == 0,
+        Backend::AppleGpu => {
+            shape.stream.stream_present == 1 || shape.recurrence_present == 0 || shape.gdp[0] != 0
+        }
         _ => {
             let _ = shape;
             false
@@ -3123,10 +3125,8 @@ pub(crate) fn compose_pass_rules(
         // ADR-0013 amendments of 2026-12-08 and 2026-12-09: a recurrent seat runs too)
         chunk_run: facts.chunk_run
             && (!facts.drafter_attached || chunk_run_feeds_drafter(backend, facts.shape)),
-        run_word: match run_segment {
-            Some(_) => facts.plan.offered_word,
-            None => run_word(backend, facts.plan.offered_word, facts.shape),
-        },
+        run_word: run_word(backend, facts.plan.offered_word, facts.shape)
+            .max(run_segment.map_or(0, |_| facts.plan.offered_word)),
         run_segment: run_segment.map(|(_, segment)| segment),
         decode_gap: served_gap(backend, facts.shape),
         // (a call is offered the gap only where calls pack)
@@ -3358,10 +3358,11 @@ pub(crate) const fn run_word(
 ) -> usize {
     match backend {
         #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
-        Backend::AppleGpu => {
-            let _ = shape;
-            offered
+        Backend::AppleGpu if shape.gdp[0] != 0 => {
+            offered * tenta_backend_apple_gpu::plugin::NANO_JOINED_BLOCKS
         }
+        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+        Backend::AppleGpu => offered,
         Backend::Amd if shape.stream.stream_present == 1 => {
             let _ = offered;
             AMD_ROUTED_STREAM_RUN_WORD
@@ -4009,7 +4010,8 @@ type RunRow = (&'static [usize], std::time::Duration);
 /// **The words of a lone prompt's run of NemoChonk Nano that stands between its segments, and how long a segment is while
 /// nobody decodes, by target** ([`tenta_serving::concurrent::BackendRules::run_segment`]), on one card. A pass reads nearly
 /// every expert whatever its rows, so the GB10 runs the blocks of a run side by side (`plugin::NANO_RUN_WORDS`, widest first;
-/// the start offers the widest whose scratch leaves the pool a whole window). A prompt
+/// the start offers the widest whose scratch leaves the pool a whole window), and so does the Apple GPU, which borrows that scratch
+/// from the pool for the run and offers no word for it (`plugin::NANO_JOINED_BLOCKS`). A prompt
 /// that arrives behind the run waits for one segment, where it waited for a pass of 2,048 rows, about 0.6 s
 /// (ADR-0013 amendment of 2026-12-25 on a run held between its layers).
 const NANO_RUN_BY_TARGET: &[(&str, &str, RunRow)] = &[
@@ -4019,6 +4021,15 @@ const NANO_RUN_BY_TARGET: &[(&str, &str, RunRow)] = &[
         "sm121a",
         (
             &tenta_backend_nvidia::plugin::NANO_RUN_WORDS,
+            std::time::Duration::from_millis(250),
+        ),
+    ),
+    #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+    (
+        "apple-gpu",
+        "metal",
+        (
+            &tenta_backend_apple_gpu::plugin::NANO_PROMPT_WORDS,
             std::time::Duration::from_millis(250),
         ),
     ),
@@ -4065,8 +4076,8 @@ pub(crate) fn run_words(
     &[]
 }
 
-/// **The one NVIDIA card that serves NemoChonk Nano**, as the tables by target name it; `None` for a span, another backend or
-/// another model.
+/// **The one card that serves NemoChonk Nano**, an NVIDIA one or the Apple GPU, as the tables by target name it; `None` for
+/// a span, another backend or another model.
 fn nano_card(
     backend: Backend,
     shape: &tenta_serving::plugin::ModelShapeRepr,
@@ -4078,6 +4089,10 @@ fn nano_card(
         return compute_capability
             .and_then(tenta_backend_nvidia::kernel::Target::of_capability)
             .map(|target| ("nvidia", target.key()));
+    }
+    #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+    if backend.is_apple_gpu() && shape.gdp != [0; 4] {
+        return Some(("apple-gpu", "metal"));
     }
     let _ = (backend, shape, cards, compute_capability);
     None
@@ -7797,8 +7812,9 @@ mod tests {
             let apple = bare.matches("tenta_backend_apple_gpu").count();
             if name == "backend.rs" {
                 assert_eq!(
-                    apple, 22,
-                    "the adapter names `tenta_backend_apple_gpu` {apple} time(s); twenty-two is its                      one import of the hybrid engine's seat records and its pricing (the floor of one budget, 2026-11-21), its \
+                    apple, 24,
+                    "the adapter names `tenta_backend_apple_gpu` {apple} time(s); twenty-four is its \
+                     one import of the hybrid engine's seat records and its pricing (the floor of one budget, 2026-11-21), its \
                      registration, its device, its attestation, its kernel release, the graph \
                      group it declares (TF-P02-080 S6-A), the host memory a graph account \
                      reads where there is no `/proc/meminfo`, what the whole system has wired, the instruments \
@@ -7809,7 +7825,7 @@ mod tests {
                      line's remainder), the runs its Stream program's cut of a packed prompt call walks \
                      (ABI 82), the chunks of NemoChonk Nano's cut pass and the rows of its longest \
                      one, the rows of its verify, the bytes of a seat its head drafts for and those its \
-                     head keeps beside its file, the budget of its head's rows, and the read rates it states for the device it opened (the \
+                     head keeps beside its file, the budget of its head's rows, the words of its prompt and the blocks a lone one runs side by side, and the read rates it states for the device it opened (the \
                      plan's estimate of a streamed order); a voice \
                      is a model, not a name"
                 );
@@ -10991,6 +11007,34 @@ mod pass_rules_tests {
             assert_eq!(run_segment(backend, &nano, 1, Some((12, 1))), None);
             assert!(run_words(backend, &nano).is_empty());
         }
+    }
+
+    /// **A lone prompt of NemoChonk Nano runs four of its blocks side by side on the Apple GPU, a segment at a time**, its
+    /// head fed by the run; a start that was offered no word of a whole block, and every other model there, has no segment.
+    ///
+    /// **Mutation caught.** The row read for every model of the Apple GPU, the run left at one block, or the segment kept
+    /// where a start offers a narrower word.
+    #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn the_apple_gpu_runs_a_lone_nano_prompt_in_segments() {
+        let nano = tenta_serving::plugin::ModelShapeRepr::nemochonk_nano();
+        let other = qwen38_27b();
+        let segment = std::time::Duration::from_millis(250);
+        let rules = |shape, offered| {
+            let mut facts = hybrid(shape, DrafterTable::PassAToken);
+            facts.plan.offered_word = offered;
+            compose_pass_rules(Backend::AppleGpu, facts, fixed()).0
+        };
+        let own = |shape, offered| {
+            let rules = rules(shape, offered);
+            (rules.run_word, rules.run_segment)
+        };
+        assert_eq!(own(&nano, 2_048), (8_192, Some(segment)));
+        assert_eq!(own(&nano, 512).1, None);
+        assert_eq!(own(&other, 2_048), (2_048, None));
+        assert!(chunk_run_feeds_drafter(Backend::AppleGpu, &nano));
+        // the scratch of a run is borrowed from the pool, so a start has no word to offer for it
+        assert!(run_words(Backend::AppleGpu, &nano).is_empty());
     }
 
     /// **The prompts of NemoChonk Nano leave a growing round its time on one GB10 and on the Apple GPU**, and nowhere else.

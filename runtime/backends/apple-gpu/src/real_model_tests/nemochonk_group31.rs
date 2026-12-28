@@ -321,7 +321,7 @@ pub(super) fn model(release: &Release) -> PathBuf {
 
 /// The model bound under one budget as the server binds it, with [`SEATS`] seats taken. `lone` names `lone-decode-row`.
 fn open(path: &Path, lone: bool) -> Stepping {
-    open_with(path, lone, &[], WINDOW)
+    open_with(path, lone, &[], (WINDOW, BUDGET))
 }
 
 /// What a decode row's matrices read beside prompts on the matrix units.
@@ -335,6 +335,11 @@ pub(super) enum DecodeRows {
 
 /// The same with its prompts on the matrix units, the trunk over INT8 blocks.
 pub(super) fn open_on_units(path: &Path, decode: DecodeRows, window: u64) -> Stepping {
+    open_on_units_in(path, decode, (window, BUDGET))
+}
+
+/// [`open_on_units`] with a pool of so many bytes.
+pub(super) fn open_on_units_in(path: &Path, decode: DecodeRows, room: (u64, u64)) -> Stepping {
     use tenta_core_types::encoding_code::{PLAN_INT16, PLAN_Q8_BLOCKS};
     let required = |role, encoding, parameters| {
         PrecisionRoleRepr::request(role, PrecisionRoleRepr::REQUIRED, encoding, parameters)
@@ -351,10 +356,15 @@ pub(super) fn open_on_units(path: &Path, decode: DecodeRows, window: u64) -> Ste
             [0; 4],
         ));
     }
-    open_with(path, true, &asked, window)
+    open_with(path, true, &asked, room)
 }
 
-fn open_with(path: &Path, lone: bool, asked: &[PrecisionRoleRepr], window: u64) -> Stepping {
+fn open_with(
+    path: &Path,
+    lone: bool,
+    asked: &[PrecisionRoleRepr],
+    (window, bytes): (u64, u64),
+) -> Stepping {
     let native = |role, parameters| {
         PrecisionRoleRepr::request(
             role,
@@ -374,7 +384,7 @@ fn open_with(path: &Path, lone: bool, asked: &[PrecisionRoleRepr], window: u64) 
         path,
         Seating::OneBudgetWindowed {
             seats: SEATS,
-            bytes: BUDGET,
+            bytes,
             window,
         },
         &plan,

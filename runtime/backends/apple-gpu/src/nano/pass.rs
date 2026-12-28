@@ -31,7 +31,7 @@ use super::rows::NanoRows;
 use super::sparse::{Codes, PAIRS, Past};
 
 /// What [`slot::STATUS`] holds while every number of the pass is finite.
-const CLEAN: u32 = u32::MAX;
+pub(super) const CLEAN: u32 = u32::MAX;
 
 /// The operations of a block that watch for a number that is not finite, in execution order.
 const OPERATIONS: [&str; 5] = [

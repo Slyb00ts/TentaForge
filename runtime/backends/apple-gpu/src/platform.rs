@@ -3549,6 +3549,27 @@ mod imp {
             }
         }
 
+        /// The rows that follow are a run [`Self::takes_joined`] took, or any others.
+        pub(crate) fn set_prompt_run(&mut self, run: bool) {
+            if let Self::Nano(engine) = self {
+                engine.set_prompt_run(run);
+            }
+        }
+
+        /// **Whether this engine keeps a run of one prompt's chunks that may stop** (ABI 93): NemoChonk Nano's on the matrix units,
+        /// which refuses it where the pool lends it no room. Every other engine runs its chunks whole.
+        pub(crate) fn takes_joined(
+            &self,
+            seat: usize,
+            positions: &std::ops::Range<usize>,
+            end: usize,
+        ) -> crate::refusal::AppleResult<bool> {
+            match self {
+                Self::Nano(engine) => engine.takes_joined(seat, positions, end).map(|()| true),
+                _ => Ok(false),
+            }
+        }
+
         /// **Sets the wide word a seat is offered** (`prompt-pass` `parameters[2]`): the hybrid engine's Stream program,
         /// before its scratch is cut, and NemoChonk Nano on the matrix units run one; offered to any other engine it is
         /// refused by name.
@@ -5331,6 +5352,19 @@ mod imp {
         }
 
         pub(crate) fn set_prompt_cut(&mut self, _budget: Option<std::time::Duration>) {
+            match *self {}
+        }
+
+        pub(crate) fn set_prompt_run(&mut self, _run: bool) {
+            match *self {}
+        }
+
+        pub(crate) fn takes_joined(
+            &self,
+            _seat: usize,
+            _positions: &std::ops::Range<usize>,
+            _end: usize,
+        ) -> crate::refusal::AppleResult<bool> {
             match *self {}
         }
 

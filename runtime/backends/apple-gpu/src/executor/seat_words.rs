@@ -1410,8 +1410,19 @@ impl AppleBackend {
         seat: &SeatContextRepr,
         chunks: &[PlannedChunk],
         rows: &mut [&mut [f32]],
+        cut_ms: u16,
     ) -> (u64, Result<(), PrefillRowsFailure>) {
-        if self.chunk_run_joins(seat, chunks) {
+        let cut = (cut_ms > 0).then(|| std::time::Duration::from_millis(u64::from(cut_ms)));
+        let joins = self.chunk_run_joins(seat, chunks);
+        // an engine that keeps a run between two stretches takes it as one call or refuses it; the others run it whole
+        let cut = match cut {
+            Some(cut) => match self.run_stands(seat, chunks, joins) {
+                Ok(stands) => stands.then_some(cut),
+                Err(refusal) => return (0, Err(PrefillRowsFailure::Refused(refusal))),
+            },
+            None => None,
+        };
+        if joins {
             let (Some(head), Some(last)) = (chunks.first(), chunks.last()) else {
                 return (
                     0,
@@ -1436,7 +1447,7 @@ impl AppleBackend {
                 seat,
                 std::slice::from_ref(&joined),
                 &mut row_answers(rows),
-                (None, true),
+                (cut, true),
             ) {
                 Ok(_) => (chunks.len() as u64, Ok(())),
                 Err(failure) => (0, Err(failure)),
@@ -1467,6 +1478,27 @@ impl AppleBackend {
             }
         }
         (chunks.len() as u64, Ok(()))
+    }
+
+    /// Whether the engine keeps the chunks of a run as one call that may stop: `false` for one that knows no such run, and a
+    /// refusal without any effect where it does not take these.
+    fn run_stands(
+        &mut self,
+        seat: &SeatContextRepr,
+        chunks: &[PlannedChunk],
+        joins: bool,
+    ) -> AppleResult<bool> {
+        let model = self.admit_seat(seat, GroupFunction::PrefillChunkRun)?;
+        let (Some(head), Some(last)) = (chunks.first(), chunks.last()) else {
+            return Ok(false);
+        };
+        let position = |own| usize::try_from(own).map_err(|_| AppleRefusal::OutOfRange);
+        let (at, first) = (slot(head.slot)?, position(head.first)?);
+        // no rows for chunks that are not one call: no engine keeps a run of none
+        let rows = chunks.iter().filter(|_| joins);
+        let rows = rows.map(|chunk| chunk.tokens.len()).sum::<usize>();
+        let engine = self.engine_of(model)?;
+        engine.takes_joined(at, &(first..first + rows), position(last.prompt_end)?)
     }
 
     /// **Whether a prompt chunk run is joined into one chunk** ([`Self::prefill_chunk_run`]): every chunk but the last
@@ -1842,8 +1874,9 @@ impl AppleBackend {
             // take the prompt product at any row count where a plan makes the two differ (W8A8); the mark is set for this
             // chunk's passes alone and cleared whatever they answer
             engine.engine.set_prompt_rows(!*decode_row);
-            // (ABI 80) a lone prompt chunk's cut budget, for its passes alone
+            // (ABI 80, ABI 93) a lone prompt chunk's cut budget or its run's, for its passes alone
             engine.engine.set_prompt_cut(cut);
+            engine.engine.set_prompt_run(joined);
             let answers = match image {
                 Some((plan, image_rows)) => engine.engine.step_from_images(
                     &device_record.device,
@@ -1888,6 +1921,7 @@ impl AppleBackend {
             };
             engine.engine.set_prompt_rows(false);
             engine.engine.set_prompt_cut(None);
+            engine.engine.set_prompt_run(false);
             // the note of where the prompt ends is this call's alone, whatever it answered
             engine.engine.note_prompt_end(index, None);
             let answers = answers.map_err(|refusal| failed(moved, refusal))?;

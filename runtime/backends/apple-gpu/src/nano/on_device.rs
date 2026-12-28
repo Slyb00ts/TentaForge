@@ -28,6 +28,7 @@
 
 mod ahead;
 mod drafts;
+mod joined;
 mod picks;
 mod short;
 
@@ -92,6 +93,7 @@ where
 
 pub(super) use ahead::AheadDraft;
 pub(super) use drafts::{HeadRows, HeadStores, NanoHead, StoredRows, placed};
+pub(super) use joined::{JoinedRows, LAST, streams_of};
 pub(super) use picks::HeadTarget;
 
 /// **What one seat has in a pass**: its rows, how many of the last ones' logits are asked for, and the records they are
@@ -406,6 +408,8 @@ pub(super) struct NanoOnDevice {
     picks: RowPicks,
     room: Vec<MetalBuffer>,
     times: BlockTimes,
+    /// The same of blocks walked side by side.
+    joined: BlockTimes,
 }
 
 /// **The blocks of a pass that run in one call**: from `from` to the last one that ends by `until`, one at least, or to the
@@ -1432,6 +1436,19 @@ impl<'s> Pass<'s> {
 
     /// **The routed experts, from SHORTCUT_HALF to EXPANDED.**
     fn experts(self, lane: &mut Lane<'s>, own: &'s RoutedFeed, site: u32) {
+        self.routes(lane, own, site);
+        if self.kind == RowKind::Prompt {
+            lane.push_back(vec![self.starts(own)]);
+            lane.push_back(vec![self.lays(own, site)]);
+        }
+        ready(lane, self.job_bands(own.experts));
+        lane.push_back(self.jobs(own.experts, false));
+        lane.push_back(self.jobs(own.experts, true));
+        self.merges(lane, own, site);
+    }
+
+    /// The experts of every row and their weights, and the codes of the rows they read.
+    fn routes(self, lane: &mut Lane<'s>, own: &'s RoutedFeed, site: u32) {
         let rows = self.count;
         let slots = [wide::SHORTCUT_HALF, wide::LATENT];
         ready(lane, self.bytes_for(slots[0], [own.reduce], self.rows()));
@@ -1460,23 +1477,32 @@ impl<'s> Pass<'s> {
         })];
         route.extend(self.job_codes(own.experts));
         lane.push_back(route);
-        if self.kind == RowKind::Prompt {
-            lane.push_back(vec![build(move |set| {
-                let out = [wide::STARTS, wide::TILES, wide::GRIDS];
-                let ([counts], out) = set.slots([wide::COUNTS], out)?;
-                self.own.turns.start(counts, out, own.experts)
-            })]);
-            lane.push_back(vec![build(move |set| {
-                let (from, out) = set.slots(
-                    [wide::ORDER, wide::STARTS, wide::LATENT],
-                    [wide::COUNTS, wide::JOBS_HALF, wide::PLACES, wide::STATUS],
-                )?;
-                self.own.turns.lay(rows, from, out, own.experts[0], site)
-            })]);
-        }
-        ready(lane, self.job_bands(own.experts));
-        lane.push_back(self.jobs(own.experts, false));
-        lane.push_back(self.jobs(own.experts, true));
+    }
+
+    /// Where the jobs of every expert begin, and the tiles they fill.
+    fn starts(self, own: &'s RoutedFeed) -> Build<'s> {
+        build(move |set| {
+            let out = [wide::STARTS, wide::TILES, wide::GRIDS];
+            let ([counts], out) = set.slots([wide::COUNTS], out)?;
+            self.own.turns.start(counts, out, own.experts)
+        })
+    }
+
+    /// The rows' jobs laid behind one another by expert.
+    fn lays(self, own: &'s RoutedFeed, site: u32) -> Build<'s> {
+        let rows = self.count;
+        build(move |set| {
+            let (from, out) = set.slots(
+                [wide::ORDER, wide::STARTS, wide::LATENT],
+                [wide::COUNTS, wide::JOBS_HALF, wide::PLACES, wide::STATUS],
+            )?;
+            self.own.turns.lay(rows, from, out, own.experts[0], site)
+        })
+    }
+
+    /// Every row's ten answers summed, and taken back to the model's width.
+    fn merges(self, lane: &mut Lane<'s>, own: &'s RoutedFeed, site: u32) {
+        let rows = self.count;
         lane.push_back(vec![build(move |set| {
             let gain = own.gain.view(self.arena)?;
             let ([reduced, weights, places], out) = set.slots(
@@ -1498,18 +1524,30 @@ impl<'s> Pass<'s> {
         self,
         plan: &'s NanoPlan,
         block: usize,
-        (recurrent, sparse): (usize, usize),
+        attention: (usize, usize),
     ) -> ([Lane<'s>; 2], Vec<Build<'s>>) {
+        let mut beside = Lane::new();
+        if let Some(routed) = plan.blocks[block].routed() {
+            self.experts(&mut beside, routed, site(block, EXPERT_READ));
+        }
+        let (lane, last) = self.trunk(plan, block, attention);
+        ([lane, beside], last)
+    }
+
+    /// The lane of a block that is not its experts', and the write behind both.
+    fn trunk(
+        self,
+        plan: &'s NanoPlan,
+        block: usize,
+        (recurrent, sparse): (usize, usize),
+    ) -> (Lane<'s>, Vec<Build<'s>>) {
         let own = &plan.blocks[block];
-        let (mut lane, mut beside) = (Lane::new(), Lane::new());
+        let mut lane = Lane::new();
         let asked = if block + 1 == BLOCKS {
             self.deciding()
         } else {
             Some(self.rows())
         };
-        if let Some(routed) = own.routed() {
-            self.experts(&mut beside, routed, site(block, EXPERT_READ));
-        }
         let reading = site(block, ATTENTION_READ);
         match &own.attention {
             NanoAttention::Recurrent(own) => {
@@ -1518,7 +1556,7 @@ impl<'s> Pass<'s> {
             NanoAttention::Sparse(own) => self.sparse(&mut lane, own, sparse, reading),
         }
         let Some(asked) = asked else {
-            return ([lane, beside], Vec::new());
+            return (lane, Vec::new());
         };
         let wrote = Wrote {
             residual: own.write,
@@ -1528,7 +1566,7 @@ impl<'s> Pass<'s> {
         };
         let Some(feed) = &own.feed else {
             lane.push_back(self.leaves(plan, block, asked, wrote));
-            return ([lane, beside], Vec::new());
+            return (lane, Vec::new());
         };
         let reading = Asking {
             reading: feed.read,
@@ -1550,7 +1588,7 @@ impl<'s> Pass<'s> {
             first: 0,
             site: site(block, FEED_WRITE),
         };
-        ([lane, beside], self.leaves(plan, block, asked, wrote))
+        (lane, self.leaves(plan, block, asked, wrote))
     }
 
     /// The first `count` rows of FEED_HALF through a block's branch, and the slots whose sum is its update.
@@ -1634,6 +1672,7 @@ impl NanoOnDevice {
                 .map(|slot| device.allocate(wide_bytes(slot)))
                 .collect::<Result<_, _>>()?,
             times: BlockTimes::over(0),
+            joined: BlockTimes::over(0),
         })
     }
 
@@ -1779,6 +1818,7 @@ impl NanoOnDevice {
             picks: row_picks,
             room,
             times,
+            ..
         } = self;
         let staged = row_picks.stage(device, picks)?;
         let rows = WalkRows {

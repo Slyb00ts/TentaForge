@@ -1466,6 +1466,7 @@ impl<'s> MetalBatch<'s> {
         let mut dispatch = build(BatchSet {
             buffers,
             external: self.external,
+            map: None,
             _scope: std::marker::PhantomData,
         })?;
         if let Some((_, at)) = gate
@@ -1716,6 +1717,8 @@ fn report(
 pub struct BatchSet<'c, 's> {
     buffers: &'c mut [MetalBuffer],
     external: Option<&'s MetalBuffer>,
+    /// Where the first slots stand in the set, for a builder that names them by other numbers.
+    map: Option<&'s [usize]>,
     _scope: std::marker::PhantomData<&'c &'s ()>,
 }
 
@@ -1725,12 +1728,28 @@ impl<'c, 's> BatchSet<'c, 's> {
         self.external
     }
 
+    /// **The same set for a dispatch whose slot `n` is buffer `map[n]`**; a number past the map is the buffer's own.
+    #[must_use]
+    pub const fn mapped(self, map: &'s [usize]) -> Self {
+        Self {
+            map: Some(map),
+            ..self
+        }
+    }
+
+    fn placed(&self, slot: usize) -> usize {
+        let own = self.map.and_then(|map| map.get(slot));
+        own.copied().unwrap_or(slot)
+    }
+
     /// `reads` shared and `writes` exclusively. See [`slots`].
     pub fn slots<const R: usize, const W: usize>(
         self,
         reads: [usize; R],
         writes: [usize; W],
     ) -> Result<([&'c MetalBuffer; R], [&'c mut MetalBuffer; W]), MetalError> {
+        let reads = reads.map(|slot| self.placed(slot));
+        let writes = writes.map(|slot| self.placed(slot));
         slots(self.buffers, reads, writes)
     }
 
@@ -1742,6 +1761,11 @@ impl<'c, 's> BatchSet<'c, 's> {
         reads: &[usize],
         writes: &[usize],
     ) -> Result<(Vec<&'c MetalBuffer>, Vec<&'c mut MetalBuffer>), MetalError> {
+        let placed = |slots: &[usize]| {
+            let own = slots.iter().map(|&slot| self.placed(slot));
+            own.collect::<Vec<_>>()
+        };
+        let (reads, writes) = (&placed(reads)[..], &placed(writes)[..]);
         let length = self.buffers.len();
         let refuse = |reason: String| MetalError::InvalidShape {
             kernel: "slots",
@@ -1803,6 +1827,10 @@ impl<'c, 's> BatchSet<'c, 's> {
         ),
         MetalError,
     > {
+        let reads = reads.map(|slot| self.placed(slot));
+        let writes = writes.map(|slot| self.placed(slot));
+        let places = places.iter().map(|&slot| self.placed(slot));
+        let places = &places.collect::<Vec<_>>()[..];
         let length = self.buffers.len();
         for (position, place) in places.iter().enumerate() {
             if *place >= length

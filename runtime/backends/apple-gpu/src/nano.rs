@@ -27,6 +27,7 @@ mod coded_device_tests;
 mod drafting;
 mod embed;
 mod extents;
+mod joined;
 mod on_device;
 mod pass;
 mod plan;
@@ -72,6 +73,7 @@ use drafting::Drafting;
 use embed::Embedding;
 pub(crate) use embed::Starts;
 use extents::{LentExtents, SeatExtents};
+use joined::{CLOSING, RunLoan};
 use on_device::{
     Behind, HeadFollows, HeadStores, NanoHead, NanoOnDevice, SeatPass, StoredRows, Stretch,
 };
@@ -139,6 +141,8 @@ struct Seat {
     /// Where the prompt of its next prompt rows ends, as the host notes it before each call.
     prompt_end: Option<usize>,
     kept: Option<Kept>,
+    /// Where the prompt ends that gave the loan of a run back ([`joined`]): it borrows no more.
+    gave_back: Option<usize>,
 }
 
 impl Seat {
@@ -271,6 +275,19 @@ struct Awaited {
     tokens: Vec<u32>,
     images: Option<(CallPlan, Vec<u8>)>,
     picks: Vec<Pick>,
+}
+
+impl Awaited {
+    fn of(call: &Call<'_>) -> Self {
+        let images = call.starts.images;
+        Self {
+            seat: call.seat,
+            first: call.first,
+            tokens: call.starts.tokens.to_vec(),
+            images: images.map(|own| (own.plan.clone(), own.rows.to_vec())),
+            picks: call.picks.to_vec(),
+        }
+    }
 }
 
 /// **A prompt pass that stopped at a block's end.** Its streams lie in the prompt's slot, the state of its calls' seats as
@@ -486,7 +503,17 @@ pub(crate) struct NanoEngine {
     prompt_word: usize,
     /// How long a prompt pass may run before it stops at a block's end, where it may.
     cut_after: Option<Duration>,
+    /// Whether the rows that follow are a run the engine took ([`Self::takes_joined`]).
+    run_asked: bool,
     cut: Option<CutPass>,
+    /// What a long prompt borrowed of the pool ([`joined`]).
+    loan: Option<RunLoan>,
+    /// How often a promise called it in.
+    loans_called_in: u64,
+    /// The bytes of the pages that prefix handles hold.
+    handle_pages: u64,
+    /// What the last layer of a run took last.
+    closing: Duration,
     /// Whether prompt passes keep the state the host's snapshot store may ask for ([`snapshots`]).
     keeps: bool,
     /// The pages set aside for them.
@@ -623,7 +650,12 @@ impl NanoEngine {
             prompt_rows: false,
             prompt_word: 0,
             cut_after: None,
+            run_asked: false,
             cut: None,
+            loan: None,
+            loans_called_in: 0,
+            handle_pages: 0,
+            closing: CLOSING,
             keeps: false,
             aside: Vec::new(),
             asked_beside: None,
@@ -686,6 +718,11 @@ impl NanoEngine {
         self.cut_after = budget;
     }
 
+    /// The rows that follow are a run that [`Self::takes_joined`] took, or any others.
+    pub(crate) const fn set_prompt_run(&mut self, run: bool) {
+        self.run_asked = run;
+    }
+
     /// What a prompt pass of several seats holds.
     pub(crate) fn prompt_packing(&self) -> Option<PromptPacking> {
         self.prompts_on_units().then_some(PromptPacking {
@@ -722,19 +759,26 @@ impl NanoEngine {
             let drafting = self.seats.iter().filter(|own| !own.waiting.room.is_empty());
             states.count() as u64 * self.state_bytes()
                 + self.page_bytes_held()
+                + self.loan_bytes()
                 + self.extents.in_use() as u64 * self.extents.charged()
                 + drafting.count() as u64 * drafting_record_bytes(self.page)
         })
     }
 
+    /// What the device has free, no more than the account's cap leaves it (ABI 52), or none without an account.
+    fn account_room(&self) -> Option<u64> {
+        let account = self.pool.account()?;
+        let own = account.reach().saturating_sub(account.own_mapped());
+        Some(account.free().min(own))
+    }
+
     /// The extents the seats may still take.
     fn free_extents(&self) -> usize {
         let left = self.extents.free();
-        let Some(account) = self.pool.account() else {
+        let Some(free) = self.account_room() else {
             return left;
         };
-        let own = account.reach().saturating_sub(account.own_mapped());
-        let free = account.free().min(own) + self.pages_to_give();
+        let free = free + self.pages_to_give() + self.loan_bytes();
         let free = free / self.extents.charged();
         usize::try_from(free).map_or(left, |free| free.min(left))
     }
@@ -744,6 +788,20 @@ impl NanoEngine {
         (self.free_extents() * EXTENT_BLOCKS).min(self.pool_blocks)
     }
 
+    /// **[`take_record`], for which a loan that is out is called in** where the pool lacks the room, and asked once more.
+    fn take_from_the_loan(
+        &mut self,
+        device: &MetalDevice,
+        bytes: u64,
+        sizes: &[usize],
+    ) -> AppleResult<Vec<MetalBuffer>> {
+        let made = take_record(&mut self.pool, device, bytes, sizes);
+        if made.as_ref().is_err_and(is_short) && self.call_the_loan_in()? {
+            return take_record(&mut self.pool, device, bytes, sizes);
+        }
+        made
+    }
+
     /// Gives `seat` its state, zero in every number, where it holds none.
     fn own_state(&mut self, device: &MetalDevice, seat: usize) -> AppleResult<()> {
         if !self.seats[seat].state.is_empty() {
@@ -751,7 +809,7 @@ impl NanoEngine {
         }
         let bytes = self.state_bytes();
         let sizes = [MATRIX_BYTES, HISTORY_BYTES].repeat(RECURRENT_BLOCKS);
-        let mut made = take_record(&mut self.pool, device, bytes, &sizes);
+        let mut made = self.take_from_the_loan(device, bytes, &sizes);
         if made.as_ref().is_err_and(is_short) && !self.asks_for_a_prefix(seat) {
             while made.as_ref().is_err_and(is_short) && self.drop_a_page()? {
                 made = take_record(&mut self.pool, device, bytes, &sizes);
@@ -783,7 +841,9 @@ impl NanoEngine {
         loop {
             let pool = (&mut self.pool, device);
             match self.extents.grow(pool, seat, held, positions) {
-                Err(refusal) if is_short(&refusal) && self.drop_a_page()? => {}
+                Err(refusal)
+                    if is_short(&refusal)
+                        && (self.call_the_loan_in()? || self.drop_a_page()?) => {}
                 grown => return grown,
             }
         }
@@ -791,7 +851,8 @@ impl NanoEngine {
 
     /// **The same for a promise**, where the host can still give a prefix back before the pages set aside go; those of a request
     /// that `opens` are part of what it asks for, and so is its seat's drafting record: at its first verify a pool that prefixes
-    /// fill has no room for one. A host with nothing to give seats it without.
+    /// fill has no room for one. A long prompt asks for the room of its loan too ([`Self::lacks_a_loan`]). A host with nothing to
+    /// give seats it without.
     fn grow_beside_pages(
         &mut self,
         device: &MetalDevice,
@@ -803,8 +864,13 @@ impl NanoEngine {
             asked: self.snapshot_record_bytes().unwrap_or(0),
             free: 0,
         };
+        // a long prompt's loan goes before anything a client may miss
+        if self.lacks_beside_the_loan(seat, positions, opens) {
+            self.call_the_loan_in()?;
+        }
         let drafts = !opens || self.takes_drafting(device, seat)?;
-        let all = (self.set_aside(device)? && drafts) || !opens;
+        let aside = self.set_aside(device)? && drafts;
+        let all = (aside && !self.lacks_a_loan(seat, positions)) || !opens;
         if !all && self.asks_for_a_prefix(seat) {
             return Err(short);
         }
@@ -841,8 +907,8 @@ impl NanoEngine {
 
     /// **Starts `seat` again**: it holds no position, and its state is zero. No pass is running, for each ends inside its
     /// call.
-    fn restart(&mut self, seat: usize) {
-        self.give_up(seat);
+    fn restart(&mut self, seat: usize) -> AppleResult<()> {
+        self.give_up(seat)?;
         let own = &mut self.seats[seat];
         if own.written {
             for buffer in own.state.as_flattened_mut() {
@@ -852,12 +918,17 @@ impl NanoEngine {
         own.written = false;
         own.forget();
         self.pool.set_held(seat, 0);
+        Ok(())
     }
 
-    /// Gives up the cut pass that holds rows of `seat`, if one does.
-    fn give_up(&mut self, seat: usize) {
+    /// Gives up the cut pass that holds rows of `seat`, if one does, and the loan its prompt took.
+    fn give_up(&mut self, seat: usize) -> AppleResult<()> {
         let own = |cut: &CutPass| cut.calls.iter().any(|call| call.seat == seat);
         self.cut = self.cut.take().filter(|cut| !own(cut));
+        if self.loan.as_ref().is_some_and(|loan| loan.seat == seat) {
+            self.end_loan()?;
+        }
+        Ok(())
     }
 
     // ---- the seat words --------------------------------------------------------------------------
@@ -902,13 +973,22 @@ impl NanoEngine {
                 Err(refusal) => return Err(refusal),
             }
         }
+        if self.seats[seat].promised == 0 {
+            // another request's prompt may borrow
+            self.seats[seat].gave_back = None;
+        }
         self.seats[seat].promised = positions;
-        self.keep(seat, extents(positions.max(self.pool.held(seat))))?;
+        let kept = extents(positions.max(self.pool.held(seat)));
+        if kept < self.extents.held(seat) {
+            // a pass that stopped wrote its first layers there
+            self.give_up(seat)?;
+        }
+        self.keep(seat, kept)?;
         Ok(None)
     }
 
-    /// What `seat` lacks for `positions`, and what there is: always less, for the extents were just refused.
-    fn shortfall(&self, seat: usize, positions: usize, opens: bool) -> (usize, usize) {
+    /// The extents a promise of `positions` to `seat` takes, with those that its records are worth where a request `opens`.
+    fn missing(&self, seat: usize, positions: usize, opens: bool) -> usize {
         let mut missing = self.lacking(seat, positions);
         if opens && !self.all_aside() {
             missing += self.page_extents();
@@ -916,6 +996,22 @@ impl NanoEngine {
         if opens && self.lacks_drafting(seat) {
             missing += self.drafting_extents();
         }
+        if opens && self.asked_beside.is_some() && self.lacks_a_loan(seat, positions) {
+            missing += self.loan_extents();
+        }
+        missing
+    }
+
+    /// Whether that is more than the pool has free while a loan is out.
+    fn lacks_beside_the_loan(&self, seat: usize, positions: usize, opens: bool) -> bool {
+        let extent = self.extents.charged();
+        let wanted = self.missing(seat, positions, opens) as u64 * extent;
+        self.loan.is_some() && self.account_room().is_some_and(|room| room < wanted)
+    }
+
+    /// What `seat` lacks for `positions`, and what there is: always less, for the extents were just refused.
+    fn shortfall(&self, seat: usize, positions: usize, opens: bool) -> (usize, usize) {
+        let missing = self.missing(seat, positions, opens);
         let wanted = missing.max(1) * EXTENT_BLOCKS;
         let room = self.free_blocks().min(wanted - 1);
         // a shortage of the device's room and not of the budget's own arithmetic is one the host waits for
@@ -941,7 +1037,7 @@ impl NanoEngine {
         if positions >= held {
             return Ok(0);
         }
-        self.restart(seat);
+        self.restart(seat)?;
         self.drop_kept(seat)?;
         // what it shares is not written again, so those promised in its place are others
         let kept = match self.extents.shared_positions(seat) {
@@ -955,7 +1051,7 @@ impl NanoEngine {
     /// **Gives `seat` back whole**: its positions, its extents and its promise. Its id keeps a state, now zero.
     pub(crate) fn release(&mut self, seat: usize) -> AppleResult<()> {
         self.pool.admit(seat)?;
-        self.restart(seat);
+        self.restart(seat)?;
         self.drop_kept(seat)?;
         self.seats[seat].promised = 0;
         self.keep(seat, 0)?;
@@ -967,7 +1063,7 @@ impl NanoEngine {
     /// or one that still holds positions.
     pub(crate) fn retire(&mut self, seat: usize) -> AppleResult<()> {
         self.pool.retire(seat)?;
-        self.give_up(seat);
+        self.give_up(seat)?;
         self.drop_kept(seat)?;
         self.keep(seat, 0)?;
         self.seats[seat].waiting.forget();
@@ -1172,6 +1268,11 @@ impl NanoEngine {
         if on_units && let Some(cut) = self.cut.take_if(|cut| cut.is_of(calls)) {
             return self.go_on(device, arena, calls, cut, until);
         }
+        if let ([call], true, Some(until)) = (calls, on_units, until)
+            && self.is_joined(call)
+        {
+            return self.step_joined(device, arena, call, until);
+        }
         for (at, call) in calls.iter().enumerate() {
             if calls[..at].iter().any(|own| own.seat == call.seat) {
                 return Err(AppleRefusal::MalformedStepPayload(
@@ -1181,7 +1282,7 @@ impl NanoEngine {
             if !call.starts.whole() {
                 return Err(AppleRefusal::OutOfRange);
             }
-            self.give_up(call.seat);
+            self.give_up(call.seat)?;
             self.admit_run(device, call.seat, call.first, call.starts.tokens)?;
         }
         for call in calls {
@@ -1208,7 +1309,7 @@ impl NanoEngine {
             }
         }
         for call in calls.iter().filter(|call| call.first == 0) {
-            self.restart(call.seat);
+            self.restart(call.seat)?;
         }
         let (answers, seconds) = self.run(device, arena, calls, &passes)?;
         for (call, seconds) in calls.iter().zip(seconds) {
@@ -1299,7 +1400,7 @@ impl NanoEngine {
                     "a verify of a seat that stands elsewhere, or waits for a commit".to_owned(),
                 ));
             }
-            self.give_up(seat);
+            self.give_up(seat)?;
             self.admit_run(device, seat, first, tokens)?;
             if tokens.len() > 1 {
                 self.verifies = true;
@@ -1322,7 +1423,7 @@ impl NanoEngine {
         self.prompt_rows = false;
         for call in &calls {
             if call.first == 0 {
-                self.restart(call.seat);
+                self.restart(call.seat)?;
             }
             self.seats[call.seat].waiting.pending = Some(Pending {
                 rows: call.starts.tokens.len(),
@@ -1713,18 +1814,8 @@ impl NanoEngine {
                 }
             }
         }
-        let awaited = calls.iter().map(|call| Awaited {
-            seat: call.seat,
-            first: call.first,
-            tokens: call.starts.tokens.to_vec(),
-            images: call
-                .starts
-                .images
-                .map(|own| (own.plan.clone(), own.rows.to_vec())),
-            picks: call.picks.to_vec(),
-        });
         Ok(CutPass {
-            calls: awaited.collect(),
+            calls: calls.iter().map(Awaited::of).collect(),
             laid,
             next: 0,
             seconds: 0.,

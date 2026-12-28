@@ -2110,6 +2110,12 @@ extern "C" fn prefill_rows(
     })
 }
 
+/// The words a prompt of NemoChonk Nano is cut at on the matrix units: a run of them may stand at a layer's end (ABI 93).
+pub const NANO_PROMPT_WORDS: [usize; 1] = [crate::nano_price::PROMPT_ROWS];
+
+/// **The most of them that a lone prompt's run walks side by side**, their experts read once.
+pub const NANO_JOINED_BLOCKS: usize = crate::nano_price::JOINED;
+
 /// **ABI 72 group 48 `prefill_chunk_run`** (the ADR-0013 amendment of 2026-12-04): one seat's consecutive prompt chunks
 /// in one word, each bit for bit the `prefill_rows` call of that one chunk after the ones before it. The run is
 /// admitted whole before any chunk moves; past admission the count of chunks written whole is written on every answer,
@@ -2165,8 +2171,10 @@ extern "C" fn prefill_chunk_run(
         if !ffi::can_write(out) {
             return Status::INVALID;
         }
+        // one figure on every chunk, as the admission holds them
+        let cut_ms = chunks.first().map_or(0, PrefillChunkRepr::cut_ms);
         match with_rows_or_none(&destinations, |words| {
-            executor::backend().prefill_chunk_run(executable, &seat, &planned, words)
+            executor::backend().prefill_chunk_run(executable, &seat, &planned, words, cut_ms)
         }) {
             Some((written, Ok(()))) => answer(out, written),
             Some((written, Err(failure))) => {

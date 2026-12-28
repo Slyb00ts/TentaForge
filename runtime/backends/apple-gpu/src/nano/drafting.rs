@@ -41,7 +41,6 @@ use super::extents::LentExtents;
 use super::on_device::{AheadDraft, HeadRows, HeadTarget, NanoHead, in_rows, placed};
 use super::{
     Answers, Call, EXTENT_BLOCKS, Laid, NanoEngine, Part, Passes, Seat, Standing, floats, is_short,
-    take_record,
 };
 
 /// **What a seat keeps for the prediction head.**
@@ -249,8 +248,7 @@ impl NanoEngine {
             return Ok(());
         }
         let bytes = drafting_record_bytes(self.page);
-        self.seats[seat].waiting.room =
-            take_record(&mut self.pool, device, bytes, &[WAITING_BYTES])?;
+        self.seats[seat].waiting.room = self.take_from_the_loan(device, bytes, &[WAITING_BYTES])?;
         Ok(())
     }
 

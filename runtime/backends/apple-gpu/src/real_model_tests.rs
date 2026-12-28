@@ -16301,6 +16301,12 @@ fn nemochonk_nano_mxfp4_drafts_with_its_own_head() {
 
 #[test]
 #[ignore = "opens the Metal device and loads the 53 GB NemoChonk Nano MXFP4 file through the plugin's words"]
+fn nemochonk_nano_mxfp4_runs_its_blocks_side_by_side() {
+    nemochonk_runs::a_run_side_by_side(&nemochonk_group31::MXFP4);
+}
+
+#[test]
+#[ignore = "opens the Metal device and loads the 53 GB NemoChonk Nano MXFP4 file through the plugin's words"]
 fn nemochonk_nano_mxfp4_goes_on_from_a_cut() {
     nemochonk_snapshots::goes_on_from_a_cut(&nemochonk_group31::MXFP4);
 }
@@ -16358,6 +16364,7 @@ mod dspine_serve;
 mod nemochonk_drafts;
 mod nemochonk_group31;
 mod nemochonk_pictures;
+mod nemochonk_runs;
 mod nemochonk_snapshots;
 mod piper_group34;
 mod prompt_cuts;

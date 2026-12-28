@@ -344,8 +344,8 @@ pub(crate) const WAVE: usize = 4;
 pub(crate) const TILE_JOBS: [usize; 3] = [64, 32, 16];
 /// **The jobs a tile of a decode pass holds**, by the forms of [`crate::nano`]'s exact products that answer them.
 pub(crate) const SHARED_JOBS: [usize; 4] = [1, 2, 3, 8];
-/// The most tiles of a height a pass lists: every expert may end in one that is not full.
-pub(crate) const LISTED: usize = EXPERTS + PROMPT_ROWS * ROUTE_PICKS / TILE_JOBS[1];
+/// The most tiles of a height a pass lists, the joined blocks of a run among them: every expert may end in one that is not full.
+pub(crate) const LISTED: usize = EXPERTS + JOINED * PROMPT_ROWS * ROUTE_PICKS / TILE_JOBS[1];
 
 /// **The rows a slot has INT8 codes and scales for**: a tile reads its whole height, past the last row of a pass.
 pub(crate) const BYTE_ROWS: usize = PROMPT_ROWS + 64;
@@ -415,6 +415,43 @@ const fn row_bytes(slot: usize) -> usize {
         _ => MODEL_WIDTH * 4,
     };
     PROMPT_ROWS * row
+}
+
+/// **The most blocks of [`PROMPT_ROWS`] rows of one long prompt that are walked side by side**, so that each layer's experts are
+/// read once for all of them (`nano::on_device::joined`).
+pub(crate) const JOINED: usize = 4;
+/// The slots that each of them has a buffer of its own for: what a launch leaves another while other blocks run between the two.
+pub(crate) const CROSSING: [usize; 12] = [
+    wide::STREAMS,
+    wide::INPUT_HALF,
+    wide::SHORTCUT_HALF,
+    wide::SHARED,
+    wide::ROUTER,
+    wide::LATENT,
+    wide::ORDER,
+    wide::WEIGHTS,
+    wide::PLACES,
+    wide::MERGED_HALF,
+    wide::EXPANDED,
+    wide::STATUS,
+];
+/// The slots that hold the jobs of all of them behind one another.
+pub(crate) const TOGETHER: [usize; 3] = [wide::JOBS_HALF, wide::EXPERT_UP_HALF, wide::EXPERT_DOWN];
+
+/// **The buffers a run of joined blocks borrows from the pool**: a copy of its seat's state, the crossing slots of every block and
+/// those of all together.
+pub(crate) fn joined_buffers() -> Vec<usize> {
+    let state = [MATRIX_BYTES, HISTORY_BYTES].repeat(RECURRENT_BLOCKS);
+    let crossing = CROSSING.map(wide_bytes).repeat(JOINED);
+    // a dense branch keeps its codes in the experts' slot
+    let together = TOGETHER.map(|slot| wide_bytes(slot).max(JOINED * row_bytes(slot)));
+    state.into_iter().chain(crossing).chain(together).collect()
+}
+
+/// What that loan is charged.
+pub(crate) fn joined_record_bytes(page: u64) -> u64 {
+    let own = joined_buffers().into_iter();
+    own.map(|bytes| paged(bytes as u64, page)).sum()
 }
 
 /// The gain and the bias of every sparse block's query norm, as a prompt pass binds them.
