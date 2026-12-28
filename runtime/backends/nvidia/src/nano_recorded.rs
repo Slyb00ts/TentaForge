@@ -1307,6 +1307,7 @@ mod tests {
             }
             plain.push(text);
         }
+        copies_change_no_text(&mut engine, &plain, &begin, &count);
         engine.attach_head(&image.head, &image.bytes).unwrap();
         let all: Vec<_> = (0..SEATS).collect();
         for &seat in &all {
@@ -1690,6 +1691,80 @@ mod tests {
         for coded in [true, false] {
             chained_draws_are_the_draws_alone("UD-IQ2_XXS", coded);
         }
+    }
+
+    /// Runs of every width that a card's verify may have, whose tokens are the text's own up to a wrong one, side by side: the
+    /// kept rows leave the state that the rows alone leave, so the texts stay `plain`.
+    fn copies_change_no_text(
+        engine: &mut crate::plugin::nano::CudaNanoEngine,
+        plain: &[Vec<u32>],
+        begin: &impl Fn(&mut crate::plugin::nano::CudaNanoEngine, &[usize]) -> Vec<u32>,
+        count: &impl Fn(usize) -> usize,
+    ) {
+        use crate::engine::SpeculativeRun;
+        use crate::plugin::serving::StepEngine;
+        const MOST: usize = 16;
+        // the most rows of a call
+        const CALL: usize = 64;
+        let all: Vec<_> = (0..plain.len()).collect();
+        let firsts = begin(engine, &all);
+        for (first, plain) in firsts.iter().zip(plain) {
+            assert_eq!(*first, plain[0]);
+        }
+        let mut told = vec![1; plain.len()];
+        let mut seen = [false; MOST];
+        for round in 0.. {
+            let (mut runs, mut room) = (Vec::new(), CALL);
+            for (seat, plain) in plain.iter().enumerate() {
+                let left = &plain[told[seat] - 1..plain.len() - 1];
+                let wide = (1 + (5 * round + 3 * seat) % MOST).min(left.len());
+                if wide == 0 || wide > room {
+                    continue;
+                }
+                room -= wide;
+                seen[wide - 1] = true;
+                let mut tokens = left[..wide].to_vec();
+                // half of the runs have a wrong token, at any place behind the first
+                if wide > 1 && (round + seat) % 2 == 0 {
+                    tokens[1 + round % (wide - 1)] ^= 1;
+                }
+                runs.push(SpeculativeRun {
+                    slot: seat as u32,
+                    first: (count(seat) + told[seat] - 1) as u32,
+                    tokens,
+                });
+            }
+            if runs.is_empty() {
+                break;
+            }
+            engine.verify_step(&runs).unwrap();
+            let total = runs.iter().map(|run| run.tokens.len()).sum();
+            let picks = engine.greedy_picks(total).unwrap().unwrap();
+            let mut picks = picks.iter().map(|pick| pick[0]);
+            let mut keeps = Vec::new();
+            for run in &runs {
+                let seat = run.slot as usize;
+                let picks: Vec<_> = picks.by_ref().take(run.tokens.len()).collect();
+                let right = run.tokens[1..].iter().zip(&picks);
+                let kept = 1 + right.take_while(|(token, pick)| token == pick).count();
+                let own = &plain[seat][told[seat]..][..kept];
+                assert_eq!(
+                    &picks[..kept],
+                    own,
+                    "seat {seat} behind {} rows of {}",
+                    told[seat],
+                    run.tokens.len()
+                );
+                told[seat] += kept;
+                if run.tokens.len() > 1 {
+                    keeps.push((run.slot, kept));
+                }
+            }
+            if !keeps.is_empty() {
+                engine.commit_verified(&keeps).unwrap();
+            }
+        }
+        assert_eq!(seen, [true; MOST]);
     }
 
     #[test]

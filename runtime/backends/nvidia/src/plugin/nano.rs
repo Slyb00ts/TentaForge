@@ -90,10 +90,15 @@ const _: () = assert!(SNAPSHOT_GRID.positions == KEPT_GRID);
 /// The most rows of a prompt that run as one block, what a lone prompt's chunk run fills.
 pub const NANO_BLOCK_ROWS: usize = crate::emitter::kernels::nemochonk::block::MOST_TOKENS;
 
-/// The most rows of a seat's verify on a card of `target`: its token and what the model's prediction head drafts.
+/// The most rows of a seat's verify on a card of `target`: its token and what the model's prediction head drafts. One GB10
+/// (sm_121a) takes copies of the seat's own text that are longer than any draft of the head: sixteen rows cost its lone
+/// client 1.5 times a verify of six (`evidence/TF-P02-142/nvidia-nano-longer-copies-20261228.md`).
 #[must_use]
 pub const fn nano_verify_rows(target: Option<(u32, u32)>) -> usize {
-    1 + drafts_on(target)
+    match target {
+        Some((12, 1)) => 16,
+        _ => 1 + drafts_on(target),
+    }
 }
 
 /// **The words a lone prompt's run may be offered on one card, widest first** (`prompt-pass` `parameters[2]`): the rows that

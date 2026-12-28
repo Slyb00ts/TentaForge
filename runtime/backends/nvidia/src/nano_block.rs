@@ -201,7 +201,8 @@ pub(super) struct CodedPrograms {
     tiles: Vec<(Arc<LoadedKernel>, Int8Matrix)>,
 }
 /// Eights of rows of codes of those programs' tiles, and whether a block of the entry is one of them. Such a block has one
-/// reader of each byte of a matrix and waits for memory, so its programs read ahead. Two readers already lose by that.
+/// reader of each byte of a matrix and waits for memory, so its programs read ahead. Two readers lose by that from 129
+/// tokens on ([`dense_form`] has the ones that do not).
 const WIDE: [(u32, bool); 7] = [
     (24, false),
     (16, false),
@@ -225,16 +226,31 @@ const fn entries(codes: Int8Codes) -> &'static [(u32, bool)] {
 /// tile, its blocks are several. A wide tile of rows that take little shared memory is tall too, and any that activates its
 /// rows into a prompt's codes. The long tile of a prompt takes its stages as boxes where the card and the weights have that
 /// program ([`int8_boxed`]). The programs of decode rows read ahead on the GB10 alone: the asks are a tenth to a
-/// half of a launch of theirs on the RTX 3090, whose memory answers the copies as fast without them.
+/// half of a launch of theirs on the RTX 3090, whose memory answers the copies as fast without them. A block of 65 to 128
+/// tokens takes two tiles of 64 that read ahead there: a quarter less time than one of 128.
 const fn dense_form(
     target: Target,
     (weights, codes, out): (Int8Weights, Int8Codes, Int8Out),
     (tiles, one): (u32, bool),
 ) -> Int8Form {
     let widest = weights.widest(target, out);
+    let halved = matches!(
+        (target, weights, codes, tiles, one),
+        (
+            Target::Sm121a,
+            Int8Weights::Q8_0 | Int8Weights::Spans,
+            Int8Codes::Eight,
+            16,
+            true
+        )
+    );
     let whole = tiles <= widest;
     let asks = matches!((codes, target), (Int8Codes::Eight, _) | (_, Target::Sm121a));
-    let tiles = if whole { tiles } else { widest };
+    let tiles = match (halved, whole) {
+        (true, _) => tiles / 2,
+        (_, true) => tiles,
+        _ => widest,
+    };
     if !one && matches!(codes, Int8Codes::Eight) && int8_boxed(target, weights, tiles) {
         return Int8Form::Boxes;
     }
@@ -2085,7 +2101,16 @@ mod tests {
                     unreachable!()
                 };
                 assert_eq!(tall, codes == Int8Codes::Eight);
-                let whole = tiles == entries(codes)[entry].0;
+                // two tiles that read ahead stand for the one of 128 tokens on the GB10
+                let halved = target == Target::Sm121a
+                    && matches!(weights, Int8Weights::Q8_0)
+                    && codes == Int8Codes::Eight
+                    && (65..=128).contains(&tokens);
+                let whole = halved || tiles == entries(codes)[entry].0;
+                assert_eq!(
+                    tiles == 8,
+                    halved || entries(codes)[entry].0.min(widest) == 8
+                );
                 assert_eq!(whole, entries(codes)[entry].0 <= widest);
                 let asks = codes == Int8Codes::Eight || target == Target::Sm121a;
                 assert_eq!(
@@ -2095,6 +2120,24 @@ mod tests {
                 );
                 // the narrowest tile that holds the block
                 assert!(tokens > most || entry + 1 == entries(codes).len() || tokens > most / 2);
+            }
+        }
+    }
+
+    /// The second copy of the trunk has no tile of 128 tokens that reads ahead, so its blocks take two of 64 too.
+    #[test]
+    fn a_block_of_the_second_copy_takes_two_tiles_that_read_ahead() {
+        let codes = Int8Codes::Eight;
+        for tokens in 65..=128 {
+            for (out, tall) in [(Int8Out::Halves, false), (Int8Out::Activated, true)] {
+                let own = (Int8Weights::Spans, codes, out);
+                let form = dense_form(Target::Sm121a, own, entries(codes)[wide(codes, tokens)]);
+                let halves = Int8Form::Dense {
+                    tiles: 8,
+                    ahead: true,
+                    tall,
+                };
+                assert_eq!(form, halves);
             }
         }
     }

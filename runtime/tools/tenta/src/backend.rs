@@ -12112,7 +12112,14 @@ mod pass_rules_tests {
             let own = on(backend, &nano, table, cards, capability).expect("it was served");
             assert!(own[0] > 0.0 && own.is_sorted(), "{own:?}");
             let rows = verify_run_rows(backend, &nano, capability);
-            assert_eq!(rows, Some(1 + own.len()));
+            // (where a verify has room for them, a copy of the seat's own text has more words than any draft of the head)
+            let most = match backend {
+                #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+                Backend::Nvidia => tenta_backend_nvidia::plugin::nano_verify_rows(capability),
+                _ => 1 + own.len(),
+            };
+            assert_eq!(rows, Some(most));
+            assert!(most > own.len());
         }
         // the host reads an empty draft as the head's word exactly where the head ends its drafts
         let ends = |backend, shape, table, capability| {
@@ -12145,7 +12152,7 @@ mod pass_rules_tests {
             ((8, 6), 1, 6),
             ((8, 9), 1, 4),
             ((8, 9), 3, 4),
-            ((12, 1), 2, 6),
+            ((12, 1), 2, 16),
         ] {
             let capability = Some(capability);
             assert_eq!(
