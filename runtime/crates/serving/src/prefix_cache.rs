@@ -1598,6 +1598,12 @@ impl SharedPrefixes {
         self.at_own_end = true;
     }
 
+    /// The bytes of one handle's recurrent page ([`Self::holding_snapshots`]), zero for a tree of blocks alone.
+    #[must_use]
+    pub fn snapshot_page_bytes(&self) -> u64 {
+        self.snapshots.map_or(0, |(_, bytes)| bytes)
+    }
+
     /// **This tree's handles attach only at their own end and hold no page** (ABI 73, ADR-0013 amendment of 2026-12-05
     /// on handles at their own end): a ring's handles, whose sliding lanes keep only the window behind their end. The
     /// rule of [`Self::holding_snapshots`] with no page budget: a handle's blocks are the pool's, given back by the

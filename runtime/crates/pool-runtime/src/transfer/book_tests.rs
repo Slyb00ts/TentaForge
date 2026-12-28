@@ -404,6 +404,33 @@ fn an_import_chain_takes_only_the_window_that_follows() {
     );
 }
 
+/// **A chain between two of its windows holds its seat and the image's layout though nothing moves**: an import chain takes the
+/// end of a promise from its seat and a new drafter from the model, a seat's export chain the drafter alone.
+///
+/// **Mutation (run).** Ask the moves in flight alone, in either: the chain between its windows is passed by.
+#[test]
+fn a_chain_between_its_windows_holds_its_seat_and_the_layout() {
+    let mut book = Book::<String>::new(LIMITS);
+    assert!(!book.carries() && book.admit_not_importing(3).is_ok());
+    book.imports.insert(3, chain(Vec::new()));
+    assert!(!book.any() && book.carries());
+    assert!(matches!(
+        book.admit_not_importing(3),
+        Err(BookRefusal::Busy(_))
+    ));
+    assert_eq!(book.admit_not_importing(4), Ok(()));
+    book.imports.clear();
+    let exporting = SeatChain {
+        image_bytes: 10 * 4096,
+        start: 0,
+        len: 64,
+        next: 4096,
+    };
+    book.chains.insert(3, exporting);
+    assert!(!book.any() && book.carries());
+    assert_eq!(book.admit_not_importing(3), Ok(()));
+}
+
 /// **One seat's chain leaves the other moves half the model's slots** (ABI 60): a seat holds at most
 /// four windows of its chain in flight beside the model's eight moves, so four moves of other seats
 /// and words are admitted beside a full chain, and a ninth move is `BUSY`.

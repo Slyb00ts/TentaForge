@@ -890,9 +890,11 @@ impl<E: StepEngine> tenta_pool_runtime::transfer::PrefixImport for ServedModel<E
     }
 
     /// A seat of group 30's and 44's prefix imports need not be acquired first.
-    fn ensure_seat(&mut self, _slot: u32) -> NvidiaResult<()> {
-        Ok(())
+    fn ensure_seat(&mut self, _slot: u32) -> NvidiaResult<bool> {
+        Ok(false)
     }
+
+    fn give_made_seat_back(&mut self, _slot: u32) {}
 
     fn read_header(&mut self, spans: &[HostSpan], into: &mut [u8]) -> usize {
         match self

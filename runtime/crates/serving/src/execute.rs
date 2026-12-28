@@ -2155,7 +2155,10 @@ pub trait ModelStepExecutor: fmt::Debug {
         None
     }
 
-    /// **Whether the backend spills a seat's blocks into its host store on the host's word** (ABI 56 `seat-spill`).
+    /// **Whether the loaded model's seats spill into a host store on the host's word** (ABI 56 `seat-spill`): the backend
+    /// takes the word and the model's pool holds a store. A backend that takes it for one model says nothing of another
+    /// (NemoChonk Nano on AMD holds none): a spill there answers zero for ever, and a request that waited for its room would
+    /// wait as long.
     fn spills_seats(&self) -> bool {
         false
     }
@@ -4375,8 +4378,11 @@ pub struct AdapterModelStepExecutor {
     lifecycle_offered: bool,
     /// **Whether the backend declares ABI 53's `seat-pin`** beside the lifecycle group, read once at construction.
     pin_offered: bool,
-    /// **Whether the backend declares ABI 56's `seat-spill`** beside the lifecycle group, read once at construction.
+    /// **Whether the backend declares ABI 56's `seat-spill`** beside the lifecycle group, read once at construction: of the
+    /// backend, not of the loaded model ([`ModelStepExecutor::spills_seats`]).
     spill_offered: bool,
+    /// Whether the placement report has named a host store of the model's pool.
+    store_seen: Cell<bool>,
     /// **Whether the backend declares ABI 59's `prefix-spill`**, read once at construction; asked only while group 28's
     /// sharing is offered too.
     prefix_spill_offered: bool,
@@ -5126,6 +5132,7 @@ impl AdapterModelStepExecutor {
             lifecycle_offered: false,
             pin_offered: false,
             spill_offered: false,
+            store_seen: Cell::new(false),
             prefix_spill_offered: false,
             records_short: std::cell::Cell::new(None),
             busy_for_room: std::cell::Cell::new(false),
@@ -8087,6 +8094,12 @@ impl AdapterModelStepExecutor {
     #[cfg(test)]
     pub(crate) fn a_step_landed(&mut self, at: std::time::Instant, seats: usize) {
         self.landed_steps.push((at, seats));
+    }
+
+    /// As a backend that declares ABI 56's `seat-spill` answers, whatever the loaded model's pool holds.
+    #[cfg(test)]
+    pub(crate) fn declare_seat_spill(&mut self) {
+        self.spill_offered = true;
     }
 
     #[cfg(test)]
@@ -12663,11 +12676,18 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
     }
 
     fn spills_seats(&self) -> bool {
-        self.spill_offered
+        if !self.spill_offered || self.store_seen.get() {
+            return self.spill_offered;
+        }
+        // (a store stays once it is there, and a report the device refuses says nothing of one)
+        let report = self.workspace_figures().map(|(_, placement)| placement);
+        let store = report.is_none_or(|placement| placement.store_blocks > 0);
+        self.store_seen.set(report.is_some() && store);
+        store
     }
 
     fn spill_seat(&mut self, slot: RequestSlotId, blocks: u64) -> ServingResult<u64> {
-        if !self.spill_offered || blocks == 0 {
+        if blocks == 0 || !self.spills_seats() {
             return Ok(0);
         }
         // **a chained step in flight is settled first** (AMD's rerun of 2026-11-17: beside an encoder the 27B's plain
@@ -20436,9 +20456,22 @@ const IMPORT_SEAT_PATIENCE: std::time::Duration = std::time::Duration::from_secs
 /// is there while the first one's successor is on its way.
 const PAGES_COPIED_AHEAD: usize = 2;
 
-/// **The longest prefix copied below while a prompt is being written**, in positions: about 1.2 GB of Qwen3.8 27B with its
-/// page. A longer one's copy waits for a boundary at which nobody's prompt is written.
-const COPIED_BESIDE_A_PROMPT: usize = 16_384;
+/// **The longest prefix copied below while a prompt is being written**, by its positions or by its bytes, whichever lets it
+/// go: about 1.2 GB is what 16,384 positions of Qwen3.8 27B take with their page. NemoChonk Nano holds 27,000 positions in
+/// 0.19 GB, and by its positions alone no such prompt had a copy before its blocks were needed. A longer one's copy waits for
+/// a boundary at which nobody's prompt is written.
+const COPIED_BESIDE_A_PROMPT: CopiedBeside = CopiedBeside {
+    positions: 16_384,
+    bytes: 1_200_000_000,
+};
+
+/// How long a prefix may be to be copied below beside a prompt being written ([`COPIED_BESIDE_A_PROMPT`]): one within
+/// either bound goes.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CopiedBeside {
+    pub(crate) positions: usize,
+    pub(crate) bytes: u64,
+}
 
 /// **How a copy ahead of need stands in the tier below** ([`ExecutorFlowRuntime::ask_a_copy_below`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -23430,8 +23463,10 @@ pub struct ExecutorFlowRuntime {
     /// **The images' lengths of the pages that go next**, by handle, once a copy was asked and declined
     /// ([`Self::copy_a_page_below`]).
     page_images: RefCell<std::collections::BTreeMap<u64, u64>>,
-    /// [`COPIED_BESIDE_A_PROMPT`] unless a test shrinks it.
-    beside_a_prompt: usize,
+    /// The cached prefixes given back with no copy below since the start ([`Self::note_dropped_uncopied`]).
+    dropped_uncopied: Cell<u64>,
+    /// [`COPIED_BESIDE_A_PROMPT`] unless a test sets it.
+    beside_a_prompt: CopiedBeside,
     /// **The cached prefixes whose copy was asked within the gap and declined** ([`Self::copy_within_the_gap`]): the image's
     /// length where the ask read it, and when it was asked.
     priced_images: RefCell<std::collections::BTreeMap<u64, (Option<u64>, std::time::Instant)>>,
@@ -24415,6 +24450,7 @@ impl ExecutorFlowRuntime {
             copies_below: RefCell::new(std::collections::BTreeMap::new()),
             copied: RefCell::new(std::collections::BTreeMap::new()),
             page_images: RefCell::new(std::collections::BTreeMap::new()),
+            dropped_uncopied: Cell::new(0),
             beside_a_prompt: COPIED_BESIDE_A_PROMPT,
             priced_images: RefCell::new(std::collections::BTreeMap::new()),
             gap_left: Cell::new(None),
@@ -24594,11 +24630,11 @@ impl ExecutorFlowRuntime {
         }
     }
 
-    /// Shrinks the longest prefix copied below beside a prompt being written ([`COPIED_BESIDE_A_PROMPT`]).
+    /// Sets the longest prefix copied below beside a prompt being written ([`COPIED_BESIDE_A_PROMPT`]).
     #[must_use]
     #[cfg(test)]
-    pub(crate) const fn copying_beside_a_prompt(mut self, positions: usize) -> Self {
-        self.beside_a_prompt = positions;
+    pub(crate) const fn copying_beside_a_prompt(mut self, longest: CopiedBeside) -> Self {
+        self.beside_a_prompt = longest;
         self
     }
 
@@ -26688,10 +26724,7 @@ impl ExecutorFlowRuntime {
                 ready += 1;
                 continue;
             }
-            let positions = { self.shared.try_borrow().ok() }
-                .and_then(|shared| shared.positions_of(handle))
-                .unwrap_or(0);
-            if writing && positions > self.beside_a_prompt {
+            if writing && !self.goes_beside_a_prompt(handle) {
                 continue;
             }
             let _cause = LoopCause::of("snapshot-page");
@@ -26705,6 +26738,29 @@ impl ExecutorFlowRuntime {
             ready += 1;
         }
         Ok(())
+    }
+
+    /// **Whether `handle`'s copy may go beside a prompt being written** ([`COPIED_BESIDE_A_PROMPT`]): it holds few positions, or
+    /// few bytes with its page. The bytes are its positions' blocks at the plan's cost of one, over every card; where the plan
+    /// says no cost the positions alone decide.
+    fn goes_beside_a_prompt(&self, handle: u64) -> bool {
+        let Ok(shared) = self.shared.try_borrow() else {
+            return false;
+        };
+        let Some(positions) = shared.positions_of(handle) else {
+            return false;
+        };
+        if positions <= self.beside_a_prompt.positions {
+            return true;
+        }
+        let page = shared.snapshot_page_bytes();
+        let cost = self.executor.try_borrow().ok().and_then(|executor| {
+            let blocks = executor.promise_blocks(positions) as u64;
+            (executor.kv_block_bytes())
+                .filter(|_| blocks > 0)
+                .map(|block| block.saturating_mul(blocks))
+        });
+        cost.is_some_and(|blocks| blocks.saturating_add(page) <= self.beside_a_prompt.bytes)
     }
 
     /// **A live seat whose card room its give left unfinished asks for it again at the boundary** (the idle-before-live
@@ -27321,13 +27377,10 @@ impl ExecutorFlowRuntime {
         if writing {
             // (those somebody came back for first, priced as the others are)
             copying.append(&mut first_turns);
-            if let Ok(shared) = self.shared.try_borrow() {
-                let short = |(handle, _): &(u64, usize)| {
-                    (shared.positions_of(*handle)).is_some_and(|held| held <= self.beside_a_prompt)
-                };
-                first_turns = copying.drain(..).filter(short).collect();
-            }
-            copying.clear();
+            first_turns = copying
+                .drain(..)
+                .filter(|(handle, _)| self.goes_beside_a_prompt(*handle))
+                .collect();
         }
         let mut copied_any = false;
         for (handle, freed) in copying {
@@ -28797,6 +28850,9 @@ impl ExecutorFlowRuntime {
     /// **Gives cached prefixes the tier keeps nothing of back with no export** ([`Leaving::Unkept`]): reading such an image
     /// out on the loop only for the tier to decline it is what the synchronous road did.
     fn give_back_unkept(&self, chosen: &[(u64, usize)]) -> ServingResult<()> {
+        for (handle, _) in chosen {
+            self.note_dropped_uncopied(*handle);
+        }
         let mut executor =
             self.executor
                 .try_borrow_mut()
@@ -28944,6 +29000,24 @@ impl ExecutorFlowRuntime {
             entry.1 = entry.1.saturating_add(dropped as u64);
         }
         Ok(())
+    }
+
+    /// **Says a cached prefix that is given back with no copy below**, where a tier stands there: its positions and how many went
+    /// so since the start, so that a chat that found nothing at its second turn is found in the log. The roads of
+    /// [`Self::give_back_unkept`] alone; a prefix whose export the tier declined is not among them.
+    fn note_dropped_uncopied(&self, handle: u64) {
+        let Ok(mut shared) = self.shared.try_borrow_mut() else {
+            return;
+        };
+        if !shared.below_mut().accepts() || shared.copied_below(handle) {
+            return;
+        }
+        let positions = shared.positions_of(handle).unwrap_or(0);
+        let total = self.dropped_uncopied.get().saturating_add(1);
+        self.dropped_uncopied.set(total);
+        eprintln!(
+            "tenta serve prefix_dropped_uncopied handle={handle} positions={positions} total={total}"
+        );
     }
 
     /// **Whether a tier below already holds `handle`'s image** (a copy made ahead of need, [`Self::copy_cached_below`]),
@@ -32491,7 +32565,7 @@ impl ExecutorFlowRuntime {
     /// 2026-11-17): of idle seats first, least recently used first, then of the live seats least recently used first,
     /// each asked only what is still short; answers whether any spill gave room (a nonzero answer: the blocks moved as room
     /// the other model can take, ADR-0013 amendment of 2026-11-19, so a spill whose blocks freed no such room counts as
-    /// none and the idle seat is then given back whole). Nothing where the backend spills no seat or the shortfall is not
+    /// none and the idle seat is then given back whole). Nothing where the model spills no seat or the shortfall is not
     /// known.
     fn spill_for_the_device(&self, gap: Option<usize>, live_seats: bool) -> ServingResult<bool> {
         let Some(gap) = gap else {
@@ -33635,11 +33709,13 @@ impl ExecutorFlowRuntime {
             }
             // **an executor that moves asynchronously never parks a seat on the loop** (AMD's rerun of 2026-11-17: a 155K
             // seat image no move took was parked synchronously, 19 s): its blocks go into the host store
-            // (`spill_seat`, ABI 56) as many as the gap, or the request waits for a move
-            let asynchronous = self
-                .executor
-                .try_borrow()
-                .is_ok_and(|executor| executor.moves_asynchronously());
+            // (`spill_seat`, ABI 56) as many as the gap, or the request waits for a move. **One whose moves carry cached
+            // prefixes alone** (NemoChonk Nano: no seat image, and no store of its own to spill into, whatever its backend
+            // declares) has no move to wait for: its idle seat gives its blocks here, as where nothing moves asynchronously
+            let asynchronous = self.executor.try_borrow().is_ok_and(|executor| {
+                executor.moves_asynchronously()
+                    && (executor.seat_image_limits().is_some() || executor.spills_seats())
+            });
             if asynchronous {
                 let moved = self.spill_own_idle_seats(&synchronous, gap)?;
                 // the request is retried at its next ask (never asked again here: a room the spill does not show at

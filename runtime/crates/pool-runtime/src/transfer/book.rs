@@ -456,6 +456,25 @@ impl<M> Book<M> {
             .any(|each| !each.ended && each.kind.importing() == Some(slot))
     }
 
+    /// **Whether a move is in flight or a chain stands between two of its windows**: what an image is laid out over does not
+    /// change under either (a drafter that joins or goes moves the parts of a later window).
+    #[must_use]
+    pub fn carries(&self) -> bool {
+        self.any() || !self.imports.is_empty() || !self.chains.is_empty()
+    }
+
+    /// **Refuses a word that would take from `slot` what an import copies into**, while a window of it moves and between two:
+    /// the end of a promise (`reserve_seat` of nothing), which every other hold lets by.
+    ///
+    /// # Errors
+    /// `BUSY` for a seat an import holds.
+    pub fn admit_not_importing(&self, slot: u32) -> Result<(), BookRefusal> {
+        if self.imports_into(slot) || self.import_chain_holds(slot) {
+            return Err(Self::named(slot));
+        }
+        Ok(())
+    }
+
     /// Whether an import chain holds `slot`, between its windows too (ABI 60).
     #[must_use]
     pub fn import_chain_holds(&self, slot: u32) -> bool {

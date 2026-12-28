@@ -4794,12 +4794,11 @@ impl AmdBackend {
         }
         let model_raw = self.admit_seat(target, GroupFunction::AttachDrafter)?;
         // **a drafter is neither attached nor given back while a move carries a seat's context**
-        // (A1 review H1: an import's copies write its seat's ring)
-        if self
-            .models
-            .get(&model_raw)
-            .is_some_and(|held| held.transfers.any() || held.transfer_receiving_slot().is_some())
-        {
+        // (A1 review H1: an import's copies write its seat's ring), nor between two windows of one: an image is laid out over
+        // what the drafter keeps, so its later windows would land beside their places
+        if self.models.get(&model_raw).is_some_and(|held| {
+            held.transfers.carries() || held.transfer_receiving_slot().is_some()
+        }) {
             return Err(AmdPluginRefusal::TransferPending(
                 "a transfer in flight carries a seat's context; collect it first".to_owned(),
             ));

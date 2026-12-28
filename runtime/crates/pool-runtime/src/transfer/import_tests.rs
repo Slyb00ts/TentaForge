@@ -168,6 +168,8 @@ pub(super) struct Script {
     pub(super) pending: Option<u32>,
     pub(super) receiving: Option<u32>,
     pub(super) holds: Option<u32>,
+    /// The seat nobody acquired, which the word takes itself.
+    pub(super) unacquired: Option<u32>,
     pub(super) windowed: bool,
     /// What the dense engine's whole import or the mixed engine's map answers (`None`: done).
     pub(super) begins: Option<Began<String>>,
@@ -209,9 +211,13 @@ impl PrefixImport for Model {
         self.words.import.windowed
     }
 
-    fn ensure_seat(&mut self, slot: u32) -> Result<(), String> {
+    fn ensure_seat(&mut self, slot: u32) -> Result<bool, String> {
         self.words.import.asked.push(format!("ensure {slot}"));
-        Ok(())
+        Ok(self.words.import.unacquired == Some(slot))
+    }
+
+    fn give_made_seat_back(&mut self, slot: u32) {
+        self.words.import.asked.push(format!("unmake {slot}"));
     }
 
     fn read_header(&mut self, spans: &[HostSpan], into: &mut [u8]) -> usize {
@@ -531,6 +537,31 @@ fn a_refused_first_window_ends_the_chain() {
         "{:?}",
         model.log
     );
+}
+
+/// **A refused import gives back the seat it took itself**: short pools, a first window a card refuses and a device's answer no
+/// chain carries leave a seat nobody acquired as it was; one the host acquired stays the host's, and so does a seat whose
+/// move answers a miss.
+///
+/// **Mutation (run).** Return the refusal past the give-back: the seat keeps its id and its record.
+#[test]
+fn a_refused_import_keeps_no_seat_it_took() {
+    type Way = fn(&mut Script);
+    let short: Way = |script| script.begins = Some(Began::NoRoom { bytes_short: 8192 });
+    let window: Way = |script| script.window_fails_at = Some(1);
+    let missed: Way = |script| script.begins = Some(Began::Missed("foreign".to_owned()));
+    for (way, refused) in [(short, true), (window, true), (missed, false)] {
+        for (unacquired, given) in [(Some(2), refused), (None, false)] {
+            let mut model = model(Sharing::Snapshots);
+            model.words.import.unacquired = unacquired;
+            way(&mut model.words.import);
+            let word = transfer(2, IMAGE, 0);
+            let answer = enqueue_import_prefix(&mut model, &word, &segments(0, IMAGE), 7);
+            assert_eq!(answer.is_err(), refused, "{answer:?}");
+            let asked = &model.words.import.asked;
+            assert_eq!(asked.contains(&"unmake 2".to_owned()), given, "{asked:?}");
+        }
+    }
 }
 
 /// One scripted rank of [`map_on_every_rank`]: what its map answers, and the words it was asked.

@@ -3021,6 +3021,11 @@ impl ResidentServing {
         .map_err(refusal_as_io)?;
         if let Some(pool) = pool.as_ref() {
             println!("{}", move_pool_line(model, pool, planned));
+        } else if let Some(planned) = planned.filter(|bytes| *bytes > 0) {
+            // (a pool the plan names and nobody reserves leaves every tier below the cards empty: said, not left to be seen)
+            println!(
+                "tenta serve move_pool model={model} planned={planned} reserved=0 reason=no-tier-of-this-model-takes-it"
+            );
         }
         self.ports.move_pool = MovePoolReserved::AfterTheLoad(pool);
         Ok(())

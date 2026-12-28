@@ -2369,9 +2369,16 @@ pub(crate) const fn gives_gdp_snapshots(backend: Backend) -> bool {
     backend.is_nvidia() || backend.is_apple_gpu() || matches!(backend, Backend::Amd)
 }
 
+/// **Whether `backend` moves a GDP model's cached prefixes to host memory and back** (groups 30 and 44 on their handles), so the
+/// tiers below the prefix cache and their move pool are opened for it. A backend joins with the words that carry them: AMD
+/// gives every card's part of the image to that card (`tenta_pool_runtime::transfer::ranks`).
+pub(crate) const fn moves_gdp_prefixes(backend: Backend) -> bool {
+    matches!(backend, Backend::Amd)
+}
+
 /// **Whether `backend` parks a GDP model's seat whole in host memory** (group 16 on such a seat, ADR-0055), so the host has a
 /// swap store for its requests and one that grows past the pool waits for blocks instead of ending. A backend joins with the
-/// words that park a seat and bring it back. No backend gives an image of such a seat (groups 43 and 44). A card that shares
+/// words that park a seat and bring it back. No backend gives an image of such a seat (group 43). A card that shares
 /// the host's memory (a GB10) plans no such store: a seat there would leave one part of the budget for another of the same
 /// memory. A written `--swap-ram` stands there too.
 pub(crate) fn parks_gdp_seats(backend: Backend) -> bool {

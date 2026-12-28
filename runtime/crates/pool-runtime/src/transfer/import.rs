@@ -229,11 +229,13 @@ pub trait PrefixImport: TransferWords {
     fn seat_held(why: &'static str) -> Self::Error;
     /// Whether the model's imports come in chains of windows.
     fn imports_in_windows(&self) -> bool;
-    /// Takes the seat's id, if the workspace's seat lifecycle has not.
+    /// Takes the seat's id, if the workspace's seat lifecycle has not, and answers whether this call did.
     ///
     /// # Errors
     /// The pools' refusal.
-    fn ensure_seat(&mut self, slot: u32) -> Result<(), Self::Error>;
+    fn ensure_seat(&mut self, slot: u32) -> Result<bool, Self::Error>;
+    /// Gives a seat [`Self::ensure_seat`] took back, with its id: it holds nothing.
+    fn give_made_seat_back(&mut self, slot: u32);
     /// Reads the image's first bytes into `into` through the regions' host slices, answering the
     /// bytes read.
     fn read_header(&mut self, spans: &[HostSpan], into: &mut [u8]) -> usize;
@@ -472,7 +474,8 @@ pub fn begin_async_import<T: PrefixImport + ?Sized>(
 /// under `ticket`, whole or as one window of a chain. The window at offset zero holds the header:
 /// there the image is admitted, the cards' room made and every block mapped; each later window
 /// starts where the last ended. An image that is not this model's is a move that answers `FAILED`
-/// with the seat holding nothing; no room is `BUSY` with nothing taken; a seat that holds
+/// with the seat holding nothing; no room is `BUSY` with nothing taken, the seat's id among it where this word took it; a
+/// seat that holds
 /// positions, a seat another word holds, a window the chain does not take is refused with no effect.
 ///
 /// # Errors
@@ -529,26 +532,35 @@ pub fn enqueue_import_prefix<T: PrefixImport + ?Sized>(
             "an import window short of its image on a model whose imports are whole",
         ));
     }
-    model.ensure_seat(share.slot)?;
-    let (jobs, miss, chained) = match begin_async_import(
+    let made = model.ensure_seat(share.slot)?;
+    let began = begin_async_import(
         model,
         share,
         (transfer.image_bytes, window, segments),
         (&spans, &regions),
         ticket,
-    )? {
-        Began::Copying(jobs) => (jobs, None, false),
-        Began::Chained(jobs) => (jobs, None, true),
-        Began::Missed(miss) => (0, Some(miss), false),
+    );
+    let began = began.and_then(|began| match began {
+        Began::Copying(jobs) => Ok((jobs, None, false)),
+        Began::Chained(jobs) => Ok((jobs, None, true)),
+        Began::Missed(miss) => Ok((0, Some(miss), false)),
         // a device's answer before the chain opens never reaches here (begin opens the chain); a
         // device that answered it for a whole import is refused, no move recorded with no job
-        Began::Mapped => {
-            return Err(invalid(
-                "an import a device mapped with no chain to carry it",
-            ));
-        }
+        Began::Mapped => Err(invalid(
+            "an import a device mapped with no chain to carry it",
+        )),
         // nothing taken, the host's to retry, the bytes the card's account lacks named
-        Began::NoRoom { bytes_short } => return Err(T::pools_short(bytes_short)),
+        Began::NoRoom { bytes_short } => Err(T::pools_short(bytes_short)),
+    });
+    let (jobs, miss, chained) = match began {
+        Ok(began) => began,
+        // **a refused word has no effect**: a seat nobody acquired goes back with its id and its record
+        Err(refusal) => {
+            if made {
+                model.give_made_seat_back(share.slot);
+            }
+            return Err(refusal);
+        }
     };
     let mut each = Move::new(
         ticket,

@@ -190,6 +190,11 @@ impl AsyncTransfers {
         self.book.any()
     }
 
+    /// Whether a move is in flight or a chain stands between two of its windows.
+    pub(crate) fn carries(&self) -> bool {
+        self.book.carries()
+    }
+
     /// **The stretch of a registered region the host bytes `[address, address + bytes)` are**
     /// (`Book::span_of`), `None` where they lie whole in no region the cards may write (one whose
     /// card registrations were given back is none: its unregister is waiting for them to retire):
@@ -242,7 +247,38 @@ fn read_header(model: &mut LoadedModel, spans: &[HostSpan], into: &mut [u8]) -> 
     read_regions(&mut AmdRegions::new(model), spans, 0, into)
 }
 
+impl ResidentEngine {
+    /// **The cards this engine moves images with**, in rank order: its own one, every card of an engine over several
+    /// (NemoChonk Nano), none for an engine that moves no image.
+    fn transfer_contexts(&self) -> Vec<crate::submit::NativeContext> {
+        match self {
+            Self::Mixed(engine) => vec![engine.transfer_context()],
+            Self::Dense(engine) => vec![engine.transfer_context()],
+            Self::Nano(pair) => pair.image_contexts().collect(),
+            Self::Whisper(_) | Self::Vision(_) | Self::PostNorm(_) => Vec::new(),
+        }
+    }
+
+    /// The copy engine of each of [`Self::transfer_contexts`].
+    fn card_transfers(&mut self) -> Vec<&mut crate::kernels::transfer::CardTransfer> {
+        match self {
+            Self::Mixed(engine) => vec![engine.card_transfer()],
+            Self::Dense(engine) => vec![engine.card_transfer()],
+            Self::Nano(pair) => pair.image_transfers().collect(),
+            Self::Whisper(_) | Self::Vision(_) | Self::PostNorm(_) => Vec::new(),
+        }
+    }
+}
+
 impl LoadedModel {
+    /// Every card's copy engine of this model, in rank order.
+    fn card_transfers(&mut self) -> Vec<&mut crate::kernels::transfer::CardTransfer> {
+        self.transfer_cards()
+            .into_iter()
+            .flat_map(ResidentEngine::card_transfers)
+            .collect()
+    }
+
     /// Every card's engine of this model, in rank order.
     fn transfer_cards(&mut self) -> Vec<&mut ResidentEngine> {
         std::iter::once(&mut self.engine)
@@ -397,19 +433,8 @@ impl LoadedModel {
     /// flight): its collect then answers it undone.
     #[cfg(test)]
     pub(crate) fn fail_window_for_a_test(&mut self, ticket: u64) {
-        for engine in self.transfer_cards() {
-            match engine {
-                ResidentEngine::Mixed(engine) => {
-                    engine.card_transfer().cancel_job(ticket);
-                }
-                ResidentEngine::Dense(engine) => {
-                    engine.card_transfer().cancel_job(ticket);
-                }
-                ResidentEngine::Whisper(_)
-                | ResidentEngine::Vision(_)
-                | ResidentEngine::PostNorm(_)
-                | ResidentEngine::Nano(_) => {}
-            }
+        for transfer in self.card_transfers() {
+            transfer.cancel_job(ticket);
         }
     }
 
@@ -417,16 +442,9 @@ impl LoadedModel {
     /// `CardTransfer::moves_idle`).
     #[cfg(test)]
     pub(crate) fn transfer_jobs_idle(&mut self) -> bool {
-        self.transfer_cards()
+        self.card_transfers()
             .into_iter()
-            .all(|engine| match engine {
-                ResidentEngine::Mixed(engine) => engine.card_transfer().moves_idle(),
-                ResidentEngine::Dense(engine) => engine.card_transfer().moves_idle(),
-                ResidentEngine::Whisper(_)
-                | ResidentEngine::Vision(_)
-                | ResidentEngine::PostNorm(_)
-                | ResidentEngine::Nano(_) => true,
-            })
+            .all(|transfer| transfer.moves_idle())
     }
 
     /// Whether a card of this model lost its copy queue without a certain retirement.
@@ -490,14 +508,14 @@ impl LoadedModel {
     }
 
     /// **Whether this model's imports come in chains of windows** (ABI 60): every card the mixed
-    /// engine, and no member across processes. Both words take a window short of the image exactly
+    /// engine, or NemoChonk Nano's one engine over its cards, and no member across processes. Both words take a window short of the image exactly
     /// where this holds (a prefix image a model that shares no snapshots does not move is a miss
     /// whole or windowed), and the limits state [`IMPORT_WINDOWS_PER_SEAT`] then, 0 otherwise.
     pub(crate) fn imports_in_windows(&self) -> bool {
         self.member.is_none()
             && self
                 .cards()
-                .all(|engine| matches!(engine, ResidentEngine::Mixed(_)))
+                .all(|engine| matches!(engine, ResidentEngine::Mixed(_) | ResidentEngine::Nano(_)))
     }
 
     /// **Refuses a word naming a seat a move holds**: an import-pending seat takes no word, an
@@ -505,13 +523,19 @@ impl LoadedModel {
     pub(crate) fn admit_not_moving(&self, slot: u32) -> AmdPluginResult<()> {
         Ok(self.transfers.book.admit_not_moving(slot)?)
     }
+
+    /// **Refuses the end of a promise whose seat an import copies into**, between two of its windows too.
+    pub(crate) fn admit_not_importing(&self, slot: u32) -> AmdPluginResult<()> {
+        Ok(self.transfers.book.admit_not_importing(slot)?)
+    }
 }
 
 // ---- the shared transfer engine's two traits (ADR-0069 step 3, slice 3a-3) ---------------------
 
 /// **One card's job table as the shared engine reads it**: the mixed engine's own advance (which
 /// also notes its export phases) and retire (which lands an import's state), the dense engine's
-/// `CardTransfer`; Whisper and the vision tower hold no job.
+/// `CardTransfer`; Whisper and the vision tower hold no job, and NemoChonk Nano's cards are read one by one
+/// (`ImageRank`).
 impl tenta_pool_runtime::transfer::TransferCards for ResidentEngine {
     fn advance(&mut self) {
         match self {
@@ -573,7 +597,7 @@ impl tenta_pool_runtime::transfer::TransferCards for ResidentEngine {
 impl tenta_pool_runtime::transfer::TransferModel for LoadedModel {
     type Miss = AmdPluginRefusal;
     type Error = AmdPluginRefusal;
-    type Card = ResidentEngine;
+    type Card = dyn tenta_pool_runtime::transfer::TransferCards;
 
     fn book(&mut self) -> &mut Book<AmdPluginRefusal> {
         &mut self.transfers.book
@@ -583,8 +607,18 @@ impl tenta_pool_runtime::transfer::TransferModel for LoadedModel {
         &self.transfers.book
     }
 
-    fn cards(&mut self) -> Vec<&mut ResidentEngine> {
-        self.transfer_cards()
+    fn cards(&mut self) -> Vec<&mut (dyn tenta_pool_runtime::transfer::TransferCards + 'static)> {
+        use tenta_pool_runtime::transfer::TransferCards;
+        let cards = self.transfer_cards().into_iter();
+        cards
+            .flat_map(|engine| match engine {
+                ResidentEngine::Nano(pair) => pair
+                    .image_ranks()
+                    .map(|rank| rank as &mut dyn TransferCards)
+                    .collect(),
+                engine => vec![engine as &mut dyn TransferCards],
+            })
+            .collect()
     }
 
     fn unknown_ticket(ticket: u64) -> AmdPluginRefusal {
@@ -668,6 +702,9 @@ impl tenta_pool_runtime::transfer::TransferModel for LoadedModel {
     fn land_import_chain(&mut self, slot: u32, seat_image: bool, positions: u64) -> bool {
         let index = slot as usize;
         let at = usize::try_from(positions).unwrap_or(0);
+        if let ResidentEngine::Nano(pair) = &mut self.engine {
+            return !seat_image && pair.image_landed(index, at);
+        }
         let Some(engines) = self.snapshot_engines() else {
             return false;
         };
@@ -725,6 +762,10 @@ impl tenta_pool_runtime::transfer::TransferWords for LoadedModel {
     }
 
     fn snapshot_rings(&mut self, handle: u64) -> Option<Vec<u32>> {
+        // (the drafter of NemoChonk Nano reads the cache's own blocks: a page carries none of its positions)
+        if let ResidentEngine::Nano(pair) = &mut self.engine {
+            return Some(pair.image_ranks().map(|_| 0).collect());
+        }
         let engines = self.snapshot_engines()?;
         Some(
             engines
@@ -766,6 +807,13 @@ impl tenta_pool_runtime::transfer::TransferWords for LoadedModel {
         (parts, ranges): (&[tenta_pool_runtime::transfer::CardPart], &[(usize, usize)]),
     ) -> AmdPluginResult<(usize, Option<AmdPluginRefusal>)> {
         let refused = AmdPluginRefusal::MalformedStepPayload;
+        if let ResidentEngine::Nano(pair) = &mut self.engine {
+            let (begun, failed) = pair.export_image(ticket, (&held.blocks, handle), parts);
+            return Ok((
+                begun,
+                failed.map(|error| super::error::device_refusal(&error)),
+            ));
+        }
         let mut failed = None;
         let mut begun = 0;
         if sharing == tenta_pool_runtime::transfer::Sharing::Blocks {
@@ -849,8 +897,9 @@ impl tenta_pool_runtime::transfer::PrefixImport for LoadedModel {
         self.cards().any(|engine| match engine {
             ResidentEngine::Whisper(_)
             | ResidentEngine::Vision(_)
-            | ResidentEngine::PostNorm(_)
-            | ResidentEngine::Nano(_) => false,
+            | ResidentEngine::PostNorm(_) => false,
+            // (a seat that stores nothing may have the blocks of a promise)
+            ResidentEngine::Nano(pair) => pair.position(seat.index()) != 0,
             ResidentEngine::Dense(engine) => engine.held_blocks(seat) != 0,
             ResidentEngine::Mixed(engine) => engine.held_blocks(seat) != 0,
         })
@@ -864,8 +913,17 @@ impl tenta_pool_runtime::transfer::PrefixImport for LoadedModel {
         LoadedModel::imports_in_windows(self)
     }
 
-    fn ensure_seat(&mut self, slot: u32) -> AmdPluginResult<()> {
-        LoadedModel::ensure_seat(self, slot)
+    fn ensure_seat(&mut self, slot: u32) -> AmdPluginResult<bool> {
+        let had = self.seat_acquired(slot);
+        LoadedModel::ensure_seat(self, slot)?;
+        Ok(!had)
+    }
+
+    fn give_made_seat_back(&mut self, slot: u32) {
+        // (the refused word left it holding nothing; a refusal here keeps its id taken, and is told)
+        if let Err(refusal) = self.retire_seat(slot) {
+            eprintln!("tenta-backend-amd import_seat_kept seat={slot} reason=\"{refusal}\"");
+        }
     }
 
     fn read_header(&mut self, spans: &[HostSpan], into: &mut [u8]) -> usize {
@@ -991,6 +1049,19 @@ impl tenta_pool_runtime::transfer::PrefixImport for LoadedModel {
     ) -> AmdPluginResult<Began<AmdPluginRefusal>> {
         use super::import_miss;
         let seat = self.seat_of(slot)?;
+        if let ResidentEngine::Nano(pair) = &mut self.engine {
+            // (a prefix longer than the whole pool is a miss no room cures)
+            let wanted = positions / crate::kernels::chunk::KV_BLOCK_POSITIONS;
+            if wanted > pair.kv_pool().blocks() {
+                return Ok(Began::Missed(import_miss::card_refused(
+                    "the image's blocks",
+                    &format!("{wanted} of a pool of {}", pair.kv_pool().blocks()),
+                )));
+            }
+            let short = pair.await_image(seat.index(), positions);
+            let short = super::nano::fencing(&mut self.fenced, short)?;
+            return Ok(short.map_or(Began::Mapped, |bytes_short| Began::NoRoom { bytes_short }));
+        }
         let Some(mut engines) = self.snapshot_engines() else {
             return Ok(Began::Missed(import_miss::no_sharing()));
         };
@@ -1054,6 +1125,13 @@ impl tenta_pool_runtime::transfer::PrefixImport for LoadedModel {
         slot: u32,
         parts: &[tenta_pool_runtime::transfer::CardPart],
     ) -> (usize, Option<AmdPluginRefusal>) {
+        if let ResidentEngine::Nano(pair) = &mut self.engine {
+            let (begun, failed) = pair.import_image(ticket, slot as usize, parts);
+            return (
+                begun,
+                failed.map(|error| super::error::device_refusal(&error)),
+            );
+        }
         let mut begun = 0;
         let mut failed = None;
         if let Some(engines) = self.snapshot_engines() {
@@ -1231,14 +1309,7 @@ impl tenta_pool_runtime::transfer::RegionWords for LoadedModel {
         let (address, bytes) = (grant.address, grant.bytes);
         let contexts: Vec<crate::submit::NativeContext> = self
             .cards()
-            .filter_map(|engine| match engine {
-                ResidentEngine::Mixed(engine) => Some(engine.transfer_context()),
-                ResidentEngine::Dense(engine) => Some(engine.transfer_context()),
-                ResidentEngine::Whisper(_)
-                | ResidentEngine::Vision(_)
-                | ResidentEngine::PostNorm(_)
-                | ResidentEngine::Nano(_) => None,
-            })
+            .flat_map(ResidentEngine::transfer_contexts)
             .collect();
         if contexts.is_empty() || self.member.is_some() {
             return Err(malformed("a region for a model that moves no image"));
@@ -1326,18 +1397,8 @@ impl tenta_pool_runtime::transfer::RegionWords for LoadedModel {
 impl LoadedModel {
     /// **Every card's copy queue resolves region `id` at its own address** (`addresses`, rank order).
     fn hold_region_on_cards(&mut self, id: u64, addresses: &[u64], bytes: u64) {
-        let engines = self
-            .transfer_cards()
-            .into_iter()
-            .filter_map(|engine| match engine {
-                ResidentEngine::Mixed(engine) => Some(engine.card_transfer()),
-                ResidentEngine::Dense(engine) => Some(engine.card_transfer()),
-                ResidentEngine::Whisper(_)
-                | ResidentEngine::Vision(_)
-                | ResidentEngine::PostNorm(_)
-                | ResidentEngine::Nano(_) => None,
-            });
-        for (transfer, address) in engines.zip(addresses.iter().copied()) {
+        let transfers = self.card_transfers().into_iter();
+        for (transfer, address) in transfers.zip(addresses.iter().copied()) {
             transfer.hold_region(id, address, bytes);
         }
     }
@@ -1358,14 +1419,7 @@ impl LoadedModel {
         }
         let contexts: Vec<crate::submit::NativeContext> = self
             .cards()
-            .filter_map(|engine| match engine {
-                ResidentEngine::Mixed(engine) => Some(engine.transfer_context()),
-                ResidentEngine::Dense(engine) => Some(engine.transfer_context()),
-                ResidentEngine::Whisper(_)
-                | ResidentEngine::Vision(_)
-                | ResidentEngine::PostNorm(_)
-                | ResidentEngine::Nano(_) => None,
-            })
+            .flat_map(ResidentEngine::transfer_contexts)
             .collect();
         let Some((first, peers)) = contexts.split_first() else {
             return Err(malformed("a region for a model that moves no image"));
@@ -1449,15 +1503,7 @@ impl LoadedModel {
             // every copy a card's queue still holds (an export's forgotten bank fills) is waited, and
             // a card with a job of any move pending keeps the region
             let mut pending = false;
-            for engine in self.transfer_cards() {
-                let transfer = match engine {
-                    ResidentEngine::Mixed(engine) => engine.card_transfer(),
-                    ResidentEngine::Dense(engine) => engine.card_transfer(),
-                    ResidentEngine::Whisper(_)
-                    | ResidentEngine::Vision(_)
-                    | ResidentEngine::PostNorm(_)
-                    | ResidentEngine::Nano(_) => continue,
-                };
+            for transfer in self.card_transfers() {
                 pending |= !transfer.moves_idle();
                 transfer.settle();
             }
@@ -1502,15 +1548,8 @@ impl LoadedModel {
                 drop(card);
             }
             // no card's queue resolves the region past its registration
-            for engine in self.transfer_cards() {
-                match engine {
-                    ResidentEngine::Mixed(engine) => engine.card_transfer().drop_region(id),
-                    ResidentEngine::Dense(engine) => engine.card_transfer().drop_region(id),
-                    ResidentEngine::Whisper(_)
-                    | ResidentEngine::Vision(_)
-                    | ResidentEngine::PostNorm(_)
-                    | ResidentEngine::Nano(_) => {}
-                }
+            for transfer in self.card_transfers() {
+                transfer.drop_region(id);
             }
             if lent {
                 // a lent region is the backend's own memory: no card's queue names it any more and
@@ -1535,11 +1574,11 @@ impl LoadedModel {
         Ok(())
     }
 
-    /// The cards a region registers on: every card a mixed or dense engine runs on, at least one.
+    /// The cards a region registers on: every card of an engine that moves images, at least one.
     fn region_card_count(&self) -> u64 {
         self.cards()
-            .filter(|engine| matches!(engine, ResidentEngine::Mixed(_) | ResidentEngine::Dense(_)))
-            .count()
+            .map(|engine| engine.transfer_contexts().len())
+            .sum::<usize>()
             .max(1) as u64
     }
 }

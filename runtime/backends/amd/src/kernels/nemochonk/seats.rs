@@ -234,6 +234,17 @@ pub(super) struct HeadHomes {
     pub(super) index: u64,
 }
 
+/// Where a card keeps the blocks of the cache, by address and bytes a block: one lies behind the other by its number.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BlockHomes {
+    pub(crate) blocks: (u64, usize),
+    /// The head's part of them, on the card that keeps it.
+    pub(crate) head: Option<(u64, usize)>,
+    /// The addresses of the first two records of seats, on a card that steps heads, and the bytes of one.
+    pub(crate) records: Option<(u64, u64)>,
+    pub(crate) record: usize,
+}
+
 /// The blocks a seat lacks, and those there are for it, which are fewer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Shortage {
@@ -1078,6 +1089,23 @@ impl SeatRoom {
     /// The bytes of a record on each card.
     pub(super) fn record_bytes(&self) -> Vec<usize> {
         self.cards.iter().map(|card| card.record.bytes).collect()
+    }
+
+    /// Where each card keeps the blocks and the head's part of them, in the order of the ranks.
+    pub(super) fn block_homes(&self) -> Vec<BlockHomes> {
+        let home = |card: &SeatCard| BlockHomes {
+            blocks: (card.blocks.va(), card.shape.bytes()),
+            head: { card.head.as_ref() }.map(|head| (head.va(), CacheBlock::HEAD.bytes())),
+            records: { card.records.as_ref() }
+                .map(|records| (records.slot_va(0), records.slot_va(1))),
+            record: card.records.as_ref().map_or(0, |_| card.record.bytes),
+        };
+        self.cards.iter().map(home).collect()
+    }
+
+    /// The number of a seat's record, which is one on all cards.
+    pub(super) fn record_slot(&self, seat: usize) -> Option<u32> {
+        self.records.slot(RecordKind::State, seat)
     }
 
     // ---- a seat that leaves its cards ------------------------------------------------------------

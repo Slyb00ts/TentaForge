@@ -1934,7 +1934,11 @@ pub(super) fn regions_for(
 }
 
 /// The image `segments` hold, read out of the regions once the move is collected.
-fn read_segments(host: &mut Host, text: &Resident, segments: &[TransferSegmentRepr]) -> Vec<u8> {
+pub(super) fn read_segments(
+    host: &mut Host,
+    text: &Resident,
+    segments: &[TransferSegmentRepr],
+) -> Vec<u8> {
     let workspace = host.seat(text, 0);
     let mut image = Vec::new();
     for segment in segments {
@@ -1948,7 +1952,7 @@ fn read_segments(host: &mut Host, text: &Resident, segments: &[TransferSegmentRe
 }
 
 /// `image` written into `segments` before an import is enqueued.
-fn write_segments(
+pub(super) fn write_segments(
     host: &mut Host,
     text: &Resident,
     segments: &[TransferSegmentRepr],
@@ -1979,16 +1983,16 @@ pub(super) fn unregister(host: &mut Host, text: &Resident, ids: &[u64]) {
 
 /// **A seat stepped beside a move**: a prompt of `tokens` on `slot`, then `count` steps, each next token its row's argmax.
 /// [`Self::advance`] runs one word of it (the prompt, then a step at a time).
-struct Beside {
+pub(super) struct Beside {
     slot: u32,
     tokens: Vec<u32>,
     count: usize,
     next: Option<(u32, u64)>,
-    rows: Vec<Vec<f32>>,
+    pub(super) rows: Vec<Vec<f32>>,
 }
 
 impl Beside {
-    fn new(slot: u32, tokens: Vec<u32>, count: usize) -> Self {
+    pub(super) fn new(slot: u32, tokens: Vec<u32>, count: usize) -> Self {
         Self {
             slot,
             tokens,
@@ -2035,7 +2039,12 @@ impl Beside {
     }
 
     /// The whole script run alone.
-    fn alone(mut self, host: &mut Host, text: &Resident, vocabulary: usize) -> Vec<Vec<f32>> {
+    pub(super) fn alone(
+        mut self,
+        host: &mut Host,
+        text: &Resident,
+        vocabulary: usize,
+    ) -> Vec<Vec<f32>> {
         while self.advance(host, text, vocabulary) {}
         self.rows
     }
@@ -2043,7 +2052,7 @@ impl Beside {
 
 /// **Waits `ticket` out, polling at every word of `beside`** (and spinning on the poll once it is done): answers the
 /// last state, how many polls found the move pending, and how many of `beside`'s words ran while it was.
-fn wait_move(
+pub(super) fn wait_move(
     host: &mut Host,
     text: &Resident,
     ticket: u64,
@@ -2471,13 +2480,13 @@ fn prefix_moved_asynchronously(
 
 /// **What an import chain's windows name** (ABI 60): a prefix share, or a seat and the range's length.
 #[derive(Clone, Copy)]
-enum Imported {
+pub(super) enum Imported {
     Prefix(tenta_device::plugin::repr::PrefixShareRepr),
     Seat(tenta_device::plugin::repr::SeatContextRepr, u64),
 }
 
 /// **One window of an import chain in flight**: its ticket, its regions, and where it lies.
-struct ImportWindow {
+pub(super) struct ImportWindow {
     ticket: u64,
     ids: Vec<u64>,
     offset: u64,
@@ -2486,7 +2495,7 @@ struct ImportWindow {
 
 /// **Enqueues the window `(offset, length)` of `image` as `ticket`**, from regions of its own written
 /// with its bytes; a refusal gives the regions back and answers the adapter's refusal.
-fn enqueue_window(
+pub(super) fn enqueue_window(
     host: &mut Host,
     text: &Resident,
     imported: Imported,
@@ -2541,7 +2550,7 @@ fn enqueue_window(
 
 /// **Waits a window out and collects it**; answers the collect. Its regions go to `kept`, given back once no
 /// move is in flight (a card with any job pending keeps every region, `unregister_region` `BUSY`).
-fn collect_window(
+pub(super) fn collect_window(
     host: &mut Host,
     text: &Resident,
     window: ImportWindow,
@@ -2572,8 +2581,26 @@ const IMPORT_WINDOWS: usize = 4;
 
 /// **Imports the image from `offset` on in windows of `window` bytes, four in flight**, collected in
 /// order: every window short of the image's end lands with no positions; answers the last collect and
-/// the windows moved.
+/// the windows moved. What a prefix's windows wrote is read back over group 30.
 fn import_rest_in_windows(
+    host: &mut Host,
+    text: &Resident,
+    imported: Imported,
+    image: &[u8],
+    from: (u64, u64),
+    ticket: u64,
+) -> (tenta_device::plugin::repr::TransferAnswerRepr, usize) {
+    let (last, windows) = import_windows(host, text, imported, image, from, ticket);
+    if let Imported::Prefix(share) = imported
+        && last.positions > 0
+    {
+        imported_image_digest(host, text, ("windows", share.slot, share.positions), image);
+    }
+    (last, windows)
+}
+
+/// The windows of [`import_rest_in_windows`], for an engine that moves its images over group 44 alone.
+pub(super) fn import_windows(
     host: &mut Host,
     text: &Resident,
     imported: Imported,
@@ -2612,13 +2639,7 @@ fn import_rest_in_windows(
         last = Some(answer);
     }
     unregister(host, text, &kept);
-    let last = last.expect("a window");
-    if let Imported::Prefix(share) = imported
-        && last.positions > 0
-    {
-        imported_image_digest(host, text, ("windows", share.slot, share.positions), image);
-    }
-    (last, windows)
+    (last.expect("a window"), windows)
 }
 
 /// The seat's blocks on every card, and every card's blocks in use.

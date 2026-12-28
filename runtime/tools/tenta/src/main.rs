@@ -1049,8 +1049,8 @@ struct Arguments {
     /// Whether this run publishes and attaches shared prompt prefixes (ADR-0052). `true` unless an
     /// operator wrote `--prefix-cache off`; `--prefix-reuse off` switches it off too.
     prefix_cache: bool,
-    /// **Set once the served models were read and no seat of any has an image** ([`note_models_without_a_seat_image`]): no
-    /// tier is opened below the prefix cache ([`cache_tiers_of`]).
+    /// **Set once the served models were read and nothing of any has an image**, no seat and no cached prefix
+    /// ([`note_models_without_a_seat_image`]): no tier is opened below the prefix cache ([`cache_tiers_of`]).
     models_keep_no_image: std::sync::OnceLock<()>,
     /// **Set beside it where the backend also parks no such seat** ([`backend::parks_gdp_seats`]): an unwritten swap store is
     /// none ([`default_swap_host_bytes`]).
@@ -2531,9 +2531,9 @@ fn default_snapshot_host_bytes(arguments: &Arguments) -> u64 {
 }
 
 /// **Tells the run that no seat of a model it serves has an image**, before anything is planned beside the models: the seats
-/// of a GDP model (NemoChonk Nano) have no image on any backend, so the tiers below a prefix cache would hold nothing, and
-/// the host memory they and their move pool (plan role 20) take would be taken for nothing. AMD's pair refuses a plan that
-/// names the pool. **The swap store stays where the backend parks such a seat** ([`backend::parks_gdp_seats`]: AMD, and
+/// of a GDP model (NemoChonk Nano) have no image on any backend, so where the backend moves none of its cached prefixes
+/// either ([`backend::moves_gdp_prefixes`]) the tiers below a prefix cache would hold nothing, and the host memory they and
+/// their move pool (plan role 20) take would be taken for nothing. **The swap store stays where the backend parks such a seat** ([`backend::parks_gdp_seats`]: AMD, and
 /// NVIDIA on a card with a memory of its own), and is none elsewhere (8 GiB page-locked on the GB10 for seats that never
 /// came). **The prefix cache itself stays where the backend
 /// takes a snapshot of such a seat** ([`backend::gives_gdp_snapshots`]), and is off elsewhere. A run with one other model
@@ -2552,7 +2552,9 @@ fn note_models_without_a_seat_image(
     if !backend::parks_gdp_seats(arguments.backend) {
         let _said = arguments.models_park_no_seat.set(());
     }
-    if arguments.models_keep_no_image.set(()).is_ok() {
+    if !backend::moves_gdp_prefixes(arguments.backend)
+        && arguments.models_keep_no_image.set(()).is_ok()
+    {
         println!(
             "tenta {} prefix_cache={} swap_ram={} reason=the-model-keeps-no-seat-image",
             arguments.command.as_str(),
@@ -2575,6 +2577,16 @@ fn nano_budget(backend: backend::Backend, shape: &tenta_serving::plugin::ModelSh
     (backend.is_apple_gpu() || backend.is_nvidia())
         && shape.gdp != [0; 4]
         && *shape == tenta_serving::plugin::ModelShapeRepr::nemochonk_nano()
+}
+
+/// **Whether a model of `shape` has no tier below its prefixes**, also beside another model whose run keeps them: a GDP model
+/// where its backend moves no image of its prefixes ([`backend::moves_gdp_prefixes`]). On the others its composition opens the
+/// tiers the start's plan holds a move pool for.
+fn keeps_no_tier(
+    backend: backend::Backend,
+    shape: Option<&tenta_serving::plugin::ModelShapeRepr>,
+) -> bool {
+    shape.is_some_and(|shape| shape.gdp != [0; 4]) && !backend::moves_gdp_prefixes(backend)
 }
 
 /// Whether a model of `shape` keeps no store beside its seats: a GDP model where its backend takes no snapshot of a seat.
@@ -6513,9 +6525,8 @@ fn resident_composition(
     };
     // the grid a shared prefix of this model ends on, as its backend declared it in this model's own plan
     let radix_grid = precision::reuse_grid_of(session.precision_plan()?.as_deref());
-    // (beside another model a run keeps its tiers, and a GDP model's prefixes have no image one could take)
     let tiers = cache_tiers_announced(arguments)?;
-    let tiers = if session.model_shape().is_ok_and(|shape| shape.gdp != [0; 4]) {
+    let tiers = if keeps_no_tier(arguments.backend, session.model_shape().ok().as_ref()) {
         tenta_serving::prefix_tiers::TierBudgets::default().idling(tiers.idle)
     } else {
         per_model_disk(tiers.for_model(name), name)?
@@ -19904,7 +19915,7 @@ fn host_store_shares(
             default_swap_host_bytes(arguments),
         )?,
         share(
-            // (no tier is opened below the cache of models whose seats have no image, [`cache_tiers_of`])
+            // (no tier is opened below the cache of models of which nothing has an image, [`cache_tiers_of`])
             caching && arguments.models_keep_no_image.get().is_none(),
             "--prefix-cache-ram",
             arguments.prefix_cache_ram.as_deref(),
@@ -40505,15 +40516,16 @@ fn one_budget_applies(",
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// **A run whose models' seats have no image plans as under `--prefix-cache off --swap-ram 0`** (AMD's default start of
+    /// **A run of whose models nothing has an image plans as under `--prefix-cache off --swap-ram 0`** (AMD's default start of
     /// NemoChonk Nano, 2026-12-23: the plan named a 4 GiB move pool, which the pair refuses; the GB10's named 8 GiB of
     /// parked seats): no tier, so no move pool, no snapshot store and no swap store but a written one; one other model
     /// beside it keeps them. **Where the backend takes a snapshot of such a seat the cache and its snapshot store stay, and
-    /// where it parks one the swap store does.**
+    /// where it parks one the swap store does, and where it moves its cached prefixes the tiers do.**
     ///
     /// **Mutations.** Leave the note out of [`Arguments::keeps_prefixes`], of [`cache_tiers_of`] or of
     /// [`default_swap_host_bytes`]: the cache, the tiers or the swap store stay and this fails. Leave the snapshot store out
-    /// of [`registered_after_the_load`], or name it for a dense model: a figure of it fails.
+    /// of [`registered_after_the_load`], or name it for a dense model: a figure of it fails. Close the tiers of every GDP model
+    /// in [`keeps_no_tier`]: a served start plans a move pool nobody reserves, and this fails.
     #[test]
     fn a_model_whose_seat_has_no_image_runs_without_a_cache_or_a_swap_store() {
         let words_of = ["--model", "/dev/null", "serve"];
@@ -40564,14 +40576,22 @@ fn one_budget_applies(",
         let written = parsed_arguments(words(&written)).expect("a written swap store");
         note_models_without_a_seat_image(&written, &[nano]);
         assert_eq!(swap_host_bytes(&written).expect("written"), 2 << 30);
-        // a backend that parks such a seat keeps the swap store, and no tier
+        // a backend that parks such a seat and moves its prefixes keeps the swap store and the tiers
         let mut parks = parsed_arguments(words(&words_of)).expect("defaults");
         parks.backend = backend::Backend::Amd;
         note_models_without_a_seat_image(&parks, &[nano]);
         assert_eq!(swap_host_bytes(&parks).expect("a swap store"), 8 << 30);
-        assert!(!cache_tiers_of(&parks).expect("no tiers").any());
+        let tiers = cache_tiers_of(&parks).expect("tiers");
+        assert!(tiers.any());
+        assert!(move_pool_planned(true, true, &tiers).is_some_and(|bytes| bytes > 0));
         let shares = host_store_shares(&parks, HostStore::Snapshots).expect("the shares");
-        assert_eq!(shares.map(|share| share.2), [8 << 30, 0, 4 << 30]);
+        let tier = default_cache_tier_ram_bytes();
+        assert_eq!(shares.map(|share| share.2), [8 << 30, tier, 4 << 30]);
+        // its composition opens what the plan holds the move pool for, and one whose prefixes nobody moves opens none beside
+        // another model either
+        let own = |backend, shape| keeps_no_tier(backend, Some(shape));
+        assert!(!own(backend::Backend::Amd, &nano) && own(backend::Backend::Cpu, &nano));
+        assert!(!own(backend::Backend::Cpu, &hybrid));
     }
 
     /// **A persistent tier's computation identity keeps every word but budgets, addresses and the

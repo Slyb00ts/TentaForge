@@ -141,7 +141,6 @@ fn a_role_the_engine_does_not_compute_is_never_taken_silently() {
         (role::TENSOR_PARALLEL_EXCHANGE, PLAN_FP8_E4M3, [0; 4]),
         (role::RECURRENT_STATE, PLAN_MXFP4, [0; 4]),
         (role::KV_HOST_STORE, Role::NATIVE, [1 << 30, 0, 0, 0]),
-        (role::MOVE_POOL, Role::NATIVE, [1 << 30, 0, 0, 0]),
         (role::KV_DISK_STORE, Role::NATIVE, [1 << 30, 0, 0, 0]),
         (role::LONE_DECODE_ROW, Role::NATIVE, [1, 0, 0, 0]),
         (role::PROMPT_PASS, Role::NATIVE, [3, 0, 0, 0]),
@@ -166,7 +165,9 @@ fn a_role_the_engine_does_not_compute_is_never_taken_silently() {
     let budget = required(role::POOL_ACCOUNTING, Role::NATIVE, [1, 0, 0, 0]);
     let pass = required(role::PROMPT_PASS, Role::NATIVE, [256, 0, 0, 0]);
     let exchange = required(role::TENSOR_PARALLEL_EXCHANGE, 0, [0; 4]);
-    let (precision, answers) = resolve_plan(&plan_with(&[budget, pass, exchange])).unwrap();
+    let moves = required(role::MOVE_POOL, Role::NATIVE, [1 << 30, 0, 0, 0]);
+    let plan = plan_with(&[budget, pass, exchange, moves]);
+    let (precision, answers) = resolve_plan(&plan).unwrap();
     assert_eq!(precision.pass, 256);
     assert!(answers.iter().all(|it| it.reason == Role::REASON_HONOURED));
 }

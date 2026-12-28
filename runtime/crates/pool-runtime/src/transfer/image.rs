@@ -9,8 +9,8 @@
 //! import compares the whole header with the one this model would write for the same positions,
 //! and anything else is a miss with nothing moved. The bytes after it are the backend's.
 //!
-//! **Layout** (little-endian): `TFPXFER1`, version `u32`, engine `u32` (1 dense, 2 mixed), positions
-//! `u64`, cards `u32`, zero `u32`; then per card its key/value bytes `u64`, its state bytes `u64`,
+//! **Layout** (little-endian): `TFPXFER1`, version `u32`, engine `u32` (1 dense, 2 mixed, 3 one
+//! engine over N cards), positions `u64`, cards `u32`, zero `u32`; then per card its key/value bytes `u64`, its state bytes `u64`,
 //! one block's key bytes `u32`, one block's value bytes `u32`, its attention layers `u32` and the
 //! drafter positions its state part carries `u32`; then per card, in rank order, its key/value
 //! bytes and its state bytes. For one card the header is 64 bytes.
@@ -42,6 +42,8 @@ pub const IMAGE_VERSION: u32 = 2;
 pub const ENGINE_DENSE: u32 = 1;
 /// The hybrid engine's image: key/value bytes and the recurrent state and window.
 pub const ENGINE_MIXED: u32 = 2;
+/// The image of an engine over N cards whose parts [`crate::transfer::ranks`] lays out: a rank's blocks and its state page.
+pub const ENGINE_GDP: u32 = 3;
 
 /// **The image formats the one form replaced**, each by the name a restore or an import that drops
 /// one says: NVIDIA's prefix image (`TFPXNV01`) and seat image (`TFSINV01`), which take this crate's
@@ -102,7 +104,8 @@ pub struct CardLayout {
 }
 
 impl CardLayout {
-    /// The card's bytes in the image.
+    /// The card's bytes in the image. The sum holds for every layout [`ImageLayout::image_bytes`] answers, as each one a header
+    /// was read into does.
     #[must_use]
     pub const fn bytes(&self) -> u64 {
         self.kv_bytes + self.state_bytes
@@ -192,7 +195,9 @@ impl ImageLayout {
         self.cards
             .iter()
             .try_fold(self.header_bytes() as u64, |total, card| {
-                total.checked_add(card.bytes())
+                total
+                    .checked_add(card.kv_bytes)?
+                    .checked_add(card.state_bytes)
             })
     }
 

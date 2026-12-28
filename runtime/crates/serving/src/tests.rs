@@ -3037,6 +3037,8 @@ struct ScriptedSteps {
     /// **Holds each import window's chunks until its collect** (as the adapter does: the card reads a window's registered
     /// chunks until it lands), by seat and offset; off, a window's bytes are copied at its enqueue and its chunks free then.
     pub(crate) holds_import_windows: bool,
+    /// **An import window is done with no later one behind it**, so a chain can stand between two of its windows.
+    windows_land_alone: bool,
     /// The import windows in flight whose chunks are held ([`Self::holds_import_windows`]).
     held_import_windows:
         std::collections::BTreeMap<(u32, u64), std::sync::Arc<crate::prefix_cache::TierBytes>>,
@@ -3662,6 +3664,7 @@ impl ScriptedSteps {
             import_chain_bytes: std::collections::BTreeMap::new(),
             import_windows_most: 0,
             holds_import_windows: false,
+            windows_land_alone: false,
             held_import_windows: std::collections::BTreeMap::new(),
             store_free: None,
             leaving: 0,
@@ -5930,6 +5933,15 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
         positions: usize,
     ) -> crate::error::ServingResult<Option<(usize, usize)>> {
         let seat = self.seat(slot)?;
+        // as the backends refuse it: an open import's copies write what the promise holds, between two windows too
+        if positions == 0 && self.import_chain_bytes.contains_key(&slot.get()) {
+            self.seat_log
+                .push(("reserve-under-an-import", slot.get(), 0));
+            return Err(ServingRefusal::ExecutorRefused {
+                subject: "ending a seat's promise",
+                reason: "an import into the seat stands".to_owned(),
+            });
+        }
         self.reservations.push((slot.get(), positions));
         self.seat_log.push(("reserve", slot.get(), positions));
         self.seats_modelled();
@@ -6633,10 +6645,12 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
         // engine slower than the reads, an earlier window is done only once the window after it is enqueued, so a chain
         // keeps two in flight
         let in_flight = std::mem::take(&mut self.async_import_windows);
+        let alone = self.windows_land_alone;
         let followed = |slot: tenta_executor::slot::RequestSlotId, offset: u64| {
-            in_flight
-                .iter()
-                .any(|(held, _, _, later, ..)| *held == slot && *later > offset)
+            alone
+                || in_flight
+                    .iter()
+                    .any(|(held, _, _, later, ..)| *held == slot && *later > offset)
         };
         let mut windows = Vec::new();
         for &(slot, positions, entry, offset, length, image_bytes, polls) in &in_flight {
@@ -6936,6 +6950,20 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
     ) -> crate::error::ServingResult<()> {
         let seat = self.seat(slot)?;
         self.seats_modelled();
+        // a window in flight is waited for; between two windows the cut ends the seat's import chain, then cuts the seat
+        if self
+            .async_import_windows
+            .iter()
+            .any(|(held, ..)| *held == slot)
+        {
+            return Err(ServingRefusal::ExecutorRefused {
+                subject: "giving back a seat's blocks",
+                reason: "a window of an import into the seat is in flight".to_owned(),
+            });
+        }
+        if self.import_chain_bytes.remove(&slot.get()).is_some() {
+            self.seat_log.push(("import-chain-ended", slot.get(), 0));
+        }
         if positions == 0 && self.drops_refused > 0 {
             self.drops_refused -= 1;
             return Err(ServingRefusal::ExecutorRefused {
@@ -25807,6 +25835,61 @@ fn first_turns_are_copied_beside_a_live_request_within_the_gap() {
     assert_eq!(boundary(Some(std::time::Duration::from_secs(1))), 2);
 }
 
+/// **A copy goes beside a prompt being written where its prefix holds few positions or few bytes** (ADR-0052 amendment of
+/// 2026-12-28): a prefix past the positions goes by its bytes (NemoChonk Nano's 27,000 positions take 0.19 GB with their
+/// page), one past the bytes by its positions (Bielik 7B's 16,384 positions take 2 GB), and one past both waits until nobody's
+/// prompt is written. The fixture's block is one position of 64 bytes.
+///
+/// **Mutation.** Weigh by the positions alone: the first world copies nothing. By the bytes alone: the third.
+#[test]
+fn a_copy_goes_beside_a_prompt_by_its_positions_or_by_its_bytes() {
+    let copied = |longest: fn(u64) -> crate::execute::CopiedBeside| {
+        let (mut world, published) = first_turns_beside_a_live_request(12);
+        let held = world
+            .steps
+            .borrow()
+            .share_handles
+            .iter()
+            .filter(|(handle, ..)| published.contains(handle))
+            .map(|(_, positions, ..)| *positions as u64)
+            .max()
+            .expect("the published prefixes hold positions");
+        world.runtime = world.runtime.copying_beside_a_prompt(longest(held));
+        crate::ports::FlowRuntime::note_prompts_writing(&world.runtime, true);
+        crate::ports::FlowRuntime::move_tiers(&world.runtime).expect("tiers moved");
+        let beside = share_words(&world, "enqueue-export").len();
+        crate::ports::FlowRuntime::note_prompts_writing(&world.runtime, false);
+        crate::ports::FlowRuntime::move_tiers(&world.runtime).expect("tiers moved");
+        (beside, share_words(&world, "enqueue-export").len())
+    };
+    assert_eq!(
+        copied(|held| crate::execute::CopiedBeside {
+            positions: 0,
+            bytes: held * 64,
+        })
+        .0,
+        1,
+        "past the positions, within the bytes"
+    );
+    assert_eq!(
+        copied(|_| crate::execute::CopiedBeside {
+            positions: 0,
+            bytes: 63,
+        }),
+        (0, 1),
+        "past both: it waits for the prompt's end"
+    );
+    assert_eq!(
+        copied(|held| crate::execute::CopiedBeside {
+            positions: usize::try_from(held).expect("a length"),
+            bytes: 0,
+        })
+        .0,
+        1,
+        "within the positions, past the bytes"
+    );
+}
+
 /// **One dear ask for a copy does not end the copies** (ADR-0052 amendment of 2026-12-26, its note of 2026-12-27; one RTX 3090, 40 people in chats:
 /// an ask that met a compaction took 280 ms, more than any round leaves of the gap, and no copy was asked for 17 s): the
 /// ask after a dear one goes by the lesser of the two, two dear ones in a row wait for a hundred times their cost, and
@@ -27193,6 +27276,87 @@ fn a_chain_stands_while_its_room_is_moving_and_ends_at_the_rounds_word() {
         crate::ports::FlowRuntime::move_tiers(&world.runtime).expect("tiers moved");
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
+}
+
+/// **A client that leaves while its prefix comes back gives its seat to the next request**: the chain stands between two of its
+/// windows, its first ones landed, when the round says that nobody waits any more. The chain ends before anything ends the
+/// seat's promise (which the backend refuses under an open image), the pool's chunk comes back, the next request runs on that
+/// seat as it did cold, and the same prefix then comes back whole.
+///
+/// **Mutations.** End the seat's promise before the cut in `empty_seat_after_an_import`, or leave the cut out there: the log
+/// says so.
+#[test]
+fn a_client_that_leaves_between_two_windows_gives_its_seat_to_the_next_request() {
+    let (mut world, first, positions) = windowed_import_world(2, 256, 1);
+    let cold = run_one(&mut world, &unrelated_generation()).expect("the other request");
+    assert!(
+        positions as u64 * 4 > 3 * 256,
+        "an image of too few windows"
+    );
+    world.steps.borrow_mut().windows_land_alone = true;
+    begin_windowed_import(&mut world);
+    let until = |world: &ConcurrentWorld, what: &str, done: &dyn Fn(&ConcurrentWorld) -> bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !done(world) {
+            assert!(std::time::Instant::now() < deadline, "{what}");
+            crate::ports::FlowRuntime::move_tiers(&world.runtime).expect("tiers moved");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    };
+    until(&world, "no window went", &|world| {
+        !share_words(world, "enqueue-import-window").is_empty()
+    });
+    // the backend takes no further window now, and those under way land: the chain stands between two windows
+    world.steps.borrow_mut().import_window_busy = true;
+    until(&world, "a window never landed", &|world| {
+        world.steps.borrow().async_import_windows.is_empty()
+    });
+    assert!(
+        world.runtime.imports_moving() && share_words(&world, "import").is_empty(),
+        "the chain does not stand between two windows"
+    );
+    let said = world.steps.borrow().seat_log.len();
+
+    world.runtime.imports_request_gone();
+    until(&world, "the chain never ended", &|world| {
+        !world.runtime.imports_moving()
+    });
+    until(&world, "the chunk never came back", &|world| {
+        crate::execute::ModelStepExecutor::free_move_bytes(&*world.steps.borrow()) == 256
+    });
+    let slot = 0;
+    let log = world.steps.borrow().seat_log[said..].to_vec();
+    let ended = [("import-chain-ended", slot, 0), ("truncate", slot, 0)];
+    assert!(
+        log.starts_with(&ended),
+        "the chain and the seat ended as {log:?}"
+    );
+    assert_eq!(
+        crate::execute::ModelStepExecutor::held_blocks(
+            &*world.steps.borrow(),
+            tenta_executor::slot::RequestSlotId::new(slot)
+        ),
+        0,
+        "the seat kept blocks of an image that never landed"
+    );
+
+    // the next request takes that seat, and the prefix still comes back whole
+    world.steps.borrow_mut().import_window_busy = false;
+    let next = run_one(&mut world, &unrelated_generation()).expect("the seat is free");
+    assert_eq!(next.committed_tokens(), cold.committed_tokens());
+    begin_windowed_import(&mut world);
+    until(&world, "the prefix never came back", &|world| {
+        !world.runtime.imports_moving()
+    });
+    let again = run_one(&mut world, &long_generation()).expect("from the seat it came back into");
+    assert_eq!(again.reused_prefix_tokens(), positions);
+    assert_eq!(again.committed_tokens(), first.committed_tokens());
+    let refused = |entry: &&(&str, u32, usize)| entry.0 == "reserve-under-an-import";
+    assert_eq!(
+        world.steps.borrow().seat_log.iter().filter(refused).count(),
+        0,
+        "a promise was asked to end under an open image"
+    );
 }
 
 /// **While its first window waits for the card's room, a chain alone reads into every free chunk** (AMD's 226K restore of
@@ -31168,7 +31332,12 @@ fn a_watermark_demotion_starts_none_while_a_prompt_is_being_written() {
     );
     let _first = run_one(&mut world, &long_generation()).expect("the first request is answered");
     // (every prefix is one too long for it)
-    world.runtime = world.runtime.copying_beside_a_prompt(0);
+    world.runtime = world
+        .runtime
+        .copying_beside_a_prompt(crate::execute::CopiedBeside {
+            positions: 0,
+            bytes: 0,
+        });
     crate::ports::FlowRuntime::note_prompts_writing(&world.runtime, true);
     for _ in 0..3 {
         crate::ports::FlowRuntime::move_tiers(&world.runtime).expect("tiers moved");
@@ -34010,6 +34179,38 @@ fn a_request_that_reuses_nothing_is_put_on_a_seat_that_holds_nothing() {
         world.steps.borrow().held[0],
         context.len(),
         "the warm context was cut"
+    );
+}
+
+/// **A request takes the room of an idle seat no move can carry** (NemoChonk Nano on AMD: its cached prefixes move
+/// asynchronously, its seats have no image and no spill): the idle seat gives its blocks at once and the request is
+/// answered. It once waited for a move nothing would ever make.
+///
+/// **Mutation.** Take a device whose moves carry prefixes alone for one that moves its seats: the request is told that room is
+/// coming at every ask.
+#[test]
+fn a_request_takes_the_room_of_an_idle_seat_no_move_can_carry() {
+    let prompt = prompt_tokens_of(&long_generation());
+    let context = &prompt[..3 * PREFILL_CHUNK];
+    let mut steps = ScriptedSteps::new(vec![0; 256])
+        .holding(vec![vec![0; 256]; 2])
+        .not_rewinding()
+        .without_seat_images()
+        .snapshotting(4)
+        .transferring()
+        .budgeted(900);
+    steps.moves_async = true;
+    let mut world = imaging_world(steps, crate::prefix_tiers::TierBudgets::memory(1 << 20));
+    assert!(
+        crate::execute::ModelStepExecutor::moves_asynchronously(&*world.steps.borrow()),
+        "the fixture moves its prefixes on the loop"
+    );
+    hold_context(&world, 0, context);
+    run_one(&mut world, &unrelated_generation()).expect("answered over the idle seat's room");
+    assert_eq!(
+        world.steps.borrow().held[0],
+        0,
+        "the request was answered without the idle seat's room: the test shows nothing"
     );
 }
 

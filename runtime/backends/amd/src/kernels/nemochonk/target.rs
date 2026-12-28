@@ -25,7 +25,9 @@ use super::round::{
     NextToken, Rounds, SeatRun, StepAnswer, StepAsk, StepRoom, StepSources, StepToken, WHOLE_ROWS,
 };
 use super::script::{Joint, LedPlaces, finished};
-use super::seats::{BLOCK_POSITIONS, CacheBlock, RecordShape, SeatRoom, SeatRoomShape, Shortage};
+use super::seats::{
+    BLOCK_POSITIONS, BlockHomes, CacheBlock, RecordShape, SeatRoom, SeatRoomShape, Shortage,
+};
 use super::sparse::{
     HEADS, INDEX_WORDS, LedPlanes, NANO_CHOSEN_POSITIONS, NANO_INDEX_HEADS, listed_at,
 };
@@ -1928,6 +1930,8 @@ struct Held {
     ended: bool,
     /// Whether some of them were a picture's rows.
     pictured: bool,
+    /// The positions of an image that is on its way into it. It may be promised more.
+    awaited: usize,
 }
 
 /// A loaded target with its seats.
@@ -2896,6 +2900,76 @@ impl NemochonkTarget {
         Ok(())
     }
 
+    /// Where each card keeps the blocks that a handle or a seat names.
+    pub(crate) fn block_homes(&self) -> Vec<BlockHomes> {
+        self.seats.block_homes()
+    }
+
+    /// Has an empty seat hold its record and the blocks of `positions` positions, for copies from outside that write both. It
+    /// stands at none of them before [`Self::image_landed`], and [`Self::reset`] takes it back. The answer is what is missing
+    /// where there is no room, with nothing taken.
+    ///
+    /// # Errors
+    ///
+    /// A seat that holds positions, or a card's refusal.
+    pub(crate) fn awaits_image(
+        &mut self,
+        seat: usize,
+        positions: usize,
+    ) -> io::Result<Option<Shortage>> {
+        self.known(seat)?;
+        self.settle();
+        if self.failed || self.held[seat].position > 0 {
+            return Err(refused("an image for a seat with positions of its own"));
+        }
+        self.lapse(seat);
+        self.tried[seat] = None;
+        self.seats.forget_kept(seat);
+        if !self.seats.acquire(seat)? {
+            let [wanted, free] = [positions.div_ceil(BLOCK_POSITIONS), 0];
+            return Ok(Some(Shortage { wanted, free }));
+        }
+        let missing = match self.seats.reserve(seat, positions)? {
+            Some(_) if self.narrows()? => self.seats.reserve(seat, positions)?,
+            missing => missing,
+        };
+        self.held[seat].awaited = missing.map_or(positions, |_| 0);
+        Ok(missing)
+    }
+
+    /// The blocks of the image a seat awaits, which are the first of its own, and the number of its record.
+    pub(crate) fn seat_places(&self, seat: usize) -> io::Result<(&[u32], u32)> {
+        self.known(seat)?;
+        let record = self.seats.record_slot(seat);
+        let record = record.ok_or_else(|| refused("a seat without its record"))?;
+        let blocks = self.held[seat].awaited / BLOCK_POSITIONS;
+        let blocks = self.seats.blocks_of(seat).get(..blocks);
+        let blocks = blocks.filter(|blocks| !blocks.is_empty());
+        let blocks = blocks.ok_or_else(|| refused("a seat that awaits no image"))?;
+        Ok((blocks, record))
+    }
+
+    /// The copies [`Self::awaits_image`] made room for are done: the seat stands at `positions`.
+    ///
+    /// # Errors
+    ///
+    /// A seat that holds positions, or one that awaits other ones.
+    pub(crate) fn image_landed(&mut self, seat: usize, positions: usize) -> io::Result<()> {
+        self.known(seat)?;
+        let held = self.held[seat];
+        if self.failed || held.position > 0 || held.awaited != positions {
+            return Err(refused(
+                "an image that landed in a seat that awaits another",
+            ));
+        }
+        self.seats.came_back(seat, positions);
+        self.held[seat] = Held {
+            position: positions,
+            ..Held::default()
+        };
+        Ok(())
+    }
+
     /// Gives a handle's blocks back. The answer is how many nobody holds any more.
     pub(crate) fn drop_prefix(&mut self, blocks: &[u32]) -> io::Result<usize> {
         self.settle();
@@ -2974,8 +3048,8 @@ impl NemochonkTarget {
         self.seats.came_back(seat, positions);
         self.held[seat] = Held {
             position: positions,
-            ended: false,
             pictured,
+            ..Held::default()
         };
         Ok(self.seats.blocks_of(seat).to_vec())
     }

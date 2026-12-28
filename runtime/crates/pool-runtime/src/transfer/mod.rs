@@ -14,6 +14,7 @@
 //!   [`card_ranges`], [`window_cut`] and [`device_window_part`] (a card's window of the image's spans).
 //! - [`image`]: the prefix image's header, [`ImageLayout`] (`TFPXFER1`).
 //! - [`seat`]: the seat image's header (`TFSIAM01`).
+//! - [`ranks`]: the image of a prefix one engine keeps over N cards.
 //!
 //! **A copy names places, never addresses**: its host side a region ([`crate::Loc::Region`]: the book's region id and
 //! the byte's offset in it, which each card's queue resolves at its own registration of the region), its card side the
@@ -27,6 +28,7 @@ pub mod cursor;
 pub mod image;
 pub mod import;
 pub mod progress;
+pub mod ranks;
 pub mod regions;
 pub mod seat;
 pub mod seat_words;
@@ -48,8 +50,8 @@ pub use codec::{
 };
 pub use cursor::{ImportWindows, copy_window, write_window};
 pub use image::{
-    CardLayout, ENGINE_DENSE, ENGINE_MIXED, IMAGE_VERSION, ImageLayout, LaneLayout, MAGIC,
-    superseded_header,
+    CardLayout, ENGINE_DENSE, ENGINE_GDP, ENGINE_MIXED, IMAGE_VERSION, ImageLayout, LaneLayout,
+    MAGIC, superseded_header,
 };
 pub use import::{
     Began, ImportCards, ImportRoad, ImportStage, PrefixImport, RanksMapped, begin_async_import,
@@ -60,6 +62,7 @@ pub use progress::{
     TransferCards, TransferModel, abandon_and_hold, abandon_import_chain, advance, cancel,
     card_progress, collect, end_export_chain, move_state, poll, uncertain,
 };
+pub use ranks::{RankPlaces, RankShape, begin_on_ranks, rank_pieces, ranks_layout};
 pub use regions::{RegionWords, register_region, transfer_async_limits, unregister_region};
 pub use seat::{
     SEAT_IMAGE_BLOCK_POSITIONS, SEAT_IMAGE_HEADER_BYTES, SEAT_IMAGE_MAGIC, SEAT_IMAGE_MOST_CARDS,
@@ -88,6 +91,8 @@ mod digest_tests;
 mod import_tests;
 #[cfg(test)]
 mod progress_tests;
+#[cfg(test)]
+mod ranks_tests;
 #[cfg(test)]
 mod regions_tests;
 #[cfg(test)]

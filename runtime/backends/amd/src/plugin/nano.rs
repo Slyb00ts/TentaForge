@@ -46,6 +46,7 @@ use crate::plugin::error::{AmdPluginRefusal, AmdPluginResult, device_refusal, lo
 use crate::plugin::image_rows::ImageFeed;
 use crate::submit::{DeviceMemory, NativeContext};
 use drafting::Drafting;
+use images::ImageRanks;
 use parked::ParkedSeats;
 use snapshots::HandlePages;
 pub(crate) use snapshots::SNAPSHOT_GRID;
@@ -231,8 +232,12 @@ pub(crate) fn resolve_plan(plan: &[Role]) -> Result<(ModelPrecision, Vec<Role>),
             role::VERIFY_LANES => {
                 (entry.encoding == Role::NATIVE && entry.parameters[1..] == [0; 3]).then_some(same)
             }
-            // These three have no spelling for none.
-            role::KV_HOST_STORE | role::MOVE_POOL | role::KV_DISK_STORE => None,
+            // The host's memory that prefixes leave through ([`images`]): the host lends it, and no arithmetic changes.
+            role::MOVE_POOL => {
+                (entry.encoding == Role::NATIVE && entry.parameters[1..] == [0; 3]).then_some(same)
+            }
+            // These two have no spelling for none.
+            role::KV_HOST_STORE | role::KV_DISK_STORE => None,
             role::LONE_DECODE_ROW | role::DELTA_RULE_PRODUCT => None,
             _ => (known && entry.encoding == Role::NATIVE && entry.parameters == [0; 4])
                 .then_some(same),
@@ -605,6 +610,7 @@ impl NanoLoad {
             pages: HandlePages::of(PAIR_CARDS),
             parked: ParkedSeats::default(),
             keeps: false,
+            images: ImageRanks::on(&held.cards),
             held,
         })
     }
@@ -641,6 +647,8 @@ fn budget_of(
 /// A resident target with its seats, and everything both cards hold for it. The engine waits for its last launch when it is
 /// dropped, before the accounts and the cards go.
 pub struct NanoResidentPair {
+    /// The copies of prefixes between the cards and host memory. Their queues go before what they write.
+    images: ImageRanks,
     target: NemochonkTarget,
     /// The prediction head's image on the last card, which the target reads.
     image: Option<MemoryBuffer>,
@@ -1241,6 +1249,7 @@ fn lost(error: &io::Error) -> AmdPluginRefusal {
 }
 
 mod drafting;
+mod images;
 mod parked;
 pub(crate) mod placement;
 mod snapshots;

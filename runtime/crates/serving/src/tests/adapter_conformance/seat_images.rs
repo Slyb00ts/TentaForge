@@ -251,6 +251,28 @@ fn moving_model(
     (fixture, executor, seats, binding.model)
 }
 
+/// **A model without a host store spills no seat, whatever its backend declares** (ABI 56): the backend takes the word for every
+/// model of its own, and the placement report says whether this one's pool holds a store. NemoChonk Nano on AMD holds none: a
+/// request short of room waited for a spill that answered zero at every ask.
+///
+/// **Mutation (run).** Answer the backend's declaration alone: the model without a store says that it spills.
+#[test]
+fn a_model_without_a_store_spills_no_seat_beside_a_backend_that_declares_it() {
+    for (store, spills) in [((0, 0), false), ((64, 0), true)] {
+        let mut behaviour = Behaviour::conforming();
+        behaviour.placement_store = store;
+        let (mut fixture, mut executor, [first, second]) = imaging(behaviour);
+        assert!(!executor.spills_seats(), "a backend without the word");
+        executor.declare_seat_spill();
+        assert_eq!(executor.spills_seats(), spills, "a store of {store:?}");
+        assert_eq!(executor.spill_seat(first, 8).expect("an answer"), 0);
+        for seat in [first, second] {
+            executor.release_seat(seat).expect("released");
+        }
+        fixture.shutdown();
+    }
+}
+
 /// Enqueues the export of `slot`'s whole context at `positions`.
 fn enqueue_whole(executor: &mut AdapterModelStepExecutor, slot: RequestSlotId, positions: u64) {
     assert!(

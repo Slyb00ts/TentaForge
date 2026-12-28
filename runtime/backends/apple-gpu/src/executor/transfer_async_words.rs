@@ -1079,9 +1079,12 @@ impl tenta_pool_runtime::transfer::PrefixImport for AppleTransfer<'_> {
     }
 
     /// A prefix import's seat need not be acquired first (group 30's rule).
-    fn ensure_seat(&mut self, _slot: u32) -> AppleResult<()> {
-        Ok(())
+    fn ensure_seat(&mut self, _slot: u32) -> AppleResult<bool> {
+        Ok(false)
     }
+
+    /// (no import takes a seat here)
+    fn give_made_seat_back(&mut self, _slot: u32) {}
 
     fn read_header(&mut self, spans: &[HostSpan], into: &mut [u8]) -> usize {
         read_regions(&mut self.record.moves.regions, spans, 0, into)

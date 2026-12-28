@@ -2869,8 +2869,11 @@ impl LoadedModel {
         waiting: u32,
     ) -> AmdPluginResult<Option<(usize, usize)>> {
         let seat = self.seat_of(slot)?;
-        // Giving the promise back is how a seat is released; anything else waits for the commit.
-        if positions != 0 {
+        // Giving the promise back is how a seat is released; anything else waits for the commit. An import's seat gives none
+        // back: its copies write what the promise holds, and the word that ends its chain takes that back.
+        if positions == 0 {
+            self.admit_not_importing(slot)?;
+        } else {
             self.admit_not_pending(slot)?;
         }
         let positions = usize::try_from(positions)
@@ -3274,6 +3277,11 @@ impl LoadedModel {
         }
         self.seat_ids[index] = true;
         Ok(Ok(()))
+    }
+
+    /// Whether somebody acquired `slot`.
+    pub(crate) fn seat_acquired(&self, slot: u32) -> bool {
+        self.seat_ids.get(slot as usize).copied().unwrap_or(false)
     }
 
     /// **A word that uses `slot` acquires it first if nobody did** (a host that has not learned
@@ -4872,6 +4880,9 @@ impl LoadedModel {
                 ResidentEngine::Mixed(_) => None,
             },
             Some(Sharing::Snapshots) => {
+                if let ResidentEngine::Nano(pair) = &self.engine {
+                    return Ok(pair.image_layout(positions));
+                }
                 let mut cards = Vec::new();
                 for engine in self.cards() {
                     let ResidentEngine::Mixed(engine) = engine else {
@@ -5016,6 +5027,11 @@ impl LoadedModel {
             return Ok(0);
         };
         self.admit_unfenced()?;
+        // (NemoChonk Nano's cards hold no banks: the image is asked for its length, and moves straight to the host's
+        // regions, group 44; a window asked of it here finds no export and is a miss)
+        if matches!(self.engine, ResidentEngine::Nano(_)) {
+            return Ok(layout.image_bytes().filter(|_| held.snapshot).unwrap_or(0));
+        }
         let mut cards = Vec::with_capacity(layout.cards.len());
         let mut failed = None;
         match self.sharing() {
@@ -5205,8 +5221,10 @@ impl LoadedModel {
             let released = match engine {
                 ResidentEngine::Whisper(_)
                 | ResidentEngine::Vision(_)
-                | ResidentEngine::PostNorm(_)
-                | ResidentEngine::Nano(_) => Ok(0),
+                | ResidentEngine::PostNorm(_) => Ok(0),
+                ResidentEngine::Nano(pair) => pair
+                    .empty(seat.index())
+                    .map_err(|refusal| io::Error::other(refusal.to_string())),
                 ResidentEngine::Dense(engine) => engine.truncate_sequence(seat, 0),
                 ResidentEngine::Mixed(engine) => engine.truncate_sequence(seat, 0),
             };
@@ -12205,6 +12223,7 @@ impl PendingLoad {
         }
         // The pair's receiver decodes the metadata and checks the constants itself, a tensor at a time.
         if super::nano::is_nano(&self.manifest) {
+            self.promise_move_pool();
             self.weights = WeightsDestination::Nano(Box::new(self.cut_nano()?));
             return Ok(());
         }

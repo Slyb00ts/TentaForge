@@ -29,7 +29,7 @@ use tenta_serving::{ManifestProducer, ServingRefusal};
 
 const FILE: &str = "whole/NemoChonk-Nano-95B-A7B-Preview-UD-Q3_K_XL.gguf";
 /// The file whose published prediction head the drafts are of, and the directory of both.
-const DRAFTED_FILE: &str = "whole/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf";
+pub(super) const DRAFTED_FILE: &str = "whole/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf";
 const DRAFTED_DIRECTORY: &str = "whole";
 /// The host's prompt word, which is no multiple of the engine's own block.
 const WORD: usize = 192;
@@ -52,7 +52,7 @@ fn load(
 }
 
 /// [`load`] for seats of a window of `window` positions.
-fn load_with(
+pub(super) fn load_with(
     host: &mut Host,
     original: &OriginalModelProduction,
     (pair, first_only): (bool, bool),
@@ -197,7 +197,7 @@ fn round(
 /// Waits until KFD counts as many free bytes on both cards as `before`, five seconds at most, and answers its last count.
 /// The kernel takes a released buffer off the count at once and its pin, where the other card reached it, only when the
 /// buffer is gone.
-fn free_again(before: &[u64]) -> Vec<u64> {
+pub(super) fn free_again(before: &[u64]) -> Vec<u64> {
     let clock = Instant::now();
     loop {
         let now = free();
@@ -211,7 +211,7 @@ fn free_again(before: &[u64]) -> Vec<u64> {
 
 /// What KFD counts as free once an earlier process has given back all it held: two counts a second apart that agree, or the
 /// last one of ten.
-fn settled() -> Vec<u64> {
+pub(super) fn settled() -> Vec<u64> {
     let mut before = free();
     for _ in 0..10 {
         std::thread::sleep(std::time::Duration::from_secs(1));
@@ -523,7 +523,7 @@ fn the_pair_answers_through_the_plugins_words() {
 }
 
 /// Loads the published prediction head on the pair's last card, as the host does behind its target.
-fn load_head(host: &mut Host, window: u64) -> SeatContextRepr {
+pub(super) fn load_head(host: &mut Host, window: u64) -> SeatContextRepr {
     let entry = drafter_by_id(CATALOGUE, SERVING_NEMOCHONK_MTP).expect("the catalogue's entry");
     let directory = std::path::Path::new(tenta_test_models::path(DRAFTED_DIRECTORY));
     let image = NanoMtpImage::load_pinned(entry, directory).expect("the published head");
@@ -585,7 +585,13 @@ fn load_head(host: &mut Host, window: u64) -> SeatContextRepr {
 }
 
 /// Up to `depth` tokens the head proposes for a seat behind `token`.
-fn drafted(host: &mut Host, pair: &Resident, slot: u32, token: u32, depth: usize) -> Vec<u32> {
+pub(super) fn drafted(
+    host: &mut Host,
+    pair: &Resident,
+    slot: u32,
+    token: u32,
+    depth: usize,
+) -> Vec<u32> {
     let seat = host.seat(pair, slot);
     let mut proposals = vec![0_u32; depth];
     let written = host

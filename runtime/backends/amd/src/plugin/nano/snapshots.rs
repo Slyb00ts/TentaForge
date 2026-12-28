@@ -24,7 +24,7 @@ const _: () = assert!(SNAPSHOT_GRID as u64 == tenta_schedule::nemochonk::SNAPSHO
 
 /// The host pages of the handles, a store a card.
 #[derive(Debug, Default)]
-pub(super) struct HandlePages(Vec<SnapshotPages>);
+pub(super) struct HandlePages(pub(super) Vec<SnapshotPages>);
 
 impl HandlePages {
     pub(super) fn of(cards: usize) -> Self {
