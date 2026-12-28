@@ -4213,6 +4213,13 @@ impl<R: FlowRuntime> InFlightGeneration<R> {
         self.flow.cut_next_chunk(rows);
     }
 
+    /// **Whether another request waits for a snapshot inside this one's next `chunks` prefill chunks**, before the last one's end
+    /// ([`tenta_request_runtime::flow::RequestFlow::is_awaited_within`]).
+    #[must_use]
+    pub fn is_awaited_within(&self, chunks: usize) -> bool {
+        self.flow.is_awaited_within(chunks)
+    }
+
     /// **What this request's next `most` prefill chunks would ask the device for** (ABI 72, group 48): its own next
     /// pinned chunks in order, as the backend spells them, for one prompt chunk run
     /// ([`crate::ports::FlowRuntime::prepare_chunk_run`]); each is then taken by [`Self::prefill_slice`] as before. The run

@@ -799,6 +799,16 @@ impl<S: StepCommitStore, B: FlowBackend> RequestFlow<S, B> {
         run
     }
 
+    /// **Whether another request waits for a handle that ends inside this flow's next `chunks` prefill chunks**, before the last
+    /// one's end ([`crate::stub::FlowBackend::awaited_at`]): a run of them would write past it.
+    #[must_use]
+    pub fn is_awaited_within(&self, chunks: usize) -> bool {
+        let run = self.pending_prefill_run(chunks, true);
+        run.iter()
+            .skip(1)
+            .any(|chunk| self.backend.awaited_at(chunk.first_position))
+    }
+
     /// Reads what the request's own text proposes for the next step, where [`Self::pending_draft`] would ask for a draft.
     pub fn note_own_text(&self) {
         if self.is_generating() && self.prefill_remaining() == 0 {

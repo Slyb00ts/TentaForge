@@ -370,9 +370,9 @@ fn a_run_whose_request_leaves_lapses() {
     assert_eq!(left.given_back, stays.given_back + 1);
 }
 
-/// A prompt that shares its first `shared` tokens with [`prompt_of`]`(120)`, up to a few, and goes on alone.
-fn sharing(shared: usize) -> ServingRequest {
-    let content = "Hello ".repeat(shared / 6) + &"other ".repeat(70);
+/// A prompt that shares its first `shared` tokens with [`prompt_of`]`(120)`, up to a few, and goes on alone for `own`.
+fn sharing(shared: usize, own: usize) -> ServingRequest {
+    let content = "Hello ".repeat(shared / 6) + &"other ".repeat(own / 6);
     ServingRequest::generation(credential(), MODEL, vec![PromptTurn::of("user", &content)])
 }
 
@@ -381,6 +381,8 @@ fn sharing(shared: usize) -> ServingRequest {
 enum Then {
     /// A prompt arrives that shares so many tokens with the long one: it is asked again behind every turn until it is seated.
     Shares(usize),
+    /// The same with so much of its own behind them that no wait is worth it: it is seated at once.
+    SharesLittle(usize),
     /// The long prompt's client leaves.
     Leaves,
     /// The long prompt goes out to host memory.
@@ -476,7 +478,8 @@ fn a_wanted_run(word: usize, known: bool, then: &[(usize, Then)]) -> Wanted {
         seen = segments;
         for (_, what) in then.iter().filter(|(at, _)| now.contains(at)) {
             match what {
-                Then::Shares(tokens) => asked.push((sharing(*tokens), None)),
+                Then::Shares(tokens) => asked.push((sharing(*tokens, tokens * 3 / 4), None)),
+                Then::SharesLittle(tokens) => asked.push((sharing(*tokens, tokens * 4), None)),
                 Then::Leaves => {
                     let gone = ServingRefusal::ExecutorRefused {
                         subject: "a client",
@@ -562,6 +565,22 @@ fn a_run_that_a_newcomer_wants_a_boundary_of_ends_there() {
     assert_eq!(wanted.answers.len(), 2);
     assert_eq!(wanted.answers[1].1, 384, "the newcomer attached it");
     assert_eq!(wanted.answers[0].0, plain.answers[0].0);
+}
+
+/// **A run goes on where a prompt shares its beginning and waits for nothing** (one GB10, 2026-12-28: seven of eight runs of
+/// NemoChonk Nano were given up after 0.2 to 1.1 s for a prompt that had its seat already and wrote the shared part itself).
+/// That prompt attaches nothing either way.
+///
+/// **Mutation (run).** Give a run up for every boundary the tree has seen twice, as before: it begins anew, and this fails.
+#[test]
+fn a_run_goes_on_where_nobody_waits_for_its_boundary() {
+    let plain = a_wanted_run(2_048, false, &[]);
+    let beside = a_wanted_run(2_048, false, &[(1, Then::SharesLittle(200))]);
+    assert_eq!(beside.ended[0], plain.ended[0]);
+    assert_eq!(beside.offers, plain.offers);
+    assert_eq!(beside.answers.len(), 2);
+    assert_eq!(beside.answers[1].1, 0, "it had its seat");
+    assert_eq!(beside.answers[0].0, plain.answers[0].0);
 }
 
 /// **A run that has had most of its time ends as it began** (ABI 93), once the server knows what one takes. The boundary

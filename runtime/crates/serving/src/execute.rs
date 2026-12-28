@@ -22869,6 +22869,18 @@ impl FlowBackend for ExecutorBackend {
         })
     }
 
+    /// Whether a newcomer was put off for the handle at `through` ([`crate::prefix_cache::SharedPrefixes::is_waited_for`]). One
+    /// that shares less of its prompt than is worth a wait has its seat and writes the shared part itself: nobody attaches
+    /// that handle now.
+    fn awaited_at(&self, through: u64) -> bool {
+        let (Some(publisher), Ok(point)) = (self.publisher.as_ref(), usize::try_from(through))
+        else {
+            return false;
+        };
+        let shared = publisher.shared.try_borrow();
+        shared.is_ok_and(|shared| shared.is_waited_for(publisher.leader, point))
+    }
+
     fn note_own_text(&self, position: u64, continuation: &[u32]) {
         self.read_own_text(position, continuation);
     }

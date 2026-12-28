@@ -206,6 +206,12 @@ pub trait FlowBackend {
         false
     }
 
+    /// **Whether another request waits for the handle that this one publishes at `through`**: it has no seat yet and takes its
+    /// beginning from there. `false` from any backend that keeps nobody waiting, the default.
+    fn awaited_at(&self, _through: u64) -> bool {
+        false
+    }
+
     /// **Takes back a row this backend answered, once the step that read it is over.**
     ///
     /// The one way a logit vector gets back to the layer that allocated it. A row crosses this

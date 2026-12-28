@@ -5120,13 +5120,15 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
         (chunks.len() == held.chunks).then_some(chunks)
     }
 
-    /// **Gives up the run that stands where a boundary inside it is wanted now**: a prompt that arrived between two segments
-    /// shares its beginning and waits for the snapshot there, which this run writes past. It has committed nothing (ABI 93), so
+    /// **Gives up the run that stands where a request waits for a boundary inside it**: a prompt that arrived between two segments
+    /// shares its beginning and has no seat until the snapshot there is published, which this run writes past. It has committed nothing (ABI 93), so
     /// the next plan from its first position ends at the boundary.
     ///
     /// It goes on as it is where it has had half of the time that the last run took for as many rows, and behind one that was
     /// given up at the same position, so boundaries that keep changing cost a prompt one beginning. The point it writes past
-    /// is then published by nobody, and who waits for it is seated without.
+    /// is then published by nobody, and who waits for it is seated without. So it does as well where a prompt shares its beginning
+    /// and waits for nothing: one that saves too little by it has its seat and writes that part itself (one GB10, 2026-12-28:
+    /// seven of eight runs were given up for such a prompt, which attached nothing).
     ///
     /// The record of a run whose seat was swapped out goes when the seat comes back ([`Self::resume_swapped`]): the backend
     /// keeps nothing of it.
@@ -5134,14 +5136,14 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
         let Some(held) = self.held_run else {
             return;
         };
-        let shorter = self
+        let awaited = self
             .held_run_seat()
-            .is_some_and(|seat| run_chunks(seat, held.chunks, false).len() < held.chunks);
+            .is_some_and(|seat| seat.flight.is_awaited_within(held.chunks));
         let walked = self.last_run.is_some_and(|(rows, whole)| {
             held.spent.as_nanos() * 2 * rows as u128 >= whole.as_nanos() * held.rows as u128
         });
         let start = Some((held.request, held.first));
-        let gives_up = shorter && !walked && self.run_given_up != start;
+        let gives_up = awaited && !walked && self.run_given_up != start;
         if gives_up {
             self.run_given_up = start;
             self.held_run = None;

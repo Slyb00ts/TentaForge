@@ -1885,11 +1885,7 @@ impl SharedPrefixes {
         if ends_here {
             return Weight::Skip;
         }
-        if self
-            .leaders
-            .iter()
-            .any(|held| held.id == leader && held.wanted.contains(&point))
-        {
+        if self.is_waited_for(leader, point) {
             return Weight::Wanted;
         }
         // What other prompts than this one could attach at `at`: this one is counted wherever it
@@ -1935,6 +1931,13 @@ impl SharedPrefixes {
     /// A snapshot point not published, counted (TF-P02-133).
     pub fn publication_skipped(&mut self) {
         self.counts.publish_skipped = self.counts.publish_skipped.saturating_add(1);
+    }
+
+    /// **Whether a newcomer was put off for the handle that leader `id` publishes at `point`** ([`Self::want_from_leaders`]).
+    #[must_use]
+    pub fn is_waited_for(&self, id: u64, point: usize) -> bool {
+        let mut leaders = self.leaders.iter();
+        leaders.any(|leader| leader.id == id && leader.wanted.contains(&point))
     }
 
     /// **Marks `positions` wanted of every in-flight leader of `scope` that owes it and shares it
