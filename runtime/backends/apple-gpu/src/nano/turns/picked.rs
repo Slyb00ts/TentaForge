@@ -13,7 +13,7 @@ use crate::nano_price::{
 
 use super::super::units::{Draw, exponential, half_bytes, held, run_sum};
 use super::super::{floats, words};
-use super::{NanoTurns, PassSpan, ROW, RowKind, SCORED_ROW};
+use super::{NanoTurns, PassSpan, ROW, RowKind, SCORED, SCORED_ROW};
 
 /// The butterfly over the 32 lanes of a SIMD group.
 pub(in crate::nano) fn total(mut sums: [f32; 32]) -> f32 {
@@ -80,8 +80,10 @@ pub(in crate::nano) fn attended(query: &[f32], rows: &[&[u8]]) -> Vec<f32> {
     sums.iter().map(|sum| sum / mass).collect()
 }
 
-/// The question's rows and the positions before them: past one tile of either, so a tile that is not full is asked too.
+/// The question's rows and the positions before them: past one tile of either, so a tile that is not full is asked too. A tile of
+/// scores is wider than a turn of the attention, whose definition is the dear one for the host.
 const ROWS: usize = 9;
+const SCORED_BASE: usize = 2 * SCORED - 4;
 const BASE: usize = 60;
 
 impl NanoTurns {
@@ -94,7 +96,7 @@ impl NanoTurns {
     /// [`MetalError::KernelSelfTest`] on a device that answers anything else.
     pub(super) fn answers_the_definition(&self, device: &MetalDevice) -> Result<(), MetalError> {
         const BLOCK: usize = 0;
-        let end = BASE + ROWS;
+        let end = SCORED_BASE + ROWS;
         let mut draw = Draw::new();
         let mut code = || match draw.next() as u8 & 0xbf {
             none if none & 127 == 127 => none ^ 1,
@@ -126,24 +128,31 @@ impl NanoTurns {
             let seen = BASE + row + 1;
             (0..LIMIT).map(move |at| (seen - 1).saturating_sub(at) as u32)
         });
-        let span = PassSpan {
+        let span = |base| PassSpan {
             kind: RowKind::Prompt,
             first: 0,
-            base: BASE,
+            base,
             rows: ROWS,
         };
 
         let sides = [floats_of(&asked)?, floats_of(&gate)?];
         let mut scores = device.allocate(ROWS * SCORED_ROW)?;
         let from = (&extent, BLOCK);
-        let job = self.score(span, from, sides.each_ref(), &mut scores, 0, LIMIT)?;
+        let job = self.score(
+            span(SCORED_BASE),
+            from,
+            sides.each_ref(),
+            &mut scores,
+            0,
+            LIMIT,
+        )?;
         device.run(&[job])?;
         let scores = floats(scores.as_bytes());
         let wanted = (0..ROWS).flat_map(|row| {
             let query = &asked[row * INDEX_SIDES * INDEX..][..INDEX_SIDES * INDEX];
             let gate = &gate[row * INDEX_SIDES..][..INDEX_SIDES];
             keys.iter().enumerate().map(move |(at, codes)| {
-                if at > BASE + row {
+                if at > SCORED_BASE + row {
                     f32::NEG_INFINITY
                 } else {
                     index_score(query, gate, codes)
@@ -161,7 +170,7 @@ impl NanoTurns {
             let mut status = held(device, &u32::MAX.to_le_bytes().repeat(ROWS))?;
             let places = (vec![&mut extent], BLOCK);
             let to = [&mut out, &mut status];
-            let job = self.attend(span, [&asking, &picked], places, listed, to, 0)?;
+            let job = self.attend(span(BASE), [&asking, &picked], places, listed, to, 0)?;
             device.run(&[job])?;
             let wanted = (0..ROWS).flat_map(|row| {
                 let mut rows = rows[..=BASE + row].to_vec();

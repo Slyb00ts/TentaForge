@@ -857,7 +857,7 @@ impl NanoTurns {
         let index = MetalView::new(extent, index_at(block), INDEX_PLANE_BYTES)?;
         // a prompt's rows go to the matrix units, a tile of them a threadgroup
         let [positions, asking] = match span.kind {
-            RowKind::Prompt => [SCORED / 2, 2 * ASKING],
+            RowKind::Prompt => [2 * SCORED, ASKING],
             RowKind::Decode => [SCORED, ASKING],
         };
         Ok(MetalDispatch::checked(

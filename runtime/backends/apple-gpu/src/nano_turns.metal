@@ -632,7 +632,8 @@ struct NanoPick {
 // first among equals, and their scores for the wave behind. One group of 256 threads a row, or a row and a wave, or a row
 // and five lists, which are in the order of their positions as the scores of a wave are; the last wave lies behind them. A score of the wave that is
 // not above the least one kept cannot enter, and deep in a context few are; of the others and the kept ones eight bits
-// of the least score that enters are fixed a round, by counting.
+// of the least score that enters are fixed a round, by counting. No thread walks what all the others
+// hold: the digits and the places are summed over the SIMD groups (evidence/TF-P02-142/index-in-fewer-cycles-20261228.md).
 kernel void nano_pick_rows(device float *scores [[buffer(0)]],
                            device uint *picked [[buffer(1)]],
                            device atomic_uint *status [[buffer(2)]],
@@ -642,8 +643,8 @@ kernel void nano_pick_rows(device float *scores [[buffer(0)]],
                            uint lane [[thread_index_in_simdgroup]],
                            uint part [[simdgroup_index_in_threadgroup]]) {
     threadgroup atomic_uint bins[256];
-    // those above the least score that enters and those equal to it, of the kept scores and of the wave
-    threadgroup uint2 before[2][256];
+    // those above the least score that enters and those equal to it in each SIMD group, of the kept scores and of the wave
+    threadgroup uint2 before[2][8];
     threadgroup uint parts[8];
     threadgroup uint least;
     threadgroup uint missing;
@@ -732,16 +733,17 @@ kernel void nano_pick_rows(device float *scores [[buffer(0)]],
         }
         every([&](uint i) { counted(score_of(i)); });
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid == 0) {
-            uint bin = 255;
-            uint left = missing;
-            for (; bin > 0; --bin) {
-                const uint here = atomic_load_explicit(&bins[bin], memory_order_relaxed);
-                if (here >= left) break;
-                left -= here;
-            }
-            missing = left;
-            least = (known << 8) | bin;
+        const uint left = missing;
+        // the largest digit first: the one at which the scores suffice, or the last
+        const uint here = atomic_load_explicit(&bins[255 - tid], memory_order_relaxed);
+        uint over = simd_prefix_exclusive_sum(here);
+        if (lane == 31) parts[part] = over + here;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        NANO_EVERY for (uint i = 0; i < 8; ++i) over += i < part ? parts[i] : 0;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (over < left && (over + here >= left || tid == 255)) {
+            missing = left - over;
+            least = (known << 8) | (255 - tid);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         atomic_store_explicit(&bins[tid], 0, memory_order_relaxed);
@@ -758,18 +760,17 @@ kernel void nano_pick_rows(device float *scores [[buffer(0)]],
         NANO_EVERY for (uint i = 0; i < 8; ++i) old += ranked(kept[i]);
     }
     every([&](uint i) { fresh += ranked(score_of(i)); });
-    before[0][tid] = old;
-    before[1][tid] = fresh;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0) {
-        uint2 sum = 0;
-        for (uint i = 0; i < 512; ++i) {
-            const uint2 here = before[i / 256][i % 256];
-            before[i / 256][i % 256] = sum;
-            sum += here;
-        }
+    uint2 of_old = simd_prefix_exclusive_sum(old);
+    uint2 of_fresh = simd_prefix_exclusive_sum(fresh);
+    if (lane == 31) {
+        before[0][part] = of_old + old;
+        before[1][part] = of_fresh + fresh;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    NANO_EVERY for (uint i = 0; i < 8; ++i) {
+        of_old += i < part ? before[0][i] : uint2(0);
+        of_fresh += before[0][i] + (i < part ? before[1][i] : uint2(0));
+    }
     const auto enters = [&](thread uint2 &at, float score, uint position) {
         const uint2 rank = ranked(score);
         const uint place = at.x + min(at.y, wanted);
@@ -779,11 +780,11 @@ kernel void nano_pick_rows(device float *scores [[buffer(0)]],
         }
         at += rank;
     };
-    uint2 at = before[0][tid];
+    uint2 at = of_old;
     if (later) {
         NANO_EVERY for (uint i = 0; i < 8; ++i) enters(at, kept[i], begun[8 * tid + i]);
     }
-    at = before[1][tid];
+    at = of_fresh;
     every([&](uint i) {
         const uint position = of_list(i) ? ((device const uint *)own)[NANO_LIMIT + NANO_WAVE + place_of(i)] : start + from + i - listed;
         enters(at, score_of(i), position);

@@ -17,7 +17,7 @@ using NanoStored = tensor<device metal_fp8_e4m3_format, dextents<int32_t, 2>, te
 using NanoHeld = tensor<threadgroup metal_fp8_e4m3_format, dextents<int32_t, 2>, tensor_inline>;
 using NanoHalves = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>;
 
-// The index scores of eight rows, four heads each, over 64 neighbouring positions of an extent: as nano_score_rows has
+// The index scores of four rows, four heads each, over 256 neighbouring positions of an extent: as nano_score_rows has
 // them, the query rounded to FP16 and a head's dot product one run.
 kernel void nano_score_tiles(device const uchar *index [[buffer(0)]],
                              device const float4 *query [[buffer(1)]],
@@ -26,33 +26,33 @@ kernel void nano_score_tiles(device const uchar *index [[buffer(0)]],
                              constant NanoScore &args [[buffer(4)]],
                              uint2 group [[threadgroup_position_in_grid]],
                              uint tid [[thread_index_in_threadgroup]]) {
-    threadgroup half4 asked[32 * 32];
-    threadgroup float dots[32][64];
-    const uint row = 8 * group.y;
-    for (uint i = tid; i < 32 * 32; i += 128) {
+    threadgroup half4 asked[16 * 32];
+    threadgroup float dots[16][256];
+    const uint row = 4 * group.y;
+    for (uint i = tid; i < 16 * 32; i += 128) {
         asked[i] = row + i / 128 < args.rows ? half4(query[128 * row + i]) : half4(0.0h);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    constexpr auto shape = matmul2d_descriptor(32, 64, 128, false, true, false, matmul2d_descriptor::mode::multiply);
+    constexpr auto shape = matmul2d_descriptor(16, 256, 128, false, true, false, matmul2d_descriptor::mode::multiply);
     matmul2d<shape, execution_simdgroups<4>> unit;
     const auto steps = array<int32_t, 2>{1, 128};
-    NanoHalves rows((threadgroup half *)asked, dextents<int32_t, 2>(128, 32), steps);
-    NanoStored codes((typename NanoStored::data_handle_type)(index + 64 * 128 * group.x), dextents<int32_t, 2>(128, 64), steps);
+    NanoHalves rows((threadgroup half *)asked, dextents<int32_t, 2>(128, 16), steps);
+    NanoStored codes((typename NanoStored::data_handle_type)(index + 256 * 128 * group.x), dextents<int32_t, 2>(128, 256), steps);
     auto sums = unit.template get_destination_cooperative_tensor<NanoHalves, NanoStored, float>();
     unit.run(rows, codes, sums);
-    NANO_EVERY for (uint e = 0; e < 16; ++e) {
+    NANO_EVERY for (uint e = 0; e < 32; ++e) {
         const auto at = sums.get_multidimensional_index(e);
         dots[at[1]][at[0]] = sums[e];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint i = tid; i < 8 * 64; i += 128) {
-        const uint r = i / 64;
-        const uint position = 64 * group.x + i % 64;
+    for (uint i = tid; i < 4 * 256; i += 128) {
+        const uint r = i / 256;
+        const uint position = 256 * group.x + i % 256;
         if (row + r >= args.rows || position >= args.count) continue;
         const float4 weight = float4(gate[row + r]) * 0.044194173824159216f;
         float score = 0.0f;
         NANO_EVERY for (uint h = 0; h < 4; ++h) {
-            const float dot = dots[4 * r + h][i % 64];
+            const float dot = dots[4 * r + h][i % 256];
             score = fma(isfinite(dot) ? max(dot, 0.0f) : NAN, weight[h], score);
         }
         const bool seen = args.start + position <= args.base + row + r;

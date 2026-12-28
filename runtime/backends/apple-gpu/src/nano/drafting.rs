@@ -504,6 +504,13 @@ impl NanoEngine {
         own.answered_behind
     }
 
+    /// Tests: the target's readout of the last position of `seat`, as the head reads it.
+    #[cfg(test)]
+    pub(crate) fn last_readout(&self, seat: usize) -> Option<Vec<f32>> {
+        let head = &self.seats[seat].drafting.head;
+        head.readout_before(self.pool.held(seat)).cloned()
+    }
+
     /// Tests: whether `seat` holds a drafting record.
     #[cfg(test)]
     pub(crate) fn holds_drafting(&self, seat: usize) -> bool {

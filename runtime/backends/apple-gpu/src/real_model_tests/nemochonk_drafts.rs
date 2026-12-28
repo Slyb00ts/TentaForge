@@ -13,7 +13,7 @@
 
 use super::nemochonk_group31::{
     CHUNK, DecodeRows, GREETING, HIDDEN, MXFP4, PROMPT, Report, SEATS, VOCABULARY, WINDOW,
-    extended, model, open_on_units, pick, prompt, ran, tell, with_nano,
+    extended, model, open_on_units, pick, prompt, ran, step, tell, with_nano,
 };
 use super::nemochonk_snapshots::{attach as attach_prefix, forget, kept, part, publish, store};
 use super::*;
@@ -335,6 +335,49 @@ fn of_a_prompt(stepping: &mut Stepping, report: &mut Report) {
     });
 }
 
+/// **The head reads the same of a decode row as of a prompt's**: the target's readout behind the output norm, its gains with it. The
+/// two roads run other products, so their readouts are near one another and not equal: as long, since the norm makes every row as
+/// long but for its gains, and in the same direction.
+///
+/// **Mutation:** read a decode row's readout without the gains of the output norm: it is about half as long (the gains' root mean square is 1.94).
+fn of_decode_rows(stepping: &mut Stepping, report: &mut Report) {
+    let tokens = extended(700);
+    let cleared = |stepping: &mut Stepping, slot| {
+        let seat = stepping.seat(slot);
+        ran("a cut to nothing", stepping.adapter.truncate_seat(&seat, 0));
+    };
+    let read = |stepping: &mut Stepping, slot| {
+        let own = with_nano(stepping, |engine| engine.last_readout(slot));
+        own.expect("a readout of the last position")
+    };
+    let begins = tokens.len() - 24;
+    cleared(stepping, 0);
+    prompt(stepping, 0, &tokens[..begins], CHUNK);
+    for position in begins..tokens.len() {
+        step(stepping, 0, tokens[position], position);
+        let decoded = read(stepping, 0);
+        if !(position - begins).is_multiple_of(4) {
+            continue;
+        }
+        cleared(stepping, 1);
+        prompt(stepping, 1, &tokens[..=position], CHUNK);
+        let prompted = read(stepping, 1);
+        let product = |a: &[f32], b: &[f32]| {
+            let each = a.iter().zip(b).map(|(&a, &b)| f64::from(a) * f64::from(b));
+            each.sum::<f64>()
+        };
+        let lengths = [&decoded, &prompted].map(|own| product(own, own).sqrt());
+        let cosine = product(&decoded, &prompted) / (lengths[0] * lengths[1]);
+        let longer = lengths[0] / lengths[1];
+        eprintln!(
+            "nano readout of position {position}: a decode row's is {longer:.4} times as long as a prompt's, cosine={cosine:.4}"
+        );
+        report.holds((0.9..1.1).contains(&longer) && cosine > 0.9, || {
+            format!("position {position}: a decode row's readout is {longer} times as long as a prompt's, cosine {cosine}")
+        });
+    }
+}
+
 /// **A head that goes leaves its rows in the prefixes that stand**: their extents stay as large, so the pool stays as small, and no
 /// other head comes until the last of them is gone. Then the pool is as large as one without a head.
 ///
@@ -575,6 +618,7 @@ pub(super) fn with_its_own_head() {
         "a reader's drafts follow what its seat told before".to_owned()
     });
     of_a_prompt(&mut stepping, &mut report);
+    of_decode_rows(&mut stepping, &mut report);
     beside_a_prefix_of_another(&mut stepping, &image, &mut report);
     drop(stepping);
     executor::reset();

@@ -445,7 +445,7 @@ pub(super) fn prompt(stepping: &mut Stepping, slot: u32, tokens: &[u32], cut: us
 }
 
 /// One decode step alone in its call.
-fn step(stepping: &mut Stepping, slot: u32, token: u32, position: usize) -> Vec<u8> {
+pub(super) fn step(stepping: &mut Stepping, slot: u32, token: u32, position: usize) -> Vec<u8> {
     let mut rows = ran(
         "a lone decode step",
         stepping.rows_of(&[(slot, token, position as u64)]),
