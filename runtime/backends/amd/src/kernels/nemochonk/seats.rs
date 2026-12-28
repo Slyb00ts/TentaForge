@@ -23,7 +23,7 @@
 //! stop inside its layers walks on a copy, and the copy becomes the seat's record once the last layer has run. One more
 //! holds zeros, which a card copies over the record of a seat that starts.
 //!
-//! **A state inside a pass** goes to a record of its own ([`KEPT_RECORDS`] of them) and from there to the host pages of a prefix
+//! **A state inside a pass** goes to a record of its own ([`KEPT_RECORDS`] of them, [`KEPT_STANDING`] always backed) and from there to the host pages of a prefix
 //! handle, on the card's copy queue while the next pass runs ([`super::landings`]).
 
 use super::landings::Landings;
@@ -68,11 +68,15 @@ pub(super) const LOAN_SPARE: u64 = 64 << 20;
 /// The least of a card's budget, in loans to the wide blocks, whose cached prefixes give way to one. A default start of the pair has
 /// room for seven of them on the card that has the least: a seventh of what is cached goes, the oldest first.
 const LOANS_IN_A_POOL: u64 = 6;
-/// The records that are backed whoever holds a seat: the copies, and the one of zeros.
-pub(super) const STANDING_RECORDS: usize = SHADOWS + 1;
-/// The prompts of which a state inside their last pass is kept at a time. Such a record has memory from the first time it is
-/// needed until somebody else needs the memory.
+/// The records that are backed whoever holds a seat: the copies, the one of zeros, and the first of the kept ones.
+pub(super) const STANDING_RECORDS: usize = SHADOWS + 1 + KEPT_STANDING;
+/// The prompts of which a state inside their last pass is kept at a time.
 pub(super) const KEPT_RECORDS: usize = 8;
+/// **Those of them that always have memory**, one for each prompt of a call: the short ends of a crowd's prompts run together and
+/// end together. Another has it from the first time it is needed until somebody else needs the memory, and a pool full of cached
+/// prefixes gives none. Without standing ones 139 of 231 prompts of a crowd left no handle, and their next turns found
+/// nothing (`evidence/TF-P02-142/amd-kept-records-20261228.md`). The four take the room of two chats of 8,000 tokens.
+pub(super) const KEPT_STANDING: usize = SHADOWS;
 const _: () =
     assert!(NANO.query_heads == HEADS && BLOCK_POSITIONS == PAIR_CARDS * GRID_BLOCK_POSITIONS);
 
@@ -319,7 +323,7 @@ impl SeatRoom {
         if shape.seats == 0 || shape.blocks == 0 || !(1..=PAIR_CARDS).contains(&runners.len()) {
             return Err(refused("no seats, or seats on no card"));
         }
-        let slots = shape.seats + STANDING_RECORDS + KEPT_RECORDS;
+        let slots = shape.seats + SHADOWS + 1 + KEPT_RECORDS;
         let mut cards = Vec::with_capacity(runners.len());
         for (rank, runner) in runners.iter().enumerate() {
             let context = runner.context();
@@ -369,7 +373,7 @@ impl SeatRoom {
             viewed: vec![0; shape.seats],
             most: 0,
         };
-        for slot in (0..SHADOWS).chain([zeros]) {
+        for slot in (0..SHADOWS).chain(zeros..=zeros + KEPT_STANDING) {
             if !room.place(Piece::Record(slot))? {
                 return Err(io::Error::new(
                     io::ErrorKind::OutOfMemory,
@@ -491,15 +495,20 @@ impl SeatRoom {
             .filter(|at| backed(&self.cards, self.zeros + 1 + at))
     }
 
+    /// Those of them that may give their memory back: the ones past [`KEPT_STANDING`].
+    fn kept_to_give(&self) -> impl Iterator<Item = usize> {
+        self.idle_kept().filter(|&at| at >= KEPT_STANDING)
+    }
+
     /// How many records could go back.
     fn idle_pieces(&self) -> usize {
-        self.idle_records().len() + self.idle_kept().count()
+        self.idle_records().len() + self.kept_to_give().count()
     }
 
     /// Gives an idle record back, if there is one.
     fn give_record(&mut self) -> io::Result<bool> {
         let own = self.idle_records().last().copied();
-        let kept = self.idle_kept().last();
+        let kept = self.kept_to_give().last();
         let slot = match (own, kept) {
             (Some(slot), _) => slot,
             (None, Some(at)) => {
@@ -732,7 +741,7 @@ impl SeatRoom {
     /// The records [`Self::acquire`] could back now, and the bytes of one over all cards.
     pub(super) fn record_supply(&self) -> (usize, u64) {
         let extents = self.count(self.idle_extents());
-        let kept = self.idle_kept().count() as u64;
+        let kept = self.kept_to_give().count() as u64;
         let more = self.cards.iter().filter(|card| card.records.is_some());
         let more = more.filter_map(|card| {
             let room = card.budget.as_ref()?.available() + card.lent + card.blocks_charge(extents);

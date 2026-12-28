@@ -759,7 +759,7 @@ pub(crate) fn mapped_host_cost(backend: Backend, card: u64) -> u64 {
 ///
 /// A row is written once its target's starts have held it by `--vram` with a full pool, long answers, a 200K prompt, the
 /// drafter, a client that leaves and a second start, at least 256 MiB free on every card at the worst moment.
-const DEVICE_DEFAULT_PERCENT_BY_TARGET: &[(&str, &str, u64)] = &[];
+const DEVICE_DEFAULT_PERCENT_BY_TARGET: &[(&str, &str, u64)] = &[("amd", "gfx1201", 98)];
 
 /// The row of `table` for `backend` on `target`.
 pub(crate) fn default_percent_in(

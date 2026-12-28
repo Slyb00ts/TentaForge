@@ -9,7 +9,7 @@ use super::decode_device_tests::{coded, own};
 use super::device_tests::{digest, loaded_under};
 use super::prompt::SeatPrompt;
 use super::prompt_device_tests::{Part, goes_on, goes_on_keeping};
-use super::seats::{BLOCK_POSITIONS, KEPT_RECORDS, SHADOWS};
+use super::seats::{BLOCK_POSITIONS, KEPT_RECORDS, KEPT_STANDING, SHADOWS};
 use super::step::MOST_STEP_SEATS;
 use super::target::NemochonkTarget;
 use crate::memory::{MemoryBuffer, MemoryKind};
@@ -278,7 +278,10 @@ fn a_state_inside_a_pass_is_the_one_a_cut_leaves() {
 }
 
 /// A server that has warmed its pool has all its memory in blocks. A prompt keeps its state there all the same, for blocks that
-/// lie idle go for the record. A seat that needs the whole pool has it back, and the state goes.
+/// lie idle go for the record. Where a seat, or the cached prefixes of a crowd, have the whole pool, it keeps the state in a record
+/// that always stands ([`super::seats::KEPT_STANDING`]).
+///
+/// **Mutation.** Give those records back like the others: the prompt in the full pool keeps nothing.
 #[test]
 #[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"]
 fn a_state_is_kept_in_a_pool_that_was_warmed() {
@@ -327,13 +330,61 @@ fn a_state_is_kept_in_a_pool_that_was_warmed() {
         assert!(target.seats.is_kept(0, 1024));
         target.reset(0).unwrap();
         target.drop_prefix(&handle.blocks).unwrap();
-        // the whole pool is one seat's again
+        // the whole pool is one seat's again, no block lies idle, and a prompt keeps its state all the same
         assert!(target.promise(0, whole, 0).unwrap().is_none());
-        assert!(!target.seats.is_kept(0, 1024));
-        // with no block idle there is no memory for a record, and the prompt is the same
         assert_eq!(answered(&mut target, Some(1024)), plain);
-        assert!(!target.seats.is_kept(0, 1024));
+        assert!(target.seats.is_kept(0, 1024));
     }
+}
+
+/// **The prompts that end in one call each leave their state where the pool has nothing to give**, as many as a call beside decoders
+/// may have. A fifth keeps none, and all of them answer and hold what they do without.
+///
+/// **Mutation.** One standing record less: the fourth keeps nothing.
+#[test]
+#[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"]
+fn the_prompts_of_a_call_keep_their_states_in_a_full_pool() {
+    const ENDS: usize = KEPT_STANDING + 1;
+    const BUDGET: u64 = 640 << 20;
+    const WINDOW: usize = 1 << 18;
+    let seats = ENDS + MOST_STEP_SEATS;
+    let (mut target, _) = loaded_under(UNIT_FILE, usize::MAX, true, (seats, WINDOW), Some(BUDGET));
+    let parts = (0..ENDS).map(|seat| (seat, (0, 70))).collect::<Vec<_>>();
+    for &(seat, _) in &parts {
+        assert!(target.acquire(seat).unwrap());
+        let room = target.promise(seat, 3 * BLOCK_POSITIONS, 0).unwrap();
+        assert!(room.is_none());
+    }
+    // one more seat has all the rest
+    assert!(target.acquire(ENDS).unwrap());
+    let rest = target.blocks()[1] * BLOCK_POSITIONS;
+    assert!(rest < WINDOW, "a budget for all {rest} positions there are");
+    assert!(target.promise(ENDS, rest, 0).unwrap().is_none());
+    assert_eq!(target.blocks()[1], 0, "the pool has a block to give");
+    let answers = |target: &mut NemochonkTarget, kept: Option<usize>| {
+        let ids = parts.iter().map(|&(seat, (_, rows))| own(seat, rows));
+        let ids = ids.collect::<Vec<_>>();
+        for &(seat, _) in &parts {
+            target.reset(seat).unwrap();
+        }
+        let runs = parts.iter().zip(&ids).map(|(&(seat, _), ids)| SeatPrompt {
+            seat,
+            tokens: ids,
+            last: true,
+            left: None,
+            before: None,
+            kept,
+        });
+        let rows = target.prompt(&runs.collect::<Vec<_>>(), None).unwrap();
+        let rows = rows.unwrap().into_iter().zip(&parts);
+        rows.map(|(row, &(seat, _))| (digest(&row.unwrap()), target.state_digests(seat).unwrap()))
+            .collect::<Vec<_>>()
+    };
+    let plain = answers(&mut target, None);
+    assert!(answers(&mut target, Some(64)) == plain);
+    let kept = { parts.iter() }.filter(|(seat, _)| target.seats.is_kept(*seat, 64));
+    assert_eq!(kept.count(), KEPT_STANDING);
+    assert_eq!(target.blocks()[1], 0);
 }
 
 /// **A promise beside requests that wait leaves them their records**: the most it is granted beside `waiting` of them leaves so many
