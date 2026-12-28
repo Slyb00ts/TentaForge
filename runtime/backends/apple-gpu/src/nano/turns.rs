@@ -62,9 +62,10 @@ const MERGED_LISTS: usize = 5;
 /// **The extents an attention names by address**: those of the longest window served, as many addresses as a command
 /// carries inline.
 pub(super) const PLACES: usize = 512;
-/// Positions a threadgroup scores for the index, and the rows it scores them for.
+/// Positions a threadgroup scores for the index, and by [`RowKind`] the rows it scores them for: a prompt's are a tile, which
+/// reads its whole height.
 const SCORED: usize = 128;
-const ASKING: usize = 4;
+const ASKING: [usize; 2] = [8, 4];
 
 /// **Where [`NanoTurns::start`] lists the tiles of height `at` of [`TILE_JOBS`]**, and the byte their grid begins at for an
 /// expert bank, `down` the second.
@@ -829,7 +830,7 @@ impl NanoTurns {
     }
 
     /// **The index scores of the rows of `span`** over extent `at` of the seat, from `column` of a row's room on
-    /// ([`PassSpan::picking`]).
+    /// ([`PassSpan::picking`]). A prompt's queries lie in FP16, a decode row's in `f32`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn score<'a>(
         &'a self,
@@ -855,21 +856,22 @@ impl NanoTurns {
         )?;
         let args = [span.base, span.rows, start, count, column, room].map(|word| word as u32);
         let index = MetalView::new(extent, index_at(block), INDEX_PLANE_BYTES)?;
-        // a prompt's rows go to the matrix units, a tile of them a threadgroup
-        let [positions, asking] = match span.kind {
-            RowKind::Prompt => [2 * SCORED, ASKING],
-            RowKind::Decode => [SCORED, ASKING],
+        let asking = ASKING[span.kind as usize];
+        let asked = INDEX_SIDES * INDEX * span.kind.bytes();
+        let read = match span.kind {
+            RowKind::Prompt => span.rows.next_multiple_of(asking),
+            RowKind::Decode => span.rows,
         };
         Ok(MetalDispatch::checked(
             &self.score[span.kind as usize],
             vec![
                 MetalBinding::ReadAt(index),
-                span.of(query, INDEX_SIDES * INDEX * 4)?,
+                rows_at(query, span.first..span.first + read, asked).map(MetalBinding::ReadAt)?,
                 span.of(gate, INDEX_SIDES * 4)?,
                 span.scored(scores)?,
                 MetalBinding::Inline(words(args)),
             ],
-            [count.div_ceil(positions), span.rows.div_ceil(asking), 1],
+            [count.div_ceil(SCORED), span.rows.div_ceil(asking), 1],
             [SCORED, 1, 1],
         ))
     }

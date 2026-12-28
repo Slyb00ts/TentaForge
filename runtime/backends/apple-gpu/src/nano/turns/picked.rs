@@ -13,7 +13,7 @@ use crate::nano_price::{
 
 use super::super::units::{Draw, exponential, half_bytes, held, run_sum};
 use super::super::{floats, words};
-use super::{NanoTurns, PassSpan, ROW, RowKind, SCORED, SCORED_ROW};
+use super::{ASKING, NanoTurns, PassSpan, ROW, RowKind, SCORED, SCORED_ROW};
 
 /// The butterfly over the 32 lanes of a SIMD group.
 pub(in crate::nano) fn total(mut sums: [f32; 32]) -> f32 {
@@ -83,7 +83,7 @@ pub(in crate::nano) fn attended(query: &[f32], rows: &[&[u8]]) -> Vec<f32> {
 /// The question's rows and the positions before them: past one tile of either, so a tile that is not full is asked too. A tile of
 /// scores is wider than a turn of the attention, whose definition is the dear one for the host.
 const ROWS: usize = 9;
-const SCORED_BASE: usize = 2 * SCORED - 4;
+const SCORED_BASE: usize = SCORED - 4;
 const BASE: usize = 60;
 
 impl NanoTurns {
@@ -113,13 +113,14 @@ impl NanoTurns {
         let rows = of(plane_at(BLOCK), 2 * SIDE_WIDTH).collect::<Vec<_>>();
         let keys = of(index_at(BLOCK), INDEX).collect::<Vec<_>>();
 
-        // no FP16 holds what a row asks its index with, and many positions weigh in every share
+        // many positions weigh in every share
         let floats_of = |values: &[f32]| {
             let bytes = values.iter().flat_map(|value| value.to_le_bytes());
             held(device, &bytes.collect::<Vec<_>>())
         };
-        let asked = draw.halves(ROWS * INDEX_SIDES * INDEX).into_iter();
-        let asked = asked.map(|value| value * 1.0001).collect::<Vec<_>>();
+        // a tile reads its whole height
+        let read = ROWS.next_multiple_of(ASKING[RowKind::Prompt as usize]);
+        let asked = draw.halves(read * INDEX_SIDES * INDEX);
         let gate = draw.halves(ROWS * INDEX_SIDES);
         let query = draw.halves(ROWS * ROW).into_iter();
         let query = query.map(|value| value / 32.).collect::<Vec<_>>();
@@ -135,7 +136,7 @@ impl NanoTurns {
             rows: ROWS,
         };
 
-        let sides = [floats_of(&asked)?, floats_of(&gate)?];
+        let sides = [held(device, &half_bytes(&asked))?, floats_of(&gate)?];
         let mut scores = device.allocate(ROWS * SCORED_ROW)?;
         let from = (&extent, BLOCK);
         let job = self.score(

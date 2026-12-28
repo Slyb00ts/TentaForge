@@ -9,9 +9,10 @@ use crate::device::{MetalBuffer, MetalDevice, MetalDispatch, MetalView, MetalVie
 use crate::device_tests::open;
 use crate::error::MetalError;
 use crate::nano_price::{
-    BANDED, BYTE_ROWS, BYTE_SIZES, COLUMNS, DECODED, EXPERTS, EXTENT_BYTES, INDEX, INDEX_SIDES,
-    LATENT_CHANNELS, LIMIT, LISTED, MODEL_WIDTH, ROUTE_PICKS, SHARED_JOBS, SIDE_WIDTH, SIDES,
-    STEP_ROWS, STREAMS, TILE_JOBS, TILE_WORDS, TILED, WAVE, WIDE, index_at, plane_at, unit_types,
+    BANDED, BYTE_ROWS, BYTE_SIZES, COLUMNS, DECODED, EXPERTS, EXTENT_BYTES, HEAD_BLOCK, INDEX,
+    INDEX_SIDES, LATENT_CHANNELS, LIMIT, LISTED, MODEL_WIDTH, ROUTE_PICKS, SHARED_JOBS, SIDE_WIDTH,
+    SIDES, STEP_ROWS, STREAMS, TILE_JOBS, TILE_WORDS, TILED, WAVE, WIDE, index_at, plane_at,
+    unit_types,
 };
 
 use super::coded::{CodedAnswer, CodedForm, CodedRows, NanoCoded};
@@ -222,7 +223,7 @@ fn index_score(query: &[f32], gate: &[f32], codes: &[u8], kind: RowKind) -> f32 
 }
 
 /// The best [`LIMIT`] of `scores` in order, the earlier first among equals.
-fn best(scores: &[f32]) -> Vec<usize> {
+pub(super) fn best(scores: &[f32]) -> Vec<usize> {
     let mut order = (0..scores.len()).collect::<Vec<_>>();
     order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
     order.truncate(LIMIT);
@@ -1043,13 +1044,19 @@ fn codes(draw: &mut Draw, count: usize) -> Vec<u8> {
 #[test]
 #[ignore = "opens the Apple GPU"]
 fn a_sparse_row_stores_picks_and_attends_as_defined() {
-    const BLOCK: usize = 5;
     let Some(opened) = open() else { return };
     let device = &opened.device;
     let turns = NanoTurns::compile(device).expect("the kernels");
     let mut draw = Draw::new();
-    // over a turn of positions, before and behind the limit, and past a wave of extents
-    for (base, rows) in [(120, 20), (LIMIT + 60, 11), (LIMIT * (WAVE + 1) + 300, 5)] {
+    // over a turn of positions, before and behind the limit, and past a wave of extents; and the rows that fill an extent, whose
+    // last block's records end with it: up to the limit, where a row sees as many positions as it may attend to, and behind it
+    for (base, rows, block) in [
+        (120, 20, 5),
+        (LIMIT - 9, 9, HEAD_BLOCK - 1),
+        (LIMIT + 60, 11, 5),
+        (3 * LIMIT - 9, 9, HEAD_BLOCK - 1),
+        (LIMIT * (WAVE + 1) + 300, 5, 5),
+    ] {
         let span = PassSpan {
             kind: RowKind::Prompt,
             first: 0,
@@ -1085,7 +1092,7 @@ fn a_sparse_row_stores_picks_and_attends_as_defined() {
             turns.cache(
                 span,
                 sides.each_ref(),
-                (&mut extents[home], BLOCK),
+                (&mut extents[home], block),
                 &wide,
                 &mut status,
                 (Stated::Host, 9),
@@ -1102,9 +1109,9 @@ fn a_sparse_row_stores_picks_and_attends_as_defined() {
             own[512..].copy_from_slice(&index);
             let stored = tenta_numerics::nano_cache::target_row(&own).expect("finite rows");
             let home = home * EXTENT_BYTES;
-            wanted[home + plane_at(BLOCK) + (position + row) * 512..][..512]
+            wanted[home + plane_at(block) + (position + row) * 512..][..512]
                 .copy_from_slice(&stored[..512]);
-            wanted[home + index_at(BLOCK) + (position + row) * INDEX..][..INDEX]
+            wanted[home + index_at(block) + (position + row) * INDEX..][..INDEX]
                 .copy_from_slice(&stored[512..]);
         }
         for (at, extent) in extents.iter().enumerate() {
@@ -1116,11 +1123,11 @@ fn a_sparse_row_stores_picks_and_attends_as_defined() {
             );
         }
         let stored = |position: usize| {
-            let from = position / LIMIT * EXTENT_BYTES + plane_at(BLOCK) + position % LIMIT * 512;
+            let from = position / LIMIT * EXTENT_BYTES + plane_at(block) + position % LIMIT * 512;
             &wanted[from..from + 512]
         };
         let index = |position: usize| {
-            let from = position / LIMIT * EXTENT_BYTES + index_at(BLOCK) + position % LIMIT * INDEX;
+            let from = position / LIMIT * EXTENT_BYTES + index_at(block) + position % LIMIT * INDEX;
             &wanted[from..from + INDEX]
         };
 
@@ -1145,6 +1152,8 @@ fn a_sparse_row_stores_picks_and_attends_as_defined() {
         };
         let kinds = [RowKind::Prompt, RowKind::Decode];
         let positions = kinds.map(picks);
+        // some row attends to rows of its own pass
+        assert!(positions[0].iter().flatten().any(|&at| at >= base));
         let answers = |kind: RowKind, one: fn(&[f32], &[&[u8]]) -> Vec<f32>| {
             let positions = positions[kind as usize].iter().enumerate();
             let rows = positions.flat_map(|(row, positions)| {
@@ -1182,7 +1191,11 @@ fn a_sparse_row_stores_picks_and_attends_as_defined() {
                 own.to_vec()
             };
             let mut status = silent(device, all);
-            let asked = cut(&asked, INDEX_SIDES * INDEX);
+            // a prompt's queries lie in FP16, and a tile of rows reads past the last one
+            let whole = [f32::NAN; 8 * INDEX_SIDES * INDEX];
+            let halves = [&beside(&asked, INDEX_SIDES * INDEX)[..], &whole].concat();
+            let halves = held(device, &half_bytes(&halves)).expect("the index's queries");
+            let asked = [halves, cut(&asked, INDEX_SIDES * INDEX)];
             let gate = cut(&gate, INDEX_SIDES);
             let mut picks = kinds.map(|_| empty(device, all * LIMIT * 4));
             let asking = [own, decoded].into_iter().zip(&mut picks);
@@ -1190,10 +1203,11 @@ fn a_sparse_row_stores_picks_and_attends_as_defined() {
                 let mut scores = empty(device, all * DECODE_ROOM);
                 for (scored, picks) in own.picking() {
                     for (at, column) in scored {
-                        let from = (&extents[at], BLOCK);
+                        let from = (&extents[at], block);
+                        let sides = [&asked[own.kind as usize], &gate];
                         run(
                             device,
-                            turns.score(own, from, [&asked, &gate], &mut scores, at, column),
+                            turns.score(own, from, sides, &mut scores, at, column),
                         );
                     }
                     run(
@@ -1223,7 +1237,7 @@ fn a_sparse_row_stores_picks_and_attends_as_defined() {
             let sides = [&halves, &picks[0]];
             run(
                 device,
-                turns.attend(own, sides, (places, BLOCK), listed, to, 9),
+                turns.attend(own, sides, (places, block), listed, to, 9),
             );
             clean(&status);
             let wanted = &answers[from * SIDES * SIDE_WIDTH..][..count * SIDES * SIDE_WIDTH];
@@ -1235,13 +1249,13 @@ fn a_sparse_row_stores_picks_and_attends_as_defined() {
             let mut out = empty(device, all * SIDES * SIDE_WIDTH * 4);
             let mut scores = empty(device, all * DECODE_ROOM);
             let mut sums = empty(device, all * TURNED);
-            let places = (extents.iter_mut().collect(), BLOCK);
+            let places = (extents.iter_mut().collect(), block);
             let sides = [&query, &picks[1]];
             run(
                 device,
                 turns.weigh(decoded, sides, places, listed, &mut scores, Stated::Host),
             );
-            let places = (extents.iter_mut().collect(), BLOCK);
+            let places = (extents.iter_mut().collect(), block);
             let sides = [&scores, &picks[1]];
             run(
                 device,

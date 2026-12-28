@@ -28,6 +28,8 @@
 
 mod ahead;
 mod drafts;
+#[cfg(test)]
+mod index_device_tests;
 mod joined;
 mod picks;
 mod short;
@@ -1067,7 +1069,7 @@ impl<'s> Pass<'s> {
             self.bytes_for(wide::INPUT_HALF, [q, k, v], self.rows()),
         );
         let mut project = Vec::new();
-        // a prompt's queries go to the matrix units
+        // a prompt's queries go to the matrix units, of the attention and of the index
         let asks = match self.kind {
             RowKind::Prompt => UnitAnswer::Queries,
             RowKind::Decode => UnitAnswer::Sums,
@@ -1102,7 +1104,7 @@ impl<'s> Pass<'s> {
             .collect::<Vec<_>>();
         if let (true, Some(step)) = (listed, seats.first_mut().and_then(VecDeque::front_mut)) {
             let slots = [wide::NORMED, wide::INDEX_QUERY];
-            step.extend(self.matrix(own.ask, slots, UnitAnswer::Sums));
+            step.extend(self.matrix(own.ask, slots, asks));
         }
         Self::beside_one_another(lane, seats);
         let slots = [wide::ATTENDED_HALF, wide::UPDATE];
