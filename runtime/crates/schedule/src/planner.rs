@@ -1201,7 +1201,8 @@ pub enum NextCall {
     Prompt,
     /// **A seat's promise of room grows before its next step** (ADR-0055): a reservation, which no device takes beside a
     /// step of that seat in flight. A chained step would be settled for it, and on seats that rewind that threw the whole
-    /// round away, every client's step (2026-12-25: a round for each client in every 128 tokens it writes).
+    /// round away, every client's step (2026-12-25: a round for each client in every 128 tokens it writes). Stated as well where an
+    /// answer goes out next for one that waits outside, whose copy no device makes beside a step in flight either.
     Grows,
 }
 

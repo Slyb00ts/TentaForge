@@ -43,6 +43,7 @@ pub mod pass;
 pub mod pipeline;
 pub mod plane;
 pub mod planner;
+pub mod pool_turns;
 pub mod qsa;
 pub mod rotary;
 pub mod routed;

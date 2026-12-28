@@ -9948,7 +9948,7 @@ fn serve_over_http(
             println!(
                 "tenta preemption model={} preempted={} resumed={} capacity_stops={} \
                  longest_wait_ms={} swapped_out={} swapped_in={} lost={} refused={} \
-                 positions_out={}",
+                 positions_out={} turns={} turns_lost={} turns_waited={} stood_ms={}",
                 model.label(),
                 driver.preempted,
                 driver.resumed,
@@ -9959,6 +9959,10 @@ fn serve_over_http(
                 swaps.lost,
                 swaps.refused,
                 swaps.positions_out,
+                driver.turns,
+                driver.turns_lost,
+                driver.turns_waited,
+                driver.stood_ms,
             );
         }
     }
@@ -41633,6 +41637,7 @@ fn one_budget_applies(",
                 seats: tenta_serving::SeatStats { total: 1, busy: 0 },
                 kv: None,
                 prefix_cache: None,
+                preemption: None,
                 drafter_attached: true,
                 start: Some(start),
                 requests: Vec::new(),

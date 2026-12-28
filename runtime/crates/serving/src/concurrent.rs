@@ -86,6 +86,7 @@ use tenta_quant::registry::{
     RegisteredSemanticId, SemanticName, SemanticNamespace, SemanticVersion,
 };
 use tenta_request_runtime::dispatch::OutputTransport;
+use tenta_schedule::pool_turns::{TurnCopy, Writer};
 use tenta_scheduler::batch::{BatchMember, ContinuousBatch, WorkPhase};
 use tenta_scheduler::cost::LoadShare;
 use tenta_scheduler::fairness::{FairnessLedger, FairnessPolicy};
@@ -198,10 +199,18 @@ struct Seat<R: FlowRuntime> {
     swapped_at: Option<Instant>,
     /// The position it stood at when it last came back from a swap.
     returned_at: Option<u64>,
+    /// For how long its answer has been written, by which one that stands outside takes a place ([`Self`]'s turn).
+    writing: crate::turns::TurnWriting,
+    /// It went out for an answer that did not come back for it: it is the first to return.
+    out_for_nothing: bool,
+    /// Since when a step or a transfer of the device keeps its copy from coming back while nobody else is seated
+    /// ([`SwapIn::Waits`]).
+    kept_out: Option<Instant>,
     /// **While its prompt is out for others** ([`GIVES_WAY_WITHIN`]): the requests that held blocks then, and whether each
-    /// was writing its prompt. It stays out until one of them is done ([`ConcurrentServing::stays_out`]).
+    /// was writing its prompt. It stays out until one of them is done ([`ConcurrentServing::stays_out`]). Empty for one that
+    /// gave way to an answer that grows: it comes back once there is room.
     gave_way_to: Vec<(RequestId, bool)>,
-    /// How often its prompt gave way ([`GIVES_WAY_AT_MOST`]).
+    /// How often its prompt gave way ([`GIVES_WAY_AT_MOST`], [`GIVES_WAY_TO_GROWTH_AT_MOST`]).
     gave_way: u32,
     /// **While this seat's step waits after the backend refused it with no effect** ([`StepBusy`]).
     step_busy: Option<StepBusy>,
@@ -257,6 +266,14 @@ const GIVES_WAY_WITHIN: u32 = 8;
 /// refused as before. It comes back only behind a prompt written whole or a request that ended, one prompt at a time, so
 /// each time is paid for by one that is done.
 const GIVES_WAY_AT_MOST: u32 = 3;
+
+/// **How often a prompt gives way to an answer that grows**, counted with the times above: one time fewer, so that prompts
+/// which all wait on each other later still find one that can go, and none is refused for it.
+const GIVES_WAY_TO_GROWTH_AT_MOST: u32 = GIVES_WAY_AT_MOST - 1;
+
+/// At how many boundaries in a row a turn waits for a round that runs ahead before it is left for a period: the round told of it starts
+/// none behind it, so the next boundary finds none but where no round was gathered between the two.
+const TURN_WAITS_AT_MOST: u8 = 4;
 
 /// **How long seated requests stand still before the log says so** (Qwen4-35B-A3B on one NVIDIA card, 2026-12-25: 32
 /// clients waited for ever and nothing was written): a driver none of whose seats committed anything for this long says
@@ -437,6 +454,14 @@ pub struct PreemptionCounts {
     pub capacity_stops: u64,
     /// The longest a request waited swapped out, in milliseconds.
     pub longest_wait_ms: u64,
+    /// Answers that took a place from outside, others going out for them.
+    pub turns: u64,
+    /// Turns for which somebody went out and that brought nobody in, the store or the pool being short of something else.
+    pub turns_lost: u64,
+    /// How often a turn waited a boundary for a round that ran ahead, which the round before it then did without.
+    pub turns_waited: u64,
+    /// The time that those brought back waited, all together, in milliseconds.
+    pub stood_ms: u64,
 }
 
 /// **How many slices a seat still prefilling may be passed over before it goes first.** A slice
@@ -637,6 +662,11 @@ fn unix_ms() -> u128 {
         .map_or(0, |since| since.as_millis())
 }
 
+/// The positions that a seat which stands at `position` holds.
+fn positions_of(position: u64) -> usize {
+    usize::try_from(position).unwrap_or(usize::MAX)
+}
+
 /// **Now, by the clock the slice is timed by**: the runtime's device clock where it keeps one (a test fixture's virtual
 /// time), else the wall clock.
 fn slice_now<R: FlowRuntime>(runtime: &R) -> Instant {
@@ -773,6 +803,25 @@ pub(crate) fn victim_order(ready: &[bool], returned: &[bool], from: usize) -> Ve
         .collect();
     order.sort_by_key(|index| is(returned, *index));
     order
+}
+
+/// **What a shortage of a growing answer finds in a seat admitted behind it** ([`ConcurrentServing::swap_out_youngest`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PromptBehind {
+    /// It writes its answer, is out, or gave way as often as it may.
+    No,
+    /// It is at its prompt and nobody has read a word of it: it can go.
+    Goes,
+    /// The same, but a pass of its prompt has begun and not ended.
+    InAPass,
+}
+
+/// **Which prompts give way to the answer at `short`**: those admitted behind it, the latest first.
+pub(crate) fn prompts_behind(seats: &[PromptBehind], short: usize) -> Vec<usize> {
+    (short.saturating_add(1)..seats.len())
+        .rev()
+        .filter(|index| seats.get(*index) == Some(&PromptBehind::Goes))
+        .collect()
 }
 
 /// What [`ConcurrentServing::swap_out_youngest`] did.
@@ -943,6 +992,16 @@ pub struct ConcurrentServing<R: FlowRuntime> {
     packed_call_lines: bool,
     /// What preemption by swap has done so far ([`Self::preemption_counts`]).
     preemption: PreemptionCounts,
+    /// The lengths of the last answers and the price of a turn.
+    turns: crate::turns::Turns,
+    /// Whether copies were made at this boundary for an answer to take another's place, whatever came of it: they stand in the
+    /// decoders' gap where a prompt's piece would.
+    turned: bool,
+    /// The same of the boundary before: two in a row would leave a prompt that is being written no piece.
+    turned_before: bool,
+    /// At how many boundaries in a row a turn waited for the rounds that ran ahead ([`Self::takes_a_turn`]): the next one starts none
+    /// behind it.
+    turn_waits: u8,
     /// How many times a seat was held at the boundary for another model's give ([`Self::room_waits`]).
     room_waits: u64,
     /// What mixed rounds did so far ([`Self::mixed_round_counts`]).
@@ -1155,6 +1214,10 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             pass_cost_lines: false,
             packed_call_lines: false,
             preemption: PreemptionCounts::default(),
+            turns: crate::turns::Turns::default(),
+            turned: false,
+            turned_before: false,
+            turn_waits: 0,
             room_waits: 0,
             mixed_counts: MixedRoundCounts::default(),
             mixed_riding: Vec::new(),
@@ -1330,6 +1393,19 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
     #[must_use]
     pub const fn mixed_rounds(&self) -> Option<MixedRounds> {
         self.rules.mixed
+    }
+
+    /// How long an answer stays out before it takes a place, whatever the copies take, for a test that does not last seconds.
+    #[cfg(test)]
+    pub(crate) fn set_turn(&mut self, turn: std::time::Duration) {
+        self.turns.turn = turn;
+        self.turns.share = 0;
+    }
+
+    /// How many times what a turn's copies took go by before the next one, for the same.
+    #[cfg(test)]
+    pub(crate) const fn set_turn_share(&mut self, share: u32) {
+        self.turns.share = share;
     }
 
     /// Each seat's starvation count, in seating order, for a test of the guard's arithmetic.
@@ -1818,6 +1894,9 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
                     arrived: request.arrived(),
                     swapped_at: None,
                     returned_at: None,
+                    writing: crate::turns::TurnWriting::default(),
+                    out_for_nothing: false,
+                    kept_out: None,
                     gave_way_to: Vec::new(),
                     gave_way: 0,
                     step_busy: None,
@@ -2145,6 +2224,10 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             // **Swapped requests come back first, the longest out first**, before any prompt takes a slice:
             // they were admitted before every seat still prefilling.
             self.resume_swapped(runtime)?;
+            // (no prompt is written in the gap that a turn's copies stand in)
+            let turned = std::mem::take(&mut self.turned);
+            self.turned_before = turned;
+            let firsts_led = turned || firsts_led;
             // **a prompt chunk the card cannot hold waits for another model's give on its way** (road B), before the
             // slice chooses its seats
             self.release_held_chunks(runtime);
@@ -2160,6 +2243,9 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             };
             let turn = if let Some(turn) = window {
                 turn
+            } else if turned {
+                runtime.note_round_rides(false);
+                None
             } else if let Some(turn) = self.mixed_turn(runtime)? {
                 rode = true;
                 turn
@@ -2498,8 +2584,9 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
     /// **Keeps every seat's promise, swapping a request out where the pool runs dry** (ADR-0055).
     ///
     /// Seats are asked in admission order. A seat the pool cannot top up is covered, at a round
-    /// boundary, by swapping out the most recently admitted request that is decoding — itself,
-    /// when it is the youngest — and asking again; a request admitted earlier is never swapped out
+    /// boundary, by swapping out the most recently admitted request that is still at its prompt, or where
+    /// there is none the most recently admitted that is decoding — itself, when it is the youngest — and
+    /// asking again ([`Self::swap_out_youngest`]); a request admitted earlier is never swapped out
     /// for a later one. Between the rows of a pass nothing is swapped: those seats hold rows or a
     /// verify waiting for its commit. A request the pool cannot cover and nothing can be swapped
     /// for, or one larger than the whole pool, is held to the capacity stop as before.
@@ -2520,6 +2607,9 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
                 index += 1;
                 continue;
             };
+            if let Some(seat) = self.seated.get_mut(index) {
+                seat.writing.goes_on(Instant::now());
+            }
             // A refusal that is not the pool being short is left to the step itself, which refuses
             // by name for that seat alone.
             // **Between the rows of a pass only the pass's seats step before the next boundary**:
@@ -2574,15 +2664,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             }
             if boundary && !short.never_fits && swaps_left > 0 {
                 swaps_left -= 1;
-                // **A seat swaps itself out only once its margin is gone** (review L): while the
-                // margin holds, the next boundary may cover it at no cost, so only younger seats
-                // are asked for it now.
-                let from = if short.within_margin {
-                    index + 1
-                } else {
-                    index
-                };
-                match self.swap_out_youngest(runtime, from)? {
+                match self.swap_out_youngest(runtime, index, short.within_margin)? {
                     Preempted::Out(victim) => {
                         // The seat itself went out: it waits, and the next seat is asked.
                         if victim == index {
@@ -2687,7 +2769,9 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
                                 && now.saturating_duration_since(busy.retry_at)
                                     < self.lone_busy_patience
                         }),
-                        writing_prompt: seat.flight.prefill_remaining() > 0,
+                        // (one that is out holds nothing and writes nothing)
+                        writing_prompt: seat.flight.prefill_remaining() > 0
+                            && seat.swapped_at.is_none(),
                         waiting: seat.step_busy.is_some() || seat.tower_wait,
                     })
             })
@@ -2797,8 +2881,12 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
         let position = (!prefilling)
             .then(|| seat.flight.pending_decode().map(|pending| pending.position))
             .flatten();
-        let swapped =
-            position.is_some_and(|position| matches!(runtime.swap_out(slot, position), Ok(true)));
+        let began = Instant::now();
+        let swapped = position
+            .is_some_and(|position| matches!(runtime.swap_out(slot, position, true), Ok(true)));
+        if swapped {
+            self.went_out(index, position.unwrap_or(0), began);
+        }
         let Some(seat) = self.seated.get_mut(index) else {
             return Ok(false);
         };
@@ -2814,10 +2902,6 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             others,
             liftable: patience.is_none(),
         });
-        if swapped {
-            seat.swapped_at = Some(now);
-            self.preemption.preempted = self.preemption.preempted.saturating_add(1);
-        }
         // (the room road's answer beside it: whether anything this host knows of can still free a block)
         eprintln!(
             "tenta serve request={} step_busy=waits prefilling={prefilling} swapped={swapped} wait_ms={} room={} refusal=\"{refusal}\"",
@@ -2847,6 +2931,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
         if holding.len() < 2 {
             return false;
         }
+        let mut began = Instant::now();
         let gone = self
             .seated
             .iter()
@@ -2860,16 +2945,20 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
                     return None;
                 }
                 let written = seat.flight.pending_prefill()?.first_position;
-                matches!(runtime.swap_out(seat.flight.slot(), written), Ok(true))
-                    .then_some((index, written))
+                began = Instant::now();
+                matches!(
+                    runtime.swap_out(seat.flight.slot(), written, true),
+                    Ok(true)
+                )
+                .then_some((index, written))
             });
         let Some((gone, written)) = gone else {
             return false;
         };
+        self.went_out(gone, written, began);
         for (other, seat) in self.seated.iter_mut().enumerate() {
             if other == gone {
                 let request = seat.flight.request();
-                seat.swapped_at = Some(now);
                 seat.gave_way += 1;
                 seat.gave_way_to = holding
                     .iter()
@@ -2888,8 +2977,23 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
                 busy.stood = None;
             }
         }
-        self.preemption.preempted = self.preemption.preempted.saturating_add(1);
         true
+    }
+
+    /// The seat at `index` went out at `position` by a copy that `began` then: its time of writing stops, and the copy prices the
+    /// next ones. Answers what it took.
+    fn went_out(&mut self, index: usize, position: u64, began: Instant) -> std::time::Duration {
+        let now = Instant::now();
+        let took = now.saturating_duration_since(began);
+        self.turns
+            .copies
+            .note(TurnCopy::Out, positions_of(position), took);
+        if let Some(seat) = self.seated.get_mut(index) {
+            seat.swapped_at = Some(now);
+            seat.writing.stops(began);
+        }
+        self.preemption.preempted = self.preemption.preempted.saturating_add(1);
+        took
     }
 
     /// **Whether the prompt of `request`, which gave way, stays out**: none of the requests it gave way to has written its
@@ -2906,10 +3010,13 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
                 .and_then(|index| self.seated.get(index))
                 .is_none_or(|seat| wrote_prompt && seat.flight.prefill_remaining() == 0)
         };
-        self.seated.iter().any(Seat::holds_blocks) && !out.gave_way_to.iter().any(done)
+        !out.gave_way_to.is_empty()
+            && self.seated.iter().any(Seat::holds_blocks)
+            && !out.gave_way_to.iter().any(done)
     }
 
-    /// **The prompts still out wait for one more to be done** once one of them came back: they come back one at a time.
+    /// **The prompts still out wait for one more to be done** once one of them came back: they come back one at a time. One
+    /// that gave way to an answer that grows waits for room alone.
     fn the_others_stay_out(&mut self) {
         let holding: Vec<(RequestId, bool)> = self
             .seated
@@ -2918,54 +3025,149 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             .map(|seat| (seat.flight.request(), seat.flight.prefill_remaining() > 0))
             .collect();
         for seat in &mut self.seated {
-            if seat.swapped_at.is_some() && seat.flight.prefill_remaining() > 0 {
+            if seat.swapped_at.is_some()
+                && seat.flight.prefill_remaining() > 0
+                && !seat.gave_way_to.is_empty()
+            {
                 seat.gave_way_to.clone_from(&holding);
             }
         }
     }
 
-    /// **Swaps out the most recently admitted request that is decoding**, trying the next older
-    /// one in turn when a swap is refused for want of room in the store (a shorter seat may fit),
-    /// down to `from` and no further ([`victim_order`]): a request admitted before the one short of
-    /// room is never swapped out for it. A request whose swap the backend refused outright is
-    /// abandoned: its region is in no state anything can describe.
-    fn swap_out_youngest(&mut self, runtime: &R, from: usize) -> ServingResult<Preempted> {
+    /// What a growing answer finds in each seat behind it ([`PromptBehind`]). A pass of a prompt has begun and not ended where
+    /// the backend stopped its call at a layer or its run between two segments ([`Self::held_cut`], [`Self::held_run`]): going
+    /// out would give up what it has run. A prompt whose picture is not read yet has no chunk to name its place by.
+    fn prompts_for_growth(&self) -> Vec<PromptBehind> {
+        let run = self.held_run_seat().map(|seat| seat.flight.request());
+        let cut = self.held_call().is_some();
+        self.seated
+            .iter()
+            .map(|seat| {
+                let request = seat.flight.request();
+                if !seat.holds_blocks()
+                    || seat.gave_way >= GIVES_WAY_TO_GROWTH_AT_MOST
+                    || seat.flight.pending_prefill().is_none()
+                {
+                    return PromptBehind::No;
+                }
+                let in_the_cut = cut
+                    && self
+                        .held_cut
+                        .iter()
+                        .flatten()
+                        .any(|(held, _)| *held == request);
+                if in_the_cut || run == Some(request) {
+                    PromptBehind::InAPass
+                } else {
+                    PromptBehind::Goes
+                }
+            })
+            .collect()
+    }
+
+    /// **Swaps one request out for the answer at `short`, which grows and lacks blocks.**
+    ///
+    /// **First a request admitted behind it that is still at its prompt**, the latest first ([`prompts_behind`]): nobody has
+    /// read a word of it, where an answer that stops is seen to stop (two R9700s, 32 clients at 8K, 2026-12-28: an answer
+    /// stood for 7.5 s, others for 12.0 and 13.4 s, while a later prompt kept its blocks). It goes out at the positions it has
+    /// written and comes back behind the answers that are out, before anybody new is seated.
+    ///
+    /// **Then the most recently admitted that is decoding**, the next older one in turn when a swap is refused for want of room
+    /// in the store (a shorter seat may fit), down to `short` and no further ([`victim_order`]): a request admitted before the
+    /// one short of room is never swapped out for it. **A seat swaps itself out only once its margin is gone** (review L):
+    /// `within_margin`, the next boundary may cover it at no cost, so only younger seats are asked for it now, and nobody
+    /// where a later prompt could go once its pass has ended.
+    ///
+    /// A request whose swap the backend refused outright is abandoned: its region is in no state anything can describe.
+    fn swap_out_youngest(
+        &mut self,
+        runtime: &R,
+        short: usize,
+        within_margin: bool,
+    ) -> ServingResult<Preempted> {
+        let behind = self.prompts_for_growth();
+        for index in prompts_behind(&behind, short) {
+            let written = self
+                .seated
+                .get(index)
+                .and_then(|seat| seat.flight.pending_prefill())
+                .map(|pending| pending.first_position);
+            let Some(written) = written else {
+                continue;
+            };
+            let gone = self.swap_one_out(runtime, index, written, true)?;
+            if let Preempted::Out(index) = gone
+                && let Some(seat) = self.seated.get_mut(index)
+            {
+                seat.gave_way += 1;
+                seat.gave_way_to.clear();
+            }
+            if gone != Preempted::Nobody {
+                return Ok(gone);
+            }
+        }
+        if within_margin
+            && behind
+                .iter()
+                .skip(short + 1)
+                .any(|seat| *seat == PromptBehind::InAPass)
+        {
+            return Ok(Preempted::Nobody);
+        }
         let ready: Vec<bool> = self.seated.iter().map(Seat::ready).collect();
         let returned: Vec<bool> = self.seated.iter().map(Seat::just_returned).collect();
-        for index in victim_order(&ready, &returned, from) {
-            let Some(seat) = self.seated.get(index) else {
+        for index in victim_order(&ready, &returned, short + usize::from(within_margin)) {
+            let pending = self
+                .seated
+                .get(index)
+                .and_then(|seat| seat.flight.pending_decode());
+            let Some(pending) = pending else {
                 continue;
             };
-            let Some(pending) = seat.flight.pending_decode() else {
-                continue;
-            };
-            let (slot, request) = (seat.flight.slot(), seat.flight.request());
-            match runtime.swap_out(slot, pending.position) {
-                Ok(true) => {
-                    if let Some(seat) = self.seated.get_mut(index) {
-                        seat.swapped_at = Some(Instant::now());
-                    }
-                    self.preemption.preempted = self.preemption.preempted.saturating_add(1);
-                    eprintln!(
-                        "tenta serve request={} preempted=swap positions={} swapped_now={}",
-                        request.get(),
-                        pending.position,
-                        self.swapped_out()
-                    );
-                    return Ok(Preempted::Out(index));
-                }
-                Ok(false) => {}
-                Err(refusal) => {
-                    eprintln!(
-                        "tenta serve request={} preempted=refused reason=\"{refusal}\"",
-                        request.get()
-                    );
-                    self.abandon_seat(index, request, refusal, runtime)?;
-                    return Ok(Preempted::Abandoned(index));
-                }
+            let gone = self.swap_one_out(runtime, index, pending.position, true)?;
+            if gone != Preempted::Nobody {
+                return Ok(gone);
             }
         }
         Ok(Preempted::Nobody)
+    }
+
+    /// Swaps the seat at `index` out at `position`, the positions it holds: `Nobody` where the store takes no copy of it,
+    /// `gives` as in [`FlowRuntime::swap_out`].
+    fn swap_one_out(
+        &mut self,
+        runtime: &R,
+        index: usize,
+        position: u64,
+        gives: bool,
+    ) -> ServingResult<Preempted> {
+        let Some(seat) = self.seated.get(index) else {
+            return Ok(Preempted::Nobody);
+        };
+        let (slot, request) = (seat.flight.slot(), seat.flight.request());
+        let prompt = seat.flight.prefill_remaining() > 0;
+        let began = Instant::now();
+        match runtime.swap_out(slot, position, gives) {
+            Ok(true) => {
+                let took = self.went_out(index, position, began);
+                eprintln!(
+                    "tenta serve request={} preempted=swap positions={position} prompt={prompt} out_us={} swapped_now={}",
+                    request.get(),
+                    took.as_micros(),
+                    self.swapped_out()
+                );
+                Ok(Preempted::Out(index))
+            }
+            Ok(false) => Ok(Preempted::Nobody),
+            Err(refusal) => {
+                eprintln!(
+                    "tenta serve request={} preempted=refused reason=\"{refusal}\"",
+                    request.get()
+                );
+                self.abandon_seat(index, request, refusal, runtime)?;
+                Ok(Preempted::Abandoned(index))
+            }
+        }
     }
 
     /// **Brings swapped requests back while the pool can promise them their blocks, the one that went out first before the
@@ -2973,8 +3175,13 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
     /// nothing running the next one is tried, so the device never stands idle for the first; it stays out and is asked again.
     /// Where none comes back with nothing else holding a block, each ends by the capacity stop, as one does whose saved copy is
     /// gone; one whose return the backend refused is abandoned.
+    ///
+    /// **An answer that has been out for a turn's time takes the place of the one written longest** ([`Self::takes_a_turn`]), one
+    /// a boundary and none behind another's return: the copies of one turn are all that the others wait for in this gap. An answer
+    /// that went out for one that then did not come back is the first to return, into the room it gave.
     fn resume_swapped(&mut self, runtime: &R) -> ServingResult<()> {
-        let mut out: Vec<(bool, Instant, Instant, RequestId)> = self
+        let turn_waits = std::mem::take(&mut self.turn_waits);
+        let mut out: Vec<(u8, Instant, Instant, RequestId)> = self
             .seated
             .iter()
             .filter_map(|seat| {
@@ -2982,14 +3189,19 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
                 // the last admitted went out first)
                 let since = seat.swapped_at?;
                 let prompt = seat.flight.prefill_remaining() > 0;
-                let turn = if prompt { seat.arrived } else { since };
-                Some((prompt, turn, since, seat.flight.request()))
+                let (class, turn) = match (prompt, seat.out_for_nothing) {
+                    (true, _) => (2, seat.arrived),
+                    (false, nothing) => (u8::from(!nothing), since),
+                };
+                Some((class, turn, since, seat.flight.request()))
             })
             .collect();
         // (stable: two of one instant by admission)
-        out.sort_by_key(|(prompt, turn, ..)| (*prompt, *turn));
+        out.sort_by_key(|(class, turn, ..)| (*class, *turn));
         let mut unfit = Vec::new();
-        for (prompt, _, since, request) in out {
+        let mut came_back = false;
+        for (class, _, since, request) in out {
+            let prompt = class == 2;
             if prompt && self.stays_out(request) {
                 break;
             }
@@ -3005,11 +3217,55 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
                 .iter()
                 .filter(|seat| seat.holds_blocks())
                 .count();
-            match runtime.swap_in(slot, beside) {
+            // (one that went out for nothing takes back the room it gave: what the others top up with is not asked beside it)
+            let tops_up = if class == 0 { 0 } else { beside };
+            let mut asked = Instant::now();
+            let mut back = runtime.swap_in(slot, tops_up);
+            if tops_up < beside && matches!(back, Ok(SwapIn::NoRoom(Some(_)))) {
+                // (that room is taken: it waits as any other, and what it lacks is counted as a turn asks it)
+                back = runtime.swap_in(slot, beside);
+            }
+            let mut turn = false;
+            if let Ok(SwapIn::NoRoom(Some(lacks))) = back
+                && !prompt
+                && beside > 0
+            {
+                if came_back {
+                    return Ok(());
+                }
+                let asks = (request, slot, turn_waits);
+                let Some(took) = self.takes_a_turn(runtime, asks, since, lacks)? else {
+                    return Ok(());
+                };
+                (asked, back) = took;
+                turn = true;
+            }
+            // (one that went out for it may have been abandoned, and every seat behind that one moved up)
+            let Some(index) = self.index_of(request) else {
+                continue;
+            };
+            if !matches!(back, Ok(SwapIn::Waits))
+                && let Some(seat) = self.seated.get_mut(index)
+            {
+                seat.kept_out = None;
+            }
+            match back {
                 Ok(SwapIn::Restored) => {
+                    let took = asked.elapsed();
+                    came_back = true;
                     let waited = u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    let at = self.seated.get(index).map_or(0, |seat| {
+                        let decode = seat.flight.pending_decode().map(|next| next.position);
+                        let prompt = seat
+                            .flight
+                            .pending_prefill()
+                            .map(|next| next.first_position);
+                        decode.or(prompt).map_or(0, positions_of)
+                    });
+                    self.turns.copies.note(TurnCopy::Back, at, took);
                     if let Some(seat) = self.seated.get_mut(index) {
                         seat.swapped_at = None;
+                        seat.out_for_nothing = false;
                         seat.returned_at = seat.flight.pending_decode().map(|next| next.position);
                         if prompt {
                             // (another request was done since: its wait begins afresh)
@@ -3030,14 +3286,41 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
                     }
                     self.preemption.resumed = self.preemption.resumed.saturating_add(1);
                     self.preemption.longest_wait_ms = self.preemption.longest_wait_ms.max(waited);
+                    self.preemption.stood_ms = self.preemption.stood_ms.saturating_add(waited);
                     eprintln!(
-                        "tenta serve request={} resumed=swap waited_ms={waited} swapped_now={}",
+                        "tenta serve request={} resumed=swap waited_ms={waited} prompt={prompt} turn={turn} back_us={} since_offer_ms={} swapped_now={}",
                         request.get(),
+                        took.as_micros(),
+                        self.since_offer(runtime).as_millis(),
                         self.swapped_out()
                     );
+                    if turn {
+                        self.preemption.turns = self.preemption.turns.saturating_add(1);
+                        return Ok(());
+                    }
                 }
-                Ok(SwapIn::NoRoom) if beside > 0 => return Ok(()),
-                Ok(SwapIn::NoRoom) => unfit.push(request),
+                Ok(SwapIn::NoRoom(_)) if beside > 0 => return Ok(()),
+                Ok(SwapIn::NoRoom(_)) => unfit.push(request),
+                // **a step or a transfer in the way ends by itself**: whoever is seated writes on meanwhile. With nobody seated the
+                // next one is tried, and one kept out for all of that time ends as one that finds no room
+                Ok(SwapIn::Waits) if beside > 0 => {
+                    if let Some(seat) = self.seated.get_mut(index) {
+                        seat.kept_out = None;
+                    }
+                    return Ok(());
+                }
+                Ok(SwapIn::Waits) => {
+                    let now = Instant::now();
+                    let since = self
+                        .seated
+                        .get_mut(index)
+                        .map_or(now, |seat| *seat.kept_out.get_or_insert(now));
+                    // (as long as for room that another model only offers: a large transfer takes longer than a step)
+                    let patience = self.lone_busy_patience * OFFERED_PATIENCES;
+                    if now.saturating_duration_since(since) >= patience {
+                        unfit.push(request);
+                    }
+                }
                 Ok(SwapIn::Lost) => self.end_a_swapped(request, runtime)?,
                 // **room is on its way** (an idle seat's image leaving on a demotion in flight): the seat waits swapped
                 // and asks again next round. Answered as a refusal, it ended a Gemma 4 request of the 32-client cell of
@@ -3055,6 +3338,131 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             }
         }
         Ok(())
+    }
+
+    /// **The answer of `request`, outside since `since`, takes a place** where its turn is due ([`crate::turns::Turns::next`]) and
+    /// the turn's copies end within the decode gap: the answers written longest without a stop go out for the blocks it `lacks`, one
+    /// after the other until the pool has them. Answers when it was asked in the last time, and what the pool said; `None` where
+    /// nobody went out.
+    ///
+    /// The store must take each copy as it is, with nothing in it given up for a turn; where the device states what the store holds,
+    /// it holds all of them before the first goes ([`FlowRuntime::store_holds`]). It asks again only a period later.
+    ///
+    /// **Nobody is copied beside a round that runs ahead** ([`FlowRuntime::runs_ahead`]): the copy would wait for that round and
+    /// might throw it away, which no price here counts. The turn waits a boundary and the round before it starts none behind it
+    /// ([`Self::next_call`]), for [`TURN_WAITS_AT_MOST`] boundaries, then a period as after any other.
+    ///
+    /// **Once somebody went out the gap is spent**, whoever came back, and those who went out for one that did not are the first to
+    /// return. Only blocks that the pool lacks are taken from others, so the first shortage of another kind ends it.
+    fn takes_a_turn(
+        &mut self,
+        runtime: &R,
+        (request, slot, waited): (RequestId, RequestSlotId, u8),
+        since: Instant,
+        lacks: usize,
+    ) -> ServingResult<Option<(Instant, ServingResult<SwapIn>)>> {
+        let now = Instant::now();
+        let Some(positions) = self
+            .index_of(request)
+            .and_then(|index| self.seated.get(index))
+            .filter(|seat| seat.writing.may_turn(now, self.turns.turn))
+            .and_then(|seat| seat.flight.pending_decode())
+            .map(|next| positions_of(next.position))
+        else {
+            return Ok(None);
+        };
+        let waiting = crate::turns::Outside {
+            out_for: now.saturating_duration_since(since),
+            positions,
+            lacks: lacks.max(1),
+        };
+        if !self.turns.is_due(waiting.out_for, now)
+            || runtime.turns_rest(now)
+            || (self.turned_before && self.a_prompt_is_being_written())
+        {
+            return Ok(None);
+        }
+        let (mut writers, mut seats) = (Vec::new(), Vec::new());
+        for (index, seat) in self.seated.iter().enumerate() {
+            // (a seat with rows of a pass in flight, or held by a round, stays: it could not go out here)
+            let Some(next) = seat.flight.pending_decode().filter(|_| seat.ready()) else {
+                continue;
+            };
+            let others = self.seated.iter().enumerate();
+            let others = others.filter(|(other, seat)| *other != index && seat.holds_blocks());
+            let shared = others.map(|(_, other)| crate::turns::alike(&seat.prompt, &other.prompt));
+            let tokens = (seat.flight.committed_tokens(), seat.flight.token_budget());
+            writers.push(Writer {
+                written_for: seat.writing.without_a_stop(now),
+                positions: positions_of(next.position),
+                blocks: runtime.blocks_given(seat.flight.slot(), shared.max().unwrap_or(0)),
+                ends_in: self.turns.ends_in(tokens, seat.writing.whole(now)),
+            });
+            seats.push((seat.flight.request(), next.position));
+        }
+        let gap = self.rules.decode_gap;
+        let left = gap.map(|gap| gap.saturating_sub(self.since_offer(runtime)));
+        let turn = self.turns.next(&writers, waiting, now);
+        let turn = turn.filter(|turn| left.is_none_or(|left| turn.copies <= left));
+        let turn = turn.filter(|turn| {
+            turn.going.len() == 1 || runtime.store_holds(turn.going.len()) != Some(false)
+        });
+        let Some(turn) = turn else {
+            return Ok(None);
+        };
+        let ahead = runtime.runs_ahead();
+        if ahead && waited < TURN_WAITS_AT_MOST {
+            self.turn_waits = waited + 1;
+            self.preemption.turns_waited = self.preemption.turns_waited.saturating_add(1);
+            return Ok(None);
+        }
+        if let Some(seat) = self
+            .index_of(request)
+            .and_then(|index| self.seated.get_mut(index))
+        {
+            seat.writing.turns(now);
+        }
+        if ahead {
+            return Ok(None);
+        }
+        let (mut last, mut gone_out, began) = (None, Vec::new(), Instant::now());
+        for (gone, position) in turn.going.iter().filter_map(|own| seats.get(*own)) {
+            let Some(index) = self.index_of(*gone) else {
+                continue;
+            };
+            match self.swap_one_out(runtime, index, *position, false)? {
+                Preempted::Nobody => break,
+                Preempted::Out(_) => gone_out.push(*gone),
+                Preempted::Abandoned(_) => {}
+            }
+            let beside = self.seated.iter().filter(|seat| seat.holds_blocks());
+            let beside = beside.count();
+            let asked = Instant::now();
+            let back = runtime.swap_in(slot, beside);
+            let short = matches!(back, Ok(SwapIn::NoRoom(Some(_))));
+            last = Some((asked, back));
+            if !short {
+                break;
+            }
+        }
+        // (a refused copy took its time as well)
+        self.turned = true;
+        if let Some(until) = self.turns.taken(began.elapsed(), Instant::now()) {
+            runtime.note_turn(until);
+        }
+        if !matches!(last, Some((_, Ok(SwapIn::Restored)))) && !gone_out.is_empty() {
+            self.preemption.turns_lost = self.preemption.turns_lost.saturating_add(1);
+            eprintln!(
+                "tenta serve request={} turn=lost out={} of={}",
+                request.get(),
+                gone_out.len(),
+                turn.going.len()
+            );
+            for seat in &mut self.seated {
+                seat.out_for_nothing |= gone_out.contains(&seat.flight.request());
+            }
+        }
+        Ok(last)
     }
 
     /// Where `request` is seated.
@@ -3150,6 +3558,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
 
     /// **What the call after the round gathered now is** (ADR-0062 amendments of 2026-12-06,
     /// [`tenta_schedule::planner::NextCall`], stated by [`FlowRuntime::note_next_call`]):
+    /// - `Grows` where an answer goes out at the next boundary for one that waits ([`Self::takes_a_turn`]);
     /// - `Decode` where no prompt waits to be written, `Grows` where one of these seats' promises is topped up before the
     ///   next round ([`FlowRuntime::promise_grows_at`]): the round then starts no step ahead for that reservation to settle;
     /// - `Rides` where a prompt waits beside the seats on a driver that mixes ([`Self::mixes_beside_a_prompt`]) and the
@@ -3164,6 +3573,9 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
         round: &[(&Seat<R>, tenta_request_runtime::stub::PendingDecode)],
     ) -> tenta_schedule::planner::NextCall {
         use tenta_schedule::planner::NextCall;
+        if self.turn_waits > 0 {
+            return NextCall::Grows;
+        }
         if !self.a_prompt_is_being_written() {
             let grows = round.iter().any(|(seat, pending)| {
                 runtime.promise_grows_at(seat.flight.slot(), pending.position.saturating_add(1))
@@ -3664,6 +4076,13 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
     fn rounds_are_plain(&self) -> bool {
         self.a_cut_prompt_is_written()
             || self.rules.draft_pass_a_token && self.seated.iter().any(Seat::awaits_first_text)
+    }
+
+    /// How long ago the last round was offered, the time of its own included.
+    fn since_offer(&self, runtime: &R) -> std::time::Duration {
+        self.last_offer.map_or(std::time::Duration::ZERO, |offer| {
+            slice_now(runtime).saturating_duration_since(offer)
+        })
     }
 
     /// **What the decode gap leaves beside a round** ([`FlowRuntime::note_gap_left`]): `None` with nobody waiting to decode.
@@ -5593,8 +6012,8 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             return false;
         };
         let written = seat.flight.pending_prefill().map(|own| own.first_position);
-        let gone =
-            written.is_some_and(|at| matches!(runtime.swap_out(seat.flight.slot(), at), Ok(true)));
+        let gone = written
+            .is_some_and(|at| matches!(runtime.swap_out(seat.flight.slot(), at, true), Ok(true)));
         if gone {
             seat.swapped_at = Some(Instant::now());
         }
@@ -5671,8 +6090,11 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             }
             let turn = self.advance(runtime, clock, audit)?;
             if turn == Turn::Idle {
-                // a seat waiting after a step refused with no effect is asked again at its time
-                match self.next_busy_retry() {
+                // a seat waiting after a step refused with no effect is asked again at its time, and one that is swapped out
+                // after the least wait: its return may wait for a step of the device with nobody else seated
+                let outside = self.swapped_out() > 0;
+                let outside = outside.then(|| Instant::now() + STEP_BUSY_RETRY_LEAST);
+                match self.next_busy_retry().or(outside) {
                     Some(at) => {
                         std::thread::sleep(at.saturating_duration_since(Instant::now()));
                         continue;
@@ -6092,6 +6514,10 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
         // run. The count is the backend's, the one place that sees every write.
         let mut held = seat.prompt;
         held.extend_from_slice(answer.committed_tokens());
+        let wrote = seat.writing.whole(Instant::now());
+        self.turns
+            .ended
+            .note(answer.committed_tokens().len(), wrote);
         runtime.note_seat_residency(slot, tenant, context, held);
         if answer.capacity_stop().is_some() {
             self.preemption.capacity_stops = self.preemption.capacity_stops.saturating_add(1);

@@ -885,3 +885,51 @@ fn the_decoders_draft_beside_a_long_prompt_that_waits_for_room() {
     assert!(alone > 0, "the decoders draft beside the picture");
     assert_eq!(drafted_beside_the_picture(true), alone);
 }
+
+/// **A prompt whose pictures the tower still holds does not go out to host memory**: neither before its first chunk nor with the
+/// rows read and text left to write, so its rows never stay behind for a seated one to wait for, and no backend is asked to bring
+/// a seat back beside its windows. Once its first token is out it goes and comes back as any other.
+///
+/// **Mutation (run).** Leave `pictures_stand` out of `swap_out`: it goes out with the tower's rows promised.
+#[test]
+fn a_prompt_whose_pictures_stand_does_not_go_out() {
+    use crate::ports::{FlowRuntime, SwapIn};
+    let steps = || {
+        ScriptedSteps::new(Vec::new())
+            .holding(vec![vec![0; 96], vec![0; 96]])
+            .declaring_minimum_chunk(1)
+            .parking()
+            .strictly()
+    };
+    let mut roomy = Pictures::over(steps(), TOWER, None);
+    let asked = || asking(1, 400).overriding(ConfigKey::MaxTokens, 8);
+    roomy.seat(&asked()).expect("the pictures");
+    let whole = roomy.drain();
+
+    let mut pictures = Pictures::over(steps(), TOWER, None);
+    pictures.seat(&asked()).expect("the pictures");
+    let slot = pictures.world.serving.in_flight_slots()[0].1;
+    let held = |own: &Pictures| own.world.steps.borrow().held[slot.get() as usize];
+    let goes = |own: &Pictures| {
+        let positions = held(own) as u64;
+        own.world.runtime.swap_out(slot, positions, true)
+    };
+    let mut beside_text = 0;
+    for _ in 0..10_000 {
+        let progress = pictures.world.serving.seat_progress();
+        if progress[0].generated_tokens > 0 {
+            break;
+        }
+        if progress[0].prefilling {
+            assert!(!goes(&pictures).expect("no swap"), "at {}", held(&pictures));
+            beside_text += usize::from(held(&pictures) > 0);
+        }
+        pictures.world.advance().expect("a turn");
+    }
+    assert!(beside_text > 0, "never seen with text left");
+    assert_eq!(pictures.promised(), 0, "the rows are back");
+    assert!(goes(&pictures).expect("a swap"), "its pictures are read");
+    let back = pictures.world.runtime.swap_in(slot, 0).expect("back");
+    assert_eq!(back, SwapIn::Restored);
+    assert_eq!(pictures.drain(), whole);
+}

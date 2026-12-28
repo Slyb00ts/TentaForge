@@ -66,6 +66,8 @@ struct State {
     /// **How many times a model of this device gave room the others can take** ([`RoomSeat::note_give`]): a model
     /// whose request waits for room reads it to ask again as soon as a give lands ([`RoomSeat::gives`]).
     gives: u64,
+    /// Until when no model of the device moves an answer out for another ([`RoomSeat::turn_taken`]).
+    turns_rest: Option<Instant>,
 }
 
 /// **One model's want of room**: when it was last said, the bytes it is short of where known, and whether a model gave
@@ -240,6 +242,22 @@ impl RoomSeat {
         let mut state = lock(&self.room.state);
         let count = state.progress.entry(self.owner).or_default();
         *count = count.wrapping_add(1);
+    }
+
+    /// **This model moved an answer out for another one of its own, and the device's next such move is not before `until`**: the
+    /// copies stop the answers of every model of the card, so all of them share one time between two (ADR-0055, amendment of
+    /// 2026-12-28).
+    pub(crate) fn turn_taken(&self, until: Instant) {
+        let mut state = lock(&self.room.state);
+        state.turns_rest = state.turns_rest.max(Some(until));
+    }
+
+    /// Whether the device's last turn, of any model, is too recent for another `now`.
+    #[must_use]
+    pub(crate) fn turns_rest(&self, now: Instant) -> bool {
+        lock(&self.room.state)
+            .turns_rest
+            .is_some_and(|until| now < until)
     }
 
     /// **What this model is called** in the line of a request that waited for it.

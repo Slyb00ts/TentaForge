@@ -516,8 +516,13 @@ impl std::fmt::Display for CapacityShort {
 pub enum SwapIn {
     /// The seat holds again exactly what it held when it was swapped out, and its promise stands.
     Restored,
-    /// The pool cannot promise it its blocks now; nothing moved, and it is asked again later.
-    NoRoom,
+    /// The pool cannot promise it its blocks now and lacks so many of them, `None` where it could never hold them beside what
+    /// it holds, or where the backend lacks room of another kind for the copy (a state record, a ring); nothing moved, and it is
+    /// asked again later.
+    NoRoom(Option<usize>),
+    /// A step or a transfer of the device stands in the way of the copy, whatever room there is; nothing moved, and it is asked
+    /// again later, for a bounded time once nobody else is seated.
+    Waits,
     /// The saved copy is gone (or was never there): the request cannot continue on the device and
     /// ends by the capacity stop.
     Lost,
@@ -1071,11 +1076,38 @@ pub trait FlowRuntime {
     /// not touched; [`Self::swap_in`] brings the seat back exactly as it was.
     ///
     /// `Ok(false)` is a swap this runtime cannot make (no store, no room in it, a backend that
-    /// keeps no copy), with no effect. `&self` for the reason [`Self::keep_promise`] is. The
-    /// default swaps nothing.
-    fn swap_out(&self, _slot: RequestSlotId, _positions: u64) -> ServingResult<bool> {
+    /// keeps no copy, a prompt whose pictures the tower still holds), with no effect. A store without room gives back what idle seats left in it only where `gives` says so.
+    /// `&self` for the reason [`Self::keep_promise`] is. The default swaps nothing.
+    fn swap_out(&self, _slot: RequestSlotId, _positions: u64, _gives: bool) -> ServingResult<bool> {
         Ok(false)
     }
+
+    /// **The blocks that nobody has once the seat `slot` is out** ([`Self::swap_out`]): those it holds and those it was
+    /// promised, without those of its first `shared` positions, which other seats hold too where the pool holds them once. The
+    /// default gives none.
+    fn blocks_given(&self, _slot: RequestSlotId, _shared: usize) -> usize {
+        0
+    }
+
+    /// **Whether the store holds the copies of `answers` more answers** beside what is in it, by the device's own figure; `None`
+    /// where the device states none (a model whose state folds is parked where it stands, which no figure of a window prices).
+    fn store_holds(&self, _answers: usize) -> Option<bool> {
+        None
+    }
+
+    /// **Whether a step runs ahead of what the requests know** (a chained round or a plain one under a ticket): a copy of any seat
+    /// would wait for it, and may throw it away.
+    fn runs_ahead(&self) -> bool {
+        false
+    }
+
+    /// **The turns of this device's models share one time**: another model's copies ended so lately that none is due `now`.
+    fn turns_rest(&self, _now: std::time::Instant) -> bool {
+        false
+    }
+
+    /// This model took a turn, and no model of the device takes another before `until`.
+    fn note_turn(&self, _until: std::time::Instant) {}
 
     /// **Brings a swapped-out seat back**, promising it its blocks first: with room for
     /// `headroom_seats` more top-ups beside it, so a seat brought back is not the first one

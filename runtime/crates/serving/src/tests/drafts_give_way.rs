@@ -327,7 +327,12 @@ fn a_held_seat_comes_back_from_a_swap_drafting() {
                 if let_go {
                     world.runtime.let_go_for_test(slot);
                 }
-                assert!(world.runtime.swap_out(slot, stands).expect("a swap out"));
+                assert!(
+                    world
+                        .runtime
+                        .swap_out(slot, stands, true)
+                        .expect("a swap out")
+                );
                 let back = world.runtime.swap_in(slot, 0).expect("a swap in");
                 assert_eq!(back, crate::ports::SwapIn::Restored);
                 let steps = world.steps.borrow();

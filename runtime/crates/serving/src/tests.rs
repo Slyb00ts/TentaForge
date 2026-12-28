@@ -3496,6 +3496,18 @@ struct ScriptedSteps {
     parked_content: Vec<(u64, Vec<u32>)>,
     /// Whether a parked copy is forgotten as soon as it is made: a store that lost it.
     loses_parked: bool,
+    /// So many of the next unparks find no room for the copy, which stays (`Err` as AMD answers it, a miss as the others do),
+    /// and what the backend's record says of the last one.
+    short_unparks: (usize, bool),
+    /// So many of the next unparks find a step of the device in the way.
+    kept_unparks: usize,
+    /// How many of the withheld records the next copy out gives back: room that something else lets go of meanwhile.
+    park_frees: usize,
+    /// **Whether a round runs ahead of the requests behind every round that was not told of a promise that grows**
+    /// ([`crate::execute::ModelStepExecutor::runs_ahead`]), and how many copies went out beside one.
+    chains: bool,
+    parked_beside_a_round: u64,
+    unpark_waits: Option<crate::execute::UnparkWait>,
     /// **How many copies the parked store holds at most** (the ring park's give-back): a park past it answers `Ok(false)`,
     /// short of room. `None` is no bound.
     park_room: Option<usize>,
@@ -3867,6 +3879,12 @@ impl ScriptedSteps {
             verify_from: Vec::new(),
             parked_content: Vec::new(),
             loses_parked: false,
+            short_unparks: (0, false),
+            kept_unparks: 0,
+            park_frees: 0,
+            chains: false,
+            parked_beside_a_round: 0,
+            unpark_waits: None,
             park_room: None,
             park_not_for_room: false,
             refuse_parked_drops: None,
@@ -5718,6 +5736,9 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
             .push((handle, positions, Self::fixture_bytes(handle, positions)));
         self.parked_slots.push(slot.get());
         self.seat_log.push(("park", slot.get(), positions));
+        let freed = std::mem::take(&mut self.park_frees);
+        self.withheld_records = self.withheld_records.saturating_sub(freed);
+        self.parked_beside_a_round += u64::from(self.runs_ahead());
         if self.strict {
             let seat = self.seat(slot)?;
             let region = self.region(seat).clone();
@@ -5743,6 +5764,24 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
     ) -> crate::error::ServingResult<Option<usize>> {
         self.park_calls.push(("unpark", handle));
         self.seat_log.push(("unpark", slot.get(), 0));
+        self.unpark_waits = None;
+        if self.kept_unparks > 0 {
+            self.kept_unparks -= 1;
+            self.unpark_waits = Some(crate::execute::UnparkWait::Step);
+            return Ok(None);
+        }
+        if self.short_unparks.0 > 0 && self.parked.iter().any(|(held, ..)| *held == handle) {
+            self.short_unparks.0 -= 1;
+            self.unpark_waits = Some(crate::execute::UnparkWait::Room);
+            return if self.short_unparks.1 {
+                Err(ServingRefusal::ExecutorRefused {
+                    subject: "unparking a prefix",
+                    reason: "no room for its record".to_owned(),
+                })
+            } else {
+                Ok(None)
+            };
+        }
         let positions = self
             .parked
             .iter()
@@ -5770,6 +5809,14 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
             self.hold(seat, positions);
         }
         Ok(positions)
+    }
+
+    fn last_unpark_waits(&self) -> Option<crate::execute::UnparkWait> {
+        self.unpark_waits
+    }
+
+    fn runs_ahead(&self) -> bool {
+        self.chains && self.next_call != tenta_schedule::planner::NextCall::Grows
     }
 
     fn drop_parked_prefix(&mut self, handle: u64) -> crate::error::ServingResult<bool> {
@@ -12972,7 +13019,7 @@ fn a_refused_ring_park_is_asked_again_once_a_swapped_request_ends() {
     let idle = tenta_executor::slot::RequestSlotId::new(1 - live.get());
     hold_ring_context(&world, idle.get(), (0..40).collect());
     assert!(
-        crate::ports::FlowRuntime::swap_out(&world.runtime, live, 20).expect("the swap"),
+        crate::ports::FlowRuntime::swap_out(&world.runtime, live, 20, true).expect("the swap"),
         "the swap did not land in an empty store"
     );
     let park = || {
@@ -13090,7 +13137,9 @@ fn an_open_refused_for_room_spares_no_ring_park() {
 /// **A live seat's swap gives back an idle ring park** (the review of f11398934, M3): with the store full of one idle
 /// ring park, the swap the store first refuses lands once the park is given back.
 ///
-/// **Mutation caught:** the swap's give-back removed: the swap is refused.
+/// The swap of a turn (ADR-0055, amendment of 2026-12-28) gives nothing back: it does not land, and the park stays.
+///
+/// **Mutation caught:** the swap's give-back removed: the swap is refused. `gives` not asked: the turn's swap drops the park.
 #[test]
 fn a_live_swap_gives_back_an_idle_ring_park() {
     let mut world = ring_store_world(2, Some(1));
@@ -13106,7 +13155,12 @@ fn a_live_swap_gives_back_an_idle_ring_park() {
     );
     let ring_park = world.runtime.parked_for_test()[0].0;
     assert!(
-        crate::ports::FlowRuntime::swap_out(&world.runtime, live, 20).expect("the swap"),
+        !crate::ports::FlowRuntime::swap_out(&world.runtime, live, 20, false).expect("no swap"),
+        "a turn's swap took an idle ring park's room"
+    );
+    assert!(dropped_parks(&world).is_empty());
+    assert!(
+        crate::ports::FlowRuntime::swap_out(&world.runtime, live, 20, true).expect("the swap"),
         "the swap was refused with an idle ring park in the store"
     );
     assert_eq!(dropped_parks(&world), vec![ring_park]);
@@ -13222,7 +13276,7 @@ fn a_lost_device_during_a_ring_give_back_fences() {
             .expect("parked")
     );
     world.steps.borrow_mut().refuse_parked_drops = Some(true);
-    let swapped = crate::ports::FlowRuntime::swap_out(&world.runtime, live, 20);
+    let swapped = crate::ports::FlowRuntime::swap_out(&world.runtime, live, 20, true);
     assert!(
         is_lost(&swapped),
         "a lost device in a swap's give-back was answered {swapped:?}"
@@ -13306,7 +13360,7 @@ fn a_lost_device_giving_back_a_swapped_copy_fences() {
             let live = world.serving.in_flight_slots()[0].1;
             // (on the store's block grid: the copy comes back at exactly the seat's positions)
             assert!(
-                FlowRuntime::swap_out(&world.runtime, live, 32).expect("the swap"),
+                FlowRuntime::swap_out(&world.runtime, live, 32, true).expect("the swap"),
                 "the swap did not land"
             );
             {
@@ -19321,6 +19375,16 @@ fn the_stats_report_writes_the_contract_shape() {
                     publish_skipped: 5,
                     publish_missed: 6,
                 }),
+                preemption: Some(crate::concurrent::PreemptionCounts {
+                    preempted: 4,
+                    resumed: 3,
+                    capacity_stops: 1,
+                    longest_wait_ms: 5_200,
+                    turns: 2,
+                    turns_lost: 1,
+                    turns_waited: 5,
+                    stood_ms: 8_400,
+                }),
                 drafter_attached: true,
                 start: Some(crate::stats::StartFigures {
                     placement: Some(crate::stats::StartPlacement {
@@ -19381,6 +19445,7 @@ fn the_stats_report_writes_the_contract_shape() {
                 seats: SeatStats { total: 1, busy: 0 },
                 kv: None,
                 prefix_cache: None,
+                preemption: None,
                 drafter_attached: false,
                 start: Some(crate::stats::StartFigures::default()),
                 requests: Vec::new(),
@@ -19394,6 +19459,7 @@ fn the_stats_report_writes_the_contract_shape() {
          \"kv\":{\"blocks_total\":1024,\"blocks_free\":700,\"blocks_used\":324,\"window_tokens\":8192},\
          \"prefix_cache\":{\"lookups\":9,\"hits\":7,\"reused_tokens\":14336,\"published\":2,\
          \"subsumed\":1,\"evicted\":0,\"live\":1,\"branch_published\":3,\"snapshot_evicted\":4,\"publish_skipped\":5,\"publish_missed\":6},\
+         \"preemption\":{\"preempted\":4,\"resumed\":3,\"capacity_stops\":1,\"longest_wait_ms\":5200,\"turns\":2,\"turns_lost\":1,\"turns_waited\":5,\"stood_ms\":8400},\
          \"drafter_attached\":true,\"start\":{\"placement\":{\"weights\":11,\"weights_on_card\":7,\
          \"weights_in_host\":3,\"weights_on_disk\":1,\"cache_bytes\":20,\"cache_on_card\":19,\"on_card_total\":40},\
          \"drafter\":{\"id\":\"d\\\"1\",\"kind\":\"dflash\",\"device_bytes\":500,\"rank_bytes\":[300,200],\
@@ -19404,7 +19470,7 @@ fn the_stats_report_writes_the_contract_shape() {
          \"kv_blocks\":41,\"max_tokens\":512,\"speculation\":{\"rounds\":10,\"drafted\":70,\"accepted\":45,\"tokens_per_round\":5.50}},\
          {\"id\":\"queued-2\",\"phase\":\"queued\",\"prompt_tokens\":0,\"generated_tokens\":0,\
          \"kv_blocks\":0,\"max_tokens\":null,\"waiting_for\":\"seat\",\"waited_ms\":1500}]},\
-         {\"name\":\"encoder\",\"replica\":1,\"state\":\"lost\",\"seats\":{\"total\":1,\"busy\":0},\"kv\":null,\"prefix_cache\":null,\"drafter_attached\":false,\
+         {\"name\":\"encoder\",\"replica\":1,\"state\":\"lost\",\"seats\":{\"total\":1,\"busy\":0},\"kv\":null,\"prefix_cache\":null,\"preemption\":null,\"drafter_attached\":false,\
          \"start\":{\"placement\":null,\"drafter\":null,\"composition\":{\"devices\":[],\"span\":\"\",\
          \"exchange_precision\":null,\"sampler\":null,\"picks\":null,\"drafter_choice\":null}},\"requests\":[]}]}"
     );

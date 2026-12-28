@@ -7071,6 +7071,10 @@ impl ServingHost {
                     } else {
                         assemblies[index].runtime.prefix_cache_counts()
                     },
+                    preemption: assemblies[index]
+                        .runtime
+                        .swaps_seats()
+                        .then(|| drivers[index].preemption_counts()),
                     drafter_attached: model.drafter_attached(),
                     start: model.resident.start_figures().cloned(),
                     requests,
@@ -15605,7 +15609,9 @@ pub(crate) mod tests {
         let model = format!(
             "\"models\":[{{\"name\":\"{LOCAL_MODEL}\",\"seats\":{{\"total\":{},\"busy\":0}},\
              \"kv\":{{\"blocks_total\":64,\"blocks_free\":60,\"blocks_used\":4,\"window_tokens\":{HOSTED_WINDOW}}},\
-             \"prefix_cache\":null,\"drafter_attached\":false,\"start\":null,\"requests\":[]}}]}}",
+             \"prefix_cache\":null,\"preemption\":{{\"preempted\":0,\"resumed\":0,\"capacity_stops\":0,\
+             \"longest_wait_ms\":0,\"turns\":0,\"turns_lost\":0,\"turns_waited\":0,\"stood_ms\":0}},\"drafter_attached\":false,\"start\":null,\
+             \"requests\":[]}}]}}",
             host.seats()
         );
         assert!(body.ends_with(&model), "{body}");

@@ -102,6 +102,9 @@ pub struct ModelStats {
     pub kv: Option<KvStats>,
     /// The shared prompt prefix cache's counters (ADR-0052), `None` where the model shares none.
     pub prefix_cache: Option<crate::prefix_cache::PrefixCacheCounts>,
+    /// What a short pool did (ADR-0055): answers sent to host memory and back, turns taken and requests held back for the
+    /// answers seated. `None` where no seat can go out.
+    pub preemption: Option<crate::concurrent::PreemptionCounts>,
     /// Whether a drafter model is attached to this model (TF-P02-021): a request that speculates
     /// without one drafts by prompt lookup alone.
     pub drafter_attached: bool,
@@ -325,6 +328,25 @@ impl StatsReport {
                         counts.snapshot_evicted,
                         counts.publish_skipped,
                         counts.publish_missed
+                    );
+                }
+                None => body.push_str("null"),
+            }
+            body.push_str(",\"preemption\":");
+            match model.preemption {
+                Some(counts) => {
+                    let _ = write!(
+                        body,
+                        "{{\"preempted\":{},\"resumed\":{},\"capacity_stops\":{},\
+                         \"longest_wait_ms\":{},\"turns\":{},\"turns_lost\":{},\"turns_waited\":{},\"stood_ms\":{}}}",
+                        counts.preempted,
+                        counts.resumed,
+                        counts.capacity_stops,
+                        counts.longest_wait_ms,
+                        counts.turns,
+                        counts.turns_lost,
+                        counts.turns_waited,
+                        counts.stood_ms
                     );
                 }
                 None => body.push_str("null"),

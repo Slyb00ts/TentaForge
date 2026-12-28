@@ -3391,6 +3391,19 @@ pub trait ModelStepExecutor: fmt::Debug {
         true
     }
 
+    /// **What the last [`Self::unpark_prefix`] that brought nothing waits for**, where the backend's own record says so
+    /// ([`UnparkWait`]): the copy is whole then and is asked for again. `None`, the default, for a handle nobody holds and for
+    /// every miss that no room cures.
+    fn last_unpark_waits(&self) -> Option<UnparkWait> {
+        None
+    }
+
+    /// **Whether a round runs ahead of what the requests know** ([`FlowRuntime::runs_ahead`]): [`Self::park_prefix`] of any seat
+    /// takes it in first. `false` where the executor starts none.
+    fn runs_ahead(&self) -> bool {
+        false
+    }
+
     /// **The narrowest chunk this backend's prefill can start, in tokens.**
     ///
     /// The grid a live seat's reuse may be rounded down to. Zero means the backend does not say, and
@@ -4189,6 +4202,9 @@ pub struct AdapterModelStepExecutor {
     /// **Whether the last refused park may have been short of room** ([`ModelStepExecutor::last_park_short_of_room`]):
     /// set by every `park_prefix` that answers `Ok(false)`.
     park_short_of_room: bool,
+    /// What the last unpark that brought nothing waits for, and the record that said so ([`Self::note_unpark`]).
+    unpark_waits: Option<UnparkWait>,
+    unpark_record: Option<(u32, String)>,
     /// Whether the backend's ordinary `BUSY` of a step moved nothing ([`ModelStepExecutor::busy_has_no_effect`]): told by
     /// the composition root, which knows the backend and the composition ([`Self::with_busy_without_effect`]).
     busy_has_no_effect: BusyWithoutEffect,
@@ -5101,6 +5117,8 @@ impl AdapterModelStepExecutor {
                 .is_some_and(crate::model::AdmittedModel::seats_rewind),
             lone_row_ordered: false,
             park_short_of_room: true,
+            unpark_waits: None,
+            unpark_record: None,
             busy_has_no_effect: BusyWithoutEffect::NONE,
             plan_block_bytes: None,
             model: options.model,
@@ -10135,6 +10153,29 @@ impl AdapterModelStepExecutor {
     }
 
     /// **The device's group 39 record now**, `None` where it has none or answers none.
+    /// **Keeps what an unpark that brought nothing waits for**, `before` the device's record in front of the word. A miss is
+    /// read by the record it wrote ([`reserve_record_of`]: the same sentence twice in a row counts only behind a miss that kept
+    /// it), so a miss that wrote none is a handle nobody holds. A backend that answers a shortage with `BUSY` (AMD) wrote the
+    /// record that stands now.
+    fn note_unpark(&mut self, answer: &Result<u64, PluginRefusal>, before: Option<(u32, String)>) {
+        let previous = self.unpark_record.take();
+        self.unpark_waits = None;
+        let after = match answer {
+            Ok(0) => reserve_record_of(before, self.device_record(), previous),
+            Err(refusal) if refusal.status() == tenta_device::plugin::Status::BUSY => {
+                self.device_record()
+            }
+            _ => None,
+        };
+        let Some((code, detail)) = after else {
+            return;
+        };
+        self.unpark_waits = unpark_wait_of(code, &detail);
+        if answer.is_ok() && self.unpark_waits.is_some() {
+            self.unpark_record = Some((code, detail));
+        }
+    }
+
     fn device_record(&self) -> Option<(u32, String)> {
         let record = self
             .resources
@@ -13990,6 +14031,7 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
     }
 
     fn unpark_prefix(&mut self, slot: RequestSlotId, handle: u64) -> ServingResult<Option<usize>> {
+        self.unpark_waits = None;
         self.cut_adopted(slot);
         self.flush_commits();
         if self.model_binding.is_none() {
@@ -13997,7 +14039,9 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         }
         self.validate_slot(slot)?;
         let prefix = self.prefix_context(slot, handle, 0, 0, 0)?;
+        let before = self.device_record();
         let answer = self.resources.execution().unpark_prefix(&prefix);
+        self.note_unpark(&answer, before);
         self.forget_slot(slot);
         if let (Ok(positions), Some(Ok(side))) = (&answer, self.side_rows.get_mut().as_mut())
             && *positions != 0
@@ -14021,6 +14065,16 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         }
         // Zero is a miss and not an error: a prefix somebody evicted is exactly that.
         Ok((positions != 0).then(|| usize::try_from(positions).unwrap_or(usize::MAX)))
+    }
+
+    fn last_unpark_waits(&self) -> Option<UnparkWait> {
+        self.unpark_waits
+    }
+
+    fn runs_ahead(&self) -> bool {
+        self.chained.is_some()
+            || self.landed.is_some()
+            || self.in_flight.try_borrow().is_ok_and(|held| held.is_some())
     }
 
     fn drop_parked_prefix(&mut self, handle: u64) -> ServingResult<bool> {
@@ -15975,6 +16029,56 @@ mod records_sentence_tests {
         assert_eq!(room(0, 0, 3).chunks_short(3), Some(3));
     }
 
+    /// **What a parked seat waits for is read off the whole record**: every shortage a backend writes and every wait on a slot is
+    /// room, the four waits on a step a step, and a handle nobody holds, an image that never fits and the beginning of a
+    /// sentence nothing. A miss that wrote no record of its own is no wait, whatever an earlier word left.
+    ///
+    /// **Mutation.** Match a prefix: the cut sentence is a step.
+    #[test]
+    fn a_parked_seat_waits_for_what_its_record_says() {
+        use super::{UnparkWait, reserve_record_of, unpark_wait_of};
+        use tenta_device::plugin::repr::RefusalReasonRepr;
+        for sentence in [
+            "records-short bytes=488243200 need=state",
+            "records-short bytes=1 need=ring",
+            "the card has no room for it: bytes_short=1048576",
+        ] {
+            let wait = unpark_wait_of(RefusalReasonRepr::MEMORY, sentence);
+            assert_eq!(wait, Some(UnparkWait::Room), "{sentence}");
+        }
+        let other = |sentence| unpark_wait_of(RefusalReasonRepr::OTHER, sentence);
+        for sentence in super::ACQUIRE_WAITS_ON_A_SLOT {
+            assert_eq!(other(sentence), Some(UnparkWait::Room), "{sentence}");
+        }
+        for sentence in super::ACQUIRE_WAITS_ON_A_STEP {
+            assert_eq!(other(sentence), Some(UnparkWait::Step), "{sentence}");
+        }
+        for sentence in [
+            "import-missed: the handle is no parked copy of this model's",
+            "import-never-fits: 4000 blocks of a pool of 2000",
+            "a step is in flight: ",
+            "a step is in flight: a-transfer-in-flight now",
+        ] {
+            assert_eq!(other(sentence), None, "{sentence}");
+        }
+        let short = || {
+            Some((
+                RefusalReasonRepr::MEMORY,
+                "records-short bytes=1 need=ring".to_owned(),
+            ))
+        };
+        assert_eq!(
+            reserve_record_of(short(), short(), None),
+            None,
+            "an earlier word's"
+        );
+        assert_eq!(
+            reserve_record_of(short(), short(), short()),
+            short(),
+            "said again"
+        );
+    }
+
     /// **An import's miss for a pool dry by count keeps its entry, as one for room does** (the coordinator's note on
     /// ee975b18b: NVIDIA's and AMD's imports write the OTHER slot wait for a pool dry by count, which a seat's end clears,
     /// and two such misses in a row forgot a valid entry): a `MEMORY` record and every slot-wait sentence keep it; a wait on
@@ -16032,6 +16136,23 @@ fn acquire_wait_of(code: u32, detail: &str) -> Option<AcquireWait> {
     } else {
         None
     }
+}
+
+/// **What a parked seat that did not come back waits for**, its copy whole ([`ModelStepExecutor::last_unpark_waits`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnparkWait {
+    /// Room that a request's end gives: blocks, a state record, a drafter's ring, a slot of a pool.
+    Room,
+    /// A step or a move in flight, a round or two away.
+    Step,
+}
+
+/// The wait that a record names, by its code and its whole sentence ([`names_room`], [`acquire_wait_of`]).
+fn unpark_wait_of(code: u32, detail: &str) -> Option<UnparkWait> {
+    if names_room(code, detail) {
+        return Some(UnparkWait::Room);
+    }
+    (acquire_wait_of(code, detail) == Some(AcquireWait::Step)).then_some(UnparkWait::Step)
 }
 
 /// **Whether an import's miss under the device's record `code` and `detail` keeps its entry**: a miss for room (a `MEMORY`
@@ -24463,6 +24584,8 @@ pub struct SwapCounts {
     /// Swapped seats whose copy was gone when they were asked back, which ended by the capacity
     /// stop.
     pub lost: u64,
+    /// Times a swapped seat was asked back and its promise held, and the backend had no room for it after all; its copy stayed.
+    pub waited: u64,
     /// Swaps that were tried and that no store took (no room, no store, a backend keeping no copy).
     pub refused: u64,
     /// Positions moved out to host memory, summed.
@@ -24672,6 +24795,12 @@ impl ExecutorFlowRuntime {
         let returned = self.images_returned.borrow();
         let stands = |other: &u32| *other != slot.get() && !returned.contains(other);
         self.imaged.borrow().iter().any(stands)
+    }
+
+    /// Whether the request at `slot` has pictures whose rows its prompt still reads or waits for.
+    fn pictures_stand(&self, slot: RequestSlotId) -> bool {
+        self.imaged.borrow().contains(&slot.get())
+            && !self.images_returned.borrow().contains(&slot.get())
     }
 
     /// Whether a request other than `slot`'s holds room in the tower's pool.
@@ -29977,6 +30106,12 @@ impl ExecutorFlowRuntime {
         self.executor
             .try_borrow()
             .map_or(0, |executor| executor.parked_prefix_bytes())
+    }
+
+    /// Whether a seat can go out to host memory while its request runs (ADR-0055).
+    #[must_use]
+    pub const fn swaps_seats(&self) -> bool {
+        self.swapping
     }
 
     /// The blocks `slot`'s region holds on the device right now, for `/v1/stats`; zero without a
@@ -36210,13 +36345,56 @@ impl FlowRuntime for ExecutorFlowRuntime {
         Ok(self.record_retire_owed())
     }
 
-    fn swap_out(&self, slot: RequestSlotId, positions: u64) -> ServingResult<bool> {
+    fn blocks_given(&self, slot: RequestSlotId, shared: usize) -> usize {
+        let promised = self.growing_of(slot).map_or(0, |(promised, _)| promised);
+        self.executor.try_borrow().map_or(0, |executor| {
+            let own = executor
+                .held_blocks_now(slot)
+                .max(executor.promise_blocks(promised));
+            let shared = if shared > 0 && self.cache_live() {
+                executor.promise_blocks(shared)
+            } else {
+                0
+            };
+            own.saturating_sub(shared)
+        })
+    }
+
+    fn store_holds(&self, answers: usize) -> Option<bool> {
+        let executor = self.executor.try_borrow().ok()?;
+        // (a count of whole-window copies on the store's block grid: what is parked off that grid it does not price)
+        (executor.swap_block_positions() > 0 && executor.parked_prefix_bytes() > 0)
+            .then(|| executor.parked_prefix_capacity() >= answers)
+    }
+
+    fn runs_ahead(&self) -> bool {
+        self.executor
+            .try_borrow()
+            .is_ok_and(|executor| executor.runs_ahead())
+    }
+
+    fn turns_rest(&self, now: std::time::Instant) -> bool {
+        let room = self.device_room.as_ref();
+        room.is_some_and(|room| room.turns_rest(now))
+    }
+
+    fn note_turn(&self, until: std::time::Instant) {
+        if let Some(room) = &self.device_room {
+            room.turn_taken(until);
+        }
+    }
+
+    fn swap_out(&self, slot: RequestSlotId, positions: u64, gives: bool) -> ServingResult<bool> {
         // (a staged seat is never swapped out: its image would be read from the tier, and it is the one request the
         // tier serves)
+        // **Nor is a prompt whose pictures the tower still holds**: the tower's rows would stay with a request that waits outside
+        // for blocks, while a seated one waits for those rows and holds the blocks; and a backend refuses to bring a seat back
+        // beside windows that stand for it (NVIDIA)
         if !self.swapping
             || !self.is_active(slot)
             || self.swap_record(slot).is_some()
             || self.is_staged(slot)
+            || self.pictures_stand(slot)
         {
             return Ok(false);
         }
@@ -36245,7 +36423,10 @@ impl FlowRuntime for ExecutorFlowRuntime {
             // **a live seat's swap goes before an idle ring park** (ADR-0069 amendment of 2026-12-06): the store's
             // least recently used ring parks are given back until the swap lands or none is left
             // (one give-back that did not help ends it, as for a park: a refusal no room cures drains nothing)
-            if rings && let Ok(mut store) = self.parked.try_borrow_mut() {
+            if rings
+                && gives
+                && let Ok(mut store) = self.parked.try_borrow_mut()
+            {
                 let mut gave_once = false;
                 while !swapped && !gave_once && executor.last_park_short_of_room() {
                     if self
@@ -36309,10 +36490,15 @@ impl FlowRuntime for ExecutorFlowRuntime {
         let headroom = self.headroom_of_a_return(headroom_seats);
         match self.reserve_or_evict(slot, promise.saturating_add(headroom), 1, RoomFor::Request) {
             Ok(()) => {}
-            Err(
-                ServingRefusal::KvPoolExhausted { .. } | ServingRefusal::KvPoolNeverFits { .. },
-            ) => {
-                return Ok(crate::ports::SwapIn::NoRoom);
+            Err(ServingRefusal::KvPoolExhausted {
+                wanted_blocks,
+                room_blocks,
+            }) => {
+                let lacks = wanted_blocks.saturating_sub(room_blocks);
+                return Ok(crate::ports::SwapIn::NoRoom(Some(lacks)));
+            }
+            Err(ServingRefusal::KvPoolNeverFits { .. }) => {
+                return Ok(crate::ports::SwapIn::NoRoom(None));
             }
             Err(other) => return Err(other),
         }
@@ -36334,6 +36520,21 @@ impl FlowRuntime for ExecutorFlowRuntime {
         } else {
             executor.swap_in_seat(slot, handle, record.positions)
         };
+        // **the pool lacked room for it after all, its copy whole** (a state record, a ring, blocks another word took since the
+        // promise): the seat is given back empty and asks again. No blocks are what it lacks, so no answer goes out for it
+        if !matches!(restored, Ok(Some(_)))
+            && let Some(wait) = executor.last_unpark_waits()
+        {
+            lost_only(executor.release_seat(slot))?;
+            drop(executor);
+            let mut counts = self.swap_counts.get();
+            counts.waited = counts.waited.saturating_add(1);
+            self.swap_counts.set(counts);
+            return match wait {
+                UnparkWait::Room => Ok(crate::ports::SwapIn::NoRoom(None)),
+                UnparkWait::Step => Ok(crate::ports::SwapIn::Waits),
+            };
+        }
         let restored = match restored {
             Ok(restored) => restored,
             Err(refusal) => {
