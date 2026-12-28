@@ -96,7 +96,7 @@ fn load_fixture_graph(adapter: &mut dyn WorkerTransport, world: &ConformanceWorl
             model,
             workspace: answer.workspace,
             slot: 0,
-            reserved: 0,
+            waiting: 0,
         },
     }
 }

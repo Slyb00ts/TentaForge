@@ -2094,6 +2094,19 @@ pub trait ModelStepExecutor: fmt::Debug {
         Ok(None)
     }
 
+    /// **[`Self::reserve_seat`] beside `waiting` requests that hold no seat yet** (ABI 95): the backend answers short
+    /// where the promise would take the idle memory their seats need, so the caller can give cached prefixes first. It
+    /// is a question, not a refusal: a short answer is told to no observer, and the caller asks again with nobody
+    /// waiting. A backend that keeps nothing for them answers what [`Self::reserve_seat`] does.
+    fn reserve_seat_beside(
+        &mut self,
+        slot: RequestSlotId,
+        positions: usize,
+        _waiting: usize,
+    ) -> ServingResult<Option<(usize, usize)>> {
+        self.reserve_seat(slot, positions)
+    }
+
     /// **Gives `slot`'s seat back whole: every block it holds and every block it was promised.**
     ///
     /// What an abandoned seat needs, as one operation: a seat given back to nothing that kept its
@@ -3902,7 +3915,7 @@ impl ModelBinding {
             model: self.model,
             workspace: self.workspace,
             slot: slot.get(),
-            reserved: 0,
+            waiting: 0,
         }
     }
 }
@@ -4326,6 +4339,9 @@ pub struct AdapterModelStepExecutor {
     /// only beside the same answer ([`reserve_record_of`]), and the serve loop reads it only for a refusal of the same
     /// figures ([`ModelStepExecutor::reserve_room_short`]).
     reserve_answer: Cell<Option<(u64, usize, usize)>>,
+    /// Whether the kept record came with a short answer beside requests that wait (ABI 95): the ask behind it writes the same
+    /// sentence over another room, and the record is still its own.
+    reserve_counted: Cell<bool>,
     /// [`ModelStepExecutor::draft_was_busy`]: cleared at every draft's entry and set where the draft word itself was
     /// refused `PluginRefused` with `BUSY`. A fenced device, a lost worker, a panic and the host's own refusals are
     /// other variants and leave it clear, so each gives the drafter up. **A terminal `BUSY` is not told apart**: it
@@ -5097,6 +5113,7 @@ impl AdapterModelStepExecutor {
             exhausted_record: RefCell::new(None),
             reserve_record: RefCell::new(None),
             reserve_answer: Cell::new(None),
+            reserve_counted: Cell::new(false),
             draft_busy: std::cell::Cell::new(false),
             draft_refusals: crate::draft_refusals::DraftRefusals::default(),
             drafter_name: None,
@@ -12380,6 +12397,15 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         slot: RequestSlotId,
         positions: usize,
     ) -> ServingResult<Option<(usize, usize)>> {
+        self.reserve_seat_beside(slot, positions, 0)
+    }
+
+    fn reserve_seat_beside(
+        &mut self,
+        slot: RequestSlotId,
+        positions: usize,
+        waiting: usize,
+    ) -> ServingResult<Option<(usize, usize)>> {
         // A seat with a chained step in flight refuses a reservation (`BUSY`, ABI 44): the round
         // is settled first, cut back or adopted, as every other word on the seat settles it.
         // **A promise given back (its request ended) keeps the round's other steps** (ADR-0062 amendment of
@@ -12406,11 +12432,14 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         if self.model_binding.is_none() {
             return Ok(None);
         }
-        let seat = self.seat_context(slot)?;
+        let mut seat = self.seat_context(slot)?;
+        // (a count past the bound is refused by the word's own admission, never cut here)
+        seat.waiting = u32::try_from(waiting).unwrap_or(u32::MAX);
         // the device's record before the word, so a record the word did not write is not read as its own
         let before = self.device_record();
         let previous = self.reserve_record.replace(None);
         let previous_answer = self.reserve_answer.replace(None);
+        let behind_a_count = self.reserve_counted.replace(false);
         match self
             .resources
             .execution()
@@ -12433,12 +12462,23 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
                     // the record this short answer wrote, kept with it where the word wrote one (a ring the pool could
                     // not fit, `records-short bytes=<N> need=ring`, [`ModelStepExecutor::reserve_short`])
                     let answer = (positions as u64, wanted, room);
+                    let after = self.device_record();
+                    if waiting > 0 && after == before {
+                        // (a question that wrote no record leaves what the last refusal kept for the ask behind it)
+                        self.reserve_answer.set(previous_answer);
+                        self.reserve_record.replace(previous);
+                        return Ok(Some((wanted, room)));
+                    }
                     self.reserve_answer.set(Some(answer));
                     self.reserve_record.replace(reserve_record_of(
                         before,
-                        self.device_record(),
-                        previous.filter(|_| previous_answer == Some(answer)),
+                        after,
+                        previous.filter(|_| behind_a_count || previous_answer == Some(answer)),
                     ));
+                    if waiting > 0 {
+                        self.reserve_counted.set(true);
+                        return Ok(Some((wanted, room)));
+                    }
                     self.tell(&ExecutorEvent::PoolShort {
                         slot: slot.get(),
                         positions,
@@ -20447,6 +20487,9 @@ enum Leaving {
     Synchronous,
 }
 
+/// **The prompt of a request that holds no seat yet**: who asks and its tokens, shared with the queue that holds the request.
+pub(crate) type WaitingPrompt = (RequestIdentity, std::sync::Arc<[u32]>);
+
 /// **What the room road makes the card's room for** (`SharedRuntime::reserve_or_evict`, `give_the_card_room`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RoomFor {
@@ -20457,6 +20500,9 @@ enum RoomFor {
     /// ([`crate::prefix_cache::SharedPrefixes::seen_once`]): a draft saves milliseconds, and a conversation that has to be read
     /// again waits for all of it (two R9700s, 2026-12-26: 3 of 18 fourth turns found their context gone).
     Verify,
+    /// **A promise beside requests that wait for a seat** ([`ExecutorFlowRuntime::room_beside_the_waiting`]): only from
+    /// prefixes a seating may drop at once and none of those requests would attach, and nothing is spilled for it.
+    BesideTheWaiting,
     /// **An image coming back from a tier below** (AMD's 226K disk restore of 2026-11-18): its own lead lands in the
     /// model's host store, so a cached prefix in its way is never spilled into store room the lead needs; where the store
     /// cannot hold both it leaves for the tier below (or is given back where that tier holds its image already). A 155K
@@ -23537,6 +23583,10 @@ pub struct ExecutorFlowRuntime {
     /// **The next open does not wait for a leader**: set by a server whose request has waited
     /// [`crate::prefix_cache::PREFIX_LEADER_PATIENCE`] in all, taken by that open.
     leader_hold_waived: std::cell::Cell<bool>,
+    /// The requests that hold no seat yet, without the one being seated ([`Self::note_requests_behind`]).
+    requests_behind: std::cell::Cell<usize>,
+    /// The prompts of the queued requests, those put off for a leader too ([`Self::note_requests_behind`]).
+    prompts_behind: RefCell<Vec<WaitingPrompt>>,
     /// Whether a prompt is put off for its model's side table ([`Self::put_prompts_off_for_the_side_table`]).
     puts_off_for_the_table: std::cell::Cell<bool>,
     /// **The ring rule's asks** ([`Self::reserve_for_request`]): how many requests asked room for a drafter ring
@@ -24383,6 +24433,8 @@ impl ExecutorFlowRuntime {
             caching: true,
             leader_holds: true,
             leader_hold_waived: std::cell::Cell::new(false),
+            requests_behind: std::cell::Cell::new(0),
+            prompts_behind: RefCell::new(Vec::new()),
             puts_off_for_the_table: std::cell::Cell::new(false),
             ring_asks: std::cell::Cell::new((0, 0)),
             room_given_now: std::cell::Cell::new(false),
@@ -24597,6 +24649,17 @@ impl ExecutorFlowRuntime {
     pub const fn waiting_for_prefix_leaders(mut self, holds: bool) -> Self {
         self.leader_holds = holds;
         self
+    }
+
+    /// **How many requests of this model would take a seat and hold none**, without the one being seated: told by the serving
+    /// loop at each seating and before each turn, and read by every promise until it is told again, a growing request's too.
+    /// Each promise leaves them the idle memory their seats need where cached prefixes can make its room
+    /// ([`Self::room_beside_the_waiting`]), and never one that a prompt of `prompts`, the queued requests', would attach.
+    /// More than [`SeatContextRepr::MOST_WAITING`] are told as that many.
+    pub fn note_requests_behind(&self, behind: usize, prompts: Vec<WaitingPrompt>) {
+        self.requests_behind
+            .set(behind.min(SeatContextRepr::MOST_WAITING as usize));
+        self.prompts_behind.replace(prompts);
     }
 
     /// **The next request opened does not wait for a leader** (TF-P02-120): a server calls it for a
@@ -26344,6 +26407,10 @@ impl ExecutorFlowRuntime {
         let Ok(executor) = self.executor.try_borrow() else {
             return Vec::new();
         };
+        let awaited = match room_for {
+            RoomFor::BesideTheWaiting if !candidates.is_empty() => self.prefixes_awaited(),
+            _ => std::collections::BTreeSet::new(),
+        };
         let staged_open = self.a_staged_request_is_open();
         // **a spill is weighed only within the store's room for it** (the 106K Qwen 3.8 27B turn of 2026-12-09: a store of
         // one window has none past a live request's window, so [`Self::spill_cached_prefixes`] spilled nothing, while a
@@ -26394,6 +26461,13 @@ impl ExecutorFlowRuntime {
                     .shared
                     .try_borrow()
                     .is_ok_and(|shared| shared.seen_once(handle, std::time::Duration::ZERO))
+            {
+                continue;
+            }
+            // (left out before it is weighed: what is chosen closes the gap without it)
+            if room_for == RoomFor::BesideTheWaiting
+                && (awaited.contains(&handle)
+                    || !(self.copied_below(handle) || self.never_come_back(handle)))
             {
                 continue;
             }
@@ -27567,6 +27641,12 @@ impl ExecutorFlowRuntime {
         self.cached_room(gap, RoomFor::Request)
     }
 
+    /// The cached prefixes a promise of `gap` blocks beside waiting requests would choose, for a test.
+    #[cfg(test)]
+    pub(crate) fn room_beside_the_waiting_for_test(&self, gap: usize) -> Vec<(u64, usize)> {
+        self.cached_room(gap, RoomFor::BesideTheWaiting)
+    }
+
     /// Enqueues `handle`'s export as a background move, for a test: whether it is on its way.
     #[cfg(test)]
     pub(crate) fn enqueue_demotion_for_test(&self, handle: u64) -> bool {
@@ -28719,6 +28799,34 @@ impl ExecutorFlowRuntime {
     #[cfg(test)]
     pub(crate) fn treat_prefixes_as_come_back_for_test(&self) {
         self.prefixes_come_back.set(true);
+    }
+
+    /// **Gives a promise its room from the cache where the requests behind it need the idle memory it would take** (ABI 95):
+    /// the prefixes a seating may drop at once that no queued request would attach ([`RoomFor::BesideTheWaiting`]), and only
+    /// where they close all of `gap`. Short of it none goes, and the promise takes the idle memory as it did. Said on the
+    /// room line, beside the prefixes' own.
+    fn room_beside_the_waiting(&self, gap: usize) -> ServingResult<()> {
+        let instant = self.cached_room(gap, RoomFor::BesideTheWaiting);
+        let frees = instant.iter().map(|(_, freed)| *freed).sum::<usize>();
+        if gap > 0 && frees >= gap {
+            self.reclaim_cached(&instant, "beside-the-waiting")?;
+            self.note_room_given("requests-behind", "cached-prefixes", frees);
+        }
+        Ok(())
+    }
+
+    /// The cached prefixes the queued requests would attach were each seated now ([`Self::note_requests_behind`]). Looked up
+    /// when a gap is to be closed and never kept: a seating or a publication before it changes the answer.
+    fn prefixes_awaited(&self) -> std::collections::BTreeSet<u64> {
+        let (Ok(prompts), Ok(shared)) =
+            (self.prompts_behind.try_borrow(), self.shared.try_borrow())
+        else {
+            return std::collections::BTreeSet::new();
+        };
+        prompts
+            .iter()
+            .filter_map(|(asking, tokens)| shared.would_attach(self.prefix_key(*asking)?, tokens))
+            .collect()
     }
 
     /// **Reclaims cached prefixes' card blocks at once for a seating** (ADR-0052 amendment of 2026-12-11, vLLM's evictor:
@@ -33029,7 +33137,14 @@ impl ExecutorFlowRuntime {
         // record's bytes was asked again and again, the cache exported synchronously until it could not cover them):
         // at most one give a record; a reserve still short by a record of no fewer bytes gives nothing more for it
         let mut ring_given: Option<u64> = None;
+        // **asked first beside the requests behind it** (ABI 95), once: what comes back short is a question of the cache alone
+        // ([`Self::room_beside_the_waiting`]), and every ask after it is the promise as it always was
+        let mut waiting = match room_for {
+            RoomFor::Request => self.requests_behind.get(),
+            _ => 0,
+        };
         loop {
+            let beside = std::mem::take(&mut waiting);
             let short = self
                 .executor
                 .try_borrow_mut()
@@ -33037,16 +33152,28 @@ impl ExecutorFlowRuntime {
                     subject: "the executor",
                     reason: "was running a step when a seat was reserved".to_owned(),
                 })?
-                .reserve_seat(slot, positions)?;
+                .reserve_seat_beside(slot, positions, beside)?;
+            let over_the_old_context = |wanted: usize| {
+                self.executor.try_borrow().is_ok_and(|executor| {
+                    let blocks = executor.promise_blocks(positions);
+                    blocks > 0 && wanted.saturating_add(executor.held_blocks(slot)) > blocks
+                })
+            };
+            // (nothing below sees a short answer to the count: not the old context, the ring's record nor a refusal)
+            if beside > 0
+                && let Some((wanted, room)) = short
+            {
+                if self.old_context.get() != OldContext::Watched || !over_the_old_context(wanted) {
+                    self.room_beside_the_waiting(wanted.saturating_sub(room))?;
+                }
+                continue;
+            }
             // **a short answer priced over the context the open is about to drop gives nothing** ([`OldContext`]): the
             // open cuts the seat and asks again
             // (read at the first short answer alone: one after a give is the room's)
             if let Some((wanted, room)) = short
                 && self.old_context.replace(OldContext::Unwatched) == OldContext::Watched
-                && self.executor.try_borrow().is_ok_and(|executor| {
-                    let blocks = executor.promise_blocks(positions);
-                    blocks > 0 && wanted.saturating_add(executor.held_blocks(slot)) > blocks
-                })
+                && over_the_old_context(wanted)
             {
                 self.old_context.set(OldContext::Priced);
                 return Err(ServingRefusal::KvPoolExhausted {

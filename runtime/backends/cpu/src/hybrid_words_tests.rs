@@ -229,7 +229,7 @@ impl Served {
             model: self.model,
             workspace: self.workspace,
             slot,
-            reserved: 0,
+            waiting: 0,
         }
     }
 
@@ -979,7 +979,7 @@ mod real {
             model: model_handle,
             workspace: pair.workspace,
             slot: 0,
-            reserved: 0,
+            waiting: 0,
         };
         adapter
             .bind_model(executable, &seat)

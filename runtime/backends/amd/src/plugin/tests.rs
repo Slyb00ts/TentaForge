@@ -4336,7 +4336,7 @@ fn two_models_on_one_card_answer_their_own_rows() {
                     model: model_a,
                     workspace: workspace_a,
                     slot: 0,
-                    reserved: 0,
+                    waiting: 0,
                 },
             )
             .expect("the executable names model A");
@@ -4402,7 +4402,7 @@ fn two_models_on_one_card_answer_their_own_rows() {
                 model: model_b,
                 workspace: workspace_b,
                 slot: 0,
-                reserved: 0,
+                waiting: 0,
             },
         )
         .expect("the second executable names model B");
@@ -4420,7 +4420,7 @@ fn two_models_on_one_card_answer_their_own_rows() {
                 model: model_a,
                 workspace: workspace_a,
                 slot: 0,
-                reserved: 0,
+                waiting: 0,
             },
             0,
         )
@@ -4463,7 +4463,7 @@ fn two_models_on_one_card_answer_their_own_rows() {
                 model: model_b,
                 workspace: workspace_b,
                 slot: 0,
-                reserved: 0,
+                waiting: 0,
             },
             0,
         )
@@ -5721,7 +5721,7 @@ fn a_mean_past_one_pass_of_a_causal_model_is_invalid_and_the_model_still_encodes
         model,
         workspace,
         slot: 0,
-        reserved: 0,
+        waiting: 0,
     };
     executor::backend()
         .bind_model(executable, &seat)
@@ -5885,7 +5885,7 @@ fn gemma_vocabulary_refusal_preserves_seats_and_the_model_still_embeds() {
         model,
         workspace,
         slot: 0,
-        reserved: 0,
+        waiting: 0,
     };
     executor::backend()
         .bind_model(executable, &seat)
@@ -6129,7 +6129,7 @@ fn the_speech_window_is_declared_and_refuses_a_seat_with_no_workspace() {
         model: ModelHandle::NULL,
         workspace: WorkspaceHandle::NULL,
         slot: 0,
-        reserved: 0,
+        waiting: 0,
     };
     let encode = super::executor::encode_features_unlocked(
         ExecutableHandle::NULL,
@@ -6209,7 +6209,7 @@ fn the_greedy_rows_group_is_declared_and_refuses_a_seat_with_no_workspace() {
         model: ModelHandle::NULL,
         workspace: WorkspaceHandle::NULL,
         slot: 0,
-        reserved: 0,
+        waiting: 0,
     };
     let step = BatchedStepRepr {
         struct_size: std::mem::size_of::<BatchedStepRepr>(),

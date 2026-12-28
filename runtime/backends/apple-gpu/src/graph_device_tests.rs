@@ -1656,7 +1656,7 @@ fn two_graph_calls_in_flight_answer_the_runs_alone() {
         model,
         workspace: answer.workspace,
         slot,
-        reserved: 0,
+        waiting: 0,
     };
     let busy = |result: tenta_device::plugin::PluginResult<HeadAnswers>| matches!(result, Err(ref refusal) if refusal.status() == Status::BUSY);
     let calls = [

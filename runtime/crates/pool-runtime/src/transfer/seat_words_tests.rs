@@ -136,7 +136,7 @@ fn image(slot: u32, offset: u64) -> SeatImageRepr {
             model: ModelHandle::NULL,
             workspace: WorkspaceHandle::NULL,
             slot,
-            reserved: 0,
+            waiting: 0,
         },
         start: 0,
         len: 96,

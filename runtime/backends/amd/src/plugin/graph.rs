@@ -7106,7 +7106,7 @@ pub(crate) fn claim_the_only_load(
             model: ModelHandle::new(record.model.unwrap_or(0), generation),
             workspace: WorkspaceHandle::new(record.workspace, generation),
             slot,
-            reserved: 0,
+            waiting: 0,
         }
     };
     claim(backend, &seat)
@@ -7129,7 +7129,7 @@ pub(crate) fn sealed_seats_for_a_test(backend: &AmdBackend, slot: u32) -> Vec<Se
             model: ModelHandle::new(record.model.unwrap_or(0), generation),
             workspace: WorkspaceHandle::new(record.workspace, generation),
             slot,
-            reserved: 0,
+            waiting: 0,
         })
         .collect()
 }

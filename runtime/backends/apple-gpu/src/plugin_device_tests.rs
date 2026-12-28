@@ -549,7 +549,7 @@ fn every_offered_new_work_function_is_refused_while_draining() {
         model: ModelHandle::NULL,
         workspace: WorkspaceHandle::NULL,
         slot: 0,
-        reserved: 0,
+        waiting: 0,
     };
     let prefix_context = tenta_device::plugin::repr::PrefixContextRepr {
         struct_size: std::mem::size_of::<tenta_device::plugin::repr::PrefixContextRepr>(),

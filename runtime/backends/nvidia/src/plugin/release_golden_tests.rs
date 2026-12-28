@@ -286,7 +286,7 @@ fn the_nvfp4_fp8_release_answers_its_golden_rows_alone_and_in_a_batch() {
         model: sealed,
         workspace: pair.workspace,
         slot: 0,
-        reserved: 0,
+        waiting: 0,
     };
 
     // the bodies of the words, on the sealed model

@@ -1271,7 +1271,7 @@ fn group_29_refuses_a_seat_that_names_no_workspace_and_does_not_fence() {
         model: ModelHandle::NULL,
         workspace: WorkspaceHandle::NULL,
         slot: 0,
-        reserved: 0,
+        waiting: 0,
     };
     assert!(adapter.set_snapshot_budget(&seat, 1 << 20).is_err());
     assert!(adapter.get_snapshot_store(&seat).is_err());
@@ -1299,7 +1299,7 @@ fn group_38_refuses_a_seat_that_names_no_workspace_and_does_not_fence() {
         model: ModelHandle::NULL,
         workspace: WorkspaceHandle::NULL,
         slot,
-        reserved: 0,
+        waiting: 0,
     };
     assert!(adapter.acquire_seat(&seat(0)).is_err());
     assert!(adapter.get_seat_supply(&seat(0)).is_err());

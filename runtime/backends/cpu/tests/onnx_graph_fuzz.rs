@@ -452,7 +452,7 @@ impl Plugin {
             model: loaded.model,
             workspace: loaded.workspace,
             slot,
-            reserved: 0,
+            waiting: 0,
         }
     }
 }

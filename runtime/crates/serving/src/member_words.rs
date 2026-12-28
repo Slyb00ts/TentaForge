@@ -38,6 +38,7 @@ use crate::execute::{BackendDeclarations, BatchedStep, DraftRun, ModelStepExecut
 use std::io;
 use std::time::Duration;
 use tenta_core_types::DeviceAttestation;
+use tenta_device::plugin::repr::SeatContextRepr;
 use tenta_executor::slot::RequestSlotId;
 use tenta_request_runtime::intake::PinnedVersions;
 
@@ -60,6 +61,7 @@ pub enum MirroredWord {
     ReserveSeat {
         slot: u32,
         positions: u64,
+        waiting: u32,
     },
     ReleaseSeat {
         slot: u32,
@@ -235,7 +237,11 @@ impl MirroredWord {
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let writer = match self {
-            Self::ReserveSeat { slot, positions } => Writer::tag(1).u32(*slot).u64(*positions),
+            Self::ReserveSeat {
+                slot,
+                positions,
+                waiting,
+            } => Writer::tag(1).u32(*slot).u64(*positions).u32(*waiting),
             Self::ReleaseSeat { slot } => Writer::tag(2).u32(*slot),
             Self::TruncateSeat { slot, positions } => Writer::tag(3).u32(*slot).u64(*positions),
             Self::Prefill {
@@ -311,6 +317,14 @@ impl MirroredWord {
             1 => Self::ReserveSeat {
                 slot: reader.u32()?,
                 positions: reader.u64()?,
+                waiting: match reader.u32()? {
+                    waiting if waiting <= SeatContextRepr::MOST_WAITING => waiting,
+                    _ => {
+                        return Err(malformed(
+                            "a seat beside more waiting requests than a word tells",
+                        ));
+                    }
+                },
             },
             2 => Self::ReleaseSeat {
                 slot: reader.u32()?,
@@ -405,6 +419,7 @@ impl MirroredWord {
     pub fn admit(&self) -> io::Result<()> {
         let tokens = |tokens: &[u32]| tokens.len() <= MAX_WORD_TOKENS;
         let fits = match self {
+            Self::ReserveSeat { waiting, .. } => *waiting <= SeatContextRepr::MOST_WAITING,
             Self::Prefill { tokens: held, .. } => tokens(held),
             Self::DecodeBatched { steps } => steps.len() <= MAX_WORD_RUNS,
             Self::Verify { run } => tokens(&run.2),
@@ -442,8 +457,9 @@ impl MirroredWord {
             Self::ReserveSeat {
                 slot: seat,
                 positions,
+                waiting,
             } => executor
-                .reserve_seat(slot(*seat), width(*positions))
+                .reserve_seat_beside(slot(*seat), width(*positions), *waiting as usize)
                 .map(drop),
             Self::ReleaseSeat { slot: seat } => executor.release_seat(slot(*seat)),
             Self::TruncateSeat {
@@ -792,12 +808,23 @@ impl<E: ModelStepExecutor> ModelStepExecutor for MirroredExecutor<E> {
         slot: RequestSlotId,
         positions: usize,
     ) -> ServingResult<Option<(usize, usize)>> {
+        self.reserve_seat_beside(slot, positions, 0)
+    }
+
+    fn reserve_seat_beside(
+        &mut self,
+        slot: RequestSlotId,
+        positions: usize,
+        waiting: usize,
+    ) -> ServingResult<Option<(usize, usize)>> {
+        // (every member is asked beside the same requests, so one that is short is short on all before any gives)
         self.run(
             &MirroredWord::ReserveSeat {
                 slot: slot.get(),
                 positions: positions as u64,
+                waiting: u32::try_from(waiting).unwrap_or(u32::MAX),
             },
-            |inner| inner.reserve_seat(slot, positions),
+            |inner| inner.reserve_seat_beside(slot, positions, waiting),
         )
     }
 
@@ -1159,6 +1186,7 @@ mod tests {
             MirroredWord::ReserveSeat {
                 slot: 1,
                 positions: 4096,
+                waiting: 3,
             },
             MirroredWord::ReleaseSeat { slot: 2 },
             MirroredWord::TruncateSeat {
@@ -1252,6 +1280,19 @@ mod tests {
         assert!(MirroredWord::decode(&claims).is_err());
         let past = Writer::tag(6).u64((MAX_WORD_RUNS + 1) as u64).0;
         assert!(MirroredWord::decode(&past).is_err());
+        // a count of waiting requests past the seat's own bound is refused on both sides, never cut to it
+        for (waiting, crosses) in [
+            (SeatContextRepr::MOST_WAITING, true),
+            (SeatContextRepr::MOST_WAITING + 1, false),
+        ] {
+            let word = MirroredWord::ReserveSeat {
+                slot: 1,
+                positions: 64,
+                waiting,
+            };
+            assert_eq!(word.admit().is_ok(), crosses);
+            assert_eq!(MirroredWord::decode(&word.encode()).is_ok(), crosses);
+        }
     }
 
     /// The declarations of a one-seat test executor (`tests::ScriptedSteps`').
@@ -1713,6 +1754,7 @@ mod tests {
             MirroredWord::ReserveSeat {
                 slot: 0,
                 positions: 8,
+                waiting: 0,
             },
             MirroredWord::Decode {
                 slot: 0,

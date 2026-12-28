@@ -4380,6 +4380,46 @@ const fn after_seating(
     }
 }
 
+/// **Tells `runtime` of the requests that wait beside the one it is asked for** (ABI 95): how many of `queue` would take a seat
+/// now, `nobody` of the model in flight or somebody, and, where any would, every queued generation prompt read so far.
+fn tell_requests_behind<'queue>(
+    queue: impl Iterator<Item = &'queue Waiting> + Clone,
+    put_off: &std::collections::HashMap<u64, PutOff>,
+    nobody: bool,
+    runtime: &tenta_serving::ExecutorFlowRuntime,
+) {
+    let (epoch, coming) = (runtime.prefix_leader_epoch(), runtime.side_table_coming());
+    let behind = would_take_a_seat(
+        queue
+            .clone()
+            .map(|client| (client.ticket, client.request.service())),
+        put_off,
+        |wait| wait.stands(epoch, nobody, coming),
+    );
+    let prompts = queue
+        .filter(|client| {
+            behind > 0 && client.request.service() == tenta_serving::ServiceClass::Generation
+        })
+        .filter_map(|client| client.routing.as_ref())
+        .map(|routing| (routing.asking, std::sync::Arc::clone(&routing.tokens)))
+        .collect();
+    runtime.note_requests_behind(behind, prompts);
+}
+
+/// The requests of `queued` that would take a seat at once: not one put off for a leader's publication or a side table while
+/// that `stands`, nor an embedding or a reranking, which holds no seat past its pass.
+fn would_take_a_seat(
+    queued: impl Iterator<Item = (u64, tenta_serving::ServiceClass)>,
+    put_off: &std::collections::HashMap<u64, PutOff>,
+    stands: impl Fn(PutOff) -> bool,
+) -> usize {
+    use tenta_serving::ServiceClass::{Embedding, Reranking};
+    queued
+        .filter(|(_, service)| !matches!(service, Embedding | Reranking))
+        .filter(|(ticket, _)| !put_off.get(ticket).is_some_and(|wait| stands(*wait)))
+        .count()
+}
+
 /// **What a request put off waits for**, holding nobody behind it: it is offered a seat again once that is over, so it costs
 /// no admission work a pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5854,9 +5894,9 @@ struct Waiting {
     request: ServingRequest,
     transport: Box<dyn tenta_serving::OutputTransport>,
     seated: Seated,
-    /// What the replica router read of this request when it chose a replica (TF-P02-109): its
-    /// prompt as tokens and who asks, kept so a still-queued request can be routed again without
-    /// being encoded twice. `None` for a request of a model served alone.
+    /// What was read of this request when a replica was chosen for it (TF-P02-109) or, of a model served alone, when it
+    /// was found waiting ([`ServingHost::note_waiting`]): its prompt as tokens and who asks, kept so a still-queued request
+    /// is routed again, noted and told to the seatings before it without being encoded twice. `None` before that.
     routing: Option<Routing>,
 }
 
@@ -5871,10 +5911,10 @@ struct RoundHeld<'round> {
     blocked: &'round [Option<usize>],
 }
 
-/// **What a replica router knows of one request**: the encoded prompt and the identity its prefix
+/// **What was read of one request before its seat**: the encoded prompt and the identity its prefix
 /// scope is read under.
 struct Routing {
-    tokens: Vec<u32>,
+    tokens: std::sync::Arc<[u32]>,
     asking: tenta_serving::execute::RequestIdentity,
 }
 
@@ -6804,14 +6844,15 @@ impl ServingHost {
     ) -> Option<Routing> {
         // the tokens its gatherer encoded where these ports made them, never a second encode on the loop
         let tokens = match request.gathered_tokens(&ports[index]) {
-            Some(tokens) => tokens.to_vec(),
+            Some(tokens) => std::sync::Arc::from(tokens),
             None => ports[index]
                 .template()
                 .and_then(|template| {
                     template.render_with(request.turns(), &request.render_context())
                 })
                 .and_then(|rendered| ports[index].encoder()?.encode(&rendered))
-                .ok()?,
+                .ok()?
+                .into(),
         };
         let tenant = drivers[index]
             .credential_tenant(
@@ -6831,11 +6872,11 @@ impl ServingHost {
     }
 
     /// **Notes a waiting request's prompt in composition `index`'s prefix cache, once**
-    /// (TF-P02-133): encoded by the router's reading when it has one, else read here.
+    /// (TF-P02-133), read where the router did not and kept ([`Waiting::routing`]).
     #[allow(clippy::too_many_arguments)]
     fn note_waiting(
         index: usize,
-        client: &Waiting,
+        client: &mut Waiting,
         noted: &mut std::collections::HashSet<u64>,
         ports: &[InstalledPorts<'_>],
         assemblies: &mut [std::cell::RefMut<'_, Assembly>],
@@ -6848,15 +6889,14 @@ impl ServingHost {
             return;
         }
         let span = tenta_serving::hot_trace::Span::start();
-        let read = match client.routing.as_ref() {
-            Some(routing) => Some((routing.asking, routing.tokens.clone())),
-            None => Self::prompt_routing(index, &client.request, ports, assemblies, drivers, clock)
-                .map(|routing| (routing.asking, routing.tokens)),
-        };
-        if let Some((asking, tokens)) = read {
+        if client.routing.is_none() {
+            client.routing =
+                Self::prompt_routing(index, &client.request, ports, assemblies, drivers, clock);
+        }
+        if let Some(routing) = client.routing.as_ref() {
             assemblies[index]
                 .runtime
-                .note_prompt_arrival(asking, &tokens);
+                .note_prompt_arrival(routing.asking, &routing.tokens);
         }
         span.stop(tenta_serving::hot_trace::Point::ServeNotePrompt);
     }
@@ -7873,7 +7913,7 @@ impl ServingHost {
                 });
                 if will_wait
                     && assemblies[index].runtime.notes_prompt_arrivals()
-                    && let Some(client) = waiting[index].back()
+                    && let Some(client) = waiting[index].back_mut()
                 {
                     Self::note_waiting(
                         index,
@@ -8030,6 +8070,28 @@ impl ServingHost {
                     else {
                         break;
                     };
+                    // **Who waits beside this one is told at every seating**: one before it may have been put off, handed
+                    // back, or published what one behind it attaches. A prompt nobody noted yet is noted first, so that no
+                    // prefix it would attach goes for this one.
+                    if assemblies[index].runtime.notes_prompt_arrivals() {
+                        for client in waiting[index].iter_mut().chain(&mut put_off) {
+                            Self::note_waiting(
+                                index,
+                                client,
+                                &mut noted[index],
+                                &ports,
+                                &mut assemblies,
+                                &drivers,
+                                clock,
+                            );
+                        }
+                    }
+                    tell_requests_behind(
+                        waiting[index].iter().chain(&put_off),
+                        &put_off_for[index],
+                        open[index].is_empty(),
+                        &assemblies[index].runtime,
+                    );
                     let Assembly {
                         runtime,
                         audit,
@@ -8723,7 +8785,7 @@ impl ServingHost {
                 // beginning now publishes it for the one queued behind it. A request seated at
                 // once is counted by its own open and costs nothing here.
                 if assemblies[index].runtime.notes_prompt_arrivals() {
-                    for client in &waiting[index] {
+                    for client in &mut waiting[index] {
                         Self::note_waiting(
                             index,
                             client,
@@ -8891,6 +8953,9 @@ impl ServingHost {
                 if let (Some(driver), Some(queue)) = (drivers.get_mut(*model), waiting.get(*model))
                 {
                     driver.note_queued(queue.len());
+                    let runtime = &assemblies[*model].runtime;
+                    let nobody = open[*model].is_empty();
+                    tell_requests_behind(queue.iter(), &put_off_for[*model], nobody, runtime);
                     driver.note_standstill(turned);
                 }
             }
@@ -10443,6 +10508,35 @@ pub(crate) mod tests {
         ] {
             assert_eq!(wait.stands(epoch, nobody, coming), stands, "{wait:?}");
         }
+    }
+
+    /// **The requests that wait for a seat are those that would take one at once**: a follower of a leader that still writes, a
+    /// request whose side table is coming and an embedding are none; a follower whose leader published is one again.
+    ///
+    /// **Mutation.** Count the whole queue: a crowd that shares a beginning and waits for its leader takes the room of cached
+    /// prefixes for seats nobody asks for yet.
+    #[test]
+    fn a_request_put_off_does_not_wait_for_a_seat() {
+        use super::{PutOff, would_take_a_seat};
+        use tenta_serving::ServiceClass::{Embedding, Generation, Reranking};
+        let put_off =
+            std::collections::HashMap::from([(4, PutOff::Leader(1)), (6, PutOff::SideTable)]);
+        let queue = [
+            (3, Generation),
+            (4, Generation),
+            (5, Embedding),
+            (6, Generation),
+            (7, Generation),
+            (8, Reranking),
+        ];
+        let count = |epoch, nobody, coming| {
+            let stands = |wait: PutOff| wait.stands(epoch, nobody, coming);
+            would_take_a_seat(queue.into_iter(), &put_off, stands)
+        };
+        assert_eq!(count(1, false, true), 2);
+        assert_eq!(count(2, false, true), 3, "the leader published");
+        assert_eq!(count(1, true, true), 3, "nobody writes");
+        assert_eq!(count(2, false, false), 4, "the table came");
     }
 
     /// **A pool cut by a refused registration says why on its line, and no other line carries the word** (AMD's

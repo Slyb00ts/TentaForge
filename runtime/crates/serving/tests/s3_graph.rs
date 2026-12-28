@@ -1071,7 +1071,7 @@ fn c10_a_release_while_a_run_holds_a_slot_is_busy() {
         model: graph.model().handle(),
         workspace: graph.workspace().handle(),
         slot: 0,
-        reserved: 0,
+        waiting: 0,
     };
     // A run held open: the slot claimed as `run_graph` claims it, with the lock released.
     let held = tenta_backend_cpu::graph::claim(&mut tenta_backend_cpu::executor::backend(), &seat)
@@ -1980,7 +1980,7 @@ fn a_short_output_is_refused_before_any_output_is_written() {
         model: graph.model().handle(),
         workspace: graph.workspace().handle(),
         slot: 0,
-        reserved: 0,
+        waiting: 0,
     };
     let tables = tenta_backend_cpu::plugin::tables();
     let api = tables

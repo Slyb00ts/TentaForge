@@ -1453,7 +1453,7 @@ impl HeldDrafter {
             model: binding.model,
             workspace: binding.workspace,
             slot: 0,
-            reserved: 0,
+            waiting: 0,
         };
         let target = context_of(&session.sealed.binding);
         execution
@@ -8282,7 +8282,7 @@ impl PluginHost {
                 model: binding.model,
                 workspace: binding.workspace,
                 slot: 0,
-                reserved: 0,
+                waiting: 0,
             })
             .map_err(|error| refusal(format!("asking the tower's seat region: {error}")))?;
         if region.needs_cross != 1 || region.cross_positions == 0 {

@@ -2661,7 +2661,7 @@ fn stream_weights(
                 model: model.handle(),
                 workspace: workspace.handle(),
                 slot: 0,
-                reserved: 0,
+                waiting: 0,
             };
             let disk_load = (
                 execution

@@ -2856,6 +2856,18 @@ impl LoadedModel {
         slot: u32,
         positions: u64,
     ) -> AmdPluginResult<Option<(usize, usize)>> {
+        self.reserve_seat_beside(slot, positions, 0)
+    }
+
+    /// **[`Self::reserve_seat`] beside `waiting` requests that hold no seat** (ABI 95): admitted as any promise is, then short with
+    /// nothing taken where it would take the memory they need. NemoChonk Nano's idle records and its blocks share theirs; every
+    /// other engine keeps none for anybody.
+    pub fn reserve_seat_beside(
+        &mut self,
+        slot: u32,
+        positions: u64,
+        waiting: u32,
+    ) -> AmdPluginResult<Option<(usize, usize)>> {
         let seat = self.seat_of(slot)?;
         // Giving the promise back is how a seat is released; anything else waits for the commit.
         if positions != 0 {
@@ -2899,7 +2911,7 @@ impl LoadedModel {
                 Ok(None)
             }
             ResidentEngine::Nano(pair) => {
-                let promised = pair.reserve(seat.index(), positions);
+                let promised = pair.reserve(seat.index(), positions, waiting as usize);
                 return super::nano::fencing(&mut self.fenced, promised);
             }
             ResidentEngine::Dense(engine) => engine.reserve_sequence(seat, positions),

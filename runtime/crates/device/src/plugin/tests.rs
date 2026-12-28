@@ -3382,7 +3382,7 @@ fn abi33_refuses_other_versions() {
         tables
     };
     let mismatch = |declared: u32| PluginRefusal::AbiVersionMismatch {
-        supported: AbiVersion(94),
+        supported: AbiVersion(95),
         declared: AbiVersion(declared),
     };
     let size_mismatch = |declared: usize| PluginRefusal::StructSizeMismatch {
@@ -3582,7 +3582,9 @@ fn abi33_refuses_other_versions() {
         ("v92, 2520 bytes", with(92, 2520), mismatch(92)),
         ("v93, 2512 bytes", with(93, 2512), mismatch(93)),
         ("v93, 2520 bytes", with(93, 2520), mismatch(93)),
-        ("v94, 2512 bytes", with(94, 2512), size_mismatch(2512)),
+        ("v94, 2512 bytes", with(94, 2512), mismatch(94)),
+        ("v94, 2520 bytes", with(94, 2520), mismatch(94)),
+        ("v95, 2512 bytes", with(95, 2512), size_mismatch(2512)),
         ("v46, 2048 bytes", with(46, 2048), mismatch(46)),
         ("v47, 2048 bytes", with(47, 2048), mismatch(47)),
         ("v46, 2016 bytes", with(46, 2016), mismatch(46)),
@@ -3618,7 +3620,7 @@ fn abi33_refuses_other_versions() {
             "{case}: InProcessAdapter::new"
         );
     }
-    assert_eq!(with(94, 2520).admit(), Ok(()));
+    assert_eq!(with(95, 2520).admit(), Ok(()));
 }
 
 #[test]
@@ -5033,8 +5035,8 @@ fn model_encode_group_function_and_predicate_are_one_row() {
 #[test]
 fn abi33_layout_rows_and_version_are_pinned() {
     // W04.
-    assert_eq!(PLUGIN_ABI_VERSION, 94);
-    assert_eq!(AbiVersion::SUPPORTED, AbiVersion(94));
+    assert_eq!(PLUGIN_ABI_VERSION, 95);
+    assert_eq!(AbiVersion::SUPPORTED, AbiVersion(95));
     let pinned = crate::plugin::layout::PINNED_LAYOUT;
     let expected = [
         ("Status", 4, 4),
@@ -18118,7 +18120,7 @@ fn seat_and_prefix(
             model,
             workspace,
             slot,
-            reserved: 0,
+            waiting: 0,
         },
         PrefixContextRepr {
             struct_size: std::mem::size_of::<PrefixContextRepr>(),
@@ -20153,6 +20155,36 @@ fn a_held_prompt_chunk_run_is_left_alone() {
             Ok(0)
         );
         assert_eq!(fixture::held_chunk_run_segments(), None);
+        assert!(!adapter.terminally_fenced());
+    }
+}
+
+/// **A promise is the same whoever waits** (ABI 95, check 76's judge on the fixture): granted beside 31 requests where their
+/// blocks are free, a question where they are not, and the judge names a device that answers another prompt word and one that
+/// records the promise it answered short.
+///
+/// **Mutation.** The judge leaving out the prompt word, or what stands after a short answer: this fails.
+#[test]
+fn a_count_of_waiting_requests_changes_no_promise() {
+    let _lock = fixture::behaviour_lock();
+    let all = fixture::FIXTURE_POOL_BLOCKS;
+    for (kept, narrows, keeps, judged) in [
+        (0, false, false, Some(true)),
+        (all, false, false, Some(false)),
+        (0, true, false, None),
+        (all, false, true, None),
+    ] {
+        fixture::configure(Behaviour {
+            blocks_for_each_waiting: kept,
+            narrows_beside_waiting: narrows,
+            keeps_a_short_promise: keeps,
+            ..Behaviour::conforming()
+        });
+        let mut adapter = fresh_adapter(1);
+        let (model, workspace, context, _) = seal_a_fixture_model(&mut adapter);
+        let (seat, _) = seat_and_prefix(model, workspace, &context, 0, 5, 16);
+        let answer = super::conformance::a_count_changes_no_promise(&mut adapter, &seat, 32, 31);
+        assert_eq!(answer.as_ref().ok().copied(), judged, "{answer:?}");
         assert!(!adapter.terminally_fenced());
     }
 }
@@ -24639,7 +24671,7 @@ fn a_verifying_plugin_may_leave_the_drafting_words_null() {
         model: super::repr::ModelHandle::NULL,
         workspace: WorkspaceHandle::NULL,
         slot: 0,
-        reserved: 0,
+        waiting: 0,
     };
     let mut proposals = [0_u32; 2];
     match adapter.draft(ExecutableHandle::NULL, &seat, 1, &mut proposals) {
@@ -27412,7 +27444,7 @@ fn drive_recurrent_snapshots(adapter: &mut dyn WorkerTransport) -> Vec<String> {
             .map(|answer| answer.pages)
     ));
     let mut malformed = seat;
-    malformed.reserved = 1;
+    malformed.waiting = 1;
     answers.push(format!(
         "store_malformed_seat={:?}",
         adapter
@@ -28946,7 +28978,7 @@ fn a_seat_image_is_held_to_its_rules() {
         model: ModelHandle::NULL,
         workspace: WorkspaceHandle::NULL,
         slot: 3,
-        reserved: 0,
+        waiting: 0,
     };
     let query = seat_image(seat, (16, 32), (0, 0));
     let read = seat_image(seat, (16, 32), (100, 304));
@@ -28987,12 +29019,9 @@ fn a_seat_image_is_held_to_its_rules() {
             export,
         ),
         (
-            "seat reserved word",
+            "requests that wait in a word of no seat",
             Image {
-                seat: SeatContextRepr {
-                    reserved: 1,
-                    ..seat
-                },
+                seat: SeatContextRepr { waiting: 1, ..seat },
                 ..window
             },
             import,
@@ -29205,7 +29234,7 @@ fn seat_image_representations_round_trip_on_the_wire() {
         model: ModelHandle::new(0x51, 2),
         workspace: WorkspaceHandle::new(0x52, 3),
         slot: 4,
-        reserved: 0,
+        waiting: 0,
     };
     let image = super::repr::SeatImageRepr {
         flags: super::repr::SeatImageRepr::FLAG_WITH_DRAFTER,
@@ -33977,7 +34006,7 @@ fn attach_tower_admission_refuses_the_hostile_pair() {
         model: super::repr::ModelHandle::new(11, 1),
         workspace: WorkspaceHandle::new(12, 1),
         slot: 0,
-        reserved: 0,
+        waiting: 0,
     };
     let tower = SeatContextRepr {
         model: super::repr::ModelHandle::new(21, 1),
@@ -36120,7 +36149,7 @@ fn an_oversized_stage_is_refused_before_the_bridge_writes_a_frame() {
         model: super::repr::ModelHandle::NULL,
         workspace: WorkspaceHandle::NULL,
         slot: 0,
-        reserved: 0,
+        waiting: 0,
     };
     assert_eq!(
         client.stage_side_rows(&workspace, &payload),

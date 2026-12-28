@@ -306,8 +306,8 @@ fn a_state_is_kept_in_a_pool_that_was_warmed() {
     };
     assert!(target.acquire(0).unwrap());
     for _ in 0..2 {
-        assert!(target.promise(0, whole).unwrap().is_none());
-        assert!(target.promise(0, 0).unwrap().is_none());
+        assert!(target.promise(0, whole, 0).unwrap().is_none());
+        assert!(target.promise(0, 0, 0).unwrap().is_none());
         let plain = answered(&mut target, None);
         for _ in 0..2 {
             assert_eq!(answered(&mut target, Some(1024)), plain);
@@ -328,12 +328,80 @@ fn a_state_is_kept_in_a_pool_that_was_warmed() {
         target.reset(0).unwrap();
         target.drop_prefix(&handle.blocks).unwrap();
         // the whole pool is one seat's again
-        assert!(target.promise(0, whole).unwrap().is_none());
+        assert!(target.promise(0, whole, 0).unwrap().is_none());
         assert!(!target.seats.is_kept(0, 1024));
         // with no block idle there is no memory for a record, and the prompt is the same
         assert_eq!(answered(&mut target, Some(1024)), plain);
         assert!(!target.seats.is_kept(0, 1024));
     }
+}
+
+/// **A promise beside requests that wait leaves them their records**: the most it is granted beside `waiting` of them leaves so many
+/// seats a record each with no block given back, also where part of its room is lent to the wide blocks; one block more is short
+/// with nothing taken, and with nobody waiting the whole room is there as before.
+///
+/// **Mutations caught.** Idle records counted as room beside those who wait: the last of them finds none. What is lent not taken
+/// back before the promise: the same, in the turns that lent it.
+#[test]
+#[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"]
+fn a_promise_leaves_the_records_of_those_who_wait() {
+    const SEATS: usize = 8;
+    const WINDOW: usize = 1 << 18;
+    // Less than one seat's window needs, and more than all records and the wide blocks do.
+    const BUDGET: u64 = 832 << 20;
+    let (mut target, _) = loaded_under(UNIT_FILE, usize::MAX, true, (SEATS, WINDOW), Some(BUDGET));
+    let positions = |blocks: usize| blocks * BLOCK_POSITIONS;
+    let mut lent = 0;
+    for lends in [false, true] {
+        let mut before = usize::MAX;
+        for waiting in 0..SEATS {
+            for seat in 0..SEATS {
+                assert!(target.acquire(seat).unwrap());
+            }
+            for seat in 1..SEATS {
+                target.retire(seat).unwrap();
+            }
+            if lends && target.widens().unwrap() {
+                lent += 1;
+            }
+            let wide = target.wide();
+            let whole = target.blocks()[1];
+            assert!(
+                positions(whole) < WINDOW,
+                "a budget for all {whole} blocks a seat may have"
+            );
+            let short = target.seats.missing_beside(0, positions(whole), waiting);
+            let most = short.map_or(whole, |short| short.free);
+            assert_eq!(short.is_none(), waiting == 0);
+            assert!(
+                most > 0 && most < before,
+                "{most} beside {waiting}, {before} beside one less"
+            );
+            before = most;
+            if waiting > 0 {
+                let missing = target.promise(0, positions(whole), waiting).unwrap();
+                assert_eq!(missing.map(|short| short.free), Some(most));
+                assert_eq!(target.blocks()[1], whole, "a question took something");
+                assert_eq!(target.wide(), wide, "a question took what is lent back");
+            }
+            let granted = target.promise(0, positions(most), waiting).unwrap();
+            assert!(granted.is_none());
+            for seat in 1..=waiting {
+                assert!(
+                    target.acquire(seat).unwrap(),
+                    "seat {seat} of {waiting} that waited"
+                );
+            }
+            assert_eq!(target.held_blocks(0), most);
+            for seat in 1..=waiting {
+                target.retire(seat).unwrap();
+            }
+            // with nobody waiting the seat has the records' memory too
+            assert!(target.promise(0, positions(whole), 0).unwrap().is_none());
+            assert!(target.promise(0, 0, 0).unwrap().is_none());
+        }
+    }
+    assert!(lent > 0, "nothing was lent to the wide blocks");
 }
 
 /// The time a state inside the last pass costs a prompt, and the time a pass of its own for the rows behind it does. A

@@ -1329,11 +1329,17 @@ pub struct SeatContextRepr {
     pub workspace: WorkspaceHandle,
     /// `RequestSlotId::get()`.
     pub slot: u32,
-    /// Must be zero.
-    pub reserved: u32,
+    /// **The requests queued for a seat of this model behind the one the word is for** (ABI 95), in `reserve_seat` and zero in
+    /// every other word. A device may answer such a promise short, with nothing taken, where it would take the idle memory those
+    /// requests need for their seats. The host then gives of what it caches, and asks once more with none waiting before it
+    /// calls the request short. A promise granted with a count is one granted with none, and no text and no bit follows it.
+    pub waiting: u32,
 }
 
 impl SeatContextRepr {
+    /// The most requests a word may say wait; one that says more is refused. A host that queues more says this many.
+    pub const MOST_WAITING: u32 = 1_024;
+
     pub fn admit(&self, function: GroupFunction) -> PluginResult<()> {
         let malformed = || PluginRefusal::MalformedBuffer { function };
         crate::plugin::version::admit_struct_size(
@@ -1342,7 +1348,8 @@ impl SeatContextRepr {
             self.struct_size,
         )
         .map_err(|_| malformed())?;
-        if self.reserved != 0
+        if (self.waiting != 0 && function != GroupFunction::ReserveSeat)
+            || self.waiting > Self::MOST_WAITING
             || self.device_incarnation == 0
             || self.security.security_context == 0
             || self.security.tenant == 0

@@ -75,7 +75,7 @@ fn seat(device: DeviceHandle, workspace: WorkspaceHandle) -> SeatContextRepr {
         model: ModelHandle::new(MODEL, workspace.generation()),
         workspace,
         slot: 0,
-        reserved: 0,
+        waiting: 0,
     }
 }
 

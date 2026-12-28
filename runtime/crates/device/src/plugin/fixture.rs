@@ -92,6 +92,14 @@ pub struct Behaviour {
     /// **The segments a prompt chunk run carrying a cut budget takes** (ABI 93): every segment but the last answers the
     /// ordinary `BUSY` recorded [`crate::plugin::repr::PROMPT_PASS_CUT`] with nothing written. Zero or one writes it whole.
     pub chunk_run_segments: u32,
+    /// The blocks a promise leaves each request it is told waits (`SeatContextRepr::waiting`); zero for a device that keeps none.
+    pub blocks_for_each_waiting: u64,
+    /// Whether a promise granted beside a request that waits answers another prompt word: the fault check 76 is for.
+    pub narrows_beside_waiting: bool,
+    /// Whether a promise answered short beside a request that waits is recorded on its seat all the same.
+    pub keeps_a_short_promise: bool,
+    /// The sentence a short promise records, as a device whose ring does not fit names it.
+    pub short_promise_record: Option<&'static str>,
     /// `create` unwinds.
     pub panic_on_create: bool,
     /// `submit` unwinds.
@@ -416,6 +424,10 @@ impl Behaviour {
             chunk_run_fault: None,
             chunk_run_lie: None,
             chunk_run_segments: 0,
+            blocks_for_each_waiting: 0,
+            narrows_beside_waiting: false,
+            keeps_a_short_promise: false,
+            short_promise_record: None,
             panic_on_create: false,
             panic_on_submit: false,
             panic_in_callback: false,
@@ -5284,16 +5296,22 @@ extern "C" fn reserve_seat(
             .map(|(_, record)| record.blocks)
             .sum();
         let available = FIXTURE_POOL_BLOCKS.saturating_sub(held_elsewhere);
+        let kept = state.behaviour.blocks_for_each_waiting * u64::from(seat.waiting);
+        let narrowed = state.behaviour.narrows_beside_waiting && seat.waiting > 0;
+        let available = available.saturating_sub(kept);
         let granted = wanted <= available;
-        if granted {
+        if granted || (state.behaviour.keeps_a_short_promise && seat.waiting > 0) {
             let record = state.seats.entry(key).or_default();
             record.blocks = wanted;
             record.promised = wanted;
+        } else if let Some(sentence) = state.behaviour.short_promise_record {
+            let memory = crate::plugin::repr::RefusalReasonRepr::MEMORY;
+            state.last_refusal = Some((memory, sentence.to_owned()));
         }
         let answer = SeatReservationRepr {
             struct_size: std::mem::size_of::<SeatReservationRepr>(),
             granted: u32::from(granted),
-            prompt_word: 0,
+            prompt_word: u32::from(granted && narrowed),
             blocks_wanted: wanted,
             blocks_available: available,
         };
@@ -9612,7 +9630,7 @@ fn fixture_prefix_move(
             model: share.model,
             workspace: share.workspace,
             slot: share.slot,
-            reserved: 0,
+            waiting: 0,
         };
         let named = crate::plugin::repr::PrefixTransferRepr { offset: 0, ..whole };
         if let Some(status) = fixture_import_window(
@@ -9682,7 +9700,7 @@ fn fixture_prefix_move(
                 model: share.model,
                 workspace: share.workspace,
                 slot: share.slot,
-                reserved: 0,
+                waiting: 0,
             }),
             positions: if export { 0 } else { answer },
             landed: answer != 0,

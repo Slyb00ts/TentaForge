@@ -985,7 +985,7 @@ fn retained_parameter_vectors_are_backed_and_refunded_at_each_actual_owner_front
             model,
             workspace: pair.workspace,
             slot: 0,
-            reserved: 0,
+            waiting: 0,
         };
         let ledger = encoder_runtime::ledger(&backend, &seat).expect("actual ledger");
         assert_eq!(ledger.weights, raw_parameters + vectors);

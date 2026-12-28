@@ -1018,13 +1018,14 @@ impl NanoResidentPair {
 
     /// Promises a seat the blocks of its first `positions` positions, no more than its window, which is all a prompt's padding
     /// may ask for beyond. The answer is the blocks of the host's size it lacks and those there are for it, with nothing
-    /// taken.
+    /// taken: also where it would take the idle records of `waiting` requests that hold no seat.
     pub(crate) fn reserve(
         &mut self,
         seat: usize,
         positions: usize,
+        waiting: usize,
     ) -> AmdPluginResult<Option<(usize, usize)>> {
-        let short = self.target.promise(seat, positions);
+        let short = self.target.promise(seat, positions, waiting);
         let short = short.map_err(|error| self.refusal(&error))?;
         Ok(short.map(|Shortage { wanted, free }| (wanted * HOST_BLOCKS, free * HOST_BLOCKS)))
     }

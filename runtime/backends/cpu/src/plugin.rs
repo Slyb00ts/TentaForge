@@ -1793,7 +1793,7 @@ fn share_seat_of(
         model: p.model,
         workspace: p.workspace,
         slot: p.slot,
-        reserved: 0,
+        waiting: 0,
     };
     encoder_runtime::seat_load(&executor::backend(), &seat, function).map_err(|e| e.status())?;
     Ok((p, seat))
@@ -3415,7 +3415,7 @@ fn prefix_seat(
         model: p.model,
         workspace: p.workspace,
         slot: p.slot,
-        reserved: 0,
+        waiting: 0,
     };
     encoder_runtime::seat_load(&executor::backend(), &seat, function).map_err(|e| e.status())?;
     Ok(seat)

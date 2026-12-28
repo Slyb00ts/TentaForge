@@ -474,7 +474,7 @@ impl Host {
             model: resident.model,
             workspace: resident.workspace,
             slot,
-            reserved: 0,
+            waiting: 0,
         }
     }
 

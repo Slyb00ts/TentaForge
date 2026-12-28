@@ -323,7 +323,7 @@ fn ask(
         model: resident,
         workspace: pair.workspace,
         slot: 0,
-        reserved: 0,
+        waiting: 0,
     };
     let mut effective = vec![Role::UNWRITTEN; PRECISION_PLAN_MAX_ROLES];
     let written = adapter

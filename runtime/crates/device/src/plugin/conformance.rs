@@ -430,11 +430,15 @@ pub enum ConformanceCheck {
     /// and the other seat's to the same words without a held run; the device crate's tests drive it on the conformance
     /// fixture.
     HeldChunkRunIsLeftAlone,
+    /// **Check 76 (ABI 95): a count of waiting requests is admitted in `reserve_seat` alone**, up to its bound. The judge
+    /// ([`a_count_changes_no_promise`]) holds a promise granted beside those requests to the one granted beside none, and a
+    /// short answer to a count to a question that took nothing; the device crate's tests drive it on the conformance fixture.
+    WaitingRequestsAreAdmitted,
 }
 
 impl ConformanceCheck {
     /// Every check, in report order.
-    pub const ALL: [Self; 75] = [
+    pub const ALL: [Self; 76] = [
         Self::CreateAndOpen,
         // Directly after create-and-open, before any call a misbehaving plugin can turn into a
         // fence, so this check never observes a fence an earlier check caused.
@@ -565,6 +569,8 @@ impl ConformanceCheck {
         Self::HoldDraftingIsAdmitted,
         // Check 75, appended in its turn (ABI 93).
         Self::HeldChunkRunIsLeftAlone,
+        // Check 76, appended in its turn (ABI 95).
+        Self::WaitingRequestsAreAdmitted,
     ];
 
     #[must_use]
@@ -661,6 +667,7 @@ impl ConformanceCheck {
             Self::TowerWindowCutAdmitted => "tower-window-cut-admitted",
             Self::HoldDraftingIsAdmitted => "hold-drafting-is-admitted",
             Self::HeldChunkRunIsLeftAlone => "held-chunk-run-is-left-alone",
+            Self::WaitingRequestsAreAdmitted => "waiting-requests-are-admitted",
         }
     }
 
@@ -1088,6 +1095,13 @@ impl ConformanceCheck {
                  model; what IS checked is the host's admission of the budget. The device crate's tests drive the judge on \
                  the conformance fixture, and each backend that stops a run keeps a permanent card test of it (ADR-0013 \
                  amendment of 2026-12-25 on a run held between its layers).",
+            ),
+            Self::WaitingRequestsAreAdmitted => Some(
+                "that a promise granted beside waiting requests is one granted with none, and that a short one took nothing. The \
+                 suite loads no model, so the word is refused before a pool is reached. What IS checked: the host's admission \
+                 of the count, that the word answers a seat of no workspace alike with one and without, and that nothing \
+                 fences. A backend that reads the count keeps a card test of both rules (ADR-0013 amendment of 2026-12-28 on \
+                 the requests that wait).",
             ),
             Self::LetGoDraftingIsAdmitted => Some(
                 "that a backend feeds its drafter nothing for a seat let go and breaks no chain for it. The suite loads \
@@ -3310,7 +3324,7 @@ fn span_seat(
         model,
         workspace,
         slot: 0,
-        reserved: 0,
+        waiting: 0,
     }
 }
 
@@ -3749,7 +3763,7 @@ fn tensor_graph_async_check(
         model,
         workspace: answer.workspace,
         slot: 0,
-        reserved: 0,
+        waiting: 0,
     };
     let solo = run_conformance_graph(adapter, &seat, 2, 2.5, 0.0, 24);
     let held = (|| {
@@ -4262,7 +4276,7 @@ pub fn seat_image_admission_holds() -> CheckOutcome {
             model: ModelHandle::NULL,
             workspace: WorkspaceHandle::NULL,
             slot: 0,
-            reserved: 0,
+            waiting: 0,
         },
         start: 16,
         len: 32,
@@ -5449,7 +5463,7 @@ fn unit_tiers_check_held<A: BackendAdapter + TrustedModelTransport + ?Sized>(
             model: ModelHandle::NULL,
             workspace: WorkspaceHandle::NULL,
             slot: 0,
-            reserved: 0,
+            waiting: 0,
         })
         .map(|_| ());
     unit_tiers_follows_declaration(
@@ -6266,7 +6280,7 @@ fn weight_streaming_check_held<A: BackendAdapter + TrustedModelTransport + ?Size
             model: ModelHandle::NULL,
             workspace: WorkspaceHandle::NULL,
             slot: 0,
-            reserved: 0,
+            waiting: 0,
         })
         .map(|_| ());
     Ok(weight_streaming_follows_declaration(
@@ -6603,7 +6617,7 @@ fn fixture_graph_check(
             model: ModelHandle::NULL,
             workspace: WorkspaceHandle::NULL,
             slot: 0,
-            reserved: 0,
+            waiting: 0,
         };
         let run = run_conformance_graph(adapter, &stray, 1, 1.0, 0.0, 12);
         return match (begun, run) {
@@ -6644,7 +6658,7 @@ fn fixture_graph_check(
         model,
         workspace: answer.workspace,
         slot: 0,
-        reserved: 0,
+        waiting: 0,
     };
     // The identity, two chained state round trips and a value-dependent extent inside its bound.
     let first = run_conformance_graph(adapter, &seat, 2, 2.5, 0.0, 24);
@@ -7119,7 +7133,7 @@ pub fn onnx_graph_pipeline_check(
         model,
         workspace: answer.workspace,
         slot: 0,
-        reserved: 0,
+        waiting: 0,
     };
     let mut positive = CheckOutcome::Held;
     for slot in [0_u32, 1] {
@@ -7326,7 +7340,7 @@ pub fn onnx_graph_async_check(
         model,
         workspace: answer.workspace,
         slot: 0,
-        reserved: 0,
+        waiting: 0,
     };
     let second_seat = SeatContextRepr { slot: 1, ..seat };
     let held = (|| {
@@ -7533,7 +7547,7 @@ pub fn onnx_graph_check(
         model,
         workspace: answer.workspace,
         slot: 0,
-        reserved: 0,
+        waiting: 0,
     };
     // Three runs chaining the state: each run's state out is the next run's state in.
     let mut positive = CheckOutcome::Held;
@@ -7835,7 +7849,7 @@ pub fn shared_graph_weights_check(
         model,
         workspace,
         slot: 0,
-        reserved: 0,
+        waiting: 0,
     };
     let seat_a = seat(model_a, a.workspace);
     let seat_b = seat(model_b, b.workspace);
@@ -8646,6 +8660,85 @@ pub fn chunk_run_cut_rules_hold() -> bool {
         && PROMPT_PASS_CUT.starts_with("a step is in flight: ")
 }
 
+/// **The host's rules for the requests that wait (check 76, ABI 95)**: `reserve_seat` carries up to
+/// [`SeatContextRepr::MOST_WAITING`] of them, and no other word of a seat carries any. Answers whether every one held.
+#[must_use]
+pub fn waiting_request_rules_hold(seat: &SeatContextRepr) -> bool {
+    use crate::plugin::groups::GroupFunction;
+    let admitted = |function, waiting| SeatContextRepr { waiting, ..*seat }.admit(function).is_ok();
+    let most = SeatContextRepr::MOST_WAITING;
+    let word = GroupFunction::ReserveSeat;
+    [0, 1, most]
+        .into_iter()
+        .all(|waiting| admitted(word, waiting))
+        && !admitted(word, most + 1)
+        && [
+            GroupFunction::AcquireSeat,
+            GroupFunction::RetireSeat,
+            GroupFunction::GetSeatSupply,
+            GroupFunction::TruncateSeat,
+            GroupFunction::GetSeatCapacity,
+            GroupFunction::ReleaseSeat,
+        ]
+        .into_iter()
+        .all(|word| admitted(word, 0) && !admitted(word, 1))
+}
+
+/// **Check 76 driven on a loaded model** (ABI 95): `seat`, which holds nothing, is promised `positions` beside nobody, gives
+/// the promise back, and is asked the same beside `waiting` requests. Granted, the answer is the first one's `granted`,
+/// `prompt_word` and `blocks_wanted`. Short, it took nothing: the blocks the seat holds and those free are what they were
+/// before the word; and the ask beside nobody that follows is granted as the first was. Answers whether the count was
+/// granted, `Err` with what went wrong otherwise.
+pub fn a_count_changes_no_promise<A: TrustedModelTransport + ?Sized>(
+    adapter: &mut A,
+    seat: &SeatContextRepr,
+    positions: u64,
+    waiting: u32,
+) -> Result<bool, String> {
+    let ask = |adapter: &mut A, waiting, positions| {
+        let seat = SeatContextRepr { waiting, ..*seat };
+        let answer = adapter.reserve_seat(&seat, positions);
+        let answer = answer.map_err(|refusal| format!("beside {waiting}: {refusal:?}"))?;
+        Ok::<_, String>((answer.granted, answer.prompt_word, answer.blocks_wanted))
+    };
+    // (read before anything is asked again: the ask beside nobody would cover a promise a short answer left on the seat)
+    let stands = |adapter: &mut A| {
+        let (seat, pool) = adapter
+            .get_seat_capacity(seat)
+            .map_err(|refusal| format!("the seat's blocks: {refusal:?}"))?;
+        Ok::<_, String>((seat.held_blocks, pool.free))
+    };
+    let alone = ask(adapter, 0, positions)?;
+    if alone.0 != 1 {
+        return Err(format!(
+            "{positions} positions are not to be had beside nobody"
+        ));
+    }
+    ask(adapter, 0, 0)?;
+    let before = stands(adapter)?;
+    let beside = ask(adapter, waiting, positions)?;
+    let granted = beside.0 == 1;
+    let last = if granted {
+        beside
+    } else {
+        let after = stands(adapter)?;
+        if after != before {
+            return Err(format!(
+                "short beside {waiting}, and the blocks held and free went from {before:?} to {after:?}"
+            ));
+        }
+        ask(adapter, 0, positions)?
+    };
+    ask(adapter, 0, 0)?;
+    if last == alone {
+        Ok(granted)
+    } else {
+        Err(format!(
+            "{last:?} beside {waiting}, {alone:?} beside nobody"
+        ))
+    }
+}
+
 /// **Check 75 driven on a loaded model** (ABI 93): `run`, whose last chunk decides, is written with a cut budget, and
 /// `other`, a deciding chunk of another seat, whole between every two of its segments. Both rows are what the same words
 /// answer with nothing held, bit for bit, and every stopped segment counts no chunk. Answers the segments the run took,
@@ -9259,7 +9352,7 @@ fn run_held<B>(
         model: ModelHandle::NULL,
         workspace: WorkspaceHandle::NULL,
         slot: 0,
-        reserved: 0,
+        waiting: 0,
     };
     let seat_capacity = adapter.get_seat_capacity(&seat);
     let both_declared = world.expected_predicates
@@ -9592,7 +9685,7 @@ fn run_held<B>(
             model: ModelHandle::NULL,
             workspace: WorkspaceHandle::NULL,
             slot: 0,
-            reserved: 0,
+            waiting: 0,
         };
         let budget = adapter.set_snapshot_budget(&seat, 1 << 20);
         let store = adapter.get_snapshot_store(&seat);
@@ -9653,7 +9746,7 @@ fn run_held<B>(
             model: ModelHandle::NULL,
             workspace: WorkspaceHandle::NULL,
             slot: 0,
-            reserved: 0,
+            waiting: 0,
         };
         let tokens = [1_u32, 2, 3];
         // a chunk of a prompt that runs on past it (ABI 48)
@@ -9691,7 +9784,7 @@ fn run_held<B>(
             model: ModelHandle::NULL,
             workspace: WorkspaceHandle::NULL,
             slot: 0,
-            reserved: 0,
+            waiting: 0,
         };
         let values = [0.0_f32; 80];
         let window = crate::plugin::repr::FeatureWindowInput::mel(80, 1, &values);
@@ -9721,7 +9814,7 @@ fn run_held<B>(
             model: ModelHandle::NULL,
             workspace: WorkspaceHandle::NULL,
             slot: 0,
-            reserved: 0,
+            waiting: 0,
         };
         let step = crate::plugin::repr::BatchedStepRepr {
             struct_size: std::mem::size_of::<crate::plugin::repr::BatchedStepRepr>(),
@@ -9779,7 +9872,7 @@ fn run_held<B>(
             model: ModelHandle::NULL,
             workspace: WorkspaceHandle::NULL,
             slot: 0,
-            reserved: 0,
+            waiting: 0,
         };
         let tokens = [1_u32, 2];
         let long = [1_u32; 33];
@@ -9913,7 +10006,7 @@ fn run_held<B>(
             model: ModelHandle::NULL,
             workspace: WorkspaceHandle::NULL,
             slot: 0,
-            reserved: 0,
+            waiting: 0,
         };
         let executable = crate::plugin::repr::ExecutableHandle::NULL;
         let step = crate::plugin::repr::BatchedStepRepr {
@@ -9954,7 +10047,7 @@ fn run_held<B>(
             model: ModelHandle::NULL,
             workspace: WorkspaceHandle::NULL,
             slot: 0,
-            reserved: 0,
+            waiting: 0,
         };
         let executable = crate::plugin::repr::ExecutableHandle::NULL;
         let step = crate::plugin::repr::ChainedStepRepr {
@@ -9991,7 +10084,7 @@ fn run_held<B>(
             model: ModelHandle::NULL,
             workspace: WorkspaceHandle::NULL,
             slot: 0,
-            reserved: 0,
+            waiting: 0,
         };
         let executable = crate::plugin::repr::ExecutableHandle::NULL;
         let draw = crate::plugin::repr::SamplingParamsRepr {
@@ -10097,7 +10190,7 @@ fn run_held<B>(
             model: ModelHandle::NULL,
             workspace: WorkspaceHandle::NULL,
             slot: 0,
-            reserved: 0,
+            waiting: 0,
         };
         let executable = crate::plugin::repr::ExecutableHandle::NULL;
         let draw = crate::plugin::repr::SamplingParamsRepr {
@@ -10194,7 +10287,7 @@ fn run_held<B>(
             model: ModelHandle::NULL,
             workspace: WorkspaceHandle::NULL,
             slot: 0,
-            reserved: 0,
+            waiting: 0,
         };
         let named = SeatContextRepr {
             model: ModelHandle::new(0x7e57, 1),
@@ -10258,7 +10351,7 @@ fn run_held<B>(
             model: ModelHandle::new(0x7e59, 1),
             workspace: WorkspaceHandle::new(0x7e5a, 1),
             slot: 0,
-            reserved: 0,
+            waiting: 0,
         };
         let slotted = SeatContextRepr { slot: 1, ..stray };
         let resized = SeatContextRepr {
@@ -10465,7 +10558,7 @@ fn run_held<B>(
             model: ModelHandle::NULL,
             workspace: WorkspaceHandle::NULL,
             slot: 0,
-            reserved: 0,
+            waiting: 0,
         };
         let image = |image_bytes: u64| crate::plugin::repr::SeatImageRepr {
             struct_size: std::mem::size_of::<crate::plugin::repr::SeatImageRepr>(),
@@ -10506,7 +10599,7 @@ fn run_held<B>(
             model: ModelHandle::NULL,
             workspace: WorkspaceHandle::NULL,
             slot: 0,
-            reserved: 0,
+            waiting: 0,
         };
         let poll = adapter.poll_transfer(&seat, 1);
         let collect = adapter.collect_transfer(&seat, 1);
@@ -10537,7 +10630,7 @@ fn run_held<B>(
             model: ModelHandle::NULL,
             workspace: WorkspaceHandle::NULL,
             slot: 0,
-            reserved: 0,
+            waiting: 0,
         };
         let spill = adapter.spill_seat(&seat, 1);
         let stage = adapter
@@ -10637,7 +10730,7 @@ fn run_held<B>(
             model: ModelHandle::NULL,
             workspace: WorkspaceHandle::NULL,
             slot: 0,
-            reserved: 0,
+            waiting: 0,
         };
         let mut nothing: [crate::plugin::graph::GraphRequest<'_, '_>; 0] = [];
         let words = [
@@ -10685,7 +10778,7 @@ fn run_held<B>(
             model: ModelHandle::NULL,
             workspace: WorkspaceHandle::NULL,
             slot: 0,
-            reserved: 0,
+            waiting: 0,
         };
         let executable = crate::plugin::repr::ExecutableHandle::NULL;
         let step = crate::plugin::repr::ChainedStepRepr {
@@ -10736,7 +10829,7 @@ fn run_held<B>(
             model: ModelHandle::NULL,
             workspace: WorkspaceHandle::NULL,
             slot: 0,
-            reserved: 0,
+            waiting: 0,
         };
         let tokens = [1_u32, 2, 3, 4];
         let chunk = |first: u64| crate::plugin::repr::PrefillChunkInput {
@@ -10813,7 +10906,7 @@ fn run_held<B>(
             model: ModelHandle::NULL,
             workspace: WorkspaceHandle::NULL,
             slot: 0,
-            reserved: 0,
+            waiting: 0,
         };
         let answer = adapter.lend_region(&seat, 4096);
         let mask = (1 << CapabilityPredicate::ModelArtifactLoad.bit())
@@ -10841,7 +10934,7 @@ fn run_held<B>(
             model: ModelHandle::NULL,
             workspace: WorkspaceHandle::NULL,
             slot: 0,
-            reserved: 0,
+            waiting: 0,
         };
         let rows = crate::plugin::repr::StepSideRows::new(
             vec![crate::plugin::repr::SideRowKey {
@@ -10882,7 +10975,7 @@ fn run_held<B>(
             model: ModelHandle::NULL,
             workspace: WorkspaceHandle::NULL,
             slot: 0,
-            reserved: 0,
+            waiting: 0,
         };
         let rows = crate::plugin::repr::StepSideRows::new(
             vec![crate::plugin::repr::SideRowKey {
@@ -10938,7 +11031,7 @@ fn run_held<B>(
             model: ModelHandle::NULL,
             workspace: WorkspaceHandle::NULL,
             slot: 0,
-            reserved: 0,
+            waiting: 0,
         };
         let answer = adapter.verify_call_rows(&seat);
         let mask = (1 << CapabilityPredicate::ModelArtifactLoad.bit())
@@ -11003,7 +11096,7 @@ fn run_held<B>(
             model: ModelHandle::NULL,
             workspace: WorkspaceHandle::NULL,
             slot: 0,
-            reserved: 0,
+            waiting: 0,
         };
         let answer = adapter.let_go_drafting(&seat).map(|()| 0);
         let mask = (1 << CapabilityPredicate::ModelArtifactLoad.bit())
@@ -11035,7 +11128,7 @@ fn run_held<B>(
             model: ModelHandle::NULL,
             workspace: WorkspaceHandle::NULL,
             slot: 0,
-            reserved: 0,
+            waiting: 0,
         };
         let info = conformance_speech_patches_info();
         let prompt = ConformanceSpeechPrompt::of(&info);
@@ -11145,7 +11238,7 @@ fn run_held<B>(
             model: ModelHandle::NULL,
             workspace: WorkspaceHandle::NULL,
             slot: 0,
-            reserved: 0,
+            waiting: 0,
         };
         let answer = adapter.hold_drafting(&seat, true);
         let mask = (1 << CapabilityPredicate::ModelArtifactLoad.bit())
@@ -11170,6 +11263,34 @@ fn run_held<B>(
         } else {
             CheckOutcome::Unrefused
         },
+        not_applicable: None,
+    });
+    // **Check 76 (ABI 95)**: the admission of the count, and the word with and without one on a seat context naming no workspace.
+    let waiting_outcome = {
+        let seat = SeatContextRepr {
+            struct_size: std::mem::size_of::<SeatContextRepr>(),
+            security: world.security,
+            device_incarnation: device.generation().max(1),
+            model: ModelHandle::NULL,
+            workspace: WorkspaceHandle::NULL,
+            slot: 0,
+            waiting: 0,
+        };
+        let behind = SeatContextRepr {
+            waiting: 31,
+            ..seat
+        };
+        let alike =
+            adapter.reserve_seat(&seat, 64).err() == adapter.reserve_seat(&behind, 64).err();
+        if alike && !adapter.terminally_fenced() && waiting_request_rules_hold(&seat) {
+            CheckOutcome::Held
+        } else {
+            CheckOutcome::Unrefused
+        }
+    };
+    results.push(CheckResult {
+        check: ConformanceCheck::WaitingRequestsAreAdmitted,
+        outcome: waiting_outcome,
         not_applicable: None,
     });
     // **A report the host refused fences the adapter, and the report is complete.** Check 24 is

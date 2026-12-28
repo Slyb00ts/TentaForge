@@ -795,7 +795,14 @@ use std::fmt;
 /// stays the least of all ranks (`admit_rank_pools`, on both sides). A member of a group across plugin instances names none,
 /// and a backend refuses by name a figure its engine does not read. No layout moves (`PluginTables` 2520 bytes), no opcode and
 /// no conformance check is added (144, 75); ABI 93 is refused by exact equality.
-pub const PLUGIN_ABI_VERSION: u32 = 94;
+///
+/// Version 95 (ADR-0013 amendment of 2026-12-28 on the requests that wait) makes `SeatContextRepr`'s reserved word `waiting`, the
+/// requests queued for a seat of the model behind the one asked for: at most `SeatContextRepr::MOST_WAITING` in `reserve_seat`,
+/// zero in every other word (`SeatContextRepr::admit`, on both sides). A device may answer such a promise short with nothing taken
+/// where it would take idle memory those requests need; the host then gives of its cache or asks with none waiting. No layout
+/// moves (`PluginTables` 2520 bytes) and no opcode is added (144);
+/// conformance check 76 `waiting-requests-are-admitted` (76 checks); ABI 94 is refused by exact equality.
+pub const PLUGIN_ABI_VERSION: u32 = 95;
 
 /// A version of the plugin ABI, as a value both sides compare.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

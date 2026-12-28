@@ -2645,13 +2645,23 @@ impl NemochonkTarget {
     }
 
     /// Promises a seat the blocks of its first `positions` positions, or answers what is missing with nothing taken. The seat
-    /// has its record.
+    /// has its record. Beside `waiting` requests that hold no seat it is short, with nothing waited for either, where it would
+    /// take the idle records they need ([`SeatRoom::missing_beside`]).
     pub(crate) fn promise(
         &mut self,
         seat: usize,
         positions: usize,
+        waiting: usize,
     ) -> io::Result<Option<Shortage>> {
         self.known(seat)?;
+        if let Some(missing) = self.seats.missing_beside(seat, positions, waiting) {
+            return Ok(Some(missing));
+        }
+        // What is lent comes back before the records of those who wait are touched.
+        if self.seats.needs_the_lent(seat, positions, waiting) {
+            self.settle();
+            self.narrows()?;
+        }
         // A step under way reads no word of a list behind the blocks its seat had, so only what moves memory waits for it.
         if !self.seats.grows_in_place(seat, positions) {
             self.settle();

@@ -2726,7 +2726,7 @@ wire_struct!(SeatContextRepr {
     model: nested,
     workspace: nested,
     slot: u32,
-    reserved: u32,
+    waiting: u32,
 });
 
 wire_struct!(SeatReservationRepr {
@@ -17387,7 +17387,7 @@ mod run_graph_bound_tests {
             model: ModelHandle::NULL,
             workspace: WorkspaceHandle::NULL,
             slot: 0,
-            reserved: 0,
+            waiting: 0,
         }
     }
 
@@ -17867,7 +17867,7 @@ mod encode_bound_tests {
             model: ModelHandle::NULL,
             workspace: WorkspaceHandle::NULL,
             slot: 0,
-            reserved: 0,
+            waiting: 0,
         };
         let mut encoder = Encoder::new();
         ExecutableHandle::NULL.encode(&mut encoder);

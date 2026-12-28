@@ -119,7 +119,7 @@ fn plain(target: &mut NemochonkTarget, prompts: &[Vec<u32>], count: usize) -> Ve
 
 /// Gives a seat at `position` the blocks its next draft writes to, as a request's promise does.
 fn lends(target: &mut NemochonkTarget, seat: usize, position: usize) {
-    let short = target.promise(seat, position + 1 + DRAFTS).unwrap();
+    let short = target.promise(seat, position + 1 + DRAFTS, 0).unwrap();
     assert_eq!(short, None);
 }
 
@@ -420,10 +420,10 @@ fn a_short_seat_drafts_beside_longer_ones() {
     let (mut target, _image) = with_head(3, 24 * 1024);
     // Blocks behind each other, so that the last ones are all the second seat's.
     for (seat, positions) in [(0, 20_100), (1, 14_100)] {
-        assert_eq!(target.promise(seat, positions).unwrap(), None);
+        assert_eq!(target.promise(seat, positions, 0).unwrap(), None);
     }
     let mut seats = drafting(&mut target, &[own(0, 20_000), own(1, 14_000)]);
-    assert_eq!(target.promise(1, 0).unwrap(), None);
+    assert_eq!(target.promise(1, 0, 0).unwrap(), None);
     target.reset(1).unwrap();
     seats.pop();
     assert!(target.seats.bare() > 0, "the head has all its memory still");
@@ -530,7 +530,7 @@ fn a_seat_that_gives_blocks_or_leaves_drafts_on() {
         target.draft(&[run_of(seat, own, DRAFTS, false)]).unwrap();
     }
     // The second seat's promise ends where the row begins that both have drafted behind.
-    assert_eq!(target.promise(1, LENGTH).unwrap(), None);
+    assert_eq!(target.promise(1, LENGTH, 0).unwrap(), None);
     assert_eq!(target.held_blocks(1), LENGTH / 32 + 1);
     target.prompt_block(3, &own(3, 700), false).unwrap();
     let places = [0, 1].map(|_| target.readouts(1, 0).unwrap());

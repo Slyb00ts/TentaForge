@@ -360,7 +360,7 @@ impl AppleBackend {
             model: prefix.model,
             workspace: prefix.workspace,
             slot: prefix.slot,
-            reserved: prefix.reserved,
+            waiting: prefix.reserved,
         };
         let model = self.admit_seat(&seat, function)?;
         self.engine_of(model)?
@@ -2518,7 +2518,7 @@ mod tests {
             model: ModelHandle::new(10, 7),
             workspace: WorkspaceHandle::new(11, 7),
             slot: 0,
-            reserved: 0,
+            waiting: 0,
         };
         assert!(matches!(
             backend.reserve_seat(&seat, 16),

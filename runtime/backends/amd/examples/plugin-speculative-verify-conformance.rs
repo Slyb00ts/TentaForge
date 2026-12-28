@@ -333,7 +333,7 @@ fn check(
         model: resident,
         workspace: pair.workspace,
         slot: 0,
-        reserved: 0,
+        waiting: 0,
     };
     adapter
         .bind_model(executable, &seat)

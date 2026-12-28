@@ -1313,6 +1313,43 @@ fn a_released_seat_gives_the_pool_back_its_blocks_and_its_promise() {
     fixture.shutdown();
 }
 
+/// **The ask behind a count keeps the record both wrote** (ABI 95): beside three requests a promise is short of a smaller room
+/// than beside nobody, both name the same missing ring, and the second answer's record is still the reservation's own; it is
+/// so for that one ask, and a third over a room that moved reads the sentence as another word's, as before.
+///
+/// **Mutation.** Compare the two answers as those of two equal asks: the ring's record is lost behind the count.
+#[test]
+fn the_ask_behind_a_count_keeps_its_record() {
+    let ring = Behaviour {
+        blocks_for_each_waiting: 1,
+        short_promise_record: Some("records-short bytes=4096 need=ring"),
+        ..Behaviour::conforming()
+    };
+    let (mut fixture, mut executor, _, port, workspace) =
+        create_model_bound_parts_with(8, ring, &|_| {});
+    std::mem::forget((port, workspace));
+    let (first, second) = (RequestSlotId::new(0), RequestSlotId::new(1));
+    let whole = (fixture::FIXTURE_POOL_BLOCKS * fixture::FIXTURE_BLOCK_POSITIONS) as usize;
+    assert_eq!(executor.reserve_seat(first, whole / 2).expect("held"), None);
+    let ring = |executor: &AdapterModelStepExecutor| {
+        executor.reserve_short("ring").map(|short| short.bytes)
+    };
+    let mut short = |waiting| {
+        let answer = executor.reserve_seat_beside(second, whole, waiting);
+        (answer.expect("an answer").expect("short"), ring(&executor))
+    };
+    let (counted, _) = short(3);
+    let (promise, record) = short(0);
+    assert_eq!(counted.1 + 3, promise.1, "the rooms do not differ");
+    assert_eq!(record, Some(4096));
+    assert_eq!(short(0), (promise, Some(4096)), "the same ask again");
+    assert_eq!(executor.reserve_seat(first, whole / 4).expect("held"), None);
+    let moved = executor.reserve_seat(second, whole).expect("an answer");
+    assert_ne!(moved, Some(promise));
+    assert_eq!(ring(&executor), None);
+    fixture.shutdown();
+}
+
 /// **A later batch that prepared no row for a slot takes that slot's earlier row away.**
 ///
 /// A step absent from a batch is one the backend did not compute this time, and a row still held

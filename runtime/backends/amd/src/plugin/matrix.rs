@@ -549,7 +549,7 @@ pub fn through_adapter<A: WorkerTransport>(
         model: ModelHandle::NULL,
         workspace: WorkspaceHandle::NULL,
         slot: 0,
-        reserved: 0,
+        waiting: 0,
     };
     let chained_step = ChainedStepRepr {
         struct_size: std::mem::size_of::<ChainedStepRepr>(),

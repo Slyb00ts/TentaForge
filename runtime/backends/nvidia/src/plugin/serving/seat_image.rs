@@ -903,7 +903,7 @@ mod tests {
                 model: ModelHandle::new(1, 1),
                 workspace: WorkspaceHandle::new(1, 1),
                 slot,
-                reserved: 0,
+                waiting: 0,
             },
             start: 0,
             len,

@@ -1317,7 +1317,7 @@ fn resident_answers(
         model: resident,
         workspace: pair.workspace,
         slot: 0,
-        reserved: 0,
+        waiting: 0,
     };
     adapter
         .bind_model(executable, &seat)
@@ -2263,7 +2263,7 @@ fn vision_answers(
         model,
         workspace: pair.workspace,
         slot,
-        reserved: 0,
+        waiting: 0,
     };
     adapter
         .bind_model(executable, &seat(0))
@@ -2619,7 +2619,7 @@ fn hybrid_rows(
         model: resident,
         workspace: pair.workspace,
         slot,
-        reserved: 0,
+        waiting: 0,
     };
     adapter
         .bind_model(executable, &seat(0))
@@ -2935,7 +2935,7 @@ fn hybrid_image_rows(
         model: tower_model,
         workspace: tower_pair.workspace,
         slot,
-        reserved: 0,
+        waiting: 0,
     };
     adapter
         .bind_model(tower_executable, &tower_seat(0))
@@ -2981,7 +2981,7 @@ fn hybrid_image_rows(
         model: text_model,
         workspace: pair.workspace,
         slot,
-        reserved: 0,
+        waiting: 0,
     };
     adapter
         .bind_model(executable, &seat(0))

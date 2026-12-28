@@ -393,7 +393,7 @@ fn load_through_the_words(
         model: sealed,
         workspace: pair.workspace,
         slot: 0,
-        reserved: 0,
+        waiting: 0,
     };
     Sealed {
         seat,

@@ -1443,7 +1443,7 @@ impl<'a> RunGraphCall<'a> {
             model: model.handle,
             workspace: workspace.handle,
             slot,
-            reserved: 0,
+            waiting: 0,
         };
         Ok(PreparedRunGraph {
             permit,

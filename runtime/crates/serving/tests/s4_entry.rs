@@ -1325,7 +1325,7 @@ fn an_ordinary_busy_after_admission_is_refunded() {
             model: graph.model().handle(),
             workspace: graph.workspace().handle(),
             slot: 0,
-            reserved: 0,
+            waiting: 0,
         };
         let mut served = ServedGraph::new(
             session,

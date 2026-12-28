@@ -3494,7 +3494,7 @@ impl InProcessAdapter {
             model: share.model,
             workspace: share.workspace,
             slot: 0,
-            reserved: 0,
+            waiting: 0,
         }
     }
 
@@ -8440,7 +8440,7 @@ impl TrustedModelTransport for InProcessAdapter {
                 model: crate::plugin::repr::ModelHandle::new(owner.model.0, owner.model.1),
                 workspace,
                 slot: 0,
-                reserved: 0,
+                waiting: 0,
             },
         )?;
         let table = self.tables.model_artifact_load.as_ref()?.ok_or(

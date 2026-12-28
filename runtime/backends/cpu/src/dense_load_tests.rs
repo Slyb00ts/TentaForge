@@ -196,7 +196,7 @@ fn bielik_7b_loads_and_seals_with_a_truthful_ledger() {
         model: model_handle,
         workspace: pair.workspace,
         slot,
-        reserved: 0,
+        waiting: 0,
     };
     let executable = adapter
         .compile_region(device, &ArtifactRepr::NULL)

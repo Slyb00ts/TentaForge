@@ -2039,18 +2039,34 @@ impl SharedPrefixes {
         tokens: &[u32],
         chunk: usize,
     ) -> Option<(u64, usize)> {
+        let (handle, blocks) = self.longest((scope, root), tokens)?;
         if self.at_own_end {
-            // **Only a handle's own end** (ADR-0053 decision 4): its snapshot stands there and
-            // nowhere else. Its end is on the grid by construction; it is checked anyway.
-            let most = tokens.len().saturating_sub(1) / SHARED_BLOCK_TOKENS;
-            let hit = self.tree.longest_ending(&(scope, root), tokens, most)?;
-            let positions = hit.blocks * SHARED_BLOCK_TOKENS;
+            // (its end is on the grid by construction; it is checked anyway)
+            let positions = blocks * SHARED_BLOCK_TOKENS;
             let on_grid = chunk > 0 && positions.is_multiple_of(chunk) && positions >= chunk;
-            return on_grid.then_some((hit.handle, positions));
+            return on_grid.then_some((handle, positions));
         }
-        let hit = self.tree.longest(&(scope, root), tokens)?;
-        let positions = hit_positions(hit.blocks, tokens.len(), chunk);
-        (positions > 0).then_some((hit.handle, positions))
+        let positions = hit_positions(blocks, tokens.len(), chunk);
+        (positions > 0).then_some((handle, positions))
+    }
+
+    /// The handle holding most of `tokens` and how many whole blocks of them, on no grid. In a tree of snapshots **only a
+    /// handle's own end** counts (ADR-0053 decision 4): its snapshot stands there and nowhere else.
+    fn longest(&self, key: (PrefixScope, BlockKey), tokens: &[u32]) -> Option<(u64, usize)> {
+        let hit = if self.at_own_end {
+            let most = tokens.len().saturating_sub(1) / SHARED_BLOCK_TOKENS;
+            self.tree.longest_ending(&key, tokens, most)?
+        } else {
+            self.tree.longest(&key, tokens)?
+        };
+        Some((hit.handle, hit.blocks))
+    }
+
+    /// **The handle a prompt of `scope` would attach if it were seated now**, on whatever grid its seat writes: it counts no
+    /// lookup, pins nothing and moves no age.
+    #[must_use]
+    pub fn would_attach(&self, key: (PrefixScope, BlockKey), tokens: &[u32]) -> Option<u64> {
+        self.longest(key, tokens).map(|(handle, _)| handle)
     }
 
     /// **How many tokens of a prompt this cache holds for `scope`, without touching it** (data-
@@ -2060,17 +2076,9 @@ impl SharedPrefixes {
     /// chunk grid, so this is an upper bound of what attaches and a score, not a promise. A tree of
     /// snapshots counts only a handle's own end, as its lookups do.
     #[must_use]
-    pub fn peek(&self, (scope, root): (PrefixScope, BlockKey), tokens: &[u32]) -> usize {
-        if self.at_own_end {
-            let most = tokens.len().saturating_sub(1) / SHARED_BLOCK_TOKENS;
-            return self
-                .tree
-                .longest_ending(&(scope, root), tokens, most)
-                .map_or(0, |hit| hit.blocks * SHARED_BLOCK_TOKENS);
-        }
-        self.tree
-            .longest(&(scope, root), tokens)
-            .map_or(0, |hit| hit.blocks * SHARED_BLOCK_TOKENS)
+    pub fn peek(&self, key: (PrefixScope, BlockKey), tokens: &[u32]) -> usize {
+        self.longest(key, tokens)
+            .map_or(0, |(_, blocks)| blocks * SHARED_BLOCK_TOKENS)
     }
 
     /// An attach of `handle` landed: one more live request holds it, `positions` were not
@@ -2654,6 +2662,43 @@ mod tests {
             "`first` alone, stamped by no clock"
         );
         cache.forget(first);
+    }
+
+    /// **What a prompt would attach is the handle its lookup answers**, in a tree of snapshots and in one without, and asking
+    /// counts nothing, pins nothing and moves no age; with that handle gone it is the shorter one of the same chain.
+    ///
+    /// **Mutation.** Take the longest chain for a handle's own end in a tree of snapshots: the row of 300 tokens moves.
+    #[test]
+    fn what_a_prompt_would_attach_is_what_its_lookup_answers() {
+        for own_ends in [false, true] {
+            let mut cache = SharedPrefixes::new();
+            if own_ends {
+                cache.attaching_at_own_end();
+            }
+            let scope = keyed(PrefixScope::All);
+            let tokens: Vec<u32> = (0..600).collect();
+            let (short, long) = (cache.mint(), cache.mint());
+            for (handle, end) in [(short, 256), (long, 512)] {
+                for subsumed in cache.published(scope, &tokens[..end], handle) {
+                    cache.forget(subsumed);
+                }
+            }
+            let (counts, order) = (cache.counts(), cache.room_candidates());
+            assert_eq!(cache.would_attach(scope, &tokens), Some(long));
+            let partial = cache.would_attach(scope, &tokens[..300]);
+            assert_eq!(partial, Some(if own_ends { short } else { long }));
+            assert_eq!(cache.would_attach(scope, &[7; 600]), None);
+            assert_eq!(cache.counts(), counts);
+            assert_eq!(cache.room_candidates(), order);
+            for end in [300, 600] {
+                let asked = cache.would_attach(scope, &tokens[..end]);
+                let found = cache.lookup(scope, &tokens[..end], 256);
+                assert_eq!(asked, found.map(|(handle, _)| handle));
+            }
+            cache.forget(long);
+            let left = own_ends.then_some(short);
+            assert_eq!(cache.would_attach(scope, &tokens), left);
+        }
     }
 
     /// **Room is weighed over the unattached handles used longest ago first, never an attached

@@ -998,7 +998,7 @@ fn prefix_miss<T: Default>(
             model: prefix.model,
             workspace: prefix.workspace,
             slot: prefix.slot,
-            reserved: 0,
+            waiting: 0,
         };
         on_served(
             function,
@@ -1035,7 +1035,7 @@ fn prefix_word<T: Default>(
             model: prefix.model,
             workspace: prefix.workspace,
             slot: prefix.slot,
-            reserved: 0,
+            waiting: 0,
         };
         on_served(
             function,
@@ -1431,7 +1431,7 @@ fn seat_of_share(share: &PrefixShareRepr) -> SeatContextRepr {
         model: share.model,
         workspace: share.workspace,
         slot: share.slot,
-        reserved: 0,
+        waiting: 0,
     }
 }
 

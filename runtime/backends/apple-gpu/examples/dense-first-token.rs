@@ -353,7 +353,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         model: sealed,
         workspace: pair.workspace,
         slot: 0,
-        reserved: 0,
+        waiting: 0,
     })?;
     println!(
         "dense-first-token sealed seconds={:.1} weights_on_disk={}",

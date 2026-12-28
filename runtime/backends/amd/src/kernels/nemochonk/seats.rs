@@ -603,10 +603,17 @@ impl SeatRoom {
 
     /// The blocks a seat could take now.
     pub(super) fn free(&self) -> usize {
-        let records = self.idle_pieces() as u64;
+        self.free_beside(0, true)
+    }
+
+    /// The blocks a seat could take now with `kept` of the idle records left where they are, and with what is lent to the wide
+    /// blocks or without it.
+    fn free_beside(&self, kept: usize, lent: bool) -> usize {
+        let records = self.idle_pieces().saturating_sub(kept) as u64;
         let room = |card: &SeatCard| {
             let budget = card.budget.as_ref()?;
-            Some(budget.available() + card.lent + records * card.record_charge())
+            let lent = if lent { card.lent } else { 0 };
+            Some(budget.available() + lent + records * card.record_charge())
         };
         let mut rooms = self.cards.iter().map(room).collect::<Vec<_>>();
         // The first piece without memory is backed first. One of the head's comes with the first that needs it.
@@ -704,6 +711,38 @@ impl SeatRoom {
         let stored = if held > 0 { self.viewed[seat] } else { 0 };
         self.keep(seat, held.max(positions).max(stored))?;
         Ok(None)
+    }
+
+    /// What a seat misses of its first `positions` positions where the records of `waiting` requests stay. Idle records and blocks
+    /// have the same memory, and a record needs a whole piece of it: once a crowd's first prompts have taken the records of those
+    /// behind them, the blocks that come free lie in too many pieces to give one back. Nothing is taken.
+    pub(super) fn missing_beside(
+        &self,
+        seat: usize,
+        positions: usize,
+        waiting: usize,
+    ) -> Option<Shortage> {
+        let wanted = self.wants(seat, positions);
+        if waiting == 0 || wanted <= self.table.free_blocks() {
+            return None;
+        }
+        let free = self.free_beside(waiting, true);
+        (wanted > free).then_some(Shortage { wanted, free })
+    }
+
+    /// Whether a promise that [`Self::missing_beside`] misses nothing of would take the records of `waiting` requests all the
+    /// same: [`Self::reserve`] gives idle records back before anybody asks for what is lent.
+    pub(super) fn needs_the_lent(&self, seat: usize, positions: usize, waiting: usize) -> bool {
+        let wanted = self.wants(seat, positions);
+        waiting > 0
+            && wanted > self.table.free_blocks()
+            && wanted > self.free_beside(waiting, false)
+    }
+
+    /// The blocks a seat lacks of its first `positions` positions.
+    fn wants(&self, seat: usize, positions: usize) -> usize {
+        let needed = positions.min(self.shape.window).div_ceil(BLOCK_POSITIONS);
+        needed.saturating_sub(self.held(seat))
     }
 
     /// Whether a promise takes nothing from the seat and no memory from the cards.

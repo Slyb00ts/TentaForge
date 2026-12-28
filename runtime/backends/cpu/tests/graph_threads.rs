@@ -385,7 +385,7 @@ impl Plugin {
             model: loaded.model,
             workspace: loaded.workspace,
             slot: 0,
-            reserved: 0,
+            waiting: 0,
         };
         let mut requests = [GraphRequest {
             inputs: &tensors,

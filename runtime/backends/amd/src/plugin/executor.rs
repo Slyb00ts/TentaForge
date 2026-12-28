@@ -3877,7 +3877,7 @@ impl AmdBackend {
             model: prefix.model,
             workspace: prefix.workspace,
             slot: prefix.slot,
-            reserved: prefix.reserved,
+            waiting: prefix.reserved,
         };
         self.admit_seat(&seat, function)
     }
@@ -3899,7 +3899,7 @@ impl AmdBackend {
             model: share.model,
             workspace: share.workspace,
             slot: share.slot,
-            reserved: 0,
+            waiting: 0,
         };
         self.admit_seat(&seat, function)
     }
@@ -4011,7 +4011,7 @@ impl AmdBackend {
             model: share.model,
             workspace: share.workspace,
             slot: share.slot,
-            reserved: 0,
+            waiting: 0,
         };
         self.admit_seat(&seat, function)
     }
@@ -4135,7 +4135,7 @@ impl AmdBackend {
             model: share.model,
             workspace: share.workspace,
             slot: share.slot,
-            reserved: 0,
+            waiting: 0,
         };
         let raw = self.admit_seat(&seat, function)?;
         if function == GroupFunction::EnqueueExportPrefix {
@@ -4325,7 +4325,9 @@ impl AmdBackend {
     ) -> AmdPluginResult<SeatReservationRepr> {
         let raw = self.admit_seat(seat, GroupFunction::ReserveSeat)?;
         let slot = seat.slot;
-        let mut shortfall = self.resident_model(raw)?.reserve_seat(slot, positions)?;
+        let mut shortfall =
+            self.resident_model(raw)?
+                .reserve_seat_beside(slot, positions, seat.waiting)?;
         // **a promise that came back short beside a given-back piece parked on the card credits
         // the piece and asks once more** (the two-model cell of 2026-11-26: a dense neighbour's
         // trimmed tail stood parked behind its own copy queue, the 0.8B's promise answered a room
@@ -4342,7 +4344,11 @@ impl AmdBackend {
                 if credited > 0 {
                     self.promise_credit_dry.remove(&raw);
                     eprintln!("tenta-backend-amd promise_credit model={raw} credited={credited}");
-                    shortfall = self.resident_model(raw)?.reserve_seat(slot, positions)?;
+                    shortfall = self.resident_model(raw)?.reserve_seat_beside(
+                        slot,
+                        positions,
+                        seat.waiting,
+                    )?;
                 } else {
                     let left = self.observed_model(raw)?.card_parked_pieces();
                     self.promise_credit_dry.insert(raw, left);
@@ -8804,7 +8810,7 @@ mod stepping_tests {
             model: ModelHandle(OpaqueHandle::new(5, 99)),
             workspace: WorkspaceHandle(OpaqueHandle::new(6, 99)),
             slot: 0,
-            reserved: 0,
+            waiting: 0,
         };
         let tokens = [1_u32, 2, 3];
         let status_of = |decides: bool| {
@@ -9153,15 +9159,15 @@ mod settle_beside_tests {
     fn a_short_promise_credits_the_cards_parked_pieces_and_asks_again() {
         let flat = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
         let reserve = flat(body("    pub fn reserve_seat("));
-        let ask = "self.resident_model(raw)?.reserve_seat(slot, positions)?;";
+        let ask = "reserve_seat_beside(";
         let order = [
-            "let mut shortfall = self.resident_model(raw)?.reserve_seat(slot, positions)?;",
+            "let mut shortfall = self.resident_model(raw)? .reserve_seat_beside(slot, positions, seat.waiting)?;",
             "if shortfall.is_some() && positions != 0 && self.observed_model(raw)?.card_parked() {",
             "if self.promise_credit_dry.get(&raw) != Some(&parked) {",
             "self.settle_beside(raw, \"reserve_seat\");",
             "let credited = self.observed_model(raw)?.credit_card_parked();",
             "if credited > 0 {",
-            "shortfall = self.resident_model(raw)?.reserve_seat(slot, positions)?;",
+            "shortfall = self.resident_model(raw)?.reserve_seat_beside( slot, positions, seat.waiting, )?;",
             "self.promise_credit_dry.insert(raw, left);",
         ];
         let mut from = 0;

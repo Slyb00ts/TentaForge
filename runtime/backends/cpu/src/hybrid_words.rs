@@ -1287,7 +1287,7 @@ fn share_seat(share: &PrefixShareRepr) -> SeatContextRepr {
         model: share.model,
         workspace: share.workspace,
         slot: share.slot,
-        reserved: 0,
+        waiting: 0,
     }
 }
 

@@ -118,7 +118,7 @@ impl AppleBackend {
             model: share.model,
             workspace: share.workspace,
             slot: share.slot,
-            reserved: 0,
+            waiting: 0,
         };
         let model = self.admit_seat(&seat, function)?;
         self.engine_of(model)?.seat_figures(slot(share.slot)?)?;

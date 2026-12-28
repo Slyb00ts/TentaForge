@@ -398,7 +398,7 @@ fn answers<A: BackendAdapter + TrustedModelTransport>(adapter: &mut A) -> Answer
         model: ModelHandle::NULL,
         workspace: WorkspaceHandle::NULL,
         slot: 0,
-        reserved: 0,
+        waiting: 0,
     };
     let check_26 = model_encode_check(
         adapter,

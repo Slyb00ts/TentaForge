@@ -338,7 +338,7 @@ fn ask(
         model: resident,
         workspace: pair.workspace,
         slot: 0,
-        reserved: 0,
+        waiting: 0,
     };
     let mut links = vec![Link::UNWRITTEN; TENSOR_LINKS_MAX];
     let written = adapter

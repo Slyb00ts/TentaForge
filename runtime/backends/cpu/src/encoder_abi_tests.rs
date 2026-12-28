@@ -76,7 +76,7 @@ fn bound_fixture(fixture: CpuResidentFixture) -> NativeBinding {
         model,
         workspace: pair.workspace,
         slot: 0,
-        reserved: 0,
+        waiting: 0,
     };
     encoder_runtime::bind_model(&mut backend, executable, &seat).expect("original model pair");
     NativeBinding {

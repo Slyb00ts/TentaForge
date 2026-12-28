@@ -138,7 +138,7 @@ impl Loaded {
             model: self.model,
             workspace: self.workspace,
             slot,
-            reserved: 0,
+            waiting: 0,
         }
     }
 }

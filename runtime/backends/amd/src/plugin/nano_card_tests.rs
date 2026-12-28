@@ -11,6 +11,7 @@ use super::vision_card_tests::{Host, Resident, argmax};
 use crate::kernels::nemochonk::device_tests::{ANSWERS, SEAT, digest, story};
 use std::time::Instant;
 use tenta_core_types::encoding_code::{PLAN_INT16, PLAN_Q8_BLOCKS};
+use tenta_device::plugin::conformance::a_count_changes_no_promise;
 use tenta_device::plugin::hosting::{BackendAdapter, TrustedModelTransport};
 use tenta_device::plugin::repr::{
     ArtifactRepr, BatchedStepRepr, CommitVerifiedRepr, ContentHashRepr, KvBlockBytesRepr,
@@ -358,6 +359,12 @@ fn the_pair_answers_through_the_plugins_words() {
 
     let vocabulary = tenta_core_types::ModelShape::nemochonk_nano().vocabulary;
     let window = SEAT as u64;
+    // Check 76 on the loaded pair: the window beside the workspace's other seats, and beside a whole crowd.
+    for waiting in [SEATS as u32 - 1, SeatContextRepr::MOST_WAITING] {
+        let judged = a_count_changes_no_promise(&mut host.adapter, &seat, window, waiting);
+        eprintln!("diagnostic: a promise beside {waiting} requests: {judged:?}");
+        assert!(judged.is_ok(), "{judged:?}");
+    }
     // A host promises the window and a prompt's padding beside it when it warms the pool.
     let promise = host.adapter.reserve_seat(&seat, window + 256);
     assert_eq!(promise.expect("the window is promised").granted, 1);
@@ -573,7 +580,7 @@ fn load_head(host: &mut Host, window: u64) -> SeatContextRepr {
         model,
         workspace: begun.workspace,
         slot: 0,
-        reserved: 0,
+        waiting: 0,
     }
 }
 

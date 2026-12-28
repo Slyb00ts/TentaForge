@@ -353,7 +353,7 @@ pub(super) fn with_sealed_qwen4_on<T>(
         model: sealed,
         workspace: pair.workspace,
         slot: 0,
-        reserved: 0,
+        waiting: 0,
     };
     if let Spread::Tensor(_) = spread {
         // the group holds no verify lanes though its plan named none, and its effective plan answers `verify-lanes 0`

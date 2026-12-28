@@ -1907,7 +1907,7 @@ mod tests {
         assert_eq!(std::mem::offset_of!(SeatContextRepr, model), 32);
         assert_eq!(std::mem::offset_of!(SeatContextRepr, workspace), 48);
         assert_eq!(std::mem::offset_of!(SeatContextRepr, slot), 64);
-        assert_eq!(std::mem::offset_of!(SeatContextRepr, reserved), 68);
+        assert_eq!(std::mem::offset_of!(SeatContextRepr, waiting), 68);
 
         assert_eq!(std::mem::size_of::<SeatReservationRepr>(), 32);
         assert_eq!(std::mem::align_of::<SeatReservationRepr>(), 8);

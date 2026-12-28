@@ -4699,7 +4699,7 @@ mod tests {
             model: ModelHandle::new(draft_model, 1),
             workspace: WorkspaceHandle::new(workspace, 1),
             slot: 0,
-            reserved: 0,
+            waiting: 0,
         };
         let link = (target, draft_model);
         let lend = || lock(&map).lend_drafter(target, security, &drafter);

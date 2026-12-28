@@ -1070,7 +1070,7 @@ fn sealed_resident_slots_recycle_past_the_quota_and_keep_pinned_backing() {
         model: first_model,
         workspace: first.workspace,
         slot: 0,
-        reserved: 0,
+        waiting: 0,
     };
     executor::backend()
         .bind_model(executable, &seat)
@@ -1855,7 +1855,7 @@ impl Stepping {
                 model: sealed,
                 workspace: pair.workspace,
                 slot: 0,
-                reserved: 0,
+                waiting: 0,
             };
             let ledger = executor::backend()
                 .get_placement_ledger(&seat)
@@ -1973,7 +1973,7 @@ impl Stepping {
             model: self.model,
             workspace: self.workspace,
             slot,
-            reserved: 0,
+            waiting: 0,
         }
     }
 

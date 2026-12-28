@@ -275,7 +275,7 @@ fn load_and_seal(expected: &Expected) {
         model: model_handle,
         workspace: pair.workspace,
         slot,
-        reserved: 0,
+        waiting: 0,
     };
     adapter
         .bind_model(executable, &seat(0))

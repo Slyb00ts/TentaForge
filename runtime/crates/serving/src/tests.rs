@@ -2978,6 +2978,10 @@ struct ScriptedSteps {
     states_the_whole_pool: bool,
     /// Records of the budget that no seat gives back.
     withheld_records: usize,
+    /// The positions each request waiting for a seat is left (`reserve_seat_beside`); zero for a device that keeps none.
+    kept_for_each_waiting: usize,
+    /// Every promise asked for: the requests it was asked beside, the seat and the positions.
+    promises_asked: Vec<(usize, u32, usize)>,
     /// Whether `kv_pool_figures` answers the pool's blocks and free blocks (the budget and what it leaves).
     reports_pool: bool,
     /// **How many times a cached handle's holding was asked** (`prefix_holding` naming a handle): what a room road's
@@ -3639,6 +3643,8 @@ impl ScriptedSteps {
             records_per_seat: 0,
             states_the_whole_pool: false,
             withheld_records: 0,
+            kept_for_each_waiting: 0,
+            promises_asked: Vec::new(),
             reports_pool: false,
             holding_asks: std::cell::Cell::new(0),
             moves_async: false,
@@ -4296,6 +4302,15 @@ impl ScriptedSteps {
             .saturating_add(self.withheld_records)
             .saturating_add(self.verify_record.saturating_mul(self.recorded.len()));
         self.budget.map(|budget| budget.saturating_sub(records))
+    }
+
+    /// What every seat but `seat` is promised beyond what it holds.
+    fn promised_beside(&self, seat: usize) -> usize {
+        let seats = self.promised.iter().zip(&self.held).enumerate();
+        seats
+            .filter(|(other, _)| *other != seat)
+            .map(|(_, (promised, held))| promised.saturating_sub(*held))
+            .sum()
     }
 
     /// **The positions the pool spends**: every seat's own past its shared beginning, and every
@@ -5876,6 +5891,33 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
         positions
     }
 
+    fn reserve_seat_beside(
+        &mut self,
+        slot: tenta_executor::slot::RequestSlotId,
+        positions: usize,
+        waiting: usize,
+    ) -> crate::error::ServingResult<Option<(usize, usize)>> {
+        let seat = self.seat(slot)?;
+        if positions > 0 {
+            self.promises_asked.push((waiting, slot.get(), positions));
+        }
+        if waiting > 0
+            && self.kept_for_each_waiting > 0
+            && let Some(budget) = self.beside_the_records()
+        {
+            let kept = self.kept_for_each_waiting.saturating_mul(waiting);
+            let room = budget
+                .saturating_sub(self.pool_used())
+                .saturating_sub(self.promised_beside(seat))
+                .saturating_sub(kept);
+            let wanted = positions.saturating_sub(self.held.get(seat).copied().unwrap_or(0));
+            if wanted > room {
+                return Ok(Some((wanted, room)));
+            }
+        }
+        self.reserve_seat(slot, positions)
+    }
+
     fn reserve_seat(
         &mut self,
         slot: tenta_executor::slot::RequestSlotId,
@@ -5889,17 +5931,9 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
             && let Some(budget) = self.beside_the_records()
         {
             let holding: usize = self.pool_used();
-            let promised_elsewhere: usize = self
-                .promised
-                .iter()
-                .zip(&self.held)
-                .enumerate()
-                .filter(|(other, _)| *other != seat)
-                .map(|(_, (promised, held))| promised.saturating_sub(*held))
-                .sum();
             let room = budget
                 .saturating_sub(holding)
-                .saturating_sub(promised_elsewhere);
+                .saturating_sub(self.promised_beside(seat));
             let held = self.held.get(seat).copied().unwrap_or(0);
             // a seat whose context reaches the store has its store blocks priced as rises, whatever the promise (the
             // shared table's rule): a promise smaller than what the seat holds is asked for the old context's
@@ -11337,6 +11371,12 @@ impl ConcurrentWorld {
     /// queues a request** (TF-P02-133): rendered and encoded by this world's ports, under the
     /// identity its credential verifies to.
     fn note(&mut self, request: &ServingRequest) {
+        let (asking, tokens) = self.waiting_prompt(request);
+        self.runtime.note_prompt_arrival(asking, &tokens);
+    }
+
+    /// `request`'s prompt as the loop keeps it of one that waits: who asks and its tokens.
+    fn waiting_prompt(&self, request: &ServingRequest) -> crate::execute::WaitingPrompt {
         use crate::auth::CredentialVerifier as _;
         use crate::ports::{ChatTemplateRenderer as _, PromptEncoder as _};
         let tokens = self
@@ -11348,13 +11388,11 @@ impl ConcurrentWorld {
             .verifier
             .verify(request.credential())
             .expect("the fixture verifies its own credential");
-        self.runtime.note_prompt_arrival(
-            crate::execute::RequestIdentity {
-                tenant: identity.tenant,
-                context: identity.context,
-            },
-            &tokens,
-        );
+        let asking = crate::execute::RequestIdentity {
+            tenant: identity.tenant,
+            context: identity.context,
+        };
+        (asking, tokens.into())
     }
 
     /// The same seating, for a request of the second security context.
@@ -20611,6 +20649,7 @@ mod prompt_chunk_runs;
 /// Qwen4's chat format against the release's own encoder.
 mod qwen4_chat;
 mod reasoning;
+mod requests_behind;
 mod round_host_cost;
 mod side_table_waits;
 mod speculation_gate;
