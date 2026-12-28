@@ -2095,6 +2095,7 @@ impl NemochonkTarget {
             return Err(refused("a step beside one that is under way"));
         }
         self.admit_step(rows)?;
+        self.written_by(rows.len());
         let most = self.most_seats(rows.iter().map(|row| row.ask));
         if rows.len() <= most {
             self.launch(rows)?;
@@ -2117,6 +2118,7 @@ impl NemochonkTarget {
     /// As [`Self::step`]. More rows than one round takes and a step too many are refused too.
     pub(crate) fn start(&mut self, rows: &[StepAsked]) -> io::Result<()> {
         self.admit_step(rows)?;
+        self.written_by(rows.len());
         self.launch(rows)
     }
 
@@ -2213,6 +2215,7 @@ impl NemochonkTarget {
             .collect::<Vec<_>>();
         let counts = runs.iter().map(|run| run.len()).collect::<Vec<_>>();
         self.admit_tries(&runs)?;
+        self.written_by(runs.len());
         let whole = rows.iter().filter(|row| matches!(row.ask, StepAsk::Row));
         let rounds = dealt(&counts, round_rows(whole.count()));
         let places = self.places(&rounds, &counts);

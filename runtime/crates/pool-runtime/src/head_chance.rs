@@ -17,12 +17,23 @@
 //! under it is not verified. So a draft may end up empty. One least chance serves one client and thirty-two, on every machine
 //! (`evidence/TF-P02-142/nano-certainty-and-copy-20261225.md`).
 //!
+//! **A seat that writes alone may verify a token at a lower chance than another pass is made at** ([`DraftChance::among`]): the
+//! head's pass is paid, the token costs a row of the verify alone, and no other client waits for that row. What a row costs
+//! beside a round is the device's, so the chance is a row of one table, by target ([`LONE_CHANCES`]).
+//!
 //! **It draws nothing of a text.** Whether a token is proposed follows from the seat's own rows and the draft before it, never
 //! from the target's draw behind them. So a token is accepted or drawn with the target's own distribution whether it was
 //! proposed or not, and at temperature zero the text is the one without drafts.
 
 /// The least chance that a draft's next token pays at.
 pub const LEAST_CHANCE: f32 = 0.3;
+/// **The least chance at which a token that is drafted is verified where its seat writes alone, by target**: what one more row of
+/// a verify takes, over what a lone client's token takes. A target without a row here verifies from [`LEAST_CHANCE`] on.
+///
+/// Two R9700s (gfx1201): a further row takes 0.3 to 0.5 ms, a token 4.4 ms at T = 0 and 4.9 at 0.7
+/// (`evidence/TF-P02-142/amd-lone-client-20261228.md`). Four RTX 3090s (sm_86) need no row: a further one takes 1.0 to 1.3 ms, a
+/// token 3.4 ms, which gives [`LEAST_CHANCE`] itself.
+pub const LONE_CHANCES: [(&str, f32); 1] = [("gfx1201", 0.1)];
 /// What a next token holds on average where all before it held.
 pub const NEXT_HOLDS: f32 = 0.78;
 /// How often a token holds by the head's own share for it.
@@ -73,23 +84,44 @@ pub struct DraftStep {
     pub goes_on: bool,
 }
 
-/// **The chance that a draft holds so far.**
+/// **The chance that a draft holds so far**, and the least one its tokens are verified at.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct DraftChance(f32);
+pub struct DraftChance {
+    holds: f32,
+    verified: f32,
+}
 
 impl Default for DraftChance {
     fn default() -> Self {
-        Self(1.)
+        Self {
+            holds: 1.,
+            verified: LEAST_CHANCE,
+        }
     }
 }
 
 impl DraftChance {
+    /// A draft beside `writers` writing seats, its own among them, on a device of `target`. A seat that drafts nothing counts too:
+    /// it waits for every row of the verify. So the backend names the larger of two numbers, the seats that draft in this call and
+    /// those of its last step or verify.
+    #[must_use]
+    pub fn among(target: &str, writers: usize) -> Self {
+        let own = LONE_CHANCES.iter().find(|row| row.0 == target);
+        match own {
+            Some(&(_, verified)) if writers == 1 => Self {
+                verified,
+                ..Self::default()
+            },
+            _ => Self::default(),
+        }
+    }
+
     /// The draft's next token, which the head gives `share` of its candidates' softmax.
     pub fn takes(&mut self, share: f32) -> DraftStep {
-        self.0 *= holds(share);
+        self.holds *= holds(share);
         DraftStep {
-            verified: self.0 >= LEAST_CHANCE,
-            goes_on: self.0 * NEXT_HOLDS >= LEAST_CHANCE,
+            verified: self.holds >= self.verified,
+            goes_on: self.holds * NEXT_HOLDS >= LEAST_CHANCE,
         }
     }
 }
@@ -112,19 +144,51 @@ mod tests {
         assert_eq!((holds(-1.), holds(2.)), (0., 0.99));
     }
 
+    fn walked(mut chance: DraftChance, shares: &[f32]) -> Vec<(bool, bool)> {
+        let steps = shares.iter().map(|share| chance.takes(*share));
+        steps.map(|own| (own.verified, own.goes_on)).collect()
+    }
+
+    /// **A seat that writes alone verifies a token that is there, and goes on no further than any other.** A token that hardly
+    /// ever holds costs its row for nothing and stays out here too.
+    ///
+    /// **Mutation:** let the lone seat's least chance decide the next pass too: the draft at 0.3 goes on.
+    #[test]
+    fn a_lone_draft_verifies_what_is_drafted() {
+        let shares = [&[0.3][..], &[0.5], &[0.93, 0.75, 0.75], &[0.1], &[f32::NAN]];
+        let alone = shares.map(|own| walked(DraftChance::among("gfx1201", 1), own));
+        assert_eq!(
+            alone,
+            [
+                vec![(true, false)],
+                vec![(true, false)],
+                vec![(true, true), (true, true), (true, false)],
+                vec![(false, false)],
+                vec![(false, false)],
+            ]
+        );
+        for (own, alone) in shares.iter().zip(&alone) {
+            let beside = walked(DraftChance::default(), own);
+            let on = |steps: &[(bool, bool)]| steps.iter().map(|own| own.1).collect::<Vec<_>>();
+            assert_eq!(on(&beside), on(alone));
+        }
+        // Beside another seat, and on a target nobody has measured, the rule is every seat's.
+        assert_eq!(DraftChance::among("gfx1201", 2), DraftChance::default());
+        assert_eq!(DraftChance::among("unknown", 1), DraftChance::default());
+        assert!(
+            LONE_CHANCES
+                .iter()
+                .all(|row| row.1 > 0. && row.1 <= LEAST_CHANCE)
+        );
+    }
+
     /// **A draft goes on while the next token is likely to hold.** A token the head is unsure of is not verified, one it is just
     /// sure enough of is the last, and a sure head drafts to the length it was asked for.
     ///
     /// **Mutation:** leave the average of the next token out: the draft at 0.55 goes on.
     #[test]
     fn a_draft_ends_where_its_next_token_would_not_pay() {
-        let walk = |shares: &[f32]| {
-            let mut chance = DraftChance::default();
-            let steps = shares.iter().map(|share| chance.takes(*share));
-            steps
-                .map(|own| (own.verified, own.goes_on))
-                .collect::<Vec<_>>()
-        };
+        let walk = |shares: &[f32]| walked(DraftChance::default(), shares);
         assert_eq!(walk(&[0.3]), [(false, false)]);
         assert_eq!(walk(&[0.5]), [(true, false)]);
         assert_eq!(walk(&[0.55]), [(true, true)]);

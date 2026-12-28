@@ -308,8 +308,9 @@ fn prompts(seats: usize) -> Vec<Vec<u32>> {
     (0..seats).map(|seat| own(seat, length(seat))).collect()
 }
 
-/// Seats that draft to uneven depths have the texts of plain steps, also where an unsure head ends a draft, and a seat's draft is
-/// the same alone and beside others.
+/// Seats that draft to uneven depths have the texts of plain steps, also where an unsure head ends a draft. A seat's draft is the
+/// same alone and beside others; where the head may end it, a lone seat's goes on by one token at most, the one that is made
+/// already and holds from the chance of its target on.
 #[test]
 #[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf and its prediction head"]
 fn drafted_texts_are_the_plain_ones() {
@@ -346,6 +347,7 @@ fn drafted_texts_are_the_plain_ones() {
     }
     let [alone, together] = [1, MOST_STEP_SEATS].map(|beside| {
         let seats = drafting(&mut target, &prompts);
+        target.written_by(beside);
         let runs = seats
             .iter()
             .enumerate()
@@ -354,9 +356,19 @@ fn drafted_texts_are_the_plain_ones() {
         let told = runs.chunks(beside).map(|runs| target.draft(runs).unwrap());
         told.collect::<Vec<_>>().concat()
     });
+    let mut further = 0;
     for (seat, (alone, together)) in alone.iter().zip(&together).enumerate() {
-        assert_eq!(alone, together, "seat {seat}");
+        let shared = together.tokens.len();
+        let more = alone.tokens.len() - shared;
+        assert!(
+            more <= usize::from(seat % 2 == 0),
+            "seat {seat}: {more} more"
+        );
+        assert_eq!(alone.tokens[..shared], together.tokens, "seat {seat}");
+        assert_eq!(alone.no_number, together.no_number, "seat {seat}");
+        further += more;
     }
+    assert!(further > 0, "no draft shows the lone seat's chance");
 }
 
 /// What the passes of the head share in turn with the scores of their choice is never alive beside them: a draft is the same with

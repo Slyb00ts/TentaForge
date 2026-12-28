@@ -32,6 +32,7 @@ use super::seats::{BLOCK_POSITIONS, HeadHomes, SeatRoom};
 use super::sparse::NANO_CHOSEN_POSITIONS;
 use super::target::{EmbeddingRows, NemochonkTarget, PairCard, StepAsked};
 use super::{NANO, PAIR_CARDS, STREAM_WORDS, WINDOW, refused};
+use crate::discovery::R9700_GFX_TARGET_VERSION;
 use crate::kernels::program::Dispatch;
 use crate::kernels::qwen::{DispatchRunner, SIDE_LANE, SubmittedPlan};
 use crate::kernels::schedule::{CHAIN_ROWS, CHAIN_SOURCE_NONE};
@@ -55,6 +56,15 @@ pub(crate) const HEAD_SEATS: usize = MOST_ANSWERED;
 /// The most rows of a check that a draft behind it reads: the card finds its tokens in one page of picks, those of the rows it
 /// answers a second time.
 pub(crate) const ROWS_AHEAD: usize = CHAIN_ROWS - MOST_ANSWERED;
+
+/// The chance a draft begins with where `writers` seats write on `card`.
+fn chance_among(card: &PairCard, writers: usize) -> DraftChance {
+    let target = match card.runner.context().gfx_target_version() {
+        R9700_GFX_TARGET_VERSION => "gfx1201",
+        _ => "gfx1200",
+    };
+    DraftChance::among(target, writers)
+}
 
 /// The places the rows of prompts leave to those of rounds.
 pub(crate) const SPARE_READOUTS: usize = 256;
@@ -328,6 +338,7 @@ struct Ahead {
     /// The place of its script.
     slot: usize,
     seats: Vec<usize>,
+    chance: DraftChance,
 }
 
 /// The rows of a draft's first pass, and how many of them answer: the first ones. `order` are the runs by falling number of
@@ -424,6 +435,8 @@ pub(super) struct HeadRoom {
     /// The pass behind the last check, and what it came to once somebody has waited for it, by seat.
     ahead: Option<Ahead>,
     told: Vec<(usize, HeadTokens)>,
+    /// The seats of the target's last step or verify, each of which waits for a further row of the next one.
+    writers: usize,
     clock: u64,
     /// The output matrix's copied rows and its coarse copy.
     _weights: Vec<MemoryBuffer>,
@@ -599,6 +612,7 @@ impl HeadRoom {
             free: Arc::new(Mutex::new(Free::all(places))),
             scripts: (0..HEAD_SCRIPTS).map(|_| None).collect(),
             ahead: None,
+            writers: 0,
             told: Vec::new(),
             clock: 0,
             _weights: weights,
@@ -865,6 +879,7 @@ impl HeadRoom {
             ticket: sent?,
             slot,
             seats: runs.iter().map(|run| run.seat).collect(),
+            chance: chance_among(card, self.writers.max(runs.len())),
         });
         Ok(())
     }
@@ -875,6 +890,7 @@ impl HeadRoom {
             ticket,
             slot,
             seats,
+            chance,
         }) = self.ahead.take()
         else {
             return Ok(());
@@ -883,7 +899,7 @@ impl HeadRoom {
         finished(&mut card.runner, &ticket, plan, Some(SIDE_LANE))?;
         for (row, seat) in seats.into_iter().enumerate() {
             let picked = self.pick(BEHIND, row)?;
-            let sure = picked.filter(|&(_, share)| DraftChance::default().takes(share).verified);
+            let sure = picked.filter(|&(_, share)| { chance }.takes(share).verified);
             let tokens = sure.map(|(token, _)| token).into_iter().collect();
             let no_number = picked.is_none();
             self.told.push((seat, HeadTokens { tokens, no_number }));
@@ -905,7 +921,6 @@ impl HeadRoom {
             .view()
             .ok_or_else(|| refused("a head without its rows"))?;
         let mut answers = vec![HeadTokens::to_the_length(Vec::new(), 0); runs.len()];
-        let mut chances = vec![DraftChance::default(); runs.len()];
         for run in runs {
             for row in &run.rows {
                 seats.sees(run.seat, row.0)?;
@@ -914,6 +929,7 @@ impl HeadRoom {
         let (mut rows, mut answered) = first_pass(runs, order);
         let mut asking = order.to_vec();
         asking.retain(|&run| runs[run].wants > 0);
+        let mut chances = vec![chance_among(card, self.writers.max(asking.len())); runs.len()];
         for turn in 0..TURNS {
             self.ready(turn, seats, &rows, answered)?;
             let slot = self.scripted(form_of(turn, &rows, answered), homes, embedding)?;
@@ -1020,6 +1036,13 @@ impl NemochonkTarget {
         }
         let signal = self.steps.told();
         room.goes_ahead(card, &self.embedding, &mut self.seats, runs, signal)
+    }
+
+    /// So many seats write in the step or verify that begins.
+    pub(super) fn written_by(&mut self, seats: usize) {
+        if let Some(room) = self.head.as_mut() {
+            room.writers = seats;
+        }
     }
 
     /// Waits for that pass: whoever uses the scratch of the last card next, or writes what a pass of the head reads, comes
