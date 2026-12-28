@@ -195,7 +195,8 @@ impl NanoSession {
         debit(&mut left, copies)?;
         debit(&mut left, spans)?;
         tables::debit(&tables::encodings(scope, 0)?, &mut left)?;
-        debit(&mut left, super::super::routed::work(prompt))?;
+        let ring = super::super::routed::rings(scope, prompt)?;
+        debit(&mut left, super::super::routed::work(prompt, ring))?;
         debit(&mut left, recurrence::WORK)?;
         if part.first() {
             debit(&mut left, Lookup::work(prompt.rows))?;
@@ -252,6 +253,7 @@ impl NanoSession {
         let parts = RowPart::all(&mut ops, &sparse, &layers, NanoTurn::Row)?;
         ops.products
             .raise_into(sparse.faults(ops.weights.prompt().rows)?);
+        ops.experts.raise_into(sparse.faults(1)?);
         Ok((
             Self {
                 ops,

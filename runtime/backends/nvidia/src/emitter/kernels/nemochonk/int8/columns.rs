@@ -325,6 +325,73 @@ pub(super) fn copies(
     ]
 }
 
+/// Rows of a block whose lanes [`share`] a stage: those of 128 bytes of a line.
+const SHARED: u32 = 256;
+const _: () = assert!(TILE_ROWS.is_multiple_of(SHARED));
+
+/// Queue a lane's share of `stage` of a block over [`SHARED`] rows, whose weights lie at `to` in shared memory: a sixteenth
+/// of the rows' codes in two columns eight apart, and the first sixteen lanes the scales. The bank's matrix begins `matrix` bytes into it,
+/// `first` is the block's first row and `thread` the lane's number.
+pub(super) fn share(
+    k: &mut KernelBuilder,
+    [bank, matrix, first, thread]: [Reg; 4],
+    (columns, stage): (u32, Reg),
+    to: Reg,
+) {
+    let [at, column, piece, here, tmp, part] = regs(k);
+    let [from, scales] = [0; 2].map(|_| k.reg(RegClass::B64));
+    k.line(format!("div.u32 {at}, {first}, {TILE_ROWS};"));
+    let bytes = TILE_ROWS * columns / 32 * 17;
+    k.line(format!("mad.lo.u32 {at}, {at}, {bytes}, {matrix};"));
+    k.line(format!("rem.u32 {part}, {first}, {TILE_ROWS};"));
+    // lane 8 c + i: piece i of column c, or of that one of the next sixteen columns
+    k.line(format!("shr.u32 {tmp}, {thread}, 3;"));
+    k.line(format!("and.b32 {column}, {tmp}, 7;"));
+    k.line(format!("shr.u32 {tmp}, {tmp}, 3;"));
+    k.line(format!("mad.lo.u32 {column}, {tmp}, 16, {column};"));
+    k.line(format!("and.b32 {piece}, {thread}, 7;"));
+    let place = slot_of(k, column);
+    k.line(format!("mad.lo.u32 {tmp}, {stage}, {SPAN}, {column};"));
+    k.line(format!("mad.lo.u32 {tmp}, {tmp}, {LINE}, {at};"));
+    k.line(format!("mad.lo.u32 {tmp}, {piece}, {SLOT}, {tmp};"));
+    k.line(format!("mad.wide.u32 {from}, {tmp}, 1, {bank};"));
+    // two rows a byte
+    k.line(format!("shr.u32 {tmp}, {part}, 1;"));
+    k.line(format!("mad.wide.u32 {from}, {tmp}, 1, {from};"));
+    k.line(format!("shr.u32 {tmp}, {piece}, 1;"));
+    k.line(format!("mad.lo.u32 {here}, {tmp}, {GROUP_BYTES}, {place};"));
+    k.line(format!("and.b32 {tmp}, {piece}, 1;"));
+    k.line(format!("mad.lo.u32 {here}, {tmp}, {RUN}, {here};"));
+    k.line(format!("add.u32 {here}, {here}, {to};"));
+    for eight in [0, 8] {
+        let (here_on, there) = (slot(eight) * SLOT, eight * LINE);
+        k.line(format!(
+            "cp.async.cg.shared.global [{here}+{here_on}], [{from}+{there}], 16;"
+        ));
+    }
+    let asks = k.reg(RegClass::Pred);
+    k.line(format!("setp.lt.u32 {asks}, {thread}, 16;"));
+    k.line(format!("shr.u32 {tmp}, {thread}, 2;"));
+    k.line(format!("mad.lo.u32 {tmp}, {tmp}, {TILE_ROWS}, {at};"));
+    k.line(format!(
+        "mad.lo.u32 {tmp}, {stage}, {}, {tmp};",
+        SPAN / 32 * TILE_ROWS
+    ));
+    k.line(format!("add.u32 {tmp}, {tmp}, {};", columns * LINE));
+    k.line(format!("and.b32 {here}, {thread}, 3;"));
+    k.line(format!("mad.lo.u32 {tmp}, {here}, 16, {tmp};"));
+    k.line(format!("add.u32 {tmp}, {tmp}, {part};"));
+    k.line(format!("mad.wide.u32 {scales}, {tmp}, 1, {bank};"));
+    k.line(format!("mad.lo.u32 {here}, {thread}, 16, {to};"));
+    for group in 0..SHARED / GROUP {
+        k.line(format!(
+            "@{asks} cp.async.cg.shared.global [{here}+{}], [{scales}+{}], 16;",
+            SPAN * PART + group * GROUP_BYTES,
+            group * GROUP
+        ));
+    }
+}
+
 /// Where a lane asks the second cache for its share of a tile's codes: a sector of a stage, `first` the block's first row and
 /// `thread` the lane's number in the block. Every block of a tile reads other rows of the same lines, so the blocks divide the
 /// lines between them. What one of them asks for is what all of them wait for.

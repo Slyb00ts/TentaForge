@@ -10,11 +10,15 @@
 //! so the room here is anybody's between two layers.
 
 use super::{
-    CODED_ROW, INNER, NANO_PACKET_BYTES, NANO_PACKET_HEAD, NanoExperts, ROUTES, ROW_RESULT, gates,
+    Bank, CODED_ROW, INNER, NANO_PACKET_BYTES, NANO_PACKET_HEAD, NanoExperts, ROUTES, ROW_RESULT,
+    gates,
 };
-use crate::driver::{DeviceBuffer, DeviceView};
+use crate::driver::{Arg, DeviceBuffer, DeviceView, LoadedKernel};
 use crate::emitter::kernels::nano_prefill::experts::side_by_side;
-use crate::emitter::kernels::nemochonk::int8::{int8_row_bytes, int8_tile};
+use crate::emitter::kernels::nemochonk::int8::{
+    INT8_RING_BYTES, INT8_RING_TILES, int8_ring_descriptors, int8_ring_header, int8_ring_room,
+    int8_row_bytes, int8_tile,
+};
 use crate::emitter::kernels::nemochonk::residual::EXPERT_WIDTH;
 use crate::engine::EngineError;
 use crate::kernel::LaunchConfig;
@@ -54,15 +58,24 @@ impl Places {
 /// only the wait between two launches, because a launch ends where an expert's rows do.
 const ACTIVATED: usize = 4 * PromptShape::CODED.rows / 3;
 
+/// Rows from which a pass goes through a ring of activations. Fewer leave its tiles half empty while every one of them still
+/// streams a whole matrix: over the picks of a real prompt the ring's launch takes 9 to 16 % longer than the two at 2,048 rows,
+/// as long at 4,096, and 5 to 8 % less at 6,144 and 9 to 13 % less at 16,384. A line's bits are the same either way.
+pub(super) const RING_FROM: usize = 2 * PromptShape::CODED.rows + 1;
+
 /// Most descriptor bytes of both launches over the jobs of `rows` rows.
 const fn tiles(rows: usize, tokens: usize) -> usize {
     2 * (rows * ROUTES / tokens + 512) * int8_tile(tokens)
 }
 
 /// Bytes of the widest pass of `shape` with several slices: its lines, its latent rows and its packets, and the activations of
-/// [`ACTIVATED`] rows, in tiles of either width.
-pub(super) const fn work(shape: PromptShape) -> usize {
+/// [`ACTIVATED`] rows, in tiles of either width, or those of a `ring`.
+pub(super) const fn work(shape: PromptShape, ring: bool) -> usize {
     let rows = shape.most();
+    if ring && rows >= RING_FROM {
+        let packet = int8_ring_room(rows * ROUTES);
+        return rows * (ROW_RESULT + CODED_ROW + NANO_PACKET_HEAD) + packet + INT8_RING_BYTES;
+    }
     let [a, b] = [tiles(rows, 64), tiles(rows, 128)];
     let tiles = if a > b { a } else { b };
     let joined = rows * (ROW_RESULT + CODED_ROW + NANO_PACKET_HEAD) + tiles;
@@ -158,6 +171,10 @@ impl NanoExperts {
             .iter()
             .map(|job| (job.local_expert, job.destination / ROUTES))
             .collect();
+        if let Some(ring) = self.ring.as_ref().filter(|_| routes.len() >= RING_FROM) {
+            let queued = self.join_ring((ring, banks), &at, &named, sent);
+            return self.settle(queued);
+        }
         let [_, activated] = up.lines();
         // both banks cut their tiles where a go may end
         let tokens = up.tile_tokens().max(down.tile_tokens());
@@ -197,6 +214,48 @@ impl NanoExperts {
             Ok(())
         })();
         self.settle(result)
+    }
+
+    /// Queue both products of the jobs `named` as one launch, whose packet follows the heads in `sent`.
+    fn join_ring(
+        &self,
+        (ring, [up, down]): (&LoadedKernel, &[Bank; 2]),
+        at: &Places,
+        named: &[(usize, usize)],
+        mut sent: Vec<u8>,
+    ) -> Result<(), EngineError> {
+        let fault = self.fault.as_ref().ok_or_else(invalid)?;
+        let work = &self.ranks[0].work;
+        let start = sent.len();
+        sent.resize(start + int8_ring_header(named), 0);
+        let filled = sent.len();
+        if filled + INT8_RING_BYTES > at.latents.start {
+            return Err(invalid());
+        }
+        let lines = 4 * EXPERT_WIDTH * named.len();
+        let (tiles, grid) = int8_ring_descriptors(
+            [up.bytes, down.bytes].map(|bytes| bytes as u64),
+            named,
+            at.latents.start - start,
+            [at.latents.len(), lines],
+            [INT8_RING_TILES as u32, work.card().info().multiprocessors],
+            &mut sent[start..],
+        )
+        .ok_or_else(invalid)?;
+        // the write also clears the counts of the launch before, which it follows on the stream
+        work.view(0, sent.len())?.write(&sent)?;
+        let indexed = &self.arenas.buffers[0];
+        let args = [
+            Arg::View(&indexed.view(up.offset, up.bytes)?),
+            Arg::View(&indexed.view(down.offset, down.bytes)?),
+            Arg::View(&work.view(start, at.latents.end - start)?),
+            Arg::View(&work.view(filled, INT8_RING_BYTES)?),
+            Arg::View(&work.view(at.lines.start, lines)?),
+            Arg::Ptr(fault),
+            Arg::U32(tiles),
+            Arg::U32(INT8_RING_TILES as u32),
+        ];
+        ring.launch(&grid, &args, None).map_err(super::super::error)
     }
 
     /// The packet that the reduction of a slice reads, of `own` rows from the row `first` of a joined pass of `rows` on, and
@@ -256,17 +315,25 @@ mod tests {
     /// The parts of a joined pass of any slices follow each other to the last byte of the work, each at a multiple of 16.
     #[test]
     fn the_parts_of_a_joined_pass_fill_the_work() {
-        for slices in 1..=MOST_SLICES {
-            let bytes = super::super::work(PromptShape::CODED.sliced(slices));
+        for (slices, ring) in (1..=MOST_SLICES).flat_map(|n| [(n, false), (n, true)]) {
+            let bytes = super::super::work(PromptShape::CODED.sliced(slices), ring);
             for rows in [1, 1000, 2048].map(|last| (slices - 1) * 2048 + last) {
                 let at = Places::of(bytes, rows).unwrap();
                 let parts = [&at.heads, &at.room, &at.latents, &at.lines];
                 assert!(parts.iter().all(|part| part.start.is_multiple_of(16)));
                 assert!(parts.windows(2).all(|two| two[0].end == two[1].start));
                 assert_eq!([at.heads.start, at.lines.end], [0, bytes]);
+                let taken = int8_ring_room(rows * ROUTES) + INT8_RING_BYTES;
+                assert!(!ring || rows < RING_FROM || at.room.len() >= taken);
+                // and a narrower pass finds the room of its packet and of enough activations for a third of its lines
+                let narrow = rows.min(RING_FROM - 1);
+                let packet = tiles(narrow, 64).max(tiles(narrow, 128));
+                let some = narrow * ROUTES / 3 * int8_row_bytes(INNER);
+                let room = Places::of(bytes, narrow).unwrap().room.len();
+                assert!(!ring || slices < 3 || room >= packet + some);
             }
         }
-        let bytes = super::super::work(PromptShape::CODED.sliced(4));
+        let bytes = super::super::work(PromptShape::CODED.sliced(4), false);
         assert!(Places::of(bytes, 0).is_none() && Places::of(bytes, 1 << 14).is_none());
     }
 }

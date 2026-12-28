@@ -25,6 +25,7 @@ use super::passes::{Piece, packed};
 use super::session::{PassEnd, StateKept, slices};
 use super::{MODEL, NanoSession, NanoTurn, RowToken, SeatRows, UNSURE_ROWS};
 use crate::driver::{Card, DeviceBuffer, Event, PinnedBuffer, Stream, StreamKind};
+use crate::emitter::kernels::nemochonk::int8::INT8_RING_FAULT;
 use crate::emitter::kernels::sampled_pick::{PARAMS_BYTES, SAMPLED_RECORD_BYTES};
 use crate::engine::pages::PageTake;
 use crate::engine::{EngineError, target_of};
@@ -238,6 +239,13 @@ impl Faults {
         for (word, owner) in words.as_chunks::<4>().0.iter().zip(rows) {
             if *word == [0; 4] {
                 continue;
+            }
+            if *word == INT8_RING_FAULT.to_le_bytes() {
+                eprintln!(
+                    "tenta-backend-nvidia nano_expert_ring a piece of the experts of a prompt pass never ended: seat {} \
+                     has no answer",
+                    owner.life.seat
+                );
             }
             if let Some([row, _]) = owner.tried {
                 held(&known.lost)[row] = true;

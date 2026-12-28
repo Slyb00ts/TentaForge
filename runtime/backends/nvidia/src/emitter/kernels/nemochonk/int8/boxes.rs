@@ -323,7 +323,9 @@ pub(super) fn program(
             let halved = out == Int8Out::Halves;
             store(k, (codes, to, halved), &sums, &own, tokens);
         }
-        Int8Out::Activated => store_coded(k, (matrix, columns), to, &sums, &own, tokens),
+        Int8Out::Activated => {
+            store_coded(k, (matrix, columns), [to, base], &sums, &own, tokens);
+        }
     }
     k.label("never")?;
     k.line("ret;");

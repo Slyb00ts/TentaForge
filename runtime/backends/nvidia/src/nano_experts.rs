@@ -4,13 +4,13 @@
 // Example: let rows = experts.run(layer, &selection, &latent)?;
 // =============================================================================
 
-use super::branches;
 use super::side::{SideRoad, forks_early};
 use super::tables::{LaneTable, LaneTables};
 use super::{
     NanoArenas,
     products::{PromptShape, RowCoding},
 };
+use super::{NanoScope, branches};
 use crate::driver::{
     Arg, CLASS_GRANULE, DeviceBuffer, DeviceView, Event, LoadedKernel, ModuleMap, Stream,
 };
@@ -24,7 +24,7 @@ use crate::emitter::kernels::nano_product::{
 };
 use crate::emitter::kernels::nemochonk::int8::{
     Int8Codes, Int8Form, Int8Matrix, Int8Out, Int8Weights, int8_descriptors, int8_header,
-    int8_product, int8_row_bytes, int8_tile, int8_views,
+    int8_product, int8_ring, int8_row_bytes, int8_tile, int8_views,
 };
 use crate::emitter::kernels::nemochonk::residual::{
     EXPERT_WIDTH, NANO_LOCAL_ROW, NANO_PACKET_BYTES, NANO_PACKET_HEAD,
@@ -69,9 +69,9 @@ const fn block(rows: usize) -> usize {
     rows * (ROW_INPUT + ROW_RESULT)
 }
 /// Bytes on each rank for the passes of `shape`: a block's, or what the slices of the widest pass need together where that is
-/// more.
-pub(super) const fn work(shape: PromptShape) -> usize {
-    let [block, joined] = [block(shape.rows), joined::work(shape)];
+/// more, which is less where they go through a `ring` ([`rings`]).
+pub(super) const fn work(shape: PromptShape, ring: bool) -> usize {
+    let [block, joined] = [block(shape.rows), joined::work(shape, ring)];
     if joined > block { joined } else { block }
 }
 const _: () = assert!(TILE >= HEADER);
@@ -82,10 +82,23 @@ const _: () =
     assert!(ROUTES * (2 * int8_tile(128) + int8_row_bytes(INNER)) + CODED_ROW <= ROW_INPUT);
 /// The granules either form is charged as.
 const _: () = assert!(
-    (work(PromptShape::CODED) as u64).div_ceil(CLASS_GRANULE) == 221
-        && (work(PromptShape::CODED.sliced(4)) as u64).div_ceil(CLASS_GRANULE) == 221
-        && (work(PromptShape::EXACT) as u64).div_ceil(CLASS_GRANULE) == 28
+    (work(PromptShape::CODED, false) as u64).div_ceil(CLASS_GRANULE) == 221
+        && (work(PromptShape::CODED.sliced(4), false) as u64).div_ceil(CLASS_GRANULE) == 221
+        && (work(PromptShape::EXACT, false) as u64).div_ceil(CLASS_GRANULE) == 28
 );
+
+/// Whether the experts of the passes of [`joined::RING_FROM`] rows and more go through a ring of activations ([`int8_ring`]): the
+/// card that turns down matrices by columns has the experts' so too, and the file has every expert in MXFP4.
+pub(super) fn rings(scope: NanoScope<'_>, prompt: PromptShape) -> Result<bool, EngineError> {
+    if !scope.copies.turned || prompt.most() < joined::RING_FROM {
+        return Ok(false);
+    }
+    let mut experts = scope.tensors.iter().filter(|t| t.name.contains("_exps."));
+    experts.try_fold(true, |all, t| {
+        let code = t.nano_row_geometry().map_err(super::error)?.ggml_type;
+        Ok(all && Int8Weights::of(code) == Some(Int8Weights::Mxfp4))
+    })
+}
 
 /// The latent rows of a block, in token order.
 pub(super) enum Latents<'a> {
@@ -592,6 +605,9 @@ pub struct NanoExperts {
     ranks: Vec<Rank>,
     /// Most rows of one block, which every rank's work was allocated for.
     rows: usize,
+    /// The program of both products of a wide pass and the first fault word of the passes, where [`rings`] says so.
+    ring: Option<Arc<LoadedKernel>>,
+    fault: Option<DeviceBuffer>,
     failed: bool,
 }
 
@@ -620,6 +636,8 @@ impl NanoExperts {
             arenas,
             ranks: Vec::new(),
             rows: 0,
+            ring: None,
+            fault: None,
             failed: false,
         }
     }
@@ -641,10 +659,12 @@ impl NanoExperts {
         let cuts = floor_partition(512, left.len()).map_err(super::error)?;
         let prompt = arenas.prompt();
         let most = prompt.rows;
+        let ringed = rings(arenas.scope(tensors), prompt)?;
+        let work = work(prompt, ringed);
         for (rank, cut) in cuts.iter().enumerate() {
             let card = arenas.buffers[rank].card();
             let target = target_of(card)?;
-            price(&mut left[rank], work(prompt))?;
+            price(&mut left[rank], work)?;
             // Only the card that holds every expert chooses the picks of a decode row itself, and that choice writes the codes.
             let chooses = cache.is_none() && arenas.buffers.len() == 1;
             let turns = arenas.turns().filter(|_| chooses && codes_picks(target));
@@ -781,7 +801,7 @@ impl NanoExperts {
             }
             ranks.push(Rank {
                 layers,
-                work: card.alloc(work(prompt))?,
+                work: card.alloc(work)?,
             });
         }
         let beside = match (&cache, ranks.as_slice()) {
@@ -796,6 +816,17 @@ impl NanoExperts {
             }
             _ => None,
         };
+        let ring = match ranks.as_slice() {
+            [rank] if ringed && cache.is_none() => {
+                let card = rank.work.card();
+                let image =
+                    int8_ring(target_of(card)?).map_err(|e| EngineError(format!("{e:?}")))?;
+                let loaded = modules.load(card, &image.descriptor, &image.image);
+                Some(loaded.map_err(super::error)?)
+            }
+            _ if ringed => return Err("a Nano ring over no whole card".into()),
+            _ => None,
+        };
         Ok((
             Self {
                 cache,
@@ -803,10 +834,17 @@ impl NanoExperts {
                 arenas,
                 ranks,
                 rows: most,
+                ring,
+                fault: None,
                 failed: false,
             },
             left,
         ))
+    }
+
+    /// The word that a wait of the ring raises, the first of every pass.
+    pub(super) fn raise_into(&mut self, fault: DeviceBuffer) {
+        self.fault = Some(fault);
     }
 
     pub fn run(

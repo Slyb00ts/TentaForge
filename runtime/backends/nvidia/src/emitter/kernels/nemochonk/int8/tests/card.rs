@@ -1264,3 +1264,245 @@ fn a_share_is_the_greatest_scores_part_of_its_softmax() {
     }
     assert_eq!(head_shares_grid(count as u32 + 4, 1), None);
 }
+
+/// Both banks of experts of noise as the GB10 has them, the file's up matrices and turned down ones, and the programs that
+/// multiply them: the two of a narrow pass and the one of a wide pass.
+struct Experts {
+    banks: [DeviceBuffer; 2],
+    apart: [(Int8Matrix, Int8Out, Arc<LoadedKernel>); 2],
+    ring: Arc<LoadedKernel>,
+    activations: DeviceBuffer,
+    experts: usize,
+}
+
+/// Columns and rows of the matrices of either bank.
+const SHAPES: [[u32; 2]; 2] = [[768, 4096], [4096, 768]];
+const LINE: usize = 4 * 768;
+
+impl Experts {
+    fn new(bench: &mut Bench, experts: usize) -> Option<Self> {
+        let weights = [Int8Weights::Mxfp4, Int8Weights::Mxfp4Columns];
+        if !int8_rings(bench.target, weights) {
+            return None;
+        }
+        let banks = [0, 1].map(|i| {
+            let [columns, rows] = SHAPES[i].map(|n| n as usize);
+            let file = bench
+                .noise
+                .matrix(Int8Weights::Mxfp4, [experts * rows, columns]);
+            let mut own = file.clone();
+            if i == 1 {
+                turn_mxfp4_tiles(LineOrder::Plain, &file, columns, &mut own).unwrap();
+            }
+            bench.buffer(&own)
+        });
+        let apart = [0, 1].map(|i| {
+            let matrix = Int8Matrix {
+                weights: weights[i],
+                form: Int8Form::Routed {
+                    tiles: weights[i].picked(bench.target),
+                },
+                codes: Int8Codes::Eight,
+            };
+            let out = [Int8Out::Activated, Int8Out::Plain][i];
+            let kernel = int8_product(bench.target, matrix, SHAPES[i][0], out).unwrap();
+            (matrix, out, bench.load(&kernel))
+        });
+        let ring = bench.load(&int8_ring(bench.target).unwrap());
+        Some(Self {
+            banks,
+            apart,
+            ring,
+            activations: bench.card.alloc(24 / 12 * INT8_RING_BYTES).unwrap(),
+            experts,
+        })
+    }
+
+    /// The lines of `jobs` over the rows of codes `input` by the up launch and the down launch behind it.
+    fn apart(&self, bench: &Bench, jobs: &[(usize, usize)], input: &[u8]) -> Vec<u8> {
+        let lines: Vec<_> = jobs.iter().enumerate().map(|(i, job)| (job.0, i)).collect();
+        let mut rows = bench.buffer(input);
+        let mut last = Vec::new();
+        for (i, jobs) in [jobs, &lines].into_iter().enumerate() {
+            let (matrix, out, module) = &self.apart[i];
+            let header = int8_header(*matrix, jobs);
+            let line = out.line(Int8Codes::Eight, SHAPES[i][1] as usize);
+            // the rows of codes follow their descriptors
+            let packet = bench.card.alloc(header + rows.len()).unwrap();
+            let mut descriptors = vec![0; header];
+            let sizes = [rows.len(), jobs.len() * line];
+            let bank = self.banks[i].len() as u64;
+            let grid = int8_descriptors(
+                (*matrix, SHAPES[i]),
+                bank,
+                jobs,
+                *out,
+                header,
+                sizes,
+                &mut descriptors,
+            );
+            packet.view(0, header).unwrap().write(&descriptors).unwrap();
+            let mut read = vec![0; rows.len()];
+            rows.read(&mut read).unwrap();
+            packet
+                .view(header, read.len())
+                .unwrap()
+                .write(&read)
+                .unwrap();
+            last = bench.answer(sizes[1], |to| {
+                let args = [
+                    Arg::Ptr(&self.banks[i]),
+                    Arg::Ptr(&packet),
+                    Arg::View(to),
+                    Arg::U32(SHAPES[i][1]),
+                ];
+                module.launch(&grid.unwrap(), &args, None).unwrap();
+            });
+            rows = bench.buffer(&last);
+        }
+        last
+    }
+
+    /// The same lines by one launch over a ring of so many `tiles`, whose state `spoil` may spoil, the fault word behind it, and
+    /// the launch's milliseconds.
+    fn ring(
+        &self,
+        bench: &Bench,
+        jobs: &[(usize, usize)],
+        input: &[u8],
+        tiles: u32,
+        spoil: impl Fn(&mut [u8]),
+    ) -> (Vec<u8>, u32, f64) {
+        let mut packet = vec![0; int8_ring_header(jobs)];
+        let at = packet.len();
+        let sizes = [input.len(), jobs.len() * LINE];
+        let bank = [0, 1].map(|i| self.banks[i].len() as u64);
+        let on = [tiles, bench.card.info().multiprocessors];
+        let (count, grid) = int8_ring_descriptors(bank, jobs, at, sizes, on, &mut packet).unwrap();
+        spoil(&mut packet[count as usize * int8_tile(INT8_RING_TOKENS)..]);
+        let state = packet.clone();
+        packet.extend(input);
+        let packet = bench.buffer(&packet);
+        let fault = bench.buffer(&[0; 4]);
+        let mut best = f64::MAX;
+        let lines = bench.answer(sizes[1], |to| {
+            let args = [
+                Arg::Ptr(&self.banks[0]),
+                Arg::Ptr(&self.banks[1]),
+                Arg::Ptr(&packet),
+                Arg::Ptr(&self.activations),
+                Arg::View(to),
+                Arg::Ptr(&fault),
+                Arg::U32(count),
+                Arg::U32(tiles),
+            ];
+            // a second launch finds the state that the packet's next write leaves, as in a pass
+            for _ in 0..3 {
+                packet.view(0, at).unwrap().write(&state).unwrap();
+                bench.card.synchronize().unwrap();
+                let began = std::time::Instant::now();
+                self.ring.launch(&grid, &args, None).unwrap();
+                bench.card.synchronize().unwrap();
+                best = best.min(began.elapsed().as_secs_f64() * 1e3);
+            }
+        });
+        let mut word = [0; 4];
+        fault.read(&mut word).unwrap();
+        (lines, u32::from_le_bytes(word), best)
+    }
+}
+
+/// Jobs of noise over `experts`, ten a row, side by side by expert. Nobody picks the expert 2.
+fn picks(bench: &mut Bench, experts: usize, rows: usize) -> Vec<(usize, usize)> {
+    let mut jobs: Vec<_> = (0..10 * rows)
+        .map(|i| (bench.noise.next() as usize % experts, i / 10))
+        .filter(|job| job.0 != 2)
+        .collect();
+    jobs.sort_unstable();
+    jobs.dedup();
+    jobs
+}
+
+/// Short last blocks, experts that nobody picked and one that every row did, over the shortest ring, the pass's and a longer one.
+#[test]
+#[ignore = "opens card 0"]
+fn a_ring_of_activations_has_the_bits_of_two_launches() {
+    let mut bench = Bench::open();
+    let Some(own) = Experts::new(&mut bench, 7) else {
+        return;
+    };
+    let rows = 700;
+    let input = coded(&bench.noise.row(rows * 768), 768);
+    let mut cases: Vec<Vec<(usize, usize)>> = [1, 7, 8, 9, 87, 88, 89, 95, 96, 97, 176, 177, 400]
+        .into_iter()
+        .map(|count| (0..count).map(|t| (3, 5 + t)).collect())
+        .collect();
+    cases.push((0..rows).map(|t| (6, t)).collect());
+    let few = (0..3).map(|t| (5, 9 * t));
+    cases.push((0..rows).map(|t| (0, t)).chain(few).collect());
+    cases.push(picks(&mut bench, own.experts, rows));
+    for jobs in cases {
+        let apart = own.apart(&bench, &jobs, &input);
+        for tiles in [4, 8, 12, 24] {
+            let (ring, fault, _) = own.ring(&bench, &jobs, &input, tiles, |_| ());
+            assert_eq!(fault, 0);
+            for (i, job) in jobs.iter().enumerate() {
+                let [old, new] = [&apart, &ring].map(|all| &all[i * LINE..][..LINE]);
+                let off = old.iter().zip(new).filter(|(a, b)| a != b).count();
+                let many = jobs.len();
+                assert_eq!(off, 0, "ring of {tiles}: line {i} of {many} jobs, {job:?}");
+            }
+        }
+    }
+}
+
+/// A piece that nobody ends costs the pass its answer and not the card: the waits for it end, the word is raised, the launch is
+/// over, and the next one has its bits.
+#[test]
+#[ignore = "opens card 0"]
+fn a_piece_that_is_never_over_ends_the_ring_with_a_fault() {
+    let mut bench = Bench::open();
+    let Some(own) = Experts::new(&mut bench, 7) else {
+        return;
+    };
+    let rows = 700;
+    let input = coded(&bench.noise.row(rows * 768), 768);
+    let jobs = picks(&mut bench, own.experts, rows);
+    let (whole, fault, _) = own.ring(&bench, &jobs, &input, 12, |_| ());
+    assert_eq!(fault, 0);
+    // a count that starts at one never is what a wait expects: the ups of a tile, and the downs of one
+    for word in [16 + 8 * 5, 16 + 8 * 5 + 4] {
+        let (_, fault, took) = own.ring(&bench, &jobs, &input, 12, |state| state[word] = 1);
+        assert_eq!(fault, INT8_RING_FAULT);
+        // the first launch waited; those behind it found the word raised
+        assert!(took < 1000., "{took} ms");
+    }
+    let (again, fault, _) = own.ring(&bench, &jobs, &input, 12, |_| ());
+    assert_eq!(fault, 0);
+    assert!(again == whole);
+}
+
+/// A diagnostic, never a gate result: 4,096 rows that pick ten of 128 experts.
+#[test]
+#[ignore = "opens card 0"]
+fn a_ring_of_activations_is_timed() {
+    let mut bench = Bench::open();
+    let Some(own) = Experts::new(&mut bench, 128) else {
+        return;
+    };
+    let rows = 4096;
+    let input = coded(&bench.noise.row(rows * 768), 768);
+    let jobs = picks(&mut bench, own.experts, rows);
+    for tiles in [8, 12, 24] {
+        let (_, fault, took) = own.ring(&bench, &jobs, &input, tiles, |_| ());
+        assert_eq!(fault, 0);
+        let products = (2 * jobs.len() * 768 * 4096) as f64 * 1e-9;
+        let attributes = own.ring.attributes();
+        eprintln!(
+            "ring of {tiles}: {:.1} TOP/s, {took:.2} ms, {} registers, {} bytes of stack",
+            products / took,
+            attributes.registers,
+            attributes.local_bytes
+        );
+    }
+}

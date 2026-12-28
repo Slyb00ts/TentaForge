@@ -16,7 +16,7 @@
 //! gives its share of the other. So a warp leaves each token's largest with one lane and not with eight. Behind a barrier the
 //! warps share the tokens out, and one lane works out a token's scale and what its values are multiplied by.
 
-use super::{Int8Matrix, Lane, MMA_TOKENS, SPAN, halves, larger};
+use super::{Int8Matrix, Lane, MMA_TOKENS, ROWS, SPAN, halves, larger};
 use crate::emitter::{KernelBuilder, Reg, RegClass};
 
 /// The bounded squared ReLU of `x` over 256, in its place.
@@ -132,21 +132,39 @@ fn moved(k: &mut KernelBuilder, from: Reg, bits: [Reg; 3], bytes: [usize; 3]) ->
     at
 }
 
-/// Activate the sums of a block of 128 rows in place, store the scales of its tokens' codes, four a token from `scales_at` on, and
+/// Where what the warp's part of a block has begins behind `base`, so many `bytes` for each part before it.
+fn part_at(k: &mut KernelBuilder, (base, part): (Reg, Option<Reg>), bytes: u32) -> Reg {
+    let Some(part) = part else {
+        return base;
+    };
+    let at = k.reg(RegClass::B32);
+    k.line(format!("mad.lo.u32 {at}, {part}, {bytes}, {base};"));
+    at
+}
+
+/// Activate the sums of a block of whole parts of 128 rows in place, store the scales of its tokens' codes, four a token and
+/// part from `scales_at` on, all places behind `base`, and
 /// answer what the values of the lane's two tokens in each fragment are multiplied by. Two barriers are in it.
 pub(super) fn factors(
     k: &mut KernelBuilder,
-    matrix: Int8Matrix,
+    (matrix, base): (Int8Matrix, Reg),
     sums: &[Vec<Reg>],
     own: &Lane,
     [most_at, factors_at, scales_at]: [u32; 3],
 ) -> Vec<[Reg; 2]> {
-    let (wide, warps) = (sums.len(), matrix.warps());
+    // the warps of 128 rows share a token's scale
+    let (wide, warps) = (sums.len(), SPAN / ROWS);
+    let parts = matrix.warps() / warps;
     let tokens = MMA_TOKENS * wide as u32;
     let line = 4 * tokens;
-    let [base, warp, tmp] = [0; 3].map(|_| k.reg(RegClass::B32));
-    k.line(format!("mov.u32 {base}, smem;"));
+    let [warp, tmp] = [0; 2].map(|_| k.reg(RegClass::B32));
     k.line(format!("mov.u32 {warp}, %tid.y;"));
+    let part = (parts > 1).then(|| {
+        let part = k.reg(RegClass::B32);
+        k.line(format!("shr.u32 {part}, {warp}, {};", warps.ilog2()));
+        k.line(format!("and.b32 {warp}, {warp}, {};", warps - 1));
+        part
+    });
     let bits = [1, 2, 4].map(|bit| {
         let on = k.reg(RegClass::Pred);
         k.line(format!("and.b32 {tmp}, {}, {bit};", own.g));
@@ -167,7 +185,8 @@ pub(super) fn factors(
         }
     }
     let ours = k.reg(RegClass::B32);
-    k.line(format!("mad.lo.u32 {ours}, {warp}, {line}, {base};"));
+    let largest = part_at(k, (base, part), warps * line);
+    k.line(format!("mad.lo.u32 {ours}, {warp}, {line}, {largest};"));
     k.line(format!("mad.lo.u32 {ours}, {}, 8, {ours};", own.t));
     for (value, at, [first, second, third]) in shared_out(k, most.concat(), bits) {
         // a place among the first tokens is a fragment, 32 bytes of the line
@@ -186,7 +205,10 @@ pub(super) fn factors(
         own.t
     ));
     let theirs = k.reg(RegClass::B32);
-    k.line(format!("mad.lo.u32 {theirs}, {}, {line}, {base};", own.g));
+    k.line(format!(
+        "mad.lo.u32 {theirs}, {}, {line}, {largest};",
+        own.g
+    ));
     let token = |k: &mut KernelBuilder, from: Reg, behind: usize| {
         let token = k.reg(RegClass::B32);
         k.line(format!("add.u32 {token}, {from}, {};", 4 * behind));
@@ -201,20 +223,23 @@ pub(super) fn factors(
             value
         })
         .collect();
+    let own_factors = part_at(k, (base, part), line);
+    let own_scales = part_at(k, (base, part), SPAN / 8);
     for (value, at, moves) in shared_out(k, read, bits) {
         let from = moved(k, first, bits, moves.map(|half| 4 * half));
         let at = token(k, from, at);
         let [scale, by] = scale(k, value);
         let to = k.reg(RegClass::B32);
-        k.line(format!("mad.lo.u32 {to}, {at}, 4, {base};"));
+        k.line(format!("mad.lo.u32 {to}, {at}, 4, {own_factors};"));
         k.line(format!("st.shared.f32 [{to}+{factors_at}], {by};"));
-        k.line(format!("mad.lo.u32 {to}, {at}, {}, {base};", SPAN / 8));
+        let wide = parts * SPAN / 8;
+        k.line(format!("mad.lo.u32 {to}, {at}, {wide}, {own_scales};"));
         k.line(format!(
             "st.shared.v4.f32 [{to}+{scales_at}], {{{scale}, {scale}, {scale}, {scale}}};"
         ));
     }
     k.line("bar.sync 0;");
-    k.line(format!("mad.lo.u32 {ours}, {}, 8, {base};", own.t));
+    k.line(format!("mad.lo.u32 {ours}, {}, 8, {own_factors};", own.t));
     (0..wide)
         .map(|j| {
             let by = [0; 2].map(|_| k.reg(RegClass::F32));

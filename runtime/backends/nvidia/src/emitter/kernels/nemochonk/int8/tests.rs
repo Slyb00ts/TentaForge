@@ -374,6 +374,7 @@ fn every_program_runs_on_the_matrix_unit_without_local_memory() {
                 let asks = match matrix.form {
                     Int8Form::Dense { ahead, .. } => ahead,
                     Int8Form::Routed { .. } => matrix.codes == Int8Codes::Eight,
+                    Int8Form::Ring { .. } => false,
                     Int8Form::Lone { .. } => target == Target::Sm121a,
                     Int8Form::Walk { .. } | Int8Form::Boxes => false,
                 };

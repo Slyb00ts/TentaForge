@@ -54,6 +54,10 @@ use crate::emitter::{EmitError, KernelBuilder, PtxKernel, Reg, RegClass};
 use crate::kernel::{ArgKind, LaunchConfig, Target};
 pub use boxes::{Int8Box, int8_boxed, int8_boxes};
 use grids::Grids;
+pub use ring::{
+    INT8_RING_BYTES, INT8_RING_FAULT, INT8_RING_TILES, INT8_RING_TOKENS, int8_ring,
+    int8_ring_descriptors, int8_ring_header, int8_ring_room, int8_rings,
+};
 pub use spans::{int8_spans, int8_spans_grid};
 use std::cell::Cell;
 pub use walk::coarse::{
@@ -68,6 +72,7 @@ mod boxes;
 mod columns;
 mod grids;
 mod nibbles;
+mod ring;
 mod six;
 mod spans;
 mod tiles;
@@ -127,6 +132,8 @@ pub enum Int8Form {
     /// and `8 tiles` tokens wide ([`Int8Weights::picked`]). The few rows of a decode pass that pick the same matrix fill one
     /// `mma`, whatever `tiles` says.
     Routed { tiles: u32 },
+    /// Either product of the picks of a wide pass where one launch has both ([`int8_ring`]).
+    Ring { tiles: u32 },
     /// One FP32 row over up to [`MOST_PARTS`] matrices of one width, which one launch multiplies side by side. Its blocks
     /// code the row themselves while their first weights are on the way, so a lone row waits for no launch before its
     /// product.
@@ -227,6 +234,7 @@ impl Int8Matrix {
             (
                 Int8Form::Dense { .. }
                 | Int8Form::Boxes
+                | Int8Form::Ring { .. }
                 | Int8Form::Lone { .. }
                 | Int8Form::Walk { .. },
                 _,
@@ -255,6 +263,7 @@ impl Int8Matrix {
     /// a load of a tile's codes serves twice the rows, and a scheduler whose warp waits for its own results has another one.
     const fn groups(self) -> u32 {
         match self.form {
+            Int8Form::Ring { .. } => ring::WARPS / WARPS,
             Int8Form::Dense { tall: true, .. } | Int8Form::Boxes => 2,
             Int8Form::Routed { .. } if matches!(self.codes, Int8Codes::Eight) => 2,
             _ => 1,
@@ -279,9 +288,8 @@ impl Int8Matrix {
     /// `mma` widths of tokens of a block.
     pub(crate) const fn tiles(self) -> u32 {
         match (self.form, self.codes) {
-            (Int8Form::Dense { tiles, .. }, _) | (Int8Form::Routed { tiles }, Int8Codes::Eight) => {
-                tiles
-            }
+            (Int8Form::Dense { tiles, .. } | Int8Form::Ring { tiles }, _)
+            | (Int8Form::Routed { tiles }, Int8Codes::Eight) => tiles,
             (Int8Form::Boxes, _) => boxes::TILES,
             (Int8Form::Routed { .. }, Int8Codes::Sixteen)
             | (Int8Form::Lone { .. } | Int8Form::Walk { .. }, _) => 1,
@@ -357,7 +365,7 @@ impl Int8Matrix {
         let scales = codes + self.code_rows() * self.height();
         let factors = scales + self.tokens() * self.height() / 8;
         let end = match self.codes {
-            Int8Codes::Eight => factors + 4 * self.tokens(),
+            Int8Codes::Eight => factors + 4 * self.tokens() * (self.height() / SPAN),
             Int8Codes::Sixteen => factors,
         };
         [codes, scales, factors, end]
@@ -365,6 +373,10 @@ impl Int8Matrix {
 
     /// Where the largest magnitude of each warp's tokens lies: behind the ring.
     const fn most_at(self) -> u32 {
+        if let Int8Form::Ring { .. } = self.form {
+            // where the codes will lie once nobody needs them
+            return 0;
+        }
         let [_, _, size, depth] = self.ring();
         depth * size
     }
@@ -389,6 +401,7 @@ impl Int8Matrix {
     /// Shared memory of a block, static and dynamic. Only a lone row's takes more for more `columns`.
     const fn shared(self, columns: u32, out: Int8Out) -> [u32; 2] {
         let walk = match self.form {
+            Int8Form::Ring { .. } => return [0, ring::SHARED],
             Int8Form::Walk { tokens, .. } => walk::Walk::of(self.weights, columns, tokens),
             _ => None,
         };
@@ -1031,7 +1044,10 @@ impl Lane {
     fn read(k: &mut KernelBuilder, form: Int8Form, warps: u32) -> Result<Self, EmitError> {
         let axis = match form {
             Int8Form::Dense { .. } | Int8Form::Boxes => "y",
-            Int8Form::Routed { .. } | Int8Form::Lone { .. } | Int8Form::Walk { .. } => "x",
+            Int8Form::Routed { .. }
+            | Int8Form::Ring { .. }
+            | Int8Form::Lone { .. }
+            | Int8Form::Walk { .. } => "x",
         };
         let rows = k.ld_param("rows")?;
         let block = k.reg(RegClass::B32);
@@ -1093,6 +1109,66 @@ impl Magnitudes {
         };
         (0..).zip(&self.most[j]).map(scale).collect()
     }
+}
+
+/// What the four addends of the products of a row of a span's `blocks` count for.
+fn addends(k: &mut KernelBuilder, blocks: &[Block; 4]) -> [Reg; 2] {
+    [0, 1].map(|half| {
+        let all = k.reg(RegClass::F32);
+        let [a, b, c, d] = blocks.each_ref().map(|block| block.scales[0][half]);
+        k.line(format!("add.rn.f32 {all}, {a}, {b};"));
+        for scale in [c, d] {
+            k.line(format!("add.rn.f32 {all}, {all}, {scale};"));
+        }
+        all
+    })
+}
+
+/// Add the four `blocks` of a span to the sums of eight tokens: their integers under the weights' scales first and that sum
+/// under each token's one. The lane's rows of the tokens' codes lie `at` bytes behind `x`, one for each pair of blocks, and the
+/// scales of its two tokens so many bytes behind `steps`.
+fn span_sum(
+    k: &mut KernelBuilder,
+    (blocks, addends): (&[Block; 4], [Reg; 2]),
+    (x, at): ([Reg; 2], u32),
+    (steps, behind): (Reg, [u32; 2]),
+    bits: [Reg; 4],
+    totals: &[Reg],
+) -> Result<(), EmitError> {
+    k.line("bar.warp.sync 0xffffffff;");
+    let by = behind.map(|behind| {
+        let by = k.reg(RegClass::F32);
+        k.line(format!("ld.shared.f32 {by}, [{steps}+{behind}];"));
+        by
+    });
+    let sums = [0; 4].map(|_| k.reg(RegClass::F32));
+    for (pair, from) in x.into_iter().enumerate() {
+        let codes = [0; 4].map(|_| k.reg(RegClass::B32));
+        let [a, b, c, d] = codes;
+        k.line(format!(
+            "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {{{a}, {b}, {c}, {d}}}, [{from}+{at}];"
+        ));
+        for (half, codes) in [[a, b], [c, d]].into_iter().enumerate() {
+            let block = &blocks[2 * pair + half];
+            let dots = [0; 4].map(|_| k.reg(RegClass::B32));
+            k.mma_s8_m16n8k32_to(dots, block.codes, codes, bits)?;
+            for (i, (dot, sum)) in dots.into_iter().zip(sums).enumerate() {
+                let (value, by) = (k.reg(RegClass::F32), block.scales[0][i / 2]);
+                k.line(format!("mov.b32 {value}, {dot};"));
+                k.line(if pair + half == 0 {
+                    format!("mul.rn.f32 {sum}, {value}, {by};")
+                } else {
+                    format!("fma.rn.f32 {sum}, {value}, {by}, {sum};")
+                });
+            }
+        }
+    }
+    for (i, (sum, total)) in sums.into_iter().zip(totals).enumerate() {
+        let (all, by) = (addends[i / 2], by[i % 2]);
+        k.line(format!("fma.rn.f32 {sum}, {all}, 0fcb400000, {sum};"));
+        k.line(format!("fma.rn.f32 {total}, {sum}, {by}, {total};"));
+    }
+    Ok(())
 }
 
 /// How many tokens a routed tile has, and the first line of its output.
@@ -1706,55 +1782,12 @@ impl Tile {
         bits: [Reg; 4],
         wide: usize,
     ) -> Result<(), EmitError> {
-        // what the four addends of a row's products count for
-        let addends = [0, 1].map(|half| {
-            let all = k.reg(RegClass::F32);
-            let [a, b, c, d] = blocks.each_ref().map(|block| block.scales[0][half]);
-            k.line(format!("add.rn.f32 {all}, {a}, {b};"));
-            for scale in [c, d] {
-                k.line(format!("add.rn.f32 {all}, {all}, {scale};"));
-            }
-            all
-        });
+        let addends = addends(k, &blocks);
         for (j, totals) in self.sums[..wide].iter().enumerate() {
             let at = j as u32 * MMA_TOKENS * SPAN;
             self.part_behind(k, 4 * j, 4);
-            k.line("bar.warp.sync 0xffffffff;");
-            let by = [0, 1].map(|token| {
-                let by = k.reg(RegClass::F32);
-                k.line(format!(
-                    "ld.shared.f32 {by}, [{steps}+{}];",
-                    at / 8 + 16 * token
-                ));
-                by
-            });
-            let sums = [0; 4].map(|_| k.reg(RegClass::F32));
-            for (pair, from) in x.into_iter().enumerate() {
-                let codes = [0; 4].map(|_| k.reg(RegClass::B32));
-                let [a, b, c, d] = codes;
-                k.line(format!(
-                    "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {{{a}, {b}, {c}, {d}}}, [{from}+{at}];"
-                ));
-                for (half, codes) in [[a, b], [c, d]].into_iter().enumerate() {
-                    let block = &blocks[2 * pair + half];
-                    let dots = [0; 4].map(|_| k.reg(RegClass::B32));
-                    k.mma_s8_m16n8k32_to(dots, block.codes, codes, bits)?;
-                    for (i, (dot, sum)) in dots.into_iter().zip(sums).enumerate() {
-                        let (value, by) = (k.reg(RegClass::F32), block.scales[0][i / 2]);
-                        k.line(format!("mov.b32 {value}, {dot};"));
-                        k.line(if pair + half == 0 {
-                            format!("mul.rn.f32 {sum}, {value}, {by};")
-                        } else {
-                            format!("fma.rn.f32 {sum}, {value}, {by}, {sum};")
-                        });
-                    }
-                }
-            }
-            for (i, (sum, total)) in sums.into_iter().zip(totals).enumerate() {
-                let (all, by) = (addends[i / 2], by[i % 2]);
-                k.line(format!("fma.rn.f32 {sum}, {all}, 0fcb400000, {sum};"));
-                k.line(format!("fma.rn.f32 {total}, {sum}, {by}, {total};"));
-            }
+            let steps = (steps, [at / 8, at / 8 + 16]);
+            span_sum(k, (&blocks, addends), (x, at), steps, bits, totals)?;
         }
         Ok(())
     }
@@ -2042,7 +2075,9 @@ pub fn int8_product(
         Int8Form::Routed { .. } => {
             format!("nano_int{bits}_{}_routed_{}", own.name(), matrix.tokens())
         }
-        Int8Form::Boxes => return Err(EmitError::BadOperand("boxes are a program of their own")),
+        Int8Form::Boxes | Int8Form::Ring { .. } => {
+            return Err(EmitError::BadOperand("a program of its own"));
+        }
         Int8Form::Lone { parts } | Int8Form::Walk { parts, .. } => {
             format!("nano_int{bits}_{}_row_{parts}", own.name())
         }
@@ -2074,7 +2109,10 @@ pub fn int8_product(
     }
     let ahead = match form {
         Int8Form::Dense { ahead, .. } => ahead,
-        Int8Form::Routed { .. } | Int8Form::Walk { .. } | Int8Form::Boxes => false,
+        Int8Form::Routed { .. }
+        | Int8Form::Ring { .. }
+        | Int8Form::Walk { .. }
+        | Int8Form::Boxes => false,
         Int8Form::Lone { .. } => target == Target::Sm121a,
     };
     let read = int8_row_bytes(columns as usize) as u32;
@@ -2579,7 +2617,16 @@ pub fn int8_product(
                 store(k, (read_codes, to, halved), sums, &place, [tokens, line]);
             }
             Int8Out::Activated => {
-                store_coded(k, (matrix, columns), to, sums, &place, [tokens, line])
+                let base = k.reg(RegClass::B32);
+                k.line(format!("mov.u32 {base}, smem;"));
+                store_coded(
+                    k,
+                    (matrix, columns),
+                    [to, base],
+                    sums,
+                    &place,
+                    [tokens, line],
+                )
             }
         }
         Ok(())
@@ -2655,14 +2702,14 @@ fn store(
 }
 
 /// Activate the finished sums of a block of rows and store their codes, those of the tile's `tokens` from the output's
-/// `line` on. A code is a byte and neighbours lie in different warps, so the block puts them together in shared memory
+/// `line` on. The room that [`Int8Matrix::coded_at`] names begins at the first of `to`'s neighbours. A code is a byte and neighbours lie in different warps, so the block puts them together in shared memory
 /// and stores sixteen at a time: the second cache takes a whole sector as fast as a byte. A matrix that is activated is
 /// whole blocks of rows ([`Int8Out::holds`]). A block may have more lanes than its tile has pieces, and a launch more tokens
 /// than the tile: the lanes past the tile store nothing.
 fn store_coded(
     k: &mut KernelBuilder,
     (matrix, columns): (Int8Matrix, u32),
-    to: Reg,
+    [to, base]: [Reg; 2],
     sums: &[Vec<Reg>],
     own: &Lane,
     [left, line]: [Reg; 2],
@@ -2676,16 +2723,15 @@ fn store_coded(
     let (factors, most) = match codes {
         Int8Codes::Eight => {
             let room = [matrix.most_at(), factors_at, scales_at];
-            (activate::factors(k, matrix, sums, own, room), None)
+            (activate::factors(k, (matrix, base), sums, own, room), None)
         }
         Int8Codes::Sixteen => {
             let most = coded(k, sums, [own.g, own.t], matrix.most_at());
             (Vec::new(), Some(most))
         }
     };
-    let [warp, base, tmp] = [0; 3].map(|_| k.reg(RegClass::B32));
+    let [warp, tmp] = [0; 2].map(|_| k.reg(RegClass::B32));
     k.line(format!("mov.u32 {warp}, %tid.y;"));
-    k.line(format!("mov.u32 {base}, smem;"));
     // where the codes of the lane's rows `g` and `g + 8` lie in its first token's line, and that token's scale of them
     let spots = [0, 8].map(|down| {
         let row = k.reg(RegClass::B32);
@@ -2790,7 +2836,12 @@ fn store_coded(
         "mad.lo.u32 {piece}, {piece}, {}, {base};",
         height / 8
     ));
-    copy(k, [scales_at, height / 32], piece);
+    for four in (0..height / 32).step_by(4) {
+        if four > 0 {
+            k.line(format!("add.u64 {at}, {at}, 16;"));
+        }
+        copy(k, [scales_at + 4 * four, 4.min(height / 32)], piece);
+    }
 }
 
 #[cfg(test)]
