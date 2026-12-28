@@ -105,6 +105,18 @@ fn a_byte_budget_is_the_state_and_the_blocks_it_has_left() {
     assert_eq!(whole.pool_blocks as u64, 128 * window);
 }
 
+/// A pool below the window takes nothing from the room of the scores: a load binds the window that its price names.
+#[test]
+fn a_small_pool_binds_the_window_that_was_priced() {
+    let limits = limits(&policy(Policy::POOL_POSITIONS, 280_000)).unwrap();
+    assert!(limits.pool_blocks < limits.max_blocks);
+    let window = usize::try_from(WINDOW).unwrap() / BLOCK;
+    for (cards, shared) in [(1, false), (4, false), (4, true)] {
+        let places = bound_places(&limits, cards, shared, false);
+        assert_eq!((places.window, places.blocks), (window, limits.pool_blocks));
+    }
+}
+
 /// A table row names a seat's blocks and repeats the last one to its end.
 #[test]
 fn a_table_row_names_blocks_up_to_the_first_repeat() {

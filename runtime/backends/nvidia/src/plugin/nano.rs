@@ -488,6 +488,26 @@ pub(crate) fn limits(policy: &Policy) -> NvidiaResult<EngineLimits> {
     })
 }
 
+/// The seats that a load binds on `cards` cards, `shared` for a tensor group. Their window is the one that the working set was
+/// priced for, also where the pool has fewer blocks: the attention cuts a pass into launches by the room of a window's scores.
+const fn bound_places(
+    limits: &EngineLimits,
+    cards: usize,
+    shared: bool,
+    grows: bool,
+) -> NanoSeatPlaces {
+    if shared {
+        return group_places(limits.seats, limits.max_blocks, limits.pool_blocks);
+    }
+    NanoSeatPlaces {
+        seats: limits.seats,
+        window: limits.max_blocks,
+        blocks: limits.pool_blocks,
+        copies: record_copies(cards),
+        grows,
+    }
+}
+
 /// What a target and its seats hold from the seal on: on a card the weights, the pass buffers, and the cache and the
 /// recurrent state where they are whole, and in host memory the vectors and the attention's lists. The host's part of a whole
 /// span stands with its first stage.
@@ -921,19 +941,9 @@ impl CudaNanoLoad {
         let free: Vec<_> = rooms.iter().map(|room| room.card).collect();
         let host = rooms.iter().map(|room| room.host).min();
         let host = host.ok_or_else(|| unanswered("a load on no card"))?;
-        let window = limits.max_blocks.min(limits.pool_blocks);
         let shared = self.group.is_some();
-        let places = if shared {
-            group_places(limits.seats, window, limits.pool_blocks)
-        } else {
-            NanoSeatPlaces {
-                seats: limits.seats,
-                window,
-                blocks: limits.pool_blocks,
-                copies: record_copies(cards.len()),
-                grows: ends.is_none() && crate::plugin::precision::one_budget(answers),
-            }
-        };
+        let grows = ends.is_none() && crate::plugin::precision::one_budget(answers);
+        let places = bound_places(limits, cards.len(), shared, grows);
         let capability = Some(card.info().compute_capability);
         let seat = seat_plan(places, (answers, capability), ends.as_deref());
         let held = if shared {

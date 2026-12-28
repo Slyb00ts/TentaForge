@@ -88,9 +88,13 @@ fn driver_bytes(target: Option<(u32, u32)>) -> Vec<u64> {
     row.map(|row| row.1).into_iter().collect()
 }
 
-/// The bytes of buffers that the card gives whole granules.
+/// What the card gives for each of `buffers`: whole granules for a large one, and shared ones for the small.
+fn allocations(buffers: &[u64]) -> Vec<u64> {
+    crate::engine::held_allocations(buffers.iter().copied(), false)
+}
+
 fn held(buffers: &[u64]) -> u64 {
-    buffers.iter().map(|&bytes| granules(bytes as usize)).sum()
+    allocations(buffers).iter().sum()
 }
 
 impl NanoHolding {
@@ -162,14 +166,16 @@ pub(crate) fn tensor_placement(
     let pinned: u64 = price.pinned.iter().sum();
     let parts = WorkingParts {
         code: driver_bytes(capability),
-        pass_scratch: passes.to_vec(),
-        unattributed: price.seats.clone(),
+        pass_scratch: allocations(passes),
+        unattributed: allocations(&price.seats),
         host_held: price.embeddings + ranks as u64 * pinned,
         // a card maps the page-locked memory of all of them
         tables: tables(vec![pinned; ranks], plan, capability),
         ..WorkingParts::default()
     };
     let working = tenta_pool_runtime::price(&parts, placement::nvidia_charge()).map_err(refused)?;
+    // the cache is one buffer, whatever the host cuts it to
+    let rounding = granules(1);
     let shape = tenta_core_types::ModelShape::nemochonk_nano();
     let rank = |rank: usize| Rank {
         struct_size: std::mem::size_of::<Rank>(),
@@ -184,8 +190,8 @@ pub(crate) fn tensor_placement(
         // where the parts of a pass's sums arrive
         exchange_bytes: granules(*exchange as usize),
         working_allocations: working.allocations,
-        working_bytes: working.bytes,
-        working_budgeted: working.budgeted,
+        working_bytes: working.bytes + rounding,
+        working_budgeted: working.budgeted + rounding,
     };
     Ok((0..ranks).map(rank).collect())
 }
