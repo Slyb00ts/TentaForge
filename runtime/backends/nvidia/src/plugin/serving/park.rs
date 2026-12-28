@@ -464,7 +464,8 @@ impl<E: StepEngine> ServedModel<E> {
     /// of `[0, positions)` (`NvidiaSeatPool::claim_image`: a ring's lanes from the heads that end begins them at) and every
     /// lane's row written, its key/value part copied by the card from the store straight into the blocks where they lie
     /// (store slots included, the image's lead on a card that spills), then its page; the seat stands at `positions`. A
-    /// mapping the pool refuses is a miss, what the room mapped given back; a write that fails gives the seat back.
+    /// mapping the pool refuses is a miss, what the room mapped given back; a write that fails gives the seat back, a miss
+    /// too where the card only lacked room for it.
     fn restore_parked(
         &mut self,
         seat: usize,
@@ -486,6 +487,7 @@ impl<E: StepEngine> ServedModel<E> {
         };
         let ringed = self.seats.lanes() > 1;
         let whole = self.engine.seat_copies().is_some();
+        let failed = super::engine_failed("engine-unpark");
         let written = super::write_lane_rows(&mut self.engine, &rows, ringed)
             .map_err(|(_, error)| error)
             .and_then(|()| {
@@ -506,35 +508,34 @@ impl<E: StepEngine> ServedModel<E> {
                         Err(crate::engine::EngineError(error.to_string()))
                     }
                 },
-            );
+            )
+            .map_err(&failed);
         let in_flight = self.pool_in_flight();
         let written = written.and_then(|()| {
             // the page starts the seat's drafter context, which takes a ring: its room first, the row's blocks written
             // (over the model's fields, the parked copy borrowed)
-            super::make_ring_room_in(&mut self.engine, &mut self.seats, in_flight, [seat])
-                .map_err(|refusal| crate::engine::EngineError(refusal.to_string()))?;
+            super::make_ring_room_in(&mut self.engine, &mut self.seats, in_flight, [seat])?;
             if whole {
                 self.engine.dflash_start_at(seat, positions);
                 return Ok(());
             }
-            super::put_page(&mut self.engine, seat, &parked.page, positions)
+            super::put_page(&mut self.engine, seat, &parked.page, positions).map_err(&failed)
         });
         // a state that nobody could publish before is not published after its return either
         let written = written.and_then(|()| match parked.in_a_prompt {
             true => Ok(()),
-            false => self.engine.ends_decoded(seat),
+            false => self.engine.ends_decoded(seat).map_err(&failed),
         });
-        if let Err(error) = written {
+        if let Err(refusal) = written {
             // the store's copy was waited (or its queue is lost and the model fences): nothing writes the blocks given back
             let _ = self.seats.release(seat);
             self.engine.dflash_admitted(self.seats.admitted());
             self.engine.dflash_release(seat);
-            // the refusal that crosses names only the call
-            eprintln!("tenta-backend-nvidia engine-unpark refused: {}", error.0);
-            return Err(NvidiaRefusal::Driver {
-                call: "engine-unpark",
-                code: -1,
-            });
+            if refusal.is_shortage() {
+                import_missed(&refusal);
+                return Ok(0);
+            }
+            return Err(refusal);
         }
         self.seats.set_held(seat, positions);
         if parked.images != SeatImages::default() {

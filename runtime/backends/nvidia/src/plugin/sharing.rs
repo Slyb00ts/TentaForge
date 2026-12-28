@@ -23,7 +23,7 @@ use crate::engine::EngineError;
 use crate::plugin::error::{NvidiaHandleKind, NvidiaRefusal, NvidiaResult};
 use crate::plugin::pinned_pool::{Filled, PinnedPagePool, PinnedPageSource};
 use crate::plugin::seats::NvidiaSeatPool;
-use crate::plugin::serving::{SnapshotCopy, StepEngine};
+use crate::plugin::serving::{SnapshotCopy, StepEngine, engine_failed, put_page};
 use tenta_cache::one_budget::OneBudget;
 use tenta_device::plugin::repr::{PrefixHoldingRepr, PrefixShareRepr, SnapshotStoreRepr};
 
@@ -123,6 +123,32 @@ impl Page {
             Self::Host(_) => true,
             Self::Pinned(page) => page.copies.check().is_ok(),
             Self::Record(page) => page.copies.check().is_ok(),
+        }
+    }
+
+    /// The seat goes on from the page behind `positions`: how it came there.
+    fn stands_in<E: StepEngine>(
+        &self,
+        engine: &mut E,
+        seat: usize,
+        positions: usize,
+    ) -> Result<&'static str, EngineError> {
+        match self {
+            // a handle of blocks alone brings nothing of a drafter's context: it starts where the seat stands, or the
+            // seat drafts nothing for the rest of its request (a pass's rows would not continue the context it lacks)
+            Self::Host(page) if page.is_empty() => {
+                engine.dflash_start_at(seat, positions);
+                Ok("none")
+            }
+            Self::Host(page) => put_page(engine, seat, page, positions).map(|()| "synchronous"),
+            // a record is copied back into the seat on the engine's stream, device to device
+            Self::Record(page) if page.restore_into(engine, seat, positions)? => Ok("record"),
+            Self::Record(_) => Err("this engine keeps no snapshot records".into()),
+            // a page-locked page is restored on the engine's streams without waiting, else synchronously
+            Self::Pinned(page) if page.restore_into(engine, seat, positions)? => Ok("queued"),
+            Self::Pinned(page) => {
+                put_page(engine, seat, page.bytes()?, positions).map(|()| "synchronous")
+            }
         }
     }
 
@@ -424,10 +450,6 @@ impl RecordStore {
             self.budget.unmapped(record.charge);
         }
     }
-}
-
-fn engine_failed(call: &'static str) -> impl Fn(EngineError) -> NvidiaRefusal {
-    move |_| NvidiaRefusal::Driver { call, code: -1 }
 }
 
 impl PrefixShares {
@@ -776,13 +798,13 @@ impl PrefixShares {
     /// its drafter context. A handle of blocks alone (a dense model's) starts it empty at the prefix's end, its ring taken
     /// by the first pass that feeds it. A handle of a pool of ring lanes attaches only at its own end (ABI 73), every lane's part
     /// mapped from the head that end begins it at and each lane's row written with its origin; anywhere behind it is a
-    /// miss.
+    /// miss. So is one that the card has no room for, for the ring or for the seat's record: the prompt runs whole then.
     pub(crate) fn attach<E: StepEngine>(
         &mut self,
         seats: &mut NvidiaSeatPool,
         engine: &mut E,
         share: &PrefixShareRepr,
-        ring_room: impl FnOnce(&mut E, &mut NvidiaSeatPool) -> Result<(), EngineError>,
+        ring_room: impl FnOnce(&mut E, &mut NvidiaSeatPool) -> NvidiaResult<()>,
     ) -> NvidiaResult<u64> {
         let seat = usize::try_from(share.slot).map_err(|_| NvidiaRefusal::TooLarge)?;
         seats.admit(seat)?;
@@ -829,8 +851,9 @@ impl PrefixShares {
         // of 2026-12-25)
         engine.drafter_leave_out(seat, false);
         let started = std::time::Instant::now();
+        let failed = engine_failed("engine-restore-slot");
         let restored = crate::plugin::serving::write_lane_rows(engine, &rows, ringed)
-            .map_err(|(_, error)| error)
+            .map_err(|(_, error)| failed(error))
             .and_then(|()| {
                 if matches!(&held.page, Page::Host(page) if page.is_empty()) {
                     Ok(())
@@ -838,46 +861,21 @@ impl PrefixShares {
                     ring_room(engine, seats)
                 }
             })
-            .and_then(|()| match &held.page {
-                // a handle of blocks alone brings nothing of a drafter's context: it starts where the seat stands, or the
-                // seat drafts nothing for the rest of its request (a pass's rows would not continue the context it lacks)
-                Page::Host(page) if page.is_empty() => {
-                    engine.dflash_start_at(seat, positions);
-                    Ok("none")
-                }
-                Page::Host(page) => crate::plugin::serving::put_page(engine, seat, page, positions)
-                    .map(|()| "synchronous"),
-                // a record is copied back into the seat on the engine's stream, device to device
-                Page::Record(page) => {
-                    if page.restore_into(engine, seat, positions)? {
-                        Ok("record")
-                    } else {
-                        Err(EngineError("this engine keeps no snapshot records".into()))
-                    }
-                }
-                // a page-locked page is restored on the engine's streams without waiting, else synchronously
-                Page::Pinned(page) => {
-                    if page.restore_into(engine, seat, positions)? {
-                        Ok("queued")
-                    } else {
-                        page.bytes()
-                            .and_then(|bytes| {
-                                crate::plugin::serving::put_page(engine, seat, bytes, positions)
-                            })
-                            .map(|()| "synchronous")
-                    }
-                }
-            });
-        if let Ok(how) = restored
-            && how != "none"
+            .and_then(|()| held.page.stands_in(engine, seat, positions).map_err(failed));
+        if let Ok(how) = &restored
+            && *how != "none"
         {
             self.trace_copy(&format!("restore {how}"), started.elapsed());
         }
-        if let Err(error) = restored {
+        if let Err(refusal) = restored {
             let _ = seats.release(seat);
             engine.dflash_admitted(seats.admitted());
             engine.dflash_release(seat);
-            return Err(engine_failed("engine-restore-slot")(error));
+            return if refusal.is_shortage() {
+                Ok(0)
+            } else {
+                Err(refusal)
+            };
         }
         Ok(share.positions)
     }

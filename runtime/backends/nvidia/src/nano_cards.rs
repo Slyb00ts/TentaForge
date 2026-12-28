@@ -273,6 +273,13 @@ impl NanoCards {
         }
     }
 
+    pub(crate) fn free_readouts(&self) -> usize {
+        match self {
+            Layers(cards) => cards.free_readouts(),
+            Tensors(cards) => cards.drafts().map_or(0, |drafts| drafts.free()),
+        }
+    }
+
     pub(crate) fn leave(&mut self, seat: usize, places: Vec<Readout>) {
         match self {
             Layers(cards) => cards.leave(seat, places),

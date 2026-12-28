@@ -106,6 +106,11 @@ impl Drafts {
         numbers.map(|place| Readout(Arc::new(place))).collect()
     }
 
+    /// The places that nobody names.
+    pub(crate) fn free(&self) -> usize {
+        held(&self.free).len()
+    }
+
     /// Let the last rows of the seat's next round, call or prompt chunk leave their readouts at `places`.
     pub(crate) fn leave(&mut self, seat: usize, places: Vec<Readout>) {
         if !places.is_empty() {
@@ -197,6 +202,11 @@ impl NanoSpan {
     /// Places for up to `rows` readouts, fewer where only `spare` others would be left.
     pub(crate) fn readouts(&self, rows: usize, spare: usize) -> Vec<Readout> {
         self.drafts.readouts(rows, spare)
+    }
+
+    /// The places for readouts that nobody names.
+    pub(crate) fn free_readouts(&self) -> usize {
+        self.drafts.free()
     }
 
     /// Let the last rows of the seat's next round, call or prompt chunk leave their readouts at `places`.

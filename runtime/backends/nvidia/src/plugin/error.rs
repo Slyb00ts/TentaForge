@@ -299,6 +299,19 @@ impl NvidiaRefusal {
         }
     }
 
+    /// Whether the card lacked blocks, a record or their memory, or room for them is on its way: it is as it was.
+    pub(crate) const fn is_shortage(&self) -> bool {
+        matches!(
+            self,
+            Self::OutOfDeviceMemory
+                | Self::PoolBlocksShort { .. }
+                | Self::PoolShort { .. }
+                | Self::RecordsShort { .. }
+                | Self::StatePagesDry
+                | Self::StepInFlight(_)
+        )
+    }
+
     /// **The class this refusal crosses as** (ADR-0069 step 1, the shared layer's one status map).
     pub(crate) const fn refusal_class(&self) -> RefusalClass {
         match self {

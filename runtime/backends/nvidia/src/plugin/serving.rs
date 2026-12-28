@@ -6485,7 +6485,6 @@ impl<E: StepEngine> ServedModel<E> {
         self.shares
             .attach(&mut self.seats, &mut self.engine, share, |engine, seats| {
                 make_ring_room_in(engine, seats, in_flight, [seat])
-                    .map_err(|refusal| EngineError(refusal.to_string()))
             })
     }
 
@@ -7250,6 +7249,8 @@ mod tests {
         /// The next step is refused from inside the card's step with every state page held (`NO_STATE_PAGE`), as the
         /// engine answers a seat's first page in a dry pool.
         dry_next: bool,
+        /// What the next seat to stand on a page, or to take a drafter's context, is refused with.
+        no_page: Option<&'static str>,
         /// The multi-token runs verified and not yet committed, by seat.
         runs: std::collections::BTreeMap<u32, Vec<u32>>,
         drafter: bool,
@@ -8646,6 +8647,9 @@ mod tests {
 
         /// Whatever the seat was is over, its mark too.
         fn stands_on_page(&mut self, slot: usize, _positions: usize) -> Result<(), EngineError> {
+            if let Some(short) = self.no_page.take() {
+                return Err(short.into());
+            }
             self.ended_decoded.remove(&slot);
             Ok(())
         }
@@ -8725,6 +8729,9 @@ mod tests {
         }
 
         fn context_import(&mut self, slot: usize, section: &[u8]) -> Result<(), EngineError> {
+            if let Some(short) = self.no_page.take() {
+                return Err(short.into());
+            }
             if !section.is_empty() {
                 self.contexts.push((slot, section.to_vec()));
             }
@@ -17597,6 +17604,98 @@ mod tests {
         assert_eq!(next[3], 257.0, "the state at 256 folds the next token");
         // the seat's end is the live state, as before
         assert_eq!(served.publish_prefix(&share_of(0, 8, 512, 5)), Ok(1));
+    }
+
+    /// **A seat that finds no room on its way back is a miss, and any other failure of it a lost card**, on each of the four
+    /// roads: the seat holds nothing behind it, the pool has every block back, and what it came from brings it back later,
+    /// where it goes on as it would have.
+    #[test]
+    fn a_return_without_room_is_a_miss() {
+        use tenta_device::plugin::repr::SeatImageRepr;
+        type Served = ServedModel<FakeEngine>;
+        const AT: u64 = 256;
+        fn holds_nothing_after(
+            served: &mut Served,
+            back: impl Fn(&mut Served) -> NvidiaResult<u64>,
+        ) {
+            let free = served.seats().free_blocks();
+            for short in [
+                crate::engine::NO_STATE_PAGE,
+                crate::engine::NO_STATE_PAGE_ROOM,
+            ] {
+                served.engine.no_page = Some(short);
+                assert_eq!(back(served), Ok(0), "{short}");
+                assert_eq!(
+                    (served.seats().held(1), served.seats().held_blocks(1)),
+                    (0, 0)
+                );
+                assert_eq!(served.seats().free_blocks(), free);
+            }
+            assert_eq!(back(served), Ok(AT));
+            let row = served.row_bytes();
+            let mut presence = [0_u8; 1];
+            let next = served
+                .decode_batched(&[step(1, 3, AT)], &mut presence, row)
+                .expect("the seat steps");
+            assert_eq!(next[3], (AT + 1) as f32, "on the state it left with");
+        }
+        fn a_fault_stays_one(mut served: Served, back: impl Fn(&mut Served) -> NvidiaResult<u64>) {
+            served.engine.no_page = Some("a card that fell off its bus");
+            let lost = back(&mut served);
+            assert!(
+                matches!(lost, Err(NvidiaRefusal::Driver { .. })),
+                "{lost:?}"
+            );
+        }
+
+        let published = || {
+            let mut served = served_with_prompt(AT as usize);
+            assert_eq!(served.publish_prefix(&share_of(0, 7, AT, 5)), Ok(1));
+            served
+        };
+        let attach = |served: &mut Served| served.attach_prefix(&share_of(1, 7, AT, 5));
+        holds_nothing_after(&mut published(), attach);
+        a_fault_stays_one(published(), attach);
+
+        let image = prefix_image(&mut served_with_prompt(AT as usize));
+        let import = |served: &mut Served| {
+            let whole = transfer_of(share_of(1, 8, AT, 5), 0, image.len() as u64);
+            served.import_prefix(&whole, &image)
+        };
+        holds_nothing_after(&mut published(), import);
+        a_fault_stays_one(published(), import);
+
+        let parked = || {
+            let mut served = served_with_prompt(AT as usize);
+            served.set_prefix_store_budget(0, 1 << 24).expect("budget");
+            assert_eq!(served.park_prefix(0, AT, 11), Ok(true));
+            served
+        };
+        let unpark = |served: &mut Served| served.unpark_prefix(1, 11);
+        holds_nothing_after(&mut parked(), unpark);
+        a_fault_stays_one(parked(), unpark);
+
+        // a swapped image carries the drafter's context, and its shortage is a wait: the host keeps it for the next seat
+        let swapped = || {
+            let mut served = served_with_prompt(AT as usize);
+            served.engine.context = 10;
+            let with = SeatImageRepr::FLAG_WITH_DRAFTER;
+            let image = export_seat_in(&mut served, 0, (0, AT), with, 1 << 20);
+            assert_eq!(served.acquire_seat().expect("a seat").seat, 1);
+            (served, image)
+        };
+        let (mut served, image) = swapped();
+        let bring = |served: &mut Served| {
+            let answer = import_seat_in(served, 1, (0, AT), &image, 1 << 20)?;
+            let waits = match answer.positions {
+                0 => SeatAcquireRepr::EXHAUSTED_STATE_PAGES,
+                _ => SeatAcquireRepr::EXHAUSTED_NONE,
+            };
+            assert_eq!(answer.exhausted, waits);
+            Ok(answer.positions)
+        };
+        holds_nothing_after(&mut served, bring);
+        a_fault_stays_one(swapped().0, bring);
     }
 
     /// **A published prefix attaches into an empty seat, which then stands there with the state folded there and

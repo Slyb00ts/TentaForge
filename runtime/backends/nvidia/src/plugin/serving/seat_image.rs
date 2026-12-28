@@ -28,7 +28,7 @@
 //! where it stands); any other range is the miss named `seat-image-range`. Engines with no exported cache (a tower's
 //! region, a speech model's cross region, a tensor group, the encoder) answer every word a miss.
 
-use super::transfer::{IMAGE_ROWS, missed};
+use super::transfer::{IMAGE_ROWS, import_missed, missed};
 use super::transfer::{KvRead, Miss};
 use super::{SeatTaken, ServedModel, StepEngine, engine_failed, index, malformed};
 use crate::engine::CUDA_POOL_BLOCK_POSITIONS;
@@ -226,6 +226,21 @@ fn name_range_miss(detail: &str) {
 /// head (ADR-0013 amendment of 2026-12-05, ring images), as AMD's dense ring seats do; its limits answer no image.
 pub(super) const RING_SEAT_IMAGE: &str =
     "a seat of ring lanes moves by its prefix image and its park, never by a seat image";
+
+/// **The wait of an image that finds too little on the card**: the code the host makes room by, so blocks for blocks and a
+/// record for a record. A page the room is there for while work still holds the blocks, and every page held by a seat, keep
+/// the image for the request's next seat as a page the budget lacks does. None for a refusal that no room cures.
+const fn wait_of(refusal: &NvidiaRefusal) -> Option<u32> {
+    match refusal {
+        NvidiaRefusal::PoolBlocksShort { .. } | NvidiaRefusal::PoolShort { .. } => {
+            Some(SeatAcquireRepr::EXHAUSTED_BLOCKS)
+        }
+        NvidiaRefusal::RecordsShort { .. }
+        | NvidiaRefusal::StatePagesDry
+        | NvidiaRefusal::StepInFlight(_) => Some(SeatAcquireRepr::EXHAUSTED_STATE_PAGES),
+        _ => None,
+    }
+}
 
 /// The answer of a completing window whose pool could not give: its code, nothing taken.
 const fn exhausted(code: u32) -> SeatImageAnswerRepr {
@@ -712,30 +727,16 @@ impl<E: StepEngine> ServedModel<E> {
         // lacks as the miss's record.
         match self.image_room(seat, end, true) {
             Ok(()) => {}
-            Err(short @ NvidiaRefusal::PoolBlocksShort { .. }) => {
-                return Ok(Err((
-                    Miss::Room(short),
-                    exhausted(SeatAcquireRepr::EXHAUSTED_BLOCKS),
-                )));
-            }
-            // a page the room is there for while work still holds the blocks (`StepInFlight`), and every page held by a
-            // seat (`StatePagesDry`, the wait on a slot), keep the image for the request's next seat as a page the budget
-            // lacks does
-            Err(
-                short @ (NvidiaRefusal::RecordsShort { .. }
-                | NvidiaRefusal::StatePagesDry
-                | NvidiaRefusal::StepInFlight(_)),
-            ) => {
-                return Ok(Err((
-                    Miss::Room(short),
-                    exhausted(SeatAcquireRepr::EXHAUSTED_STATE_PAGES),
-                )));
-            }
             // past the window: no seat of this workspace holds the range
             Err(miss @ NvidiaRefusal::ImportMissed(_)) => {
                 return Ok(Err((Miss::Room(miss), nothing)));
             }
-            Err(refusal) => return Err(refusal),
+            Err(refusal) => {
+                return match wait_of(&refusal) {
+                    Some(code) => Ok(Err((Miss::Room(refusal), exhausted(code)))),
+                    None => Err(refusal),
+                };
+            }
         }
         let row = match self.seats.map_and_row(seat, end) {
             Ok(row) => row,
@@ -817,6 +818,7 @@ impl<E: StepEngine> ServedModel<E> {
         };
         let (state, drafter) = landing.state.split_at(parts[2]);
         let carried = !drafter.is_empty() && drafter.len() as u64 == self.engine.context_bytes();
+        let failed = engine_failed("engine-import-seat");
         let written = self
             .finish_kv_import(StreamOf::Seat, &landing.blocks)
             .map_err(|error| crate::engine::EngineError(error.to_string()))
@@ -827,28 +829,39 @@ impl<E: StepEngine> ServedModel<E> {
                     self.engine.restore_slot(seat, state)
                 }
             })
+            .map_err(&failed)
             .and_then(|()| {
                 if carried {
                     // the drafter's context takes a ring: its room first, the row's blocks written
-                    self.make_ring_room([seat])
-                        .map_err(|refusal| crate::engine::EngineError(refusal.to_string()))?;
-                    self.engine.context_import(seat, drafter)
+                    self.make_ring_room([seat])?;
+                    self.engine.context_import(seat, drafter).map_err(&failed)
                 } else {
                     Ok(())
                 }
             });
-        if written.is_err() {
-            self.give_seat_image_back(seat, layout.start);
-            return Err(NvidiaRefusal::Driver {
-                call: "engine-import-seat",
-                code: -1,
-            });
-        }
         // A drafter's context the image did not carry (or one of another size, skipped) starts where the seat stands:
         // the cost is draft acceptance, never a token.
-        if !carried || !self.engine.dflash_can_draft(seat, end) {
-            self.make_ring_room([seat])?;
-            self.engine.dflash_start_at(seat, end);
+        let written = written.and_then(|()| {
+            if !carried || !self.engine.dflash_can_draft(seat, end) {
+                self.make_ring_room([seat])?;
+                self.engine.dflash_start_at(seat, end);
+            }
+            Ok(())
+        });
+        if let Err(refusal) = written {
+            self.give_seat_image_back(seat, layout.start);
+            // the seat's blocks are mapped by now: what the card could not map is its page
+            let refusal = match refusal {
+                NvidiaRefusal::OutOfDeviceMemory => self.one_page_short(),
+                refusal => refusal,
+            };
+            return match wait_of(&refusal) {
+                Some(code) => {
+                    import_missed(&refusal);
+                    Ok(exhausted(code))
+                }
+                None => Err(refusal),
+            };
         }
         self.seats.set_held(seat, end);
         Ok(SeatImageAnswerRepr {

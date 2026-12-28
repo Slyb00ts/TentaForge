@@ -952,16 +952,17 @@ impl<E: StepEngine> ServedModel<E> {
             return Ok(0);
         }
         // the page starts the seat's drafter context, which takes a ring: its room first, the row's blocks written
-        let written = self
-            .make_ring_room([seat])
-            .map_err(|refusal| crate::engine::EngineError(refusal.to_string()))
-            .and_then(|()| super::put_page(&mut self.engine, seat, &landing.page, positions));
-        if written.is_err() {
+        let written = self.make_ring_room([seat]).and_then(|()| {
+            super::put_page(&mut self.engine, seat, &landing.page, positions)
+                .map_err(super::engine_failed("engine-import-prefix"))
+        });
+        if let Err(refusal) = written {
             self.give_prefix_seat_back(seat);
-            return Err(NvidiaRefusal::Driver {
-                call: "engine-import-prefix",
-                code: -1,
-            });
+            if refusal.is_shortage() {
+                import_missed(&refusal);
+                return Ok(0);
+            }
+            return Err(refusal);
         }
         self.seats.set_held(seat, positions);
         Ok(image_positions)

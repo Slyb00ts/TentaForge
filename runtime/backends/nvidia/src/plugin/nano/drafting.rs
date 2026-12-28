@@ -35,6 +35,13 @@ const SPARE: usize = 256;
 /// The rounds that may be on the cards at once.
 const FLIGHTS: usize = 2;
 
+/// **How many seats a draft may carry with so many `free` places**: a pass leaves a readout for each while the ones that it
+/// reads still have theirs. The rows that the seats have not told the head take the places in a crowd, and a draft that finds
+/// none left is an empty one: a pass without a place would end the server for everybody.
+const fn asks_within(free: usize) -> usize {
+    free / 2
+}
+
 /// Rows whose pass has not ended, or has not been kept, with the places that their readouts are written to.
 struct Noted {
     seat: usize,
@@ -399,7 +406,12 @@ impl CudaNanoEngine {
         // the seats leave the engine while their draft runs, and are back before anything else asks for them
         let mut seats = std::mem::take(&mut self.drafting.get_mut().seats);
         asks.extend(drafted_beside(&mut seats, seat, &able, HEAD_ROWS));
-        let drafted = self.run_drafts(&mut seats, asks);
+        asks.truncate(asks_within(self.span.free_readouts()));
+        let drafted = if asks.is_empty() {
+            Ok(Vec::new())
+        } else {
+            self.run_drafts(&mut seats, asks)
+        };
         self.drafting.get_mut().seats = seats;
         drafted
     }
@@ -464,6 +476,53 @@ impl CudaNanoEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::nano_arena::Drafts;
+
+    /// **A draft that has no place for its readouts carries fewer seats, and none at last.** Every number of free places
+    /// is tried with the drafts of the shared crate, which keep a pass's readouts until the next one has read them.
+    ///
+    /// **Mutation caught:** `asks_within` answering `free`, or a draft that is not cut at all: the second pass of a draft of
+    /// as many seats as there are places has none, which ended the server.
+    #[test]
+    fn a_draft_is_cut_to_the_places_that_are_free() {
+        const SEATS: usize = 8;
+        for free in 0..3 * SEATS {
+            let places = Drafts::new(1, free + SEATS, SEATS);
+            let mut seats: Vec<_> = (0..SEATS).map(|_| HeadSeat::default()).collect();
+            for seat in &mut seats {
+                let own = places.readouts(1, 0).pop();
+                seat.saw(0, 5, own.expect("a place a seat"), None);
+            }
+            assert_eq!(places.free(), free);
+            let ask = |seat| HeadAsk {
+                seat,
+                position: 1,
+                token: 6,
+                depth: 5,
+            };
+            let mut asks: Vec<_> = (0..SEATS).map(ask).collect();
+            asks.truncate(asks_within(places.free()));
+            assert_eq!(asks.len(), SEATS.min(free / 2));
+            let Some((mut draft, mut parts)) =
+                HeadDraft::begin(&mut seats, asks).filter(|(_, parts)| !parts.is_empty())
+            else {
+                continue;
+            };
+            while !parts.is_empty() {
+                let left = places.readouts(parts.len(), 0);
+                assert_eq!(left.len(), parts.len(), "{free} free places");
+                let answers = left.into_iter().map(|readout| {
+                    Some(HeadToken {
+                        token: 7,
+                        readout,
+                        share: None,
+                    })
+                });
+                parts = draft.next(&mut seats, answers.collect());
+            }
+            assert_eq!(draft.end(&mut seats).len(), 5);
+        }
+    }
 
     /// Beside another seat's draft a sampled seat is drafted for behind the token that was drawn, not behind the greedy pick.
     #[test]
