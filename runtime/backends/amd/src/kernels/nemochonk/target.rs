@@ -50,7 +50,9 @@ use tenta_execution_artifact::{
     COMPONENT_METADATA, ExecutionManifest, LineOrder, MAX_CHUNK_BYTES, NEMOCHONK_EXPERTS,
     ResidentMetadataContext, chunk_hash, nemochonk_branches,
 };
-use tenta_schedule::nemochonk::{RowOperators, RowSpace, advance_rows, hand_out};
+use tenta_schedule::nemochonk::{
+    RowOperators, RowSpace, advance_rows, hand_out, writes_two_blocks,
+};
 use tenta_tensor_parallel::nemochonk::{NanoGdpLayout, NanoRankLayout, NanoUpload};
 use tenta_tensor_parallel::partition::slice_positions;
 
@@ -633,6 +635,8 @@ impl NemochonkUpload {
             seats,
             placed: Vec::new(),
             stopped: None,
+            asked_beside: None,
+            lent: None,
             failed: false,
         })
     }
@@ -1963,6 +1967,10 @@ pub(crate) struct NemochonkTarget {
     placed: Vec<PlacedRows>,
     /// The prompt call that stopped behind a layer.
     pub(super) stopped: Option<PromptCall>,
+    /// The seat for which the host was last asked for cached prefixes, and the blocks these held then.
+    asked_beside: Option<(usize, usize)>,
+    /// Whether the last wide block that asked for its memory got it.
+    lent: Option<bool>,
     pub(super) failed: bool,
 }
 
@@ -2036,17 +2044,40 @@ impl NemochonkTarget {
         if units.has_lone() {
             return Ok(true);
         }
-        if !self.seats.leaves(&bytes) {
-            return Ok(false);
+        let mut taken = false;
+        if self.seats.leaves(&bytes) {
+            self.settle();
+            if self.seats.make_way(&bytes)? {
+                let units = { self.units.as_mut() }.ok_or_else(|| refused("no matrix units"))?;
+                taken = units.take_lone()?;
+                self.note_lent();
+            }
         }
-        self.settle();
-        if !self.seats.make_way(&bytes)? {
-            return Ok(false);
+        if self.lent != Some(taken) {
+            self.lent = Some(taken);
+            eprintln!(
+                "tenta nano_loan lent={taken} bytes={bytes:?} idle={:?} cached_blocks={}",
+                self.seats.idle_bytes(),
+                self.seats.cached()
+            );
         }
-        let units = { self.units.as_mut() }.ok_or_else(|| refused("no matrix units"))?;
-        let taken = units.take_lone()?;
-        self.note_lent();
         Ok(taken)
+    }
+
+    /// **What a lone long prompt that opens for `seat` asks the host for beside its own positions**: the memory of the wide blocks, once
+    /// more for as long as the host still gives a cached prefix. A host with none to give asks again and gets the seat without.
+    fn asks_for_a_loan(&mut self, seat: usize, positions: usize) -> Option<Shortage> {
+        let held = self.held[seat].position;
+        // Where the blocks still have it from the prompt before, this one's own positions would take it back.
+        let bytes = self.units.as_ref().and_then(Units::lone_bytes);
+        let opens = !self.seats.is_promised(seat) && writes_two_blocks(positions, held, UNIT_ROWS);
+        let short = bytes
+            .filter(|_| opens)
+            .and_then(|bytes| self.seats.short_of_a_loan(seat, positions, &bytes));
+        let asked = short.as_ref().map(|(_, cached)| (seat, *cached));
+        let again = asked.is_some() && asked == self.asked_beside;
+        self.asked_beside = asked.filter(|_| !again);
+        short.filter(|_| !again).map(|(short, _)| short)
     }
 
     /// Notes what the budgets lend now.
@@ -2665,7 +2696,8 @@ impl NemochonkTarget {
 
     /// Promises a seat the blocks of its first `positions` positions, or answers what is missing with nothing taken. The seat
     /// has its record. Beside `waiting` requests that hold no seat it is short, with nothing waited for either, where it would
-    /// take the idle records they need ([`SeatRoom::missing_beside`]).
+    /// take the idle records they need ([`SeatRoom::missing_beside`]). A lone long prompt that opens is short where cached prefixes hold
+    /// the memory of its wide blocks ([`Self::asks_for_a_loan`]).
     pub(crate) fn promise(
         &mut self,
         seat: usize,
@@ -2673,6 +2705,11 @@ impl NemochonkTarget {
         waiting: usize,
     ) -> io::Result<Option<Shortage>> {
         self.known(seat)?;
+        if waiting == 0
+            && let Some(missing) = self.asks_for_a_loan(seat, positions)
+        {
+            return Ok(Some(missing));
+        }
         if let Some(missing) = self.seats.missing_beside(seat, positions, waiting) {
             return Ok(Some(missing));
         }

@@ -38,6 +38,7 @@ use std::ops::Range;
 use tenta_cache::capacity::{BlockTable, CacheGeometry};
 use tenta_pool_runtime::records::{RecordCaps, RecordKind, RecordTable, TakeOutcome};
 use tenta_pool_runtime::{PoolRecords, RecordRule};
+use tenta_schedule::nemochonk::gives_prefixes_for;
 use tenta_tensor_parallel::nemochonk::NanoGdpLayout;
 use tenta_tensor_parallel::partition::{GRID_BLOCK_POSITIONS, block_slice, slice_compact_row};
 
@@ -64,6 +65,9 @@ pub(crate) const SHADOWS: usize = 4;
 /// What a card's budget keeps free beside what it lends the wide blocks of a prompt. Seats that grow take of this first, so that
 /// memory taken back from the blocks is not lent again before a seat has gone.
 pub(super) const LOAN_SPARE: u64 = 64 << 20;
+/// The least of a card's budget, in loans to the wide blocks, whose cached prefixes give way to one. A default start of the pair has
+/// room for seven of them on the card that has the least: a seventh of what is cached goes, the oldest first.
+const LOANS_IN_A_POOL: u64 = 6;
 /// The records that are backed whoever holds a seat: the copies, and the one of zeros.
 pub(super) const STANDING_RECORDS: usize = SHADOWS + 1;
 /// The prompts of which a state inside their last pass is kept at a time. Such a record has memory from the first time it is
@@ -575,9 +579,78 @@ impl SeatRoom {
         move |card| card.lent + records * card.record_charge() + card.blocks_charge(extents)
     }
 
+    /// What each card's budget has free and what lies idle there, for a line of the log.
+    pub(super) fn idle_bytes(&self) -> Vec<u64> {
+        let idle = self.idle();
+        let free = |card: &SeatCard| card.budget.as_ref().map_or(0, PoolLedger::available);
+        self.cards
+            .iter()
+            .map(|card| free(card) + idle(card))
+            .collect()
+    }
+
+    /// Whether a request of the seat is promised anything.
+    pub(super) fn is_promised(&self, seat: usize) -> bool {
+        self.promised
+            .get(seat)
+            .is_some_and(|&promised| promised > 0)
+    }
+
     /// Whether the seats leave that much, with all that lies idle given back.
     pub(super) fn leaves(&self, bytes: &[u64]) -> bool {
         !self.lacks(bytes, self.idle())
+    }
+
+    /// The blocks that cached prefixes hold and no seat does.
+    pub(super) fn cached(&self) -> usize {
+        let mut own = vec![false; self.shape.blocks];
+        for &block in self.rows.iter().flatten() {
+            own[block as usize] = true;
+        }
+        let blocks = own.iter().enumerate();
+        blocks
+            .filter(|&(block, own)| !own && self.table.holders(block as u32) > 0)
+            .count()
+    }
+
+    /// **What a lone seat lacks of its first `positions` positions and the wide blocks' memory beside them**, `bytes` a card, with the
+    /// blocks that cached prefixes hold: where these give way to it. None where the cards have both, where another seat is
+    /// promised anything, where a card's budget has no room for [`LOANS_IN_A_POOL`], and where prefixes hold less than twice what lacks.
+    pub(super) fn short_of_a_loan(
+        &self,
+        seat: usize,
+        positions: usize,
+        bytes: &[u64],
+    ) -> Option<(Shortage, usize)> {
+        let mut others = self.promised.iter().enumerate();
+        if others.any(|(other, &promised)| other != seat && promised > 0) {
+            return None;
+        }
+        let wanted = self.wants(seat, positions);
+        let idle = self
+            .idle_extents()
+            .map(|extent| self.blocks_in(extent).len());
+        let loose = self.table.free_blocks().saturating_sub(idle.sum());
+        let own = wanted.saturating_sub(loose).div_ceil(EXTENT_BLOCKS) as u64;
+        let lies = self.idle();
+        let mut missing = 0;
+        for (card, &loan) in self.cards.iter().zip(bytes) {
+            let budget = card.budget.as_ref()?;
+            if !gives_prefixes_for(budget.reach(), loan, LOANS_IN_A_POOL) {
+                return None;
+            }
+            let piece = card.blocks.slot_charge();
+            let room = budget.available() + lies(card);
+            let lacks = (own * piece + loan + LOAN_SPARE).saturating_sub(room);
+            missing = missing.max(lacks.div_ceil(piece) as usize * EXTENT_BLOCKS);
+        }
+        let cached = self.cached();
+        if missing == 0 || cached < 2 * missing {
+            return None;
+        }
+        let wanted = wanted.max(missing);
+        let free = wanted - missing;
+        Some((Shortage { wanted, free }, cached))
     }
 
     /// Gives idle memory back until every budget has `bytes` a card for the wide blocks and [`LOAN_SPARE`] beside them.

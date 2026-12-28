@@ -19,7 +19,7 @@
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
-use tenta_schedule::nemochonk::SNAPSHOT_GRID;
+use tenta_schedule::nemochonk::{gives_prefixes_for, writes_two_blocks};
 
 use crate::device::{MetalBuffer, MetalDevice};
 use crate::nano_price::{
@@ -37,20 +37,6 @@ use super::{
 
 /// The least of a pool, in loans, whose cached prefixes give way to one: a sixteenth of what they may fill.
 const LOANS_IN_A_POOL: u64 = 16;
-
-/// The least the host promises behind a prompt: the prefill's padding, which is the grid of its snapshots (`promise_for`). A longer
-/// answer adds at most a quantum, which counts as rows of the prompt here: it may lack so many of its second block.
-const BEHIND_A_PROMPT: usize = SNAPSHOT_GRID as usize;
-
-/// Whether a request of `positions`, of which its seat holds `held` of an attached prefix, has two whole blocks to write.
-const fn writes_two_blocks(positions: usize, held: usize) -> bool {
-    positions.saturating_sub(held) >= 2 * PROMPT_ROWS + BEHIND_A_PROMPT
-}
-
-/// Whether a pool of `reach` bytes gives cached prefixes back for a loan of `bytes`.
-const fn gives_prefixes_for(reach: u64, bytes: u64) -> bool {
-    reach >= bytes.saturating_mul(LOANS_IN_A_POOL)
-}
 
 /// What the last layer of a run is taken to last before one was timed.
 pub(super) const CLOSING: Duration = Duration::from_millis(80);
@@ -161,12 +147,12 @@ impl NanoEngine {
         let own = self.lacking(seat, positions) as u64 * self.extents.charged();
         self.loan.is_none()
             && self.prompts_on_units()
-            && writes_two_blocks(positions, self.pool.held(seat))
+            && writes_two_blocks(positions, self.pool.held(seat), PROMPT_ROWS)
             && self.prefix_bytes() >= 2 * bytes
             && self
                 .pool
                 .account()
-                .is_some_and(|account| gives_prefixes_for(account.reach(), bytes))
+                .is_some_and(|account| gives_prefixes_for(account.reach(), bytes, LOANS_IN_A_POOL))
             && self.account_room().is_some_and(|room| room < own + bytes)
     }
 
@@ -487,31 +473,4 @@ enum Ran {
     Stands,
     /// Its blocks go one at a time.
     GivenUp,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// **Cached prefixes give way to a loan from sixteen of them on**, and not a byte below.
-    ///
-    /// **Mutation:** a pool of any size gives them: a small one loses a quarter of its prefixes to one prompt.
-    #[test]
-    fn a_pool_of_sixteen_loans_gives_prefixes_for_one() {
-        let loan = joined_record_bytes(16_384);
-        assert!(gives_prefixes_for(16 * loan, loan));
-        assert!(!gives_prefixes_for(16 * loan - 1, loan));
-    }
-
-    /// **What is left to write behind an attached prefix decides**, not the length of the prompt.
-    ///
-    /// **Mutation:** count the prompt whole: the next turn of a long chat sends prefixes away for a run it never makes.
-    #[test]
-    fn a_long_chats_short_turn_asks_for_no_loan() {
-        let prompt = 30_000 + BEHIND_A_PROMPT;
-        assert!(writes_two_blocks(prompt, 0));
-        assert!(!writes_two_blocks(prompt, 29_000));
-        assert!(writes_two_blocks(prompt, 30_000 - 2 * PROMPT_ROWS));
-        assert!(!writes_two_blocks(prompt, 30_001 - 2 * PROMPT_ROWS));
-    }
 }

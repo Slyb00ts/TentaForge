@@ -162,6 +162,85 @@ fn seats_take_the_memory_of_the_wide_blocks() {
     }
 }
 
+/// **Cached prefixes that fill the pool give way to the memory of the wide blocks**: a lone long prompt that opens is short of it for as
+/// long as the host gives one, and has it then. A host with none to give seats the prompt all the same, a prompt of one block asks for
+/// nothing, and neither does one beside another promised seat. The bits are the same with the memory and without.
+#[test]
+#[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"]
+fn prefixes_give_way_to_the_wide_blocks() {
+    const LENGTH: usize = 5003;
+    const BUDGET: u64 = 3 << 29;
+    const PREFIX: usize = 16_384;
+    const LONG: usize = 60_000;
+    // the window is so long that the bytes end the pool, not the blocks of its seats
+    let shape = (4, 1 << 17);
+    let (mut target, _) = loaded_under(UNIT_FILE, usize::MAX, true, shape, Some(BUDGET));
+    let ids = story(LENGTH);
+    let cold = story(PREFIX);
+    let seen = |target: &mut NemochonkTarget| {
+        let row = target.prompt_block(0, &ids, true).unwrap().unwrap();
+        let known = (
+            digest(&row),
+            target.state_digests(0).unwrap(),
+            target.wide(),
+        );
+        target.reset(0).unwrap();
+        assert!(target.promise(0, 0, 0).unwrap().is_none());
+        known
+    };
+    assert!((0..2).all(|seat| target.acquire(seat).unwrap()));
+    assert!(target.promise(0, LENGTH + 32, 0).unwrap().is_none());
+    let (row, state, wide) = seen(&mut target);
+    assert!(wide, "an empty pool has the memory");
+    // prefixes until the pool has no block for another one
+    let mut prefixes = Vec::new();
+    while target.promise(1, PREFIX, 1).unwrap().is_none() && target.blocks()[1] > 0 {
+        target.prompt_block(1, &cold, false).unwrap();
+        prefixes.push(target.share_prefix(1, PREFIX).unwrap());
+        target.reset(1).unwrap();
+        target.promise(1, 0, 0).unwrap();
+    }
+    target.promise(1, 0, 0).unwrap();
+    assert!(prefixes.len() > 4, "{} prefixes", prefixes.len());
+    assert!(!target.wide(), "the pool is full");
+    // there is room for the prompt and none for the memory beside it: a host with nothing to give is asked once
+    target.drop_prefix(&prefixes.remove(0)).unwrap();
+    assert!(target.promise(0, 2048, 0).unwrap().is_none(), "one block");
+    target.promise(0, 0, 0).unwrap();
+    assert!(
+        target.promise(0, LENGTH + 32, 0).unwrap().is_some(),
+        "it asks"
+    );
+    assert!(target.promise(0, LENGTH + 32, 0).unwrap().is_none(), "once");
+    assert_eq!(seen(&mut target), (row.clone(), state.clone(), false));
+    // nor does one that opens beside a promised seat
+    assert!(target.promise(1, 16, 0).unwrap().is_none());
+    assert!(target.promise(0, LENGTH + 32, 0).unwrap().is_none());
+    target.promise(0, 0, 0).unwrap();
+    target.promise(1, 0, 0).unwrap();
+    let before = prefixes.len();
+    while let Some(short) = target.promise(0, LENGTH + 32, 0).unwrap() {
+        assert!(short.wanted > short.free);
+        let prefix = prefixes.pop().expect("prefixes that hold what it lacks");
+        target.drop_prefix(&prefix).unwrap();
+    }
+    eprintln!("{} of {before} prefixes gave way", before - prefixes.len());
+    assert!(!prefixes.is_empty() && prefixes.len() < before);
+    assert_eq!(seen(&mut target), (row, state, true));
+    // a longer prompt behind it keeps the memory that the blocks still have: prefixes make room for its positions
+    let long = story(LONG);
+    while target.promise(0, LONG + 32, 0).unwrap().is_some() {
+        let prefix = prefixes.pop().expect("prefixes that hold what it lacks");
+        target.drop_prefix(&prefix).unwrap();
+    }
+    assert!(
+        target.wide(),
+        "the memory went to the prompt's own positions"
+    );
+    assert!(target.prompt_block(0, &long, true).unwrap().is_some());
+    assert!(target.wide() && !prefixes.is_empty());
+}
+
 /// The same over a file whose matrices have many stored types, with prompts on both sides of the choice.
 fn mixed_types(file: &str) {
     let lengths = [39, 1024, 2600];
