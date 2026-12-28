@@ -545,6 +545,7 @@ impl Driver {
             graph_account: std::sync::OnceLock::new(),
             ordinary_account: std::sync::OnceLock::new(),
             process_memory: std::sync::OnceLock::new(),
+            host_page_tables: std::sync::OnceLock::new(),
             free_figure: super::free_figure::FreeFigure::default(),
             streams: std::sync::Mutex::new(Vec::new()),
             capture: std::sync::Mutex::new(None),
@@ -1060,6 +1061,8 @@ pub struct Card {
     /// **The driver's count of this process's memory on the card, kept open** ([`Self::process_memory`]): opened at
     /// its first reading, `None` inside where NVML is absent.
     process_memory: std::sync::OnceLock<Option<NvmlReader>>,
+    /// Whether the card reads host memory through the host's page tables, read once ([`Self::mark_host_pages_used`]).
+    host_page_tables: std::sync::OnceLock<bool>,
     /// **The card's free memory as the serving threads read it** ([`Self::free_memory`]).
     free_figure: super::free_figure::FreeFigure,
     /// **Every stream of the card that is alive, with its kind** ([`Card::create_stream`] adds one, its drop takes it
@@ -1315,6 +1318,32 @@ impl Card {
     pub fn reads_pageable_memory(&self) -> Result<bool, DriverError> {
         Ok(self.driver.attribute(self.device, 88)? != 0
             && self.driver.attribute(self.device, 100)? != 0)
+    }
+
+    /// **Mark the host pages of a copy used just before the card copies them**, one byte read a page, on a card that goes
+    /// through the host's page tables ([`Self::reads_pageable_memory`]); on every other card nothing. A system short of
+    /// memory marks a process's pages unused to see which are used again, registered and locked ones too, and there the
+    /// card's first access to each then takes a fault: 47 to 78 ms for the 31.65 MB of a state where the copy takes 0.55
+    /// (measured, one GB10, `evidence/TF-P02-142/nvidia-host-pages-marked-unused-20261228.md`). The host's own access sets
+    /// the mark without a fault. A hint: marks cleared again before the copy runs cost time and no byte.
+    ///
+    /// # Safety
+    /// `start..start + bytes` is live host memory for the call. A copy in flight may write it meanwhile: what is read here is
+    /// dropped.
+    unsafe fn mark_host_pages_used(&self, start: *const u8, bytes: usize) {
+        if bytes == 0
+            || !*self
+                .host_page_tables
+                .get_or_init(|| self.reads_pageable_memory().unwrap_or(false))
+        {
+            return;
+        }
+        // the first byte of the range, then of every page that begins inside it
+        let first = HOST_PAGE - start.addr() % HOST_PAGE;
+        for at in std::iter::once(0).chain((first..bytes).step_by(HOST_PAGE)) {
+            // SAFETY: inside the live range (the caller's promise); a volatile read that nothing is made of.
+            unsafe { start.add(at).read_volatile() };
+        }
     }
 
     pub fn driver(&self) -> &Arc<Driver> {
@@ -3923,6 +3952,11 @@ impl DeviceView<'_> {
             ));
         }
         self.buffer.card.bind()?;
+        // SAFETY: the range lies inside the live pinned buffer (checked above).
+        unsafe {
+            let start = host.pointer.cast::<u8>().add(host_offset);
+            self.buffer.card.mark_host_pages_used(start, self.len);
+        }
         // SAFETY: the view lies inside the live buffer, the destination range lies inside the live pinned buffer, and
         // the stream is live; the caller waits for the copy before it reads the destination or frees it.
         self.buffer.card.driver.check("cuMemcpyDtoHAsync", unsafe {
@@ -4024,6 +4058,11 @@ impl DeviceView<'_> {
             ));
         }
         self.buffer.card.bind()?;
+        // SAFETY: the range lies inside the live pinned buffer (checked above).
+        unsafe {
+            let start = host.pointer.cast::<u8>().add(host_offset);
+            self.buffer.card.mark_host_pages_used(start, self.len);
+        }
         // SAFETY: the view lies inside the live buffer, the source range lies inside the live pinned buffer, and the
         // stream is live; the caller keeps the source allocated and unwritten until the copy completes.
         self.buffer.card.driver.check("cuMemcpyHtoDAsync", unsafe {
@@ -4097,6 +4136,12 @@ impl DeviceView<'_> {
             height: rows,
         };
         self.buffer.card.bind()?;
+        // SAFETY: the rows lie inside the live pinned buffer (checked above).
+        unsafe {
+            let start = host.pointer.cast::<u8>().add(host_offset);
+            let bytes = host_pitch * (rows - 1) + width;
+            self.buffer.card.mark_host_pages_used(start, bytes);
+        }
         // SAFETY: the source rows lie inside the live pinned buffer and the destination rows inside the view (checked
         // above), the descriptor is read before the call returns, and the stream is live; the caller keeps the source
         // allocated and unwritten until the copy completes.
@@ -4709,6 +4754,15 @@ impl Stream {
                 "cuMemcpyAsync",
                 "a side of the copy is no memory this process holds for the card",
             ));
+        }
+        for side in [source, target] {
+            if host_held(&held, side, length) {
+                // SAFETY: page-locked host memory that is not given back while `held` is read.
+                unsafe {
+                    let start = std::ptr::with_exposed_provenance(side as usize);
+                    self.card.mark_host_pages_used(start, bytes);
+                }
+            }
         }
         // SAFETY: the stream is live; each side lies wholly inside device memory the driver answers, not managed, or
         // inside host memory the process page-locked for the cards, whose pages are not given back while `held` is read
@@ -5703,6 +5757,42 @@ mod stream_kind_tests {
             eprintln!("{a:30} -> {b}");
         }
         drop(held);
+    }
+
+    /// **A page-locked buffer that the system marked unused is copied as fast as before**, out of the card and into it: the
+    /// referenced marks of the whole process are cleared as reclaim clears them (`/proc/self/clear_refs`), and the copy behind
+    /// it takes less than eight times the fastest of three before; a GB10 takes about a hundred times without
+    /// [`Card::mark_host_pages_used`].
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "opens a GPU"]
+    fn a_buffer_marked_unused_is_copied_as_fast() {
+        const BYTES: usize = 31_653_888;
+        let card = Driver::load().expect("the driver").open(0).expect("card 0");
+        let host = card.alloc_pinned(BYTES).expect("a buffer");
+        assert!(host.as_slice().iter().all(|&byte| byte == 0), "zeroed");
+        let device = card.alloc(BYTES).expect("card memory");
+        let stream = card
+            .create_stream(StreamKind::blocking())
+            .expect("a stream");
+        let view = device.view(0, BYTES).expect("the whole");
+        let copy = |out: bool| {
+            let started = std::time::Instant::now();
+            if out {
+                view.read_async(&host, 0, &stream).expect("a copy out");
+            } else {
+                view.write_async(&host, 0, &stream).expect("a copy in");
+            }
+            stream.synchronize().expect("the wait");
+            started.elapsed()
+        };
+        for out in [true, false] {
+            let used = (0..3).map(|_| copy(out)).min().expect("three");
+            std::fs::write("/proc/self/clear_refs", "1").expect("the marks cleared");
+            let unused = copy(out);
+            eprintln!("out {out}: used {used:?}, marked unused {unused:?}");
+            assert!(unused < used * 8, "out {out}: {used:?} became {unused:?}");
+        }
     }
 
     /// **What filling a snapshot pool to its budget at the start costs** (a measurement, printed): thirty pages of
