@@ -24,7 +24,7 @@ use tenta_schedule::nemochonk::{
     expert_route, normalized_latent, read_streams, route_rows, write_streams,
 };
 use tenta_schedule::routed::{RoutedOrder, routed_order};
-use tenta_tensor_parallel::nemochonk::seat_state;
+use tenta_tensor_parallel::nemochonk::{NanoSeatState, seat_state};
 use tenta_tensor_parallel::partition::{
     GRID_BLOCK_POSITIONS, block_slice, slice_compact_row, slice_positions,
 };
@@ -1285,10 +1285,10 @@ fn recurrent_blocks_follow_the_definition() {
     recurrent_rows(12, &[&[12], &[1, 9, 2]], 1);
 }
 
-/// The same with the heads on several cards. Five cards have shares of two sizes.
+/// The same with the heads on several cards.
 #[test]
 fn the_heads_of_a_recurrent_block_may_lie_on_any_cards() {
-    for cards in [2, 3, 5] {
+    for cards in [2, 3, 6] {
         recurrent_rows(9, &[&[9], &[1, 8]], cards);
     }
 }
@@ -1307,17 +1307,25 @@ fn a_full_recurrent_block_follows_the_definition() {
 }
 
 /// The runs of a card's heads are the channels the shared seat layout gives it, and all cards together have every
-/// row of every matrix once.
+/// row of every matrix once. Four and five cards would divide a unit of heads, which no program here steps
+/// ([`a_part_of_no_whole_heads_is_refused`]).
 #[test]
 fn head_runs_are_the_shared_layouts_channels() {
     let rows = |runs: &[Range<usize>]| runs.iter().cloned().flatten().collect::<Vec<_>>();
     for (&(_, whole, _), (bands, width)) in RECURRENT_MATRICES.iter().zip(HEAD_BANDS) {
         assert_eq!(whole, bands * DECAYS * width);
     }
-    for cards in 1..=DECAYS / HEAD_UNIT {
+    let whole = |cards: &usize| {
+        let shares = seat_state(1, *cards).unwrap();
+        let unit = |share: &NanoSeatState| share.heads.len().is_multiple_of(HEAD_UNIT);
+        shares.iter().all(unit)
+    };
+    let counts = (1..=DECAYS / HEAD_UNIT).filter(whole).collect::<Vec<_>>();
+    assert_eq!(counts, [1, 2, 3, 6]);
+    for cards in counts {
         let shares = seat_state(1, cards).unwrap();
         for share in &shares {
-            assert!(share.heads.len().is_multiple_of(HEAD_UNIT) && !share.heads.is_empty());
+            assert!(!share.heads.is_empty());
             assert_eq!(rows(&channel_runs(&share.heads)), rows(&share.channels));
         }
         for (bands, width) in HEAD_BANDS {
@@ -1366,6 +1374,12 @@ fn a_part_of_no_whole_heads_is_refused() {
     assert!(taken(&home(0..24), 1) && taken(&home(0..12), 256) && taken(&home(20..24), 7));
     assert!(!taken(&home(0..12), 0) && !taken(&home(0..12), 257));
     assert!(!taken(&home(0..0), 1) && !taken(&home(24..28), 1));
+    // the heads of the second of four cards, and of the first
+    for heads in [6..12, 0..6] {
+        let mut broken = home(0..12);
+        broken.heads = heads;
+        assert!(!taken(&broken, 1));
+    }
     let mut short = home(12..24);
     short.inputs[1].pop();
     assert!(!taken(&short, 1));
