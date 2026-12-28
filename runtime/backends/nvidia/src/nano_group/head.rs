@@ -8,7 +8,7 @@
 //! readout lies at one place of every card, because every card has the streams whole. A ring is a seat's cache for the head's
 //! only layer: it stands twice in the seat's blocks, so the rows that a row sees never break at its end.
 
-use super::load::{HEAD_ROOM, HeldHead, head_of, share_of_head};
+use super::load::{HeldHead, head_of, share_of_head};
 use super::places::{Join, Matrix, Share, VOCABULARY, WIDTH, Work};
 use super::table::Table;
 use super::{GroupRow, Kind, NanoGroup, PASSES, Pass, error};
@@ -267,9 +267,8 @@ fn head_table(
     Table::head(share, join, places, base, rows, answers).map_err(error)
 }
 
-/// What a card of a group beside its share of the head's matrices takes for it, by its buffers.
-const BESIDE: [usize; 4] = [
-    HEAD_ROOM,
+/// What a card of a group beside its share of the head's matrices and its constants takes for it, by its buffers.
+const BESIDE: [usize; 3] = [
     RINGS * RING * LAYER_BLOCK,
     RINGS * 2 * RING * 4,
     READOUTS * READOUT as usize,
@@ -289,9 +288,9 @@ pub fn nano_group_head_bytes(head: &NanoMtpHead, ranks: usize) -> Result<u64, En
         tiles: WIDTH / 32,
         fp4: false,
     };
-    let (share, join) = share_of_head(head, &layout, output)?;
+    let ((share, join), constants) = share_of_head(head, &layout, output)?;
     let work = Work::new(ranks, READ_ROWS)?;
-    let mut bytes = vec![own.ok_or("a Nano head over no card")? as usize];
+    let mut bytes = vec![own.ok_or("a Nano head over no card")? as usize, constants];
     bytes.extend(BESIDE);
     for rows in PASSES {
         for answers in [true, false] {

@@ -9,7 +9,7 @@
 //! on the cards holds the two against each other.
 
 use super::draws::Draws;
-use super::load::{CONSTANT_BYTES, share_of};
+use super::load::share_of;
 use super::places::{HEADS, Work, record_bytes};
 use super::rounds::Rounds;
 use super::seats::Seats;
@@ -56,7 +56,7 @@ impl GroupPrice {
         let most = |layout: &NanoRankLayout| layout.arena_bytes().iter().copied().max();
         let own = most(&layout).ok_or("a Nano group of no card")?;
         let whole = most(&rows).ok_or("a Nano layout of no card")?;
-        let share = share_of(manifest, &layout)?;
+        let (share, constants) = share_of(manifest, &layout)?;
         let work = Work::new(ranks, seats.window * BLOCK_POSITIONS)?;
         let mut passes = vec![work.bytes as u64];
         for rows in PASSES {
@@ -70,7 +70,7 @@ impl GroupPrice {
         let states = Seats::slots(seats) * record_bytes(HEADS / ranks);
         let names = 4 * seats.seats * seats.window;
         Ok(Self {
-            weights: vec![own, whole, CONSTANT_BYTES as u64],
+            weights: vec![own, whole, constants as u64],
             passes,
             seats: vec![states as u64, names as u64],
             pinned: [

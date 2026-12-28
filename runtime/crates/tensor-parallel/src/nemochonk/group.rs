@@ -4,9 +4,10 @@
 // Example: let split = nano_split("blk.4.ffn_down_exps.weight", &geometry)?; let parts = group_parts(2)?;
 // =============================================================================
 
-//! Every rank runs every layer. The heads of the recurrence, the hidden units of every pair (routed, shared and dense) and
-//! the rows of the output matrix are divided, the positions of the sparse layers are striped, and the residual streams, the
-//! router and the small matrices stand on every rank.
+//! Every rank runs every layer. The heads of the recurrence and of the sparse queries, the hidden units of every pair (routed,
+//! shared and dense) and the rows of the output matrix are divided, the positions of the sparse layers are striped, and the
+//! small matrices stand on every rank. The router, the streams' weights, the norms, the rates and the taps are numbers that a
+//! load makes its constants of ([`NanoSplit::Load`]).
 //!
 //! **The order of a sum is the model's, not the group's.** A product whose columns are divided is computed in
 //! [`SUM_PARTS`] parts of fixed columns, each by one rank, and the parts are added as `(p0 + p1) + (p2 + p3)`. A rank adds
@@ -89,6 +90,8 @@ pub enum NanoSplit {
     Rows { of: u64 },
     /// Every rank the columns of its parts ([`part_columns`]), one part behind another.
     Columns,
+    /// No rank: numbers that the load makes its constants of, in a form of the backend's own.
+    Load,
 }
 
 /// How a group holds the tensor `name` of these rows.
@@ -100,7 +103,8 @@ pub fn nano_split(name: &str, shape: &NanoRowGeometry) -> TensorParallelResult<N
     let Some(rest) = name.strip_prefix("blk.") else {
         return Ok(match name {
             "output.weight" => all,
-            _ => NanoSplit::Every,
+            "token_embd.weight" => NanoSplit::Every,
+            _ => NanoSplit::Load,
         });
     };
     let (layer, matrix) = rest
@@ -128,7 +132,17 @@ fn layer_split(matrix: &str, sparse: bool, shape: &NanoRowGeometry) -> NanoSplit
         "attn_output.weight" => NanoSplit::Columns,
         "attn_q.weight" | "attn_k.weight" if !sparse => heads(128),
         "attn_v.weight" | "attn_gate.weight" if !sparse => heads(64),
-        _ => NanoSplit::Every,
+        "attn_q.weight" => NanoSplit::Rows {
+            of: 256 * QUERY_HEADS as u64,
+        },
+        "attn_k.weight"
+        | "attn_v.weight"
+        | "indexer.attn_k.weight"
+        | "indexer.attn_q_b.weight"
+        | "ffn_latent_down.weight"
+        | "ffn_latent_up.weight"
+        | "nextn.eh_proj.weight" => NanoSplit::Every,
+        _ => NanoSplit::Load,
     }
 }
 
@@ -337,10 +351,15 @@ mod tests {
                 NanoSplit::Rows { of: 12_288 },
             ),
             ("blk.0.ffn_down.weight", 3072, NanoSplit::Columns),
-            ("blk.3.attn_q.weight", 4096, NanoSplit::Every),
+            ("blk.3.attn_q.weight", 4096, NanoSplit::Rows { of: 4096 }),
             ("blk.3.attn_k.weight", 256, NanoSplit::Every),
             ("blk.3.attn_output.weight", 3072, NanoSplit::Columns),
-            ("blk.3.ffn_gate_inp.weight", 512, NanoSplit::Every),
+            ("blk.3.indexer.attn_q_b.weight", 512, NanoSplit::Every),
+            ("blk.3.ffn_latent_up.weight", 3072, NanoSplit::Every),
+            ("blk.3.ffn_gate_inp.weight", 512, NanoSplit::Load),
+            ("blk.0.ssm_alpha.weight", 24, NanoSplit::Load),
+            ("blk.0.ssm_conv1d.weight", 16_896, NanoSplit::Load),
+            ("output_norm.weight", 1, NanoSplit::Load),
             (
                 "blk.3.ffn_up_exps.weight",
                 2_097_152,
@@ -352,7 +371,7 @@ mod tests {
                 4096,
                 NanoSplit::Rows { of: 4096 },
             ),
-            ("blk.3.ffn_norm.weight", 1, NanoSplit::Every),
+            ("blk.3.ffn_norm.weight", 1, NanoSplit::Load),
         ] {
             assert_eq!(nano_split(name, &rows(count)).unwrap(), split, "{name}");
         }

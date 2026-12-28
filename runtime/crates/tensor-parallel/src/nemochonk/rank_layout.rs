@@ -93,6 +93,8 @@ enum Holder {
     Group,
     /// Every rank its run of the experts' hidden units, which [`NanoRankLayout::of_units`] gives.
     Units,
+    /// The load where the split of a group says so ([`NanoSplit::Load`]), else nobody.
+    Numbers,
 }
 
 /// Physical destinations of a prepared Nano manifest. This maps bytes only.
@@ -106,6 +108,8 @@ pub struct NanoRankLayout {
     totals: Vec<u64>,
     /// The bytes of the arena beside the ranks', where a layout has one.
     aside: Option<u64>,
+    /// The bytes of the arena that a load reads and lets go, where a layout has one.
+    loading: Option<u64>,
 }
 
 impl NanoRankLayout {
@@ -116,6 +120,7 @@ impl NanoRankLayout {
             shares: BTreeMap::new(),
             totals: vec![0; ranks],
             aside: None,
+            loading: None,
         }
     }
 
@@ -204,7 +209,8 @@ impl NanoRankLayout {
     }
 
     /// The layout of a tensor group: every rank runs every layer over its share of the matrices ([`nano_split`]). The token
-    /// embeddings lie in the arena beside the ranks', as [`Self::with_shares`] has them.
+    /// embeddings lie in the arena beside the ranks', as [`Self::with_shares`] has them. What the load makes constants of
+    /// ([`NanoSplit::Load`]) lies on no rank: it goes into an arena of [`Self::loading_bytes`] by the number behind that one.
     ///
     /// # Errors
     /// A number of ranks that [`group_parts`] refuses, or as [`Self::new`].
@@ -236,7 +242,7 @@ impl NanoRankLayout {
     }
 
     /// The layout of the experts alone, whose hidden units the ranks have by `shares`, which need not be equal. The token
-    /// embeddings lie in the arena beside the ranks'.
+    /// embeddings lie in the arena beside the ranks', and what a load makes constants of as [`Self::of_group`] has it.
     ///
     /// # Errors
     /// Shares of other ranks, or as [`Self::new`].
@@ -250,7 +256,7 @@ impl NanoRankLayout {
             Ok(match name {
                 TOKEN_ROWS => Holder::One(limits.len()),
                 _ if name.ends_with("_exps.weight") => Holder::Units,
-                _ => Holder::Nobody,
+                _ => Holder::Numbers,
             })
         })?;
         for tensor in &manifest.tensors {
@@ -281,10 +287,16 @@ impl NanoRankLayout {
         split: NanoSplit,
     ) -> TensorParallelResult<()> {
         let ranks = self.totals.len();
+        if split == NanoSplit::Load {
+            // however many ranks there are: none has a part of it
+            self.loading.get_or_insert(0);
+            return self.add(address.0, address.1, shape.bytes(), Some(ranks + 1));
+        }
         let parts = group_parts(ranks)?;
         let invalid = || refuse("a Nano tensor that its group cannot divide");
         let bytes = shape.bytes();
         let (period, runs) = match split {
+            NanoSplit::Load => return Err(invalid()),
             NanoSplit::Every => (bytes, vec![vec![0..bytes]; ranks]),
             NanoSplit::Rows { of } => {
                 let count = ranks as u64;
@@ -503,8 +515,14 @@ impl NanoRankLayout {
             let experts = tensor.name.ends_with("_exps.weight");
             banks += usize::from(experts);
             let holder = holder(&tensor.name)?;
-            if holder == Holder::Group {
-                let split = nano_split(&tensor.name, &geometry)?;
+            // only a group's layouts ask how a tensor is split
+            let split = match holder {
+                Holder::Group => Some(nano_split(&tensor.name, &geometry)?),
+                Holder::Numbers => Some(nano_split(&tensor.name, &geometry)?)
+                    .filter(|split| *split == NanoSplit::Load),
+                _ => None,
+            };
+            if let Some(split) = split {
                 layout.divide((tensor.span, tensor.offset), geometry, split)?;
             } else if holder == Holder::Units {
                 // given behind the check of all of them
@@ -597,12 +615,14 @@ impl NanoRankLayout {
 
     /// The next `length` bytes of a rank's arena.
     fn reserve(&mut self, rank: usize, length: u64) -> TensorParallelResult<u64> {
-        let beside = rank == self.totals.len();
-        let cursor = self
-            .totals
-            .get_mut(rank)
-            .or(self.aside.as_mut().filter(|_| beside))
-            .ok_or_else(|| refuse("invalid Nano rank"))?;
+        let ranks = self.totals.len();
+        let cursor = match rank.checked_sub(ranks) {
+            None => self.totals.get_mut(rank),
+            Some(0) => self.aside.as_mut(),
+            Some(1) => self.loading.as_mut(),
+            Some(_) => None,
+        };
+        let cursor = cursor.ok_or_else(|| refuse("invalid Nano rank"))?;
         let local = cursor
             .checked_next_multiple_of(256)
             .ok_or_else(|| refuse("Nano alignment overflow"))?;
@@ -621,6 +641,24 @@ impl NanoRankLayout {
     #[must_use]
     pub fn aside_bytes(&self) -> u64 {
         self.aside.unwrap_or(0)
+    }
+
+    /// The bytes of the arena that a load reads and lets go.
+    #[must_use]
+    pub fn loading_bytes(&self) -> u64 {
+        self.loading.unwrap_or(0)
+    }
+
+    /// Where the tensor that starts at `start` lies in the arena that a load reads and lets go.
+    ///
+    /// # Errors
+    /// An address that starts no tensor of that arena.
+    pub fn loading(&self, span: u32, start: u64) -> TensorParallelResult<u64> {
+        self.geometry(span, start)?;
+        match self.find(span, start)?.0 {
+            Some((rank, at)) if rank == self.totals.len() + 1 => Ok(at),
+            _ => Err(refuse("no Nano tensor of the load alone")),
+        }
     }
 
     /// Deliver an already authenticated logical range to rank-local destinations.
@@ -704,6 +742,9 @@ impl NanoRankLayout {
     pub fn locate(&self, span: u32, offset: u64) -> TensorParallelResult<(usize, u64, u64)> {
         let (place, remaining) = self.find(span, offset)?;
         let (rank, local) = place.ok_or_else(|| refuse("no rank holds this Nano byte"))?;
+        if rank > self.totals.len() {
+            return Err(refuse("a Nano byte that the load alone reads"));
+        }
         Ok((rank, local, remaining))
     }
 
@@ -733,7 +774,7 @@ fn runs(holder: Holder, tensor: &NanoRowGeometry) -> Vec<(u64, Option<usize>)> {
     match holder {
         Holder::Halves => vec![(half, Some(0)), (tensor.bytes() - half, Some(1))],
         Holder::One(rank) => vec![(tensor.bytes(), Some(rank))],
-        Holder::Shares | Holder::Group | Holder::Units | Holder::Nobody => {
+        Holder::Shares | Holder::Group | Holder::Units | Holder::Numbers | Holder::Nobody => {
             vec![(tensor.bytes(), None)]
         }
     }
@@ -989,6 +1030,69 @@ mod tests {
         assert!(NanoRankLayout::empty(2).add(0, 0, 1, Some(2)).is_err());
     }
 
+    /// What only the load reads comes to it whole, whatever chunks it is cut into, and no rank has a place of it.
+    #[test]
+    fn what_only_a_load_reads_reaches_it_whole_and_no_rank() {
+        let row = NanoRowGeometry {
+            ggml_type: 0,
+            columns: 64,
+            rows: 8,
+            stride: 256,
+        };
+        // three cards run the prompts' passes, whose experts have shares of their own
+        let mut three = NanoRankLayout::empty(3);
+        three.aside = Some(0);
+        three.tensors.insert((0, 0), row);
+        three.divide((0, 0), row, NanoSplit::Load).unwrap();
+        assert_eq!(
+            (three.loading_bytes(), three.loading(0, 0).unwrap()),
+            (2048, 0)
+        );
+        assert_eq!(three.arena_bytes(), [0; 3]);
+        assert!(three.divide((0, 2048), row, NanoSplit::Every).is_err());
+        for ranks in [1, 2, 4] {
+            let mut layout = NanoRankLayout::empty(ranks);
+            layout.aside = Some(0);
+            for (start, split) in [
+                (0, NanoSplit::Load),
+                (2048, NanoSplit::Every),
+                (4096, NanoSplit::Load),
+            ] {
+                layout.tensors.insert((0, start), row);
+                layout.divide((0, start), row, split).unwrap();
+            }
+            assert_eq!(layout.arena_bytes(), vec![2048; ranks]);
+            assert_eq!((layout.aside_bytes(), layout.loading_bytes()), (0, 4096));
+            assert_eq!(layout.loading(0, 0).unwrap(), 0);
+            assert_eq!(layout.loading(0, 4096).unwrap(), 2048);
+            assert!(layout.loading(0, 2048).is_err() && layout.loading(0, 4100).is_err());
+            for start in [0, 4096] {
+                assert!(layout.locate(0, start).is_err());
+                assert!((0..ranks + 2).all(|rank| layout.whole(rank, 0, start).is_err()));
+                assert!((0..ranks + 2).all(|rank| layout.share(rank, 0, start).is_err()));
+            }
+            let source: Vec<_> = (0..6144_usize)
+                .map(|at| (at * 7 + at / 251) as u8)
+                .collect();
+            let mut arenas = vec![vec![0_u8; 4096]; ranks + 2];
+            for (index, chunk) in source.chunks(997).enumerate() {
+                let put = |rank: usize, at: u64, part: &[u8]| {
+                    arenas[rank][at as usize..][..part.len()].copy_from_slice(part);
+                    Ok(())
+                };
+                let at = (index * 997) as u64;
+                layout.write_verified(0, at, chunk, put).unwrap();
+            }
+            assert_eq!(arenas[ranks + 1][..2048], source[..2048]);
+            assert_eq!(arenas[ranks + 1][2048..], source[4096..]);
+            assert!(
+                arenas[..ranks]
+                    .iter()
+                    .all(|own| own[..2048] == source[2048..4096])
+            );
+        }
+    }
+
     #[test]
     fn an_alignment_or_length_overflow_cannot_advance_a_rank() {
         let mut layout = NanoRankLayout {
@@ -997,6 +1101,7 @@ mod tests {
             shares: BTreeMap::new(),
             totals: vec![u64::MAX, u64::MAX - 255],
             aside: None,
+            loading: None,
         };
         assert!(layout.add(0, 0, 1, Some(0)).is_err());
         assert!(layout.add(0, 0, 256, Some(1)).is_err());

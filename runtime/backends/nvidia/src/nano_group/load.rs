@@ -35,10 +35,25 @@ const STAGED: usize = 256 << 20;
 const Q8: u32 = 8;
 const FP4: u32 = 39;
 
-/// Where the tensors go: a buffer a card, and the token embeddings in host memory.
+/// Where the tensors go: a buffer a card, and in host memory the token embeddings and what only the load reads.
 struct Arenas {
     cards: Vec<DeviceBuffer>,
-    embeddings: Vec<u8>,
+    beside: [Vec<u8>; 2],
+}
+
+impl Arenas {
+    fn of(layout: &NanoRankLayout, cards: &[Arc<Card>]) -> Result<Self, EngineError> {
+        let size = |n: u64| usize::try_from(n).map_err(error);
+        let buffers = cards.iter().zip(layout.arena_bytes());
+        let buffers = buffers.map(|(card, &bytes)| Ok(card.alloc(size(bytes)?)?));
+        Ok(Self {
+            cards: buffers.collect::<Result<_, EngineError>>()?,
+            beside: [
+                vec![0; size(layout.aside_bytes())?],
+                vec![0; size(layout.loading_bytes())?],
+            ],
+        })
+    }
 }
 
 type Writer = fn(&mut Arenas, usize, u64, &[u8]) -> Result<(), String>;
@@ -50,11 +65,12 @@ fn write(arenas: &mut Arenas, rank: usize, at: u64, bytes: &[u8]) -> Result<(), 
             .view(at, bytes.len())
             .and_then(|view| view.write(bytes))
             .map_err(|e| e.to_string()),
-        None => arenas
-            .embeddings
-            .get_mut(at..at + bytes.len())
-            .map(|to| to.copy_from_slice(bytes))
-            .ok_or_else(|| "a Nano embedding outside its arena".into()),
+        None => {
+            let arena = arenas.beside.get_mut(rank - arenas.cards.len());
+            let to = arena.and_then(|arena| arena.get_mut(at..at + bytes.len()));
+            to.map(|to| to.copy_from_slice(bytes))
+                .ok_or_else(|| "a Nano tensor outside its host arena".into())
+        }
     }
 }
 
@@ -183,21 +199,7 @@ impl GroupLoad {
         };
         let mut load =
             NanoUpload::open_with(context, address, metadata, cut, write as Writer, |layout| {
-                let buffers = cards
-                    .iter()
-                    .zip(layout.arena_bytes())
-                    .map(|(card, &bytes)| {
-                        let bytes = usize::try_from(bytes).map_err(|e| e.to_string())?;
-                        card.alloc(bytes).map_err(|e| e.to_string())
-                    });
-                Ok(Arenas {
-                    cards: buffers.collect::<Result<_, String>>()?,
-                    embeddings: vec![
-                        0;
-                        usize::try_from(layout.aside_bytes())
-                            .map_err(|e| e.to_string())?
-                    ],
-                })
+                Arenas::of(layout, cards).map_err(|e| e.to_string())
             })
             .map_err(error)?;
         for (i, piece) in metadata.chunks(MAX_CHUNK_BYTES).enumerate() {
@@ -253,12 +255,16 @@ impl GroupLoad {
         self,
         manifest: &ExecutionManifest,
     ) -> Result<(Vec<Held>, Embeddings, RowsLoad), EngineError> {
-        let (layout, Arenas { cards, embeddings }) = self.upload.finish().map_err(error)?;
+        let (layout, Arenas { cards, beside }) = self.upload.finish().map_err(error)?;
+        let [embeddings, numbers] = beside;
         let tensors = tensors_of(manifest)?;
         let ranks = cards.len();
+        let (_, room) = Laying::dry(&tensors, &layout, Laying::share)?;
         let held = cards.into_iter().enumerate().map(|(rank, weights)| {
-            let (share, constants) =
-                Laying::new(&tensors, &layout, rank, ranks, &weights, ROOM, LAYERS)?.lay()?;
+            let source = (&layout, numbers.as_slice());
+            let mut laying = Laying::new(&tensors, source, (rank, ranks), &weights, room)?;
+            let share = laying.share()?;
+            let constants = laying.seal()?;
             Ok(Held {
                 share,
                 weights,
@@ -276,15 +282,22 @@ impl GroupLoad {
         manifest: &ExecutionManifest,
         shares: &NanoPassShares,
     ) -> Result<(Vec<WideHeld>, Embeddings, RowsLoad), EngineError> {
-        let (layout, Arenas { cards, embeddings }) = self.upload.finish().map_err(error)?;
+        let (layout, Arenas { cards, beside }) = self.upload.finish().map_err(error)?;
+        let [embeddings, numbers] = beside;
         let tensors = tensors_of(manifest)?;
         let ranks = cards.len();
         let mut held = Vec::with_capacity(ranks);
         for (rank, weights) in cards.into_iter().enumerate() {
             let heads = shares.ranks()[rank].heads.clone();
-            let units = Laying::new(&tensors, &layout, rank, ranks, &weights, 256, 0)?;
-            let (rows, buffer) = (&self.rows.layout, &self.rows.buffers[rank]);
-            let mut whole = Laying::new(&tensors, rows, 0, 1, buffer, HEAD_ROOM, 0)?;
+            // the constants of the heads alone
+            let (_, room) = Laying::dry(&tensors, &layout, |laying| {
+                let recurrent =
+                    |&index: &usize| matches!(nemochonk_branches(index), Some((false, _)));
+                let mut layers = (0..LAYERS).filter(recurrent);
+                layers.try_for_each(|index| laying.heads(index, heads.clone()).map(drop))
+            })?;
+            let source = (&layout, numbers.as_slice());
+            let mut laying = Laying::new(&tensors, source, (rank, ranks), &weights, room)?;
             let mut layers = Vec::with_capacity(LAYERS);
             for index in 0..LAYERS {
                 let (sparse, branch) =
@@ -296,14 +309,16 @@ impl GroupLoad {
                     WideMixer::Sparse { number }
                 } else {
                     WideMixer::Heads {
-                        constants: whole.heads(index, heads.clone())?,
+                        constants: laying.heads(index, heads.clone())?,
                         record: (index - number) * heads.len() * HEAD,
                     }
                 };
                 let experts = if branch == 2 {
-                    let answers = units.parts(&format!("blk.{index}.ffn_down_exps.weight"))?;
+                    let answers = laying.parts(&format!("blk.{index}.ffn_down_exps.weight"))?;
                     Some(WideExperts {
-                        units: units.matrix(&format!("blk.{index}.ffn_up_exps.weight"))?.at,
+                        units: laying
+                            .matrix(&format!("blk.{index}.ffn_up_exps.weight"))?
+                            .at,
                         answers: answers.into_iter().map(|part| part.at).collect(),
                     })
                 } else {
@@ -311,8 +326,7 @@ impl GroupLoad {
                 };
                 layers.push(WideLayer { mixer, experts });
             }
-            let constants = whole.seal()?;
-            weights.card().synchronize()?;
+            let constants = laying.seal()?;
             held.push((layers, [weights, constants]));
         }
         Ok((held, Embeddings::of(&tensors, embeddings)?, self.rows))
@@ -320,22 +334,13 @@ impl GroupLoad {
 }
 
 /// The share of the first card of a group, laid nowhere: its matrices have the shapes of a loaded one and its addresses begin
-/// at zero. It says what the jobs of a pass take, which is the same on every card.
+/// at zero. It says what the jobs of a pass take, which is the same on every card. With it the bytes of a card's constants.
 pub(super) fn share_of(
     manifest: &ExecutionManifest,
     layout: &NanoRankLayout,
-) -> Result<Share, EngineError> {
-    let tensors = tensors_of(manifest)?;
-    let mut laying = Laying {
-        tensors: &tensors,
-        layout,
-        rank: 0,
-        ranks: layout.arena_bytes().len(),
-        ground: None,
-        constants: Vec::new(),
-        room: ROOM,
-    };
-    laying.share()
+) -> Result<(Share, usize), EngineError> {
+    let (share, room) = Laying::dry(&tensors_of(manifest)?, layout, Laying::share)?;
+    Ok((share, room.bytes()))
 }
 
 /// The share of the prediction head of the first card, laid nowhere, as [`share_of`] is of the model.
@@ -343,19 +348,11 @@ pub(super) fn share_of_head(
     head: &NanoMtpHead,
     layout: &NanoRankLayout,
     output: Matrix,
-) -> Result<(Share, Join), EngineError> {
+) -> Result<((Share, Join), usize), EngineError> {
     let named = named_of(head);
     let tensors = image_tensors(&named);
-    let mut laying = Laying {
-        tensors: &tensors,
-        layout,
-        rank: 0,
-        ranks: layout.arena_bytes().len(),
-        ground: None,
-        constants: Vec::new(),
-        room: HEAD_ROOM,
-    };
-    laying.head(output)
+    let (held, room) = Laying::dry(&tensors, layout, |laying| laying.head(output))?;
+    Ok((held, room.bytes()))
 }
 
 /// A tensor of the head's image: its name among the model's, its place and its shape.
@@ -374,9 +371,6 @@ fn image_tensors(named: &[Named]) -> Tensors<'_> {
         .map(|(name, at, shape)| (name.as_str(), ((0, *at), *shape)))
         .collect()
 }
-
-/// The bytes of a card's constants in a loaded group.
-pub(super) const CONSTANT_BYTES: usize = ROOM + LAYERS * RATES;
 
 /// Every tensor of the file with its address and shape.
 fn tensors_of(manifest: &ExecutionManifest) -> Result<Tensors<'_>, EngineError> {
@@ -403,28 +397,24 @@ pub(super) fn head_of(
     let layout = NanoRankLayout::of_head_group(head, cards.len()).map_err(error)?;
     let named = named_of(head);
     let tensors = image_tensors(&named);
-    let buffers = cards.iter().zip(layout.arena_bytes());
-    let buffers = buffers
-        .map(|((card, _), &bytes)| Ok(card.alloc(usize::try_from(bytes).map_err(error)?)?))
-        .collect::<Result<Vec<_>, EngineError>>()?;
+    let own = cards.iter().map(|(card, _)| Arc::clone(card));
+    let mut arenas = Arenas::of(&layout, &own.collect::<Vec<_>>())?;
     for (_, at, shape) in &named {
         let start = usize::try_from(*at).map_err(error)?;
         let end = start + usize::try_from(shape.bytes()).map_err(error)?;
         let bytes = image.get(start..end).ok_or("a short Nano head image")?;
         for (index, piece) in bytes.chunks(MAX_CHUNK_BYTES).enumerate() {
             let at = at + (index * MAX_CHUNK_BYTES) as u64;
-            let put = |rank: usize, local: u64, own: &[u8]| {
-                let local = usize::try_from(local).map_err(|e| e.to_string())?;
-                let buffer = buffers.get(rank).ok_or("no such rank")?;
-                let view = buffer.view(local, own.len()).map_err(|e| e.to_string())?;
-                view.write(own).map_err(|e| e.to_string())
-            };
+            let put = |rank: usize, local: u64, own: &[u8]| write(&mut arenas, rank, local, own);
             layout.write_verified(0, at, piece, put).map_err(error)?;
         }
     }
-    let held = buffers.into_iter().zip(cards).enumerate();
+    let [_, numbers] = &arenas.beside;
+    let held = arenas.cards.into_iter().zip(cards).enumerate();
     held.map(|(rank, (weights, (_, output)))| {
-        let mut laying = Laying::new(&tensors, &layout, rank, cards.len(), &weights, HEAD_ROOM, 0)?;
+        let (_, room) = Laying::dry(&tensors, &layout, |laying| laying.head(*output))?;
+        let (source, place) = ((&layout, numbers.as_slice()), (rank, cards.len()));
+        let mut laying = Laying::new(&tensors, source, place, &weights, room)?;
         let (share, join) = laying.head(*output)?;
         let constants = laying.seal()?;
         Ok(HeldHead {
@@ -449,15 +439,33 @@ struct Laying<'a> {
     ranks: usize,
     /// Where they lie. A price has none: its addresses begin at zero and its numbers are zero.
     ground: Option<Ground<'a>>,
-    /// What the constants' buffer will have.
+    /// What the constants' buffer will have behind the rates.
     constants: Vec<u8>,
-    room: usize,
+    /// The layers whose rates are laid.
+    rated: usize,
+}
+
+/// What the constants of a card take: the rates of so many layers, which lie first, and the bytes of all others.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Room {
+    rates: usize,
+    others: usize,
+}
+
+impl Room {
+    const fn bytes(self) -> usize {
+        self.rates * RATES + self.others
+    }
 }
 
 /// The card's side of a [`Laying`].
 struct Ground<'a> {
     weights: &'a DeviceBuffer,
+    /// What the load reads and no card holds.
+    numbers: &'a [u8],
+    /// They are as long as what a dry run laid.
     constants: DeviceBuffer,
+    room: Room,
     staged: DeviceBuffer,
     /// The programs for `Q8_0` and for `MXFP4`.
     programs: [Arc<LoadedKernel>; 2],
@@ -481,20 +489,41 @@ impl Ground<'_> {
 
 /// The bytes of the rates' matrix of a layer.
 const RATES: usize = 4 * HEADS * WIDTH / TILE * 34;
-/// The room for every constant of a card: the routers and small vectors of 40 layers.
-const ROOM: usize = 128 << 20;
-/// That for the prediction head's.
-pub(super) const HEAD_ROOM: usize = 4 << 20;
 
 impl<'a> Laying<'a> {
-    fn new(
+    /// What `lay` answers for the first card where nothing lies anywhere, and the room of the constants that it asked for. That is
+    /// the same on every card.
+    fn dry<T>(
         tensors: &'a Tensors<'a>,
         layout: &'a NanoRankLayout,
-        rank: usize,
-        ranks: usize,
+        lay: impl FnOnce(&mut Self) -> Result<T, EngineError>,
+    ) -> Result<(T, Room), EngineError> {
+        let mut own = Self {
+            tensors,
+            layout,
+            rank: 0,
+            ranks: layout.arena_bytes().len(),
+            ground: None,
+            constants: Vec::new(),
+            rated: 0,
+        };
+        let laid = lay(&mut own)?;
+        Ok((laid, own.taken()))
+    }
+
+    fn taken(&self) -> Room {
+        Room {
+            rates: self.rated,
+            others: self.constants.len(),
+        }
+    }
+
+    fn new(
+        tensors: &'a Tensors<'a>,
+        (layout, numbers): (&'a NanoRankLayout, &'a [u8]),
+        (rank, ranks): (usize, usize),
         weights: &'a DeviceBuffer,
-        room: usize,
-        rates: usize,
+        room: Room,
     ) -> Result<Self, EngineError> {
         let card = weights.card();
         let target = target_of(card)?;
@@ -513,12 +542,14 @@ impl<'a> Laying<'a> {
             ranks,
             ground: Some(Ground {
                 weights,
-                constants: card.alloc(room + rates * RATES)?,
+                numbers,
+                constants: card.alloc(room.bytes())?,
+                room,
                 staged: card.alloc(STAGED)?,
                 programs: [load(false)?, load(true)?],
             }),
             constants: Vec::new(),
-            room,
+            rated: 0,
         })
     }
 
@@ -603,7 +634,23 @@ impl<'a> Laying<'a> {
         }
     }
 
-    /// The numbers of a tensor that every card has whole.
+    /// The bytes of a tensor that the load alone reads.
+    fn bytes(&self, name: &str) -> Result<(NanoRowGeometry, Vec<u8>), EngineError> {
+        let ((span, start), shape) = self.tensor(name)?;
+        let at = self.layout.loading(span, start).map_err(error)?;
+        let at = usize::try_from(at).map_err(error)?;
+        let count = usize::try_from(shape.bytes()).map_err(error)?;
+        let Some(ground) = &self.ground else {
+            return Ok((shape, vec![0; count]));
+        };
+        let own = ground.numbers.get(at..at + count);
+        Ok((
+            shape,
+            own.ok_or("a Nano load without its numbers")?.to_vec(),
+        ))
+    }
+
+    /// The numbers of a tensor that the constants are made of.
     ///
     /// The prediction head has one stream, so its file names no weights of streams: they let the turns of three carry one, with
     /// every update on the first.
@@ -615,13 +662,7 @@ impl<'a> Laying<'a> {
                 return Ok(vec![1., 0., 0.]);
             }
         }
-        let ((span, start), shape) = self.tensor(name)?;
-        let at = self.layout.whole(self.rank, span, start).map_err(error)?;
-        let at = usize::try_from(at).map_err(error)?;
-        let mut bytes = vec![0; usize::try_from(shape.bytes()).map_err(error)?];
-        if let Some(ground) = &self.ground {
-            ground.weights.view(at, bytes.len())?.read(&mut bytes)?;
-        }
+        let (shape, bytes) = self.bytes(name)?;
         match shape.ggml_type {
             0 => Ok(bytes
                 .as_chunks()
@@ -647,7 +688,9 @@ impl<'a> Laying<'a> {
         self.constants.resize(at, 0);
         self.constants.extend(bytes);
         let ground = self.ground.as_ref();
-        ground.map_or(0, |ground| ground.constants.address()) + at as u64
+        ground.map_or(0, |ground| {
+            ground.constants.address() + (ground.room.rates * RATES) as u64
+        }) + at as u64
     }
 
     fn vector(&mut self, name: &str) -> Result<u64, EngineError> {
@@ -700,11 +743,6 @@ impl<'a> Laying<'a> {
         reads
     }
 
-    fn lay(mut self) -> Result<(Share, DeviceBuffer), EngineError> {
-        let share = self.share()?;
-        Ok((share, self.seal()?))
-    }
-
     /// Lay every matrix and gather the constants.
     fn share(&mut self) -> Result<Share, EngineError> {
         let first = self.turn(None, &Self::reads(0))?;
@@ -752,11 +790,15 @@ impl<'a> Laying<'a> {
 
     /// Bring the constants to the card.
     fn seal(self) -> Result<DeviceBuffer, EngineError> {
-        if self.constants.len() > self.room {
-            return Err("too many constants for a Nano card".into());
-        }
+        let taken = self.taken();
         let ground = self.ground.ok_or("Nano constants without a card")?;
-        let to = ground.constants.view(0, self.constants.len())?;
+        // the last byte that is written is the buffer's last
+        if taken != ground.room || ground.constants.len() != taken.bytes() {
+            return Err("Nano constants of another size than their room".into());
+        }
+        let to = ground
+            .constants
+            .view(taken.rates * RATES, self.constants.len())?;
         to.write(&self.constants)?;
         ground.weights.card().synchronize()?;
         Ok(ground.constants)
@@ -772,14 +814,10 @@ impl<'a> Laying<'a> {
         let name = |name: &str| format!("blk.{index}.{name}");
         let weight = |own: &str| name(&format!("{own}.weight"));
         let mixer = if sparse {
-            let own = QUERY_HEADS / self.ranks * CHANNELS;
-            let whole = self.matrix(&weight("attn_q"))?;
-            // every card has all queries and multiplies its heads' alone
-            let query = Matrix {
-                at: whole.at + (self.rank * own / 16 * whole.unit()) as u64,
-                rows: own,
-                ..whole
-            };
+            let query = self.matrix(&weight("attn_q"))?;
+            if query.rows != QUERY_HEADS / self.ranks * CHANNELS {
+                return Err("Nano queries of other heads".into());
+            }
             let inputs = [
                 self.matrix(&weight("attn_k"))?,
                 self.matrix(&weight("attn_v"))?,
@@ -810,7 +848,7 @@ impl<'a> Laying<'a> {
                     self.matrix(&weight("attn_k"))?,
                     self.matrix(&weight("attn_v"))?,
                     self.matrix(&weight("attn_gate"))?,
-                    self.rates(index, number)?,
+                    self.rates(index)?,
                 ],
                 output: self.parts(&weight("attn_output"))?,
                 constants: {
@@ -875,25 +913,25 @@ impl<'a> Laying<'a> {
     }
 
     /// The rows of the recurrence's own rate and of its corrections' as one matrix.
-    fn rates(&self, index: usize, number: usize) -> Result<Matrix, EngineError> {
-        let mut at = ROOM + number * RATES;
-        let start = at;
+    fn rates(&mut self, index: usize) -> Result<Matrix, EngineError> {
+        let start = self.rated * RATES;
+        let mut rows = Vec::with_capacity(RATES);
         for name in ["ssm_alpha", "ssm_beta"] {
-            let ((span, offset), shape) = self.tensor(&format!("blk.{index}.{name}.weight"))?;
-            let share = self.layout.share(self.rank, span, offset).map_err(error)?;
-            let bytes = usize::try_from(shape.bytes()).map_err(error)?;
+            let (shape, bytes) = self.bytes(&format!("blk.{index}.{name}.weight"))?;
             if shape.ggml_type != Q8 {
                 return Err("Nano rates of another encoding than Q8_0".into());
             }
-            let from = usize::try_from(share.at).map_err(error)?;
-            if let Some(ground) = &self.ground {
-                let to = ground.constants.alias(at, bytes)?;
-                to.copy_from(&ground.weights.alias(from, bytes)?, bytes)?;
-            }
-            at += bytes;
+            rows.extend(bytes);
         }
-        if at - start != RATES {
+        if rows.len() != RATES {
             return Err("Nano rates of another size".into());
+        }
+        self.rated += 1;
+        if let Some(ground) = &self.ground {
+            if self.rated > ground.room.rates {
+                return Err("Nano rates of more layers than their room".into());
+            }
+            ground.constants.view(start, RATES)?.write(&rows)?;
         }
         self.arrange(Lies::Constants, start, 4 * HEADS, WIDTH / TILE, false)
     }
