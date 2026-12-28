@@ -904,8 +904,8 @@ impl SeatAttention {
         let reach = self.work.view(reach, REACH * rows)?;
         let (lanes, faults) = (self.lanes(group)?, self.faults(group.rows.clone())?);
         let args = [&scores, &lanes, &lists, &reach, &faults].map(Arg::View);
-        let grid = index_pick_grid(rows as u32).ok_or_else(invalid)?;
         let long = group.scans.iter().any(|scan| tiled(scan.visible));
+        let grid = index_pick_grid(rows as u32, long).ok_or_else(invalid)?;
         let picked = self.programs.picks[usize::from(long)].launch(&grid, &args, None);
         picked.map_err(error)?;
         #[cfg(test)]

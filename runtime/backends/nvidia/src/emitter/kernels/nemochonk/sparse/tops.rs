@@ -15,8 +15,14 @@
 //! larger, or as large and earlier. A row takes [`super::PICKS`] positions, which are no more. For the same reason the last
 //! top that was taken is a floor: no score below it is taken.
 //!
-//! **What it holds.** No score. How many stand on or above the floor depends on the text (the neighbours of a good position
-//! are good too), so each pass of the walk reads the kept tiles again: 32,784 scores, however long the row is.
+//! **What it holds.** The scores of those tiles that stand on or above the floor, read once, where they fit ([`HELD`]). How many
+//! do depends on the text, because the neighbours of a good position are good too: over whole prompts 44 % of the rows of
+//! 32,768 to 65,536 positions had more, and 0.5 % of those of 131,072 and more.
+//!
+//! **Where they do not fit.** The row takes its picks among the ones that it does hold. The last of those is a floor for all,
+//! since the row has that many on or above it, and the row reads its tiles again over that floor. Only where the floor does
+//! not rise, because too many scores are equal, does every pass of the walk read the tiles again. Every way picks the same
+//! positions.
 
 use super::*;
 
@@ -34,7 +40,14 @@ const LARGER_AT: u32 = DIGITS;
 const BITS: u32 = (1 << 20) / TILE / 8;
 const EQUAL_AT: u32 = LARGER_AT + BITS;
 const TILES_AT: u32 = EQUAL_AT + BITS;
-pub(super) const SHARED: u32 = TILES_AT + 2 * KEPT;
+/// Behind the kept tiles: how many scores a row holds, the scores, and the slot of each. They take what a block may share.
+const HELD_AT: u32 = TILES_AT + 2 * KEPT;
+const KEYS_AT: u32 = HELD_AT + 16;
+const HELD: u32 = (Target::Sm121a.most_shared()[1] - KEYS_AT) / 6 / 16 * 16;
+const HELD_SLOTS_AT: u32 = KEYS_AT + 4 * HELD;
+pub(super) const SHARED: u32 = HELD_SLOTS_AT + 2 * HELD;
+/// Loads of a thread that are under way together.
+const UNDER_WAY: u32 = 4;
 /// The slots of the kept tiles and of the one that the sight ends in, in whole turns of the threads.
 const SLOTS: u32 = ((KEPT + 1) * TILE).next_multiple_of(PICK_THREADS);
 const _: () = assert!(SLOTS / 8 <= BITS && SLOTS <= 1 << 16 && (1 << 20) / TILE <= 1 << 16);
@@ -138,13 +151,27 @@ pub(super) fn pick(k: &mut KernelBuilder, row: &PickedRow, whole: &str) -> Resul
         k.line(format!("@{test} bra topped_{pass};"));
         k.label(&format!("top_{pass}"))?;
         k.line(format!("mad.wide.u32 {from}, {at}, 4, {};", row.tops));
-        k.line(format!("ld.global.f32 {score}, [{from}];"));
-        if pass == 0 {
-            unless_finite(k, score, bad);
+        let loaded: Vec<(Reg, Reg)> = (0..UNDER_WAY)
+            .map(|i| {
+                let (score, there) = (k.reg(RegClass::F32), k.reg(RegClass::Pred));
+                k.line(format!("add.u32 {tmp}, {at}, {};", i * PICK_THREADS));
+                k.line(format!("setp.lt.u32 {there}, {tmp}, {tiles};"));
+                k.line(format!("mov.f32 {score}, 0f00000000;"));
+                k.line(format!(
+                    "@{there} ld.global.f32 {score}, [{from}+{}];",
+                    4 * i * PICK_THREADS
+                ));
+                (score, there)
+            })
+            .collect();
+        for (score, there) in loaded {
+            if pass == 0 {
+                unless_finite(k, score, bad);
+            }
+            ordered(k, score, key);
+            count_digit(k, (key, held), pass, smem, Some(there));
         }
-        ordered(k, score, key);
-        count_digit(k, (key, held), pass, smem, None);
-        k.line(format!("add.u32 {at}, {at}, {PICK_THREADS};"));
+        k.line(format!("add.u32 {at}, {at}, {};", UNDER_WAY * PICK_THREADS));
         k.line(format!("setp.lt.u32 {again}, {at}, {tiles};"));
         k.line(format!("@{again} bra top_{pass};"));
         k.label(&format!("topped_{pass}"))?;
@@ -206,7 +233,7 @@ pub(super) fn pick(k: &mut KernelBuilder, row: &PickedRow, whole: &str) -> Resul
             "mad.lo.u32 {position}, {tile}, {TILE}, {position};"
         ));
     };
-    let slot_key = |k: &mut KernelBuilder, bad: Option<Reg>| {
+    let slot_key = |k: &mut KernelBuilder| {
         let counts = k.reg(RegClass::Pred);
         slot_tile(k, slot, tile, position);
         // Slots behind the last tile name tiles past the sight.
@@ -217,29 +244,158 @@ pub(super) fn pick(k: &mut KernelBuilder, row: &PickedRow, whole: &str) -> Resul
             row.scores
         ));
         k.line(format!("@{test} ld.global.f32 {score}, [{from}];"));
-        if let Some(bad) = bad {
-            unless_finite(k, score, bad);
-        }
         ordered(k, score, key);
         k.line(format!("setp.ge.and.u32 {counts}, {key}, {floor}, {test};"));
         counts
     };
 
-    // The last score that the row takes, and how many of its equals.
+    // Hold the scores on or above the floor, each warp behind what the others hold already.
+    let [total, below, place, one] = regs(k, RegClass::B32);
+    let more = k.reg(RegClass::Pred);
+    k.label("read")?;
+    k.line("bar.sync 0;");
+    k.line(format!("setp.eq.u32 {test}, {thread}, 0;"));
+    k.line(format!("mov.u32 {tmp}, 0;"));
+    k.line(format!("@{test} st.shared.u32 [{smem}+{HELD_AT}], {tmp};"));
+    k.line("bar.sync 0;");
+    k.line(format!("mov.u32 {below}, %lanemask_lt;"));
+    k.line(format!("mov.u32 {slot}, {thread};"));
+    k.label("hold")?;
+    let mut read = Vec::new();
+    for i in 0..UNDER_WAY {
+        let [own, tile, position] = regs(k, RegClass::B32);
+        let (score, there, from) = (
+            k.reg(RegClass::F32),
+            k.reg(RegClass::Pred),
+            k.reg(RegClass::B64),
+        );
+        k.line(format!("add.u32 {own}, {slot}, {};", i * PICK_THREADS));
+        slot_tile(k, own, tile, position);
+        k.line(format!("setp.lt.u32 {there}, {position}, {};", row.visible));
+        k.line(format!("mov.f32 {score}, 0f00000000;"));
+        k.line(format!(
+            "mad.wide.u32 {from}, {position}, 4, {};",
+            row.scores
+        ));
+        k.line(format!("@{there} ld.global.f32 {score}, [{from}];"));
+        read.push((own, score, there));
+    }
+    for (own, score, there) in read {
+        let [ballot, many, base] = regs(k, RegClass::B32);
+        let [counts, first, fits] = regs(k, RegClass::Pred);
+        let short = k.reg(RegClass::B16);
+        unless_finite(k, score, bad);
+        ordered(k, score, key);
+        k.line(format!(
+            "setp.ge.and.u32 {counts}, {key}, {floor}, {there};"
+        ));
+        k.line(format!(
+            "vote.sync.ballot.b32 {ballot}, {counts}, 0xffffffff;"
+        ));
+        k.line(format!("popc.b32 {many}, {ballot};"));
+        k.line(format!("setp.eq.u32 {first}, {}, 0;", row.lane));
+        k.line(format!("mov.u32 {base}, 0;"));
+        k.line(format!(
+            "@{first} atom.shared.add.u32 {base}, [{smem}+{HELD_AT}], {many};"
+        ));
+        k.line(format!(
+            "shfl.sync.idx.b32 {base}, {base}, 0, 0x1f, 0xffffffff;"
+        ));
+        k.line(format!("and.b32 {ballot}, {ballot}, {below};"));
+        k.line(format!("popc.b32 {place}, {ballot};"));
+        k.line(format!("add.u32 {place}, {place}, {base};"));
+        k.line(format!(
+            "setp.lt.and.u32 {fits}, {place}, {HELD}, {counts};"
+        ));
+        k.line(format!("mad.lo.u32 {tmp}, {place}, 4, {smem};"));
+        k.line(format!("@{fits} st.shared.u32 [{tmp}+{KEYS_AT}], {key};"));
+        k.line(format!("mad.lo.u32 {tmp}, {place}, 2, {smem};"));
+        k.line(format!("cvt.u16.u32 {short}, {own};"));
+        k.line(format!(
+            "@{fits} st.shared.u16 [{tmp}+{HELD_SLOTS_AT}], {short};"
+        ));
+    }
+    k.line(format!(
+        "add.u32 {slot}, {slot}, {};",
+        UNDER_WAY * PICK_THREADS
+    ));
+    k.line(format!("setp.lt.u32 {again}, {slot}, {SLOTS};"));
+    k.line(format!("@{again} bra hold;"));
+    raise(k, bad, row.raised);
+    k.line("bar.sync 0;");
+    k.line(format!("ld.shared.u32 {total}, [{smem}+{HELD_AT}];"));
+    k.line(format!("setp.gt.u32 {more}, {total}, {HELD};"));
+    k.line(format!("min.u32 {total}, {total}, {HELD};"));
+    // The last score that the row takes, and how many of its equals, among those that it holds.
+    k.line(format!("mov.u32 {need}, {PICKS};"));
+    k.line(format!("mov.u32 {held}, 0;"));
+    for pass in 0..4 {
+        clear_digits(k, thread, smem);
+        k.line(format!("mov.u32 {at}, {thread};"));
+        k.line(format!("setp.ge.u32 {test}, {at}, {total};"));
+        k.line(format!("@{test} bra held_{pass};"));
+        k.label(&format!("holds_{pass}"))?;
+        k.line(format!("mad.lo.u32 {tmp}, {at}, 4, {smem};"));
+        k.line(format!("ld.shared.u32 {key}, [{tmp}+{KEYS_AT}];"));
+        count_digit(k, (key, held), pass, smem, None);
+        k.line(format!("add.u32 {at}, {at}, {PICK_THREADS};"));
+        k.line(format!("setp.lt.u32 {again}, {at}, {total};"));
+        k.line(format!("@{again} bra holds_{pass};"));
+        k.label(&format!("held_{pass}"))?;
+        find_digit(k, row, pass, need, held);
+    }
+    // Too many: what some of them end at is a floor for all, and a higher one.
+    k.line(format!("@!{more} bra all_held;"));
+    k.line(format!("setp.eq.u32 {test}, {held}, {floor};"));
+    k.line(format!("@{test} bra level;"));
+    k.line(format!("mov.u32 {floor}, {held};"));
+    k.line("bra read;");
+    k.label("all_held")?;
+    clear_bits(k, row, SLOTS);
+    k.line(format!("mov.u32 {one}, 1;"));
+    k.line(format!("mov.u32 {at}, {thread};"));
+    k.line(format!("setp.ge.u32 {test}, {at}, {total};"));
+    k.line(format!("@{test} bra marked;"));
+    k.label("mark_held")?;
+    {
+        let (short, there) = (k.reg(RegClass::B16), k.reg(RegClass::Pred));
+        let [bit, old] = regs(k, RegClass::B32);
+        k.line(format!("mad.lo.u32 {tmp}, {at}, 4, {smem};"));
+        k.line(format!("ld.shared.u32 {key}, [{tmp}+{KEYS_AT}];"));
+        k.line(format!("mad.lo.u32 {tmp}, {at}, 2, {smem};"));
+        k.line(format!("ld.shared.u16 {short}, [{tmp}+{HELD_SLOTS_AT}];"));
+        k.line(format!("cvt.u32.u16 {slot}, {short};"));
+        k.line(format!("setp.eq.u32 {there}, {at}, {at};"));
+        let marks = compare(k, key, held, there);
+        k.line(format!("shr.u32 {tmp}, {slot}, 5;"));
+        k.line(format!("mad.lo.u32 {tmp}, {tmp}, 4, {smem};"));
+        k.line(format!("and.b32 {bit}, {slot}, 31;"));
+        k.line(format!("shl.b32 {bit}, {one}, {bit};"));
+        for (mark, to) in [(marks.larger, LARGER_AT), (marks.equal, EQUAL_AT)] {
+            k.line(format!(
+                "@{mark} atom.shared.or.b32 {old}, [{tmp}+{to}], {bit};"
+            ));
+        }
+    }
+    k.line(format!("add.u32 {at}, {at}, {PICK_THREADS};"));
+    k.line(format!("setp.lt.u32 {again}, {at}, {total};"));
+    k.line(format!("@{again} bra mark_held;"));
+    k.label("marked")?;
+    k.line("bra marks;");
+
+    // The same where too many are equal: every pass reads the kept tiles again.
+    k.label("level")?;
     k.line(format!("mov.u32 {need}, {PICKS};"));
     k.line(format!("mov.u32 {held}, 0;"));
     for pass in 0..4 {
         clear_digits(k, thread, smem);
         k.line(format!("mov.u32 {slot}, {thread};"));
         k.label(&format!("score_{pass}"))?;
-        let counts = slot_key(k, (pass == 0).then_some(bad));
+        let counts = slot_key(k);
         count_digit(k, (key, held), pass, smem, Some(counts));
         k.line(format!("add.u32 {slot}, {slot}, {PICK_THREADS};"));
         k.line(format!("setp.lt.u32 {again}, {slot}, {SLOTS};"));
         k.line(format!("@{again} bra score_{pass};"));
-        if pass == 0 {
-            raise(k, bad, row.raised);
-        }
         find_digit(k, row, pass, need, held);
     }
 
@@ -248,13 +404,14 @@ pub(super) fn pick(k: &mut KernelBuilder, row: &PickedRow, whole: &str) -> Resul
     k.line(format!("mov.u32 {slot}, {thread};"));
     k.line(format!("mad.lo.u32 {word}, {}, 4, {smem};", row.warp));
     k.label("mark_slots")?;
-    let counts = slot_key(k, None);
+    let counts = slot_key(k);
     let marks = compare(k, key, held, counts);
     keep_marks(k, &marks, word);
     k.line(format!("add.u32 {word}, {word}, 32;"));
     k.line(format!("add.u32 {slot}, {slot}, {PICK_THREADS};"));
     k.line(format!("setp.lt.u32 {again}, {slot}, {SLOTS};"));
     k.line(format!("@{again} bra mark_slots;"));
+    k.label("marks")?;
     k.line("bar.sync 0;");
     k.line(format!(
         "mov.u32 {words}, {};",

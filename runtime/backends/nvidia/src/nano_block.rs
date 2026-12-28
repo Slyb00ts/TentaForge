@@ -139,7 +139,18 @@ impl PromptShape {
         } else {
             slices
         };
-        Self { slices, ..self }
+        // A scan reads the index once for all rows that lie in the room of the answers. A card of a group or a span has less
+        // memory, and its pool pays for the room, so it keeps the smaller one.
+        let lanes = if slices > 1 {
+            2 * SPARSE_QUERY_LANES
+        } else {
+            self.lanes
+        };
+        Self {
+            slices,
+            lanes,
+            ..self
+        }
     }
 
     /// How the residual streams of these blocks lie. A prompt whose products read codes rounds them too; decode rows and the

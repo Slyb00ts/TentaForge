@@ -18,11 +18,12 @@ fn every_program_builds_without_other_memory() {
             assert_eq!(bounds.max_local_bytes, 0);
             assert!(bounds.static_shared_bytes <= 1088);
         }
-        // The bits of a million positions' tiles and the kept ones.
+        // The bits of a million positions' tiles, the kept ones, and the scores that a row holds.
         let bounds = long_index_pick(target).unwrap().descriptor.bounds;
-        assert_eq!(bounds.max_local_bytes, 0);
-        assert_eq!(bounds.static_shared_bytes, 1_088 + 2 * 8_192 + 4_096);
-        assert!(bounds.static_shared_bytes <= target.most_shared()[0]);
+        assert_eq!([bounds.max_local_bytes, bounds.static_shared_bytes], [0; 2]);
+        let shared = index_pick_grid(1, true).unwrap().dynamic_shared_bytes;
+        assert_eq!(shared, 1_088 + 2 * 8_192 + 4_096 + 16 + 6 * 13_296);
+        assert!(shared <= target.most_shared()[1]);
         let bounds = index_units(target).unwrap().descriptor.bounds;
         assert_eq!(bounds.max_local_bytes, 0);
         let queries = match target {
@@ -52,13 +53,13 @@ fn a_launch_covers_every_row_and_position() {
     assert_eq!(index_scan_grid(9, 2049).unwrap().grid, [65, 2, 1]);
     for (target, blocks) in [(Target::Sm86, 3), (Target::Sm89, 3), (Target::Sm121a, 2)] {
         let grid = |rows, visible| index_units_grid(target, rows, visible);
-        assert_eq!(grid(17, 1025).unwrap().grid, [2, blocks, 1]);
+        assert_eq!(grid(17, 1025).unwrap().grid, [blocks, 2, 1]);
         assert!(grid(0, 1).is_none() && grid(1, 0).is_none());
     }
-    assert_eq!(index_pick_grid(3).unwrap().grid, [3, 1, 1]);
+    assert_eq!(index_pick_grid(3, false).unwrap().grid, [3, 1, 1]);
     assert!(index_norm_grids(0, 128).is_none() && index_norm_grids(1, 64).is_none());
     assert!(cache_rows_grid(0).is_none());
-    assert!(cache_rows_grid(1 << 16).is_none() && index_pick_grid(0).is_none());
+    assert!(cache_rows_grid(1 << 16).is_none() && index_pick_grid(0, true).is_none());
     assert!(index_scan_grid(0, 1).is_none() && index_scan_grid(1, 0).is_none());
     assert!(index_scan_grid(1, (1 << 20) + 1).is_none());
 }
@@ -407,8 +408,9 @@ mod card {
         let picks = [index_pick, long_index_pick].map(|build| bench.load(build));
         let seen = [2048, 2049, 2050, 2303, 2305, 4096, 5001, 8192, 8193, STRIDE];
         // Scores that are all different, that take few values, both zeros, one value, and falling ones.
-        for (pick, kind) in picks
+        for ((pick, long), kind) in picks
             .iter()
+            .zip([false, true])
             .flat_map(|pick| (0..6).map(move |kind| (pick, kind)))
         {
             let rows: Vec<Vec<f32>> = (0..seen.len())
@@ -454,7 +456,7 @@ mod card {
                     Arg::Ptr(&reach),
                     Arg::Ptr(&raised),
                 ];
-                let grid = index_pick_grid(seen.len() as u32).unwrap();
+                let grid = index_pick_grid(seen.len() as u32, long).unwrap();
                 pick.launch(&grid, &args, None).unwrap();
                 let raised = bench.words(&raised).into_iter().enumerate();
                 let raised = raised.filter(|(_, word)| *word != 0);
@@ -571,7 +573,7 @@ mod card {
             let raised = bench.buffer(&[0; 4]);
             let run = || {
                 let args = [&scores, &lanes, &lists, &reach, &raised].map(Arg::Ptr);
-                pick.launch(&index_pick_grid(1).unwrap(), &args, None)
+                pick.launch(&index_pick_grid(1, true).unwrap(), &args, None)
                     .unwrap();
                 bench.words(&raised)[0]
             };
@@ -643,7 +645,7 @@ mod card {
             let reach = [n, 2048, 0, first_top(n)].map(|n| n as u32);
             let (reach, raised) = (bench.buffer(&bytes(reach)), bench.buffer(&[0; 4]));
             let args = [&scores, &lanes, &lists, &reach, &raised].map(Arg::Ptr);
-            pick.launch(&index_pick_grid(1).unwrap(), &args, None)
+            pick.launch(&index_pick_grid(1, true).unwrap(), &args, None)
                 .unwrap();
             assert_eq!(bench.words(&raised), [0]);
             let expected = selected_positions(&[row], n).unwrap().into_iter();
@@ -696,7 +698,11 @@ mod card {
                     let from = std::time::Instant::now();
                     for _ in 0..times {
                         program
-                            .launch(&index_pick_grid(many as u32).unwrap(), &args, None)
+                            .launch(
+                                &index_pick_grid(many as u32, *name == "over the tops").unwrap(),
+                                &args,
+                                None,
+                            )
                             .unwrap();
                     }
                     assert!(bench.words(&raised).iter().all(|word| *word == 0));

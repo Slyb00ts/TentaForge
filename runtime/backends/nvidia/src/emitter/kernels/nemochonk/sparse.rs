@@ -773,13 +773,13 @@ fn find_digit(k: &mut KernelBuilder, row: &tops::PickedRow, pass: u32, need: Reg
     k.line("bar.sync 0;");
 }
 
-/// The launch of [`index_pick`] and of [`long_index_pick`], a block a row.
+/// The launch of [`index_pick`], or of [`long_index_pick`] where `long`, a block a row.
 #[must_use]
-pub fn index_pick_grid(rows: u32) -> Option<LaunchConfig> {
+pub fn index_pick_grid(rows: u32, long: bool) -> Option<LaunchConfig> {
     (rows > 0).then_some(LaunchConfig {
         grid: [rows, 1, 1],
         block: [256, 1, 1],
-        dynamic_shared_bytes: 0,
+        dynamic_shared_bytes: if long { tops::SHARED } else { 0 },
     })
 }
 
@@ -816,7 +816,11 @@ fn index_pick_of(target: Target, long: bool) -> Result<PtxKernel, EmitError> {
     k.exact_block([256, 1, 1])?;
     // A count for each value of a digit, then the larger and the equal scores of each warp. While a digit is looked for,
     // the scores that each warp counted stand there, and behind them the digit and the scores above it.
-    k.shared(if long { tops::SHARED } else { tops::DIGITS }, 0);
+    if long {
+        k.shared(0, tops::SHARED);
+    } else {
+        k.shared(tops::DIGITS, 0);
+    }
     for name in ["scores", "lanes", "lists", "reach", "raised"] {
         k.param(name, ArgKind::Ptr)?;
     }
