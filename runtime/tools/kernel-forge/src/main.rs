@@ -543,6 +543,22 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
         "nano-rows-join" => (kernels::nano_rows::join(), "nano_rows_join_gfx1201_v1.s"),
         "nano-rows-mix" => (kernels::nano_recurrent::mix(), "nano_rows_mix_gfx1201_v1.s"),
         "nano-rows-fold" => (kernels::nano_rows::fold(), "nano_rows_fold_gfx1201_v1.s"),
+        "nano-sample-peak" => (
+            kernels::nano_sample::peak(),
+            "nano_sample_peak_gfx1201_v1.s",
+        ),
+        "nano-sample-mass" => (
+            kernels::nano_sample::mass(),
+            "nano_sample_mass_gfx1201_v1.s",
+        ),
+        "nano-sample-draw" => (
+            kernels::nano_sample::draw(),
+            "nano_sample_draw_gfx1201_v1.s",
+        ),
+        "nano-sample-send" => (
+            kernels::nano_sample::send(),
+            "nano_sample_send_gfx1201_v1.s",
+        ),
         "nano-pick-peaks" => (kernels::nano_pick::peaks(), "nano_pick_peaks_gfx1201_v1.s"),
         "nano-pick-greedy" => (
             kernels::nano_pick::greedy(),
@@ -1951,6 +1967,10 @@ const EVERY: &[(&str, &str)] = &[
     ("nano-tower-merge", "nano_tower_merge"),
     ("nano-tower-lines", "nano_tower_lines"),
     ("nano-tower-probe", "nano_tower_probe"),
+    ("nano-sample-peak", "nano_sample_peak"),
+    ("nano-sample-mass", "nano_sample_mass"),
+    ("nano-sample-draw", "nano_sample_draw"),
+    ("nano-sample-send", "nano_sample_send"),
     ("nano-pick-peaks", "nano_pick_peaks"),
     ("nano-pick-greedy", "nano_pick_greedy"),
     ("nano-step-route", "nano_step_route"),

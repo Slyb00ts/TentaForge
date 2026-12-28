@@ -1,11 +1,11 @@
 // =============================================================================
 // File: pick_device_tests.rs
-// Description: A Nano readout split across two local buffers, every intermediate peak and final greedy record checked against the host and the full pick.
+// Description: Nano peaks, greedy records, draws and point judgments against the host, alone and in mixed batches on one card and two.
 // Example: cargo test --release -p tenta-backend-amd --lib nemochonk::pick_device_tests -- --ignored --nocapture
 // =============================================================================
 
 use super::matrix_device_tests::runner;
-use super::pick::{GreedyRows, HALF, PeakSource, ROW_BYTES, greedy, local, peaks};
+use super::pick::{HALF, PeakSource, PickRows, ROW_BYTES, greedy, local, peaks};
 use super::plan::past;
 use super::plan_tests::Noise;
 use super::step::MOST_STEP_ROWS;
@@ -125,7 +125,7 @@ fn every_readout_peak_and_greedy_word_agree_with_the_full_row() {
     // The part on the peer must really be copied for a row outside the mask.
     for (mixed, paired) in [(true, false), (false, false), (true, true), (false, true)] {
         let selected = |at: usize| !mixed || at.is_multiple_of(3) || at == rows - 1;
-        let mask = GreedyRows::over((0..rows).map(selected));
+        let mask = PickRows::over((0..rows).map(selected));
         let mut packets = if paired {
             if mixed {
                 for at in (0..rows).filter(|&at| !selected(at)) {
@@ -215,4 +215,237 @@ fn every_readout_peak_and_greedy_word_agree_with_the_full_row() {
             }
         }
     }
+}
+/// Both the row on its own and the same row inside a full step. Reuse the parameter
+/// banks and scratch, and leave holes for a cut or a general proposal in a mixed step.
+#[test]
+#[ignore = "opens /dev/kfd on one R9700 and then both"]
+fn the_lane_sums_draw_the_same_word_alone_and_together() -> std::io::Result<()> {
+    for ranks in [1, 2, 4] {
+        sampled_on(ranks)?;
+    }
+    Ok(())
+}
+
+fn sampled_on(shards: usize) -> std::io::Result<()> {
+    // Four local shards on the first card exercise the order past two ranks.
+    let count = if shards == 4 { 1 } else { shards };
+    use super::plan::copied_quads;
+    use super::round::{NextToken, StepAsk, StepToken, submit_step};
+    use super::sample::{self, DrawGroup, DrawRank};
+    use super::script::{Joint, Script, Signals, finished, submitted};
+    use crate::discovery::Device;
+    use crate::kernels::qwen::{DispatchRunner, JudgedProposal};
+    use crate::submit::NativeContext;
+    use tenta_device::plugin::repr::{
+        DraftProposalRepr, SampledPickRepr, SamplingParamsRepr, SpeculativePickRepr,
+    };
+
+    let contexts = [Device::First, Device::Second]
+        .into_iter()
+        .take(count)
+        .map(NativeContext::open)
+        .collect::<std::io::Result<Vec<_>>>()?;
+    let mut runners = contexts
+        .iter()
+        .cloned()
+        .map(DispatchRunner::open_unprobed_on)
+        .collect::<std::io::Result<Vec<_>>>()?;
+    let alloc = |rank: usize, bytes: usize| {
+        Joint::of(
+            runners[rank].allocate_device(bytes as u64)?,
+            contexts.get(1 - rank),
+        )
+    };
+    let mut scores = alloc(0, MOST_STEP_ROWS * BYTES)?;
+    let mut second = alloc(count - 1, MOST_STEP_ROWS * BYTES / 2)?;
+    let shares = alloc(0, MOST_STEP_ROWS * ROW_BYTES)?;
+    let mut params = (0..shards)
+        .map(|rank| alloc(rank % count, MOST_STEP_ROWS * sample::PARAM_BYTES))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    let work = (0..shards)
+        .map(|rank| alloc(rank % count, sample::room(MOST_STEP_ROWS, shards)))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    let mut signals = Signals::open(&contexts[0], contexts.get(1), sample::SIGNALS + 2)?;
+    let mut page = runners[0].allocate(PAGE as u64)?;
+    let mut expected = Vec::new();
+    let mut asks = Vec::new();
+    let mut noise = Noise(94103);
+    for at in 0..MOST_STEP_ROWS {
+        let p = SamplingParamsRepr {
+            temperature: [0.7, 1., 1.9][at % 3],
+            top_p: 1.,
+            top_k: 0,
+            soft_cap: 0.,
+            seed: !noise.next(),
+            position: at as u64 * 1741 + ((at as u64) << 40),
+        };
+        let mut row = if at < 32 {
+            logits(at)
+        } else {
+            noise.row(WIDTH, 20.)
+        };
+        let mut x = noise.next() as u32 % WIDTH as u32;
+        match at {
+            32..=34 => row.fill(0.),
+            35..=38 => {
+                row.fill(f32::NEG_INFINITY);
+                let id = if at < 37 { HALF - 1 } else { HALF };
+                row[id] = 1.;
+                if at % 2 == 1 {
+                    x = id as u32;
+                }
+            }
+            39..=43 => {
+                row.fill(f32::NEG_INFINITY);
+                row[31] = 1.;
+                row[HALF + 31] = 1.;
+                x = 31;
+            }
+            44..=47 => {
+                row.fill(f32::NEG_INFINITY);
+                row[WIDTH - 1] = 0.;
+                row[0] = -0.;
+                x = (WIDTH - 1) as u32;
+            }
+            _ if at >= 48 && at % 5 == 1 => row[x as usize] = 28.,
+            _ => {}
+        }
+        let (ask, record) = if at % 3 == 2 {
+            let answer = SampledPickRepr::of_row(&row, &p);
+            (
+                StepAsk::Sampled(p),
+                [answer.token, answer.candidates, answer.draws, 0],
+            )
+        } else {
+            let proposal = DraftProposalRepr::point(x);
+            let judge = JudgedProposal::of(&proposal, &p, WIDTH).unwrap();
+            let answer = SpeculativePickRepr::of_row(&row, &p, Some(&proposal));
+            (
+                StepAsk::Judged(p, judge),
+                [answer.token, answer.verdict, answer.candidates, 0],
+            )
+        };
+        scores.buffer.write_f32(at * BYTES, &row)?;
+        second.buffer.write_f32(at * BYTES / 2, &row[HALF..])?;
+        asks.push(NextToken {
+            seat: 0,
+            position: 0,
+            token: StepToken::Given(1),
+            ask,
+            left: None,
+        });
+        expected.push(record);
+    }
+    let all = std::iter::once((0, MOST_STEP_ROWS, false));
+    let solo = (0..MOST_STEP_ROWS).map(|i| (i, 1, false));
+    for (first, rows, mixed) in all.chain(solo).chain([(0, MOST_STEP_ROWS, true)]) {
+        let slice = &mut asks[first..first + rows];
+        if mixed {
+            for (at, row) in slice.iter_mut().enumerate() {
+                if at % 4 == 0 {
+                    match &mut row.ask {
+                        StepAsk::Sampled(p) => p.top_p = 0.95,
+                        StepAsk::Judged(p, _) if at % 8 == 0 => p.soft_cap = 3.,
+                        StepAsk::Judged(p, _) => p.top_k = 40,
+                        _ => unreachable!(),
+                    }
+                }
+            }
+        }
+        let mask = sample::selected(slice);
+        let bytes = sample::parameters(slice);
+        for p in &mut params {
+            p.buffer.write(0, &bytes)?;
+        }
+        let low = past(scores.buffer.va(), first * WIDTH);
+        let high = past(second.buffer.va(), first * HALF);
+        let parts = shares.buffer.va();
+        let ranks = (0..shards)
+            .map(|rank| DrawRank {
+                logits: if count == 1 {
+                    past(low, rank * (WIDTH / shards))
+                } else if rank == 0 {
+                    low
+                } else {
+                    high
+                },
+                stride: if count == 1 { WIDTH } else { WIDTH >> rank },
+                params: params[rank].buffer.va(),
+                work: work[rank].buffer.va(),
+            })
+            .collect::<Vec<_>>();
+        let mut scripts = (0..2 * count)
+            .map(|_| Script::default())
+            .collect::<Vec<_>>();
+        if count == 1 {
+            scripts[0].stage(local(rows, low, parts, mask)?);
+        } else {
+            let mut lower = peaks(rows, low, parts, PeakSource::Lower)?;
+            let mut upper = peaks(rows, low, parts, PeakSource::Peer(high))?;
+            mask.set(&mut lower);
+            mask.set(&mut upper);
+            scripts[0].stage([lower]);
+            scripts[2].stage([upper]);
+            scripts[2].step_post(signals.va())?;
+            scripts[2].stage([copied_quads(high, high, 1)?]);
+            scripts[0].wait(signals.va())?;
+        }
+        let group = DrawGroup {
+            ranks: &ranks,
+            rows,
+            mask,
+            peaks: parts,
+            words: page.va(),
+            records: page.va() + PICK_RECORDS_OFFSET as u64,
+        };
+        if shards == count {
+            group.append(&mut scripts, super::script::signal_at(signals.va(), 2))?;
+        } else {
+            group.on_one_queue(&mut scripts[0]);
+        }
+        page.write(0, &[0x5a; PAGE])?;
+        signals.raise()?;
+        let scripts = scripts.into_iter().step_by(2).collect::<Vec<_>>();
+        let mut queues = runners.iter_mut();
+        let (tickets, mut outcome) = submit_step(
+            &scripts,
+            |script| {
+                let queue = queues
+                    .next()
+                    .ok_or_else(|| super::refused("a draw test without its queue"))?;
+                submitted(queue, &script.whole(), None)
+            },
+            |script| signals.release_posts(script),
+        );
+        // A queue that started can still owe a peer a post. Drain all started queues, even on a refusal.
+        for ((runner, script), ticket) in runners.iter_mut().zip(&scripts).zip(&tickets).rev() {
+            let waited = finished(runner, ticket, &script.plan, None);
+            if waited.is_err() {
+                outcome = outcome.and(signals.release_posts(script));
+            }
+            outcome = outcome.and(waited);
+        }
+        outcome?;
+        let mut answer = [0; PAGE];
+        page.read(0, &mut answer)?;
+        for at in 0..rows {
+            let record = if mixed && at % 4 == 0 {
+                [0x5a5a5a5a; 4]
+            } else {
+                expected[first + at]
+            };
+            assert_eq!(
+                words(&answer[at * 4..]),
+                [record[0]],
+                "{count} cards, {shards} ranks, row {first}+{at}, mixed {mixed}"
+            );
+            assert_eq!(
+                words(&answer[PICK_RECORDS_OFFSET + at * 16..]),
+                record,
+                "{count} cards, {shards} ranks, row {first}+{at}, mixed {mixed}"
+            );
+        }
+    }
+    Ok(())
 }

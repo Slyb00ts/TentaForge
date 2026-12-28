@@ -77,6 +77,7 @@ pub mod nano_product;
 pub mod nano_product_tiles;
 pub mod nano_recurrent;
 pub mod nano_rows;
+pub mod nano_sample;
 pub mod nano_sparse;
 pub mod nano_staged;
 pub mod nano_step;

@@ -6777,6 +6777,10 @@ fn weight_bytes(dispatch: &Dispatch) -> u64 {
         | Program::NanoRowsFold
         | Program::NanoPickPeaks
         | Program::NanoPickGreedy
+        | Program::NanoSamplePeak
+        | Program::NanoSampleMass
+        | Program::NanoSampleDraw
+        | Program::NanoSampleSend
         | Program::NanoStepRoute
         | Program::NanoStepRates
         | Program::NanoStepStore

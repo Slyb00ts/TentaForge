@@ -701,9 +701,15 @@ fn proposals_are_judged_as_the_definition_judges_them() {
     for turn in 0..6_u64 {
         let params = |at: usize| SamplingParamsRepr {
             temperature: [0.7, 1., 1.6][at % 3],
-            top_p: [1., 0.95][at % 2],
+            // Turn two and three remove all simple draws from both saved scripts.
+            // Their next uses restore a different mix of masks, points and cut rows.
+            top_p: if turn == 2 || turn == 3 || (at + turn as usize).is_multiple_of(3) {
+                0.95
+            } else {
+                1.
+            },
             top_k: [0, 40][usize::from(at % 5 == 4)],
-            soft_cap: 0.,
+            soft_cap: if at == 2 || at == 7 { 3. } else { 0. },
             seed: 1_000_003 * turn + (at / DEPTH) as u64,
             position: (at % DEPTH) as u64,
         };
@@ -711,10 +717,21 @@ fn proposals_are_judged_as_the_definition_judges_them() {
         let proposed = |at: usize| {
             let best = GreedyPickRepr::of_row(&rows[at]).token;
             let far = (at as u64 + turn) % 4 == 3;
+            if at == 8 {
+                return DraftProposalRepr::drawn(
+                    &[best, (best + 1) % NANO.vocabulary as u32],
+                    &[1., 0.5],
+                    &params(at),
+                )
+                .unwrap();
+            }
             DraftProposalRepr::point(if far { (best + 1000) % 100_000 } else { best })
         };
         for (at, row) in asked.iter_mut().enumerate() {
-            row.ask = if at / DEPTH == SEATS - 1 {
+            // Nano returns the whole score row for a soft cap. The host applies the cap.
+            row.ask = if at == SEATS * DEPTH - 1 || params(at).soft_cap != 0. {
+                StepAsk::Row
+            } else if at / DEPTH == SEATS - 1 {
                 StepAsk::Greedy
             } else if at % DEPTH == DEPTH - 1 {
                 StepAsk::Sampled(params(at))
@@ -736,7 +753,8 @@ fn proposals_are_judged_as_the_definition_judges_them() {
                     assert_eq!(*pick, known, "row {at} in turn {turn}");
                     verdicts[usize::from(pick.verdict == SPECULATIVE_KEPT)] += 1;
                 }
-                StepAnswer::Row(_) | StepAnswer::NoNumber => panic!("row {at}: no pick"),
+                StepAnswer::Row(answer) => assert_eq!(answer, row),
+                StepAnswer::NoNumber => panic!("row {at}: no pick"),
             }
         }
     }

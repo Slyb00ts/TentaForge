@@ -13,7 +13,7 @@ use super::nano_product::ops;
 use crate::asm::Source;
 
 /// Select the bit for row s16 in s[12:15], leaving it in SCC.
-fn picked(out: &mut Source) {
+pub(super) fn picked(out: &mut Source) {
     ops(
         out,
         "s_bitcmp1_b32 s16, 5
@@ -28,7 +28,7 @@ s_bitcmp1_b32 s17, s18",
 
 /// Combine a partial with the one in v4, v8, v12. An absent index is UINT_MAX, so an actual
 /// negative infinity beats it. Equal zeros keep the original bits at the lower index.
-fn combine(out: &mut Source, value: u32, index: u32, count: u32) {
+pub(super) fn combine(out: &mut Source, value: u32, index: u32, count: u32) {
     ops(
         out,
         &format!(
@@ -45,7 +45,7 @@ v_cndmask_b32_e64 v8, v8, v{index}, s24"
 }
 
 /// A butterfly, once over the 32 lanes. Only lane zero writes the result.
-fn fold(out: &mut Source) {
+pub(super) fn fold(out: &mut Source) {
     for step in [
         "quad_perm:[1,0,3,2]",
         "quad_perm:[2,3,0,1]",

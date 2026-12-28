@@ -224,7 +224,7 @@ fn sweep(out: &mut Source, name: &str, kind: Sweep) {
 
 /// **The inclusive scan of `v[2:3]` over the workgroup, in thread order**, in place (Hillis and
 /// Steele over local memory, two barriers a step). Integers: the order of the additions is free.
-fn scan(out: &mut Source) {
+pub(super) fn scan(out: &mut Source) {
     out.line("v_lshlrev_b32_e32 v16, 3, v0");
     out.line(&format!("ds_store_b64 v16, v[2:3] offset:{SCAN}"));
     out.line("s_waitcnt lgkmcnt(0)");
@@ -291,7 +291,7 @@ fn counter_draw(out: &mut Source) {
 }
 
 /// `s[38:39] = (s[40:41] * s[36:37]) >> 64`. Scratch `s56..s67`.
-fn high_product(out: &mut Source) {
+pub(super) fn high_product(out: &mut Source) {
     out.line("s_mul_hi_u32 s56, s40, s36");
     out.line("s_mul_i32 s57, s40, s37");
     out.line("s_mul_hi_u32 s58, s40, s37");

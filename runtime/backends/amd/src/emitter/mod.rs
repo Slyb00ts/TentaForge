@@ -403,6 +403,10 @@ mod nano_rows_fold;
 mod nano_rows_join;
 mod nano_rows_mix;
 mod nano_rows_visit;
+mod nano_sample_draw;
+mod nano_sample_mass;
+mod nano_sample_peak;
+mod nano_sample_send;
 mod nano_sparse_dots;
 mod nano_sparse_gather;
 mod nano_sparse_join;
@@ -992,6 +996,10 @@ pub enum Instruction {
     NanoRowsFoldProgram,
     NanoPickPeaksProgram,
     NanoPickGreedyProgram,
+    NanoSamplePeakProgram,
+    NanoSampleMassProgram,
+    NanoSampleDrawProgram,
+    NanoSampleSendProgram,
     NanoStepRouteProgram,
     NanoStepRatesProgram,
     NanoStepStoreProgram,
@@ -9866,6 +9874,22 @@ impl Emitter {
                 output.extend_from_slice(&nano_pick_greedy::program());
                 return Ok(());
             }
+            Instruction::NanoSamplePeakProgram => {
+                output.extend_from_slice(&nano_sample_peak::program());
+                return Ok(());
+            }
+            Instruction::NanoSampleMassProgram => {
+                output.extend_from_slice(&nano_sample_mass::program());
+                return Ok(());
+            }
+            Instruction::NanoSampleDrawProgram => {
+                output.extend_from_slice(&nano_sample_draw::program());
+                return Ok(());
+            }
+            Instruction::NanoSampleSendProgram => {
+                output.extend_from_slice(&nano_sample_send::program());
+                return Ok(());
+            }
             Instruction::NanoStepRouteProgram => {
                 output.extend_from_slice(&nano_step_route::program());
                 return Ok(());
@@ -12450,6 +12474,18 @@ impl Emitter {
     pub fn emit_nano_pick_greedy(self) -> Result<NativeModule, EmitterError> {
         object::build_nano_pick_greedy(self)
     }
+    pub fn emit_nano_sample_peak(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_sample_peak(self)
+    }
+    pub fn emit_nano_sample_mass(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_sample_mass(self)
+    }
+    pub fn emit_nano_sample_draw(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_sample_draw(self)
+    }
+    pub fn emit_nano_sample_send(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_sample_send(self)
+    }
     pub fn emit_nano_step_route(self) -> Result<NativeModule, EmitterError> {
         object::build_nano_step_route(self)
     }
@@ -14646,6 +14682,18 @@ fn nano_pick_peaks_program() -> [Instruction; 1] {
 }
 fn nano_pick_greedy_program() -> [Instruction; 1] {
     [Instruction::NanoPickGreedyProgram]
+}
+fn nano_sample_peak_program() -> [Instruction; 1] {
+    [Instruction::NanoSamplePeakProgram]
+}
+fn nano_sample_mass_program() -> [Instruction; 1] {
+    [Instruction::NanoSampleMassProgram]
+}
+fn nano_sample_draw_program() -> [Instruction; 1] {
+    [Instruction::NanoSampleDrawProgram]
+}
+fn nano_sample_send_program() -> [Instruction; 1] {
+    [Instruction::NanoSampleSendProgram]
 }
 fn nano_step_route_program() -> [Instruction; 1] {
     [Instruction::NanoStepRouteProgram]

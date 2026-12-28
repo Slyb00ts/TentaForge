@@ -6,8 +6,8 @@
 
 //! On two equal coded readouts each card scans its own half. Other layouts scan the same
 //! halves of the assembled row on the first card. Both write two sets of 64 eight-byte records
-//! into the first card's selection storage. Only a request for the full logits or an ordinary
-//! sampled or judged pick needs a copy of the other half.
+//! into the first card's selection storage. A full row or a pick with restrictions keeps the
+//! original transfer of the other half.
 
 use super::plan::{ProductMatrix, past};
 use super::step::MOST_STEP_ROWS;
@@ -20,12 +20,12 @@ const GROUPS: usize = 64;
 pub(super) const ROW_BYTES: usize = 2 * GROUPS * 8;
 const _: () = assert!(NANO.vocabulary == 2 * HALF && MOST_STEP_ROWS <= 128);
 
-/// The bit of each row that asks for a greedy pick. It is an argument of the packets, so different
+/// The bit of each row that asks for this scan. It is an argument of the packets, so different
 /// mixtures can reuse the same script. A zero mask uses the ordinary vocabulary transfer.
 #[derive(Clone, Copy, Default)]
-pub(super) struct GreedyRows([u64; 2]);
+pub(super) struct PickRows([u64; 2]);
 
-impl GreedyRows {
+impl PickRows {
     pub(super) fn over(asks: impl Iterator<Item = bool>) -> Self {
         let mut words = [0; 2];
         for (i, pick) in asks.enumerate() {
@@ -36,15 +36,24 @@ impl GreedyRows {
         Self(words)
     }
 
+    pub(super) fn including(self, other: Self) -> Self {
+        Self([self.0[0] | other.0[0], self.0[1] | other.0[1]])
+    }
+
+    pub(super) fn has(self, index: usize) -> bool {
+        self.0[index / 64] >> (index % 64) & 1 != 0
+    }
+
     pub(super) fn any(self) -> bool {
         self.0 != [0; 2]
     }
 
+    /// The greedy and sampled kernels reserve the same two argument offsets for the mask.
     pub(super) fn set(self, packet: &mut Dispatch) {
         let [lo, hi] = self.0;
-        let n = packet.arguments.len();
-        packet.arguments[n - 2] = (32, lo);
-        packet.arguments[n - 1] = (40, hi);
+        let first = packet.arguments.partition_point(|(offset, _)| *offset < 32);
+        packet.arguments[first] = (32, lo);
+        packet.arguments[first + 1] = (40, hi);
     }
 }
 
@@ -97,7 +106,7 @@ pub(super) fn local(
     rows: usize,
     first: u64,
     shares: u64,
-    which: GreedyRows,
+    which: PickRows,
 ) -> io::Result<Vec<Dispatch>> {
     [PeakSource::Lower, PeakSource::Upper]
         .into_iter()
@@ -116,7 +125,7 @@ pub(super) fn greedy(
     shares: u64,
     words: u64,
     records: u64,
-    which: GreedyRows,
+    which: PickRows,
 ) -> io::Result<Dispatch> {
     let mut packet = Dispatch {
         program: Program::NanoPickGreedy,

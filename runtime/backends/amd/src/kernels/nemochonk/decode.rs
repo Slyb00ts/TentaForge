@@ -205,6 +205,8 @@ pub(super) struct OwnRows {
 /// What the host says of the rows of one step, on each card.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct RoundPlanes {
+    /// Parameters and global peaks, only used for unrestricted draws.
+    pub(super) sampling: u64,
     /// The entry of each row.
     pub(super) entries: u64,
     /// How many of the card's positions each row attends to.
@@ -308,6 +310,8 @@ impl ChoiceRows {
 /// The planes of one card over its buffer.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct StepPlanes {
+    /// The selection results and received masses, behind the local scores.
+    pub(super) sampling: u64,
     /// The rows they have room for.
     pub(super) capacity: usize,
     pub(super) own: OwnRows,
@@ -390,6 +394,7 @@ impl StepPlanes {
         let scrap = bytes(CacheBlock::SCRAP_BYTES);
         let rounds = [0; BANKS].map(|_| RoundPlanes {
             entries: keep(capacity * ENTRY_BYTES),
+            sampling: keep(capacity * super::sample::PARAM_BYTES),
             counts: keep(rows(1)),
             visible: keep(if chooses { rows(1) } else { 0 }),
             // The program that takes the picks over has a thread for each row there may be.
@@ -438,15 +443,19 @@ impl StepPlanes {
         // host asks of those.
         // The second card of a coded step can keep its own half in the same way. Both readouts
         // follow the joins of the experts and the final visit. The constant ones stay in front.
-        if rank == 0 || coded {
+        let sampling = if rank == 0 || coded {
             let mut again = Shelf(shared);
             again.take(rows(if rank == 0 {
                 NANO.vocabulary
             } else {
                 pick::HALF
             }));
+            let sampling = again.take(super::sample::room(capacity, cards));
             scratch.0 = scratch.0.max(again.0);
-        }
+            sampling
+        } else {
+            0
+        };
         let own = OwnRows {
             heads,
             normed,
@@ -475,6 +484,7 @@ impl StepPlanes {
         let start = keep(tables);
         Self {
             capacity,
+            sampling,
             own,
             near,
             choice,

@@ -62,6 +62,7 @@ mod price;
 mod prompt;
 mod round;
 mod rows;
+mod sample;
 mod script;
 mod seats;
 mod sparse;

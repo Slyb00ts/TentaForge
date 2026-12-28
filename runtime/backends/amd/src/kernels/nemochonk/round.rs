@@ -21,9 +21,10 @@ use super::decode::{
     constants,
 };
 use super::drafts::head_bytes;
-use super::pick::{self, GreedyRows};
+use super::pick::{self, PickRows};
 use super::plan::{ProductMatrix, copied_quads, past};
 use super::price::mapped_bytes;
+use super::sample;
 use super::script::{Joint, Room, Script, Shelf, Signals, finished, ran, signal_at, submitted};
 use super::seats::SeatRoom;
 use super::sparse::NANO_CHOSEN_POSITIONS;
@@ -199,10 +200,8 @@ pub(super) fn round_bytes(
         StepPlanes::at(Room::default(), (rank, count), heads, window, coded).bytes
     });
     let host = mapped_bytes(Left::of(coded).bytes)? + mapped_bytes(PICKED_BYTES)?;
-    Ok((
-        cards.collect(),
-        BANKS as u64 * Signals::bytes(SIGNALS + 1) + host,
-    ))
+    let signals = mapped_bytes(Signals::bytes(SIGNALS + 1 + sample::SIGNALS))?;
+    Ok((cards.collect(), BANKS as u64 * signals + host))
 }
 
 /// The buffers of the steps, before the layers are bound.
@@ -260,7 +259,8 @@ impl StepRoom {
         let left = Left::of(coded);
         let host = runners[0].allocate(left.bytes)?;
         // One more says that the picks are there.
-        let signals = (0..BANKS).map(|_| Signals::open(runners[0].context(), peer(0), SIGNALS + 1));
+        let signals = (0..BANKS)
+            .map(|_| Signals::open(runners[0].context(), peer(0), SIGNALS + 1 + sample::SIGNALS));
         let mut room = Self {
             cards,
             signals: signals.collect::<io::Result<_>>()?,
@@ -345,7 +345,7 @@ struct Flight {
 
 /// Keep the tickets of all queues which started. On a refusal their signals still belong to them,
 /// so only the scripts without a ticket need the host to release their readers.
-fn submit_step<T>(
+pub(super) fn submit_step<T>(
     scripts: &[Script],
     mut submit: impl FnMut(&Script) -> io::Result<T>,
     release: impl FnMut(&Script) -> io::Result<()>,
@@ -593,8 +593,10 @@ impl Rounds {
         }
         let longest = rows.iter().map(|row| row.position + 1).max().unwrap_or(0);
         let choice = self.room.planes.iter().find_map(|planes| planes.choice);
-        let greedy = GreedyRows::over(rows.iter().map(|row| matches!(row.ask, StepAsk::Greedy)));
-        let split = coded && pick::halved(bound.readout) && greedy.any();
+        let greedy = PickRows::over(rows.iter().map(|row| matches!(row.ask, StepAsk::Greedy)));
+        let sampled = sample::selected(rows);
+        let scans = greedy.including(sampled);
+        let split = coded && pick::halved(bound.readout) && scans.any();
         let kind = StepForm {
             peaks: split,
             bank,
@@ -607,13 +609,30 @@ impl Rounds {
         };
         let slot = self.scripted(kind, bound)?;
         self.room.picks.set_page(bank)?;
-        let local = if greedy.any() && !split {
+        let local = if scans.any() && !split {
             let near = self.room.planes[0].near;
-            pick::local(rows.len(), near.logits, near.shares, greedy)?
+            pick::local(rows.len(), near.logits, near.shares, scans)?
         } else {
             Vec::new()
         };
-        let mut asked = self.asked(rows, bank, greedy)?;
+        let mut asked = self.asked(rows, bank, greedy, sampled)?;
+        // An assembled row has one rank, including on an uneven readout. A coded
+        // readout split into equal parts takes the same lane order on all of them.
+        let mut ranks = Vec::new();
+        if sampled.any() {
+            let count = if split { bound.readout.len() } else { 1 };
+            let params = sample::parameters(rows);
+            for rank in 0..count {
+                let stride = if rank == 0 {
+                    NANO.vocabulary
+                } else {
+                    NANO.vocabulary / count
+                };
+                let local = sample::DrawRank::at(&self.room.planes[rank], bank, stride);
+                self.room.write(rank, local.params, &params)?;
+                ranks.push(local);
+            }
+        }
         for (at, to, count) in left_runs(rows.iter().map(|row| row.left)) {
             let from = self.room.planes[0].hidden(at);
             asked.push(copied_quads(to, from, count * STREAM_WORDS / 4)?);
@@ -627,12 +646,38 @@ impl Rounds {
             .ok_or_else(|| refused("a step without its packets"))?
             .scripts;
         let set = |script: &mut Script| {
-            script.select(greedy);
+            script.select(scans);
             script.set(|row| rows.get(row).map_or(0, |row| row.position + 1))
         };
         scripts.iter_mut().try_for_each(set)?;
+        for script in scripts.iter_mut().step_by(QUEUES) {
+            script.ask([]);
+        }
+        let first = scripts
+            .first_mut()
+            .ok_or_else(|| refused("a readout without its first queue"))?;
+        first.stage(local);
+        if sampled.any() {
+            let records = self
+                .room
+                .picks
+                .pick_va(0)
+                .ok_or_else(|| refused("missing pick records"))?;
+            sample::DrawGroup {
+                ranks: &ranks,
+                rows: rows.len(),
+                mask: sampled,
+                peaks: self.room.planes[0].near.shares,
+                words: self.room.picks.va(),
+                records,
+            }
+            .append(
+                scripts,
+                signal_at(self.room.signals[bank].va(), SIGNALS + 1),
+            )?;
+        }
         if let Some(first) = scripts.first_mut() {
-            first.ask([local, asked]);
+            first.stage(asked);
             if let Some(to) = told {
                 let from = self.room.picks.va();
                 let words = copied_quads(to, from, rows.len().div_ceil(4))?;
@@ -864,7 +909,8 @@ impl Rounds {
         &self,
         rows: &[NextToken],
         bank: usize,
-        greedy: GreedyRows,
+        greedy: PickRows,
+        sampled: PickRows,
     ) -> io::Result<Vec<Dispatch>> {
         let near = self.room.planes[0].near;
         let logits = self.room.host.buffer.va() + self.room.left.logits[bank] as u64;
@@ -872,6 +918,9 @@ impl Rounds {
         let mut whole = 0;
         let mut asked = Vec::with_capacity(rows.len());
         for (at, row) in rows.iter().enumerate() {
+            if sampled.has(at) {
+                continue;
+            }
             let from = past(near.logits, at * NANO.vocabulary);
             let word = page + (at * 4) as u64;
             let absent = || refused("more picks than a page of them holds");

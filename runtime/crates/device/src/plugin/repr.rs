@@ -6127,6 +6127,14 @@ impl SpeculativePickRepr {
     ///    `R` passes `(counter_draw(seed, SPECULATIVE_PURPOSE_RESIDUAL, position) * S) >> 64`, `S`
     ///    the sum of `R` (positive whenever `x` is refused, and below `2^128`).
     ///
+    /// With a point proposal at `x`, `V(x) = M_d > 0`. Cancelling that factor in step 1 keeps
+    /// `x` exactly when `(u * M_t) >> 64 < W_t(x)`. In step 2 the weight of `x` becomes zero.
+    /// All other weights have the common factor `M_d`. For integer prefixes `p`, comparing
+    /// `p * M_d > floor(u * S * M_d / 2^64)` is equivalent to `p > floor(u * S / 2^64)`.
+    /// Here `S` is the sum with `x` omitted. A card may therefore draw over the original
+    /// target weights with only `x` removed, using the same counter purpose and lane order.
+    /// The target weights in both steps are those **after** the nucleus cut.
+    ///
     /// A token so answered is distributed exactly as `p_t` whatever `p_d` is (to the `2^-64` of
     /// the draws); only how often `x` is kept depends on the drafter. A proposal whose token is not
     /// one of its weighted candidates, or past the row, is judged as no proposal (the plain draw).
@@ -6294,6 +6302,79 @@ mod speculative_pick_tests {
                 _ => ((i * 37 % 11) as f32) * 0.1 - 1.0,
             })
             .collect()
+    }
+
+    /// **Mutation.** Keep x in the residual, change either counter's purpose, sum the
+    /// residual in vocabulary order or reduce its precision. At least one answer moves.
+    #[test]
+    fn a_point_judgment_needs_only_the_targets_integer_weights() {
+        use super::{
+            SAMPLED_DRAW_LANES, SPECULATIVE_PURPOSE_ACCEPT, SPECULATIVE_PURPOSE_RESIDUAL,
+            product_shifted, scaled_point,
+        };
+        let draw = |bits: u64, mass: u64| ((u128::from(bits) * u128::from(mass)) >> 64) as u64;
+        let check = |values: &[f32], x: usize, p: SamplingParamsRepr| {
+            let (mut w, held, candidates) = target_weights(values, &p).expect("valid target");
+            let weight = u64::from(w[x]);
+            let residual = held - weight;
+            let point = DraftProposalRepr::point(x as u32);
+            let (_, factor) = point.weights(&p).expect("a point");
+            let accept = tenta_rng::counter_draw(p.seed, SPECULATIVE_PURPOSE_ACCEPT, p.position);
+            let bits = tenta_rng::counter_draw(p.seed, SPECULATIVE_PURPOSE_RESIDUAL, p.position);
+            // Check both end points directly, even when the counters do not hit them.
+            for u in [0, 1, accept, bits, u64::MAX - 1, u64::MAX] {
+                assert_eq!(
+                    draw(u, held) < weight,
+                    product_shifted(u, factor as u32, held)
+                        < u128::from(weight) * u128::from(factor),
+                );
+                assert_eq!(
+                    u128::from(draw(u, residual)),
+                    scaled_point(u, u128::from(residual) * u128::from(factor)) / u128::from(factor),
+                );
+            }
+            w[x] = 0;
+            let (token, verdict) = if draw(accept, held) < weight {
+                (x, SPECULATIVE_KEPT)
+            } else {
+                assert_ne!(residual, 0);
+                let limit = draw(bits, residual);
+                let mut sum = 0_u64;
+                let id = (0..SAMPLED_DRAW_LANES)
+                    .flat_map(|lane| (lane..w.len()).step_by(SAMPLED_DRAW_LANES))
+                    .find(|&index| {
+                        sum += u64::from(w[index]);
+                        sum > limit
+                    })
+                    .expect("a refused point leaves a positive residual");
+                (id, SPECULATIVE_RESIDUAL)
+            };
+            assert_eq!(
+                SpeculativePickRepr::of_row(values, &p, Some(&point)),
+                SpeculativePickRepr {
+                    token: token as u32,
+                    verdict,
+                    candidates,
+                    reserved: 0
+                }
+            );
+        };
+        let unrestricted = params(0.7, 1.0, 0, u64::MAX);
+        // 2^49 total, the largest for Nano. The next cases have no mass at x or only x.
+        check(&vec![0.0; 262_144], 131_072, unrestricted);
+        check(&[0.0, f32::NEG_INFINITY], 1, unrestricted);
+        check(&[0.0, f32::NEG_INFINITY], 0, unrestricted);
+        for seed in 0..96 {
+            let values = row(257 + (seed * 31 % 781) as usize);
+            for (top_p, top_k) in [(1.0, 0), (0.95, 0), (0.4, 3)] {
+                let p = params(0.25 + (seed % 7) as f32 * 0.25, top_p, top_k, seed);
+                check(
+                    &values,
+                    [3, 9, 14, 256, values.len() - 1][seed as usize % 5],
+                    p,
+                );
+            }
+        }
     }
 
     /// The drafter's view of the row: other scores over sixteen candidates (some of the target's

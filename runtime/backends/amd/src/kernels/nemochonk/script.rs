@@ -148,7 +148,7 @@ pub(super) struct Script {
     /// The packet that takes the row mask for the local vocabulary scan, if any.
     peak: Option<usize>,
     /// How many there are without those of [`Self::ask`].
-    own: Option<usize>,
+    own: Option<(usize, usize)>,
 }
 
 /// Packets of a script that lie behind each other, for one submission.
@@ -230,7 +230,7 @@ impl Script {
         self.stage([packet]);
     }
 
-    pub(super) fn select(&mut self, rows: super::pick::GreedyRows) {
+    pub(super) fn select(&mut self, rows: super::pick::PickRows) {
         if let Some(at) = self.peak {
             rows.set(&mut self.plan[at]);
         }
@@ -271,7 +271,8 @@ impl Script {
     }
     /// Puts what one submission asks behind the script's own packets, in the place of what the last one asked.
     pub(super) fn ask(&mut self, stages: impl IntoIterator<Item = Vec<Dispatch>>) {
-        let own = *self.own.get_or_insert(self.plan.len());
+        let (own, turns) = *self.own.get_or_insert((self.plan.len(), self.turns.len()));
+        self.turns.truncate(turns);
         self.plan.truncate(own);
         self.lowering.retain(|(packet, _)| *packet < own);
         stages.into_iter().for_each(|stage| self.stage(stage));

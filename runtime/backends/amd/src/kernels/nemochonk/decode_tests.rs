@@ -977,7 +977,7 @@ fn one_reordered_bank_keeps_both_quantizers_behind_their_gathers() {
 /// different sets of requests, with the second card's scratch occupied by position scores or free.
 #[test]
 fn the_readout_scans_have_room_and_reuse_the_script() {
-    use super::pick::{GreedyRows, HALF, greedy};
+    use super::pick::{HALF, PickRows, greedy};
     use crate::kernels::program::Program;
 
     let spread = Spread {
@@ -995,7 +995,12 @@ fn the_readout_scans_have_room_and_reuse_the_script() {
         let planes = &world.bench.planes;
         for (rank, step) in planes.iter().enumerate() {
             let width = if rank == 0 { NANO.vocabulary } else { HALF };
-            assert!(step.near.logits + (MOST_STEP_ROWS * width * 4) as u64 <= step.hidden(0));
+            let end = step.near.logits + (MOST_STEP_ROWS * width * 4) as u64;
+            let bytes = super::sample::room(MOST_STEP_ROWS, planes.len()) as u64;
+            assert!(end <= step.sampling && step.sampling + bytes <= step.hidden(0));
+            let [first, second] = step.rounds;
+            let params = (MOST_STEP_ROWS * super::sample::PARAM_BYTES) as u64;
+            assert!(first.sampling + params <= second.sampling);
         }
         let first = planes[0].near.logits;
         for rows in [1, 64, 96, MOST_STEP_ROWS] {
@@ -1011,7 +1016,7 @@ fn the_readout_scans_have_room_and_reuse_the_script() {
                 .flat_map(|step| step.scripts)
                 .collect::<Vec<_>>();
             for at in [0, rows - 1] {
-                let mask = GreedyRows::over((0..rows).map(|row| row == at));
+                let mask = PickRows::over((0..rows).map(|row| row == at));
                 let packet = greedy(rows, planes[0].near.shares, 0, 0, mask).unwrap();
                 scripts.iter_mut().for_each(|script| script.select(mask));
                 for (rank, step) in planes.iter().enumerate() {
@@ -1034,6 +1039,56 @@ fn the_readout_scans_have_room_and_reuse_the_script() {
                 for ahead in 0..scripts.len() {
                     walked(&scripts, ahead, None);
                 }
+            }
+        }
+    }
+}
+
+/// Every order of service has a way forward, including beyond a pair. Replacing the
+/// draws by other requests on the same saved scripts leaves no old waits or signals.
+#[test]
+fn the_draw_queues_join_and_can_forget_their_waits() {
+    use super::pick::PickRows;
+    use super::sample::{DrawGroup, DrawRank};
+    for count in [1, 2, 4] {
+        let ranks = (0..count)
+            .map(|r| DrawRank {
+                logits: 1 << 20,
+                params: (r as u64 + 1) << 30,
+                work: (r as u64 + 1) << 35,
+                stride: NANO.vocabulary / count,
+            })
+            .collect::<Vec<_>>();
+        let mut scripts = (0..count * QUEUES)
+            .map(|_| {
+                let mut script = Script::default();
+                script.stage([copied_quads(0, 0, 1).unwrap()]);
+                script
+            })
+            .collect::<Vec<_>>();
+        for draws in [true, false, true] {
+            for script in scripts.iter_mut().step_by(QUEUES) {
+                script.ask([]);
+            }
+            if draws {
+                DrawGroup {
+                    ranks: &ranks,
+                    rows: 1,
+                    mask: PickRows::over([true].into_iter()),
+                    peaks: MAP,
+                    words: MAP + 4096,
+                    records: MAP + 8192,
+                }
+                .append(&mut scripts, SIGNALS)
+                .unwrap();
+            } else {
+                for script in &scripts {
+                    assert_eq!(script.plan.len(), 1);
+                    assert!(script.step_turns().is_empty());
+                }
+            }
+            for ahead in 0..scripts.len() {
+                walked(&scripts, ahead, None);
             }
         }
     }

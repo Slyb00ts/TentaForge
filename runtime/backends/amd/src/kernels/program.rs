@@ -233,7 +233,7 @@ pub const MODULE_BYTES: u64 = 36_864;
 /// Allocation and
 /// placement both read this constant; [`load_every_program`] refuses a list that outgrows it rather
 /// than writing past its end.
-pub const CODE_BYTES: u64 = 247 * 65_536; // Includes the Nano programs and the 48-token products, 439 slots.
+pub const CODE_BYTES: u64 = 250 * 65_536; // Includes Nano sampling and the 48-token products, 443 slots.
 
 const _: () = assert!(
     MODULE_BYTES * Program::COUNT as u64 <= CODE_BYTES,
@@ -1245,6 +1245,10 @@ pub enum Program {
     NanoPickPeaks,
     /// The greedy selection and record from both cards' readout peaks.
     NanoPickGreedy,
+    NanoSamplePeak,
+    NanoSampleMass,
+    NanoSampleDraw,
+    NanoSampleSend,
     /// The ten experts of a token row, their weights, and where each card finds their matrices.
     NanoStepRoute,
     /// The exponents of a token row's decays from its router weights.
@@ -1313,7 +1317,7 @@ pub enum Program {
 
 impl Program {
     /// How many programs there are. A forty-seventh joins [`Self::ALL`] or the count refuses to match.
-    pub const COUNT: usize = 439;
+    pub const COUNT: usize = 443;
 
     /// Every program, in the order their code objects sit in the shared buffer.
     ///
@@ -1722,6 +1726,10 @@ impl Program {
         Self::NanoRowsFold,
         Self::NanoPickPeaks,
         Self::NanoPickGreedy,
+        Self::NanoSamplePeak,
+        Self::NanoSampleMass,
+        Self::NanoSampleDraw,
+        Self::NanoSampleSend,
         Self::NanoStepRoute,
         Self::NanoStepRates,
         Self::NanoStepStore,
@@ -1988,6 +1996,10 @@ impl Program {
             Self::NanoRowsFold => "emit_nano_rows_fold",
             Self::NanoPickPeaks => "emit_nano_pick_peaks",
             Self::NanoPickGreedy => "emit_nano_pick_greedy",
+            Self::NanoSamplePeak => "emit_nano_sample_peak",
+            Self::NanoSampleMass => "emit_nano_sample_mass",
+            Self::NanoSampleDraw => "emit_nano_sample_draw",
+            Self::NanoSampleSend => "emit_nano_sample_send",
             Self::NanoStepRoute => "emit_nano_step_route",
             Self::NanoStepRates => "emit_nano_step_rates",
             Self::NanoStepStore => "emit_nano_step_store",
@@ -2481,6 +2493,10 @@ impl Program {
             Self::NanoRowsFold => emitter.emit_nano_rows_fold(),
             Self::NanoPickPeaks => emitter.emit_nano_pick_peaks(),
             Self::NanoPickGreedy => emitter.emit_nano_pick_greedy(),
+            Self::NanoSamplePeak => emitter.emit_nano_sample_peak(),
+            Self::NanoSampleMass => emitter.emit_nano_sample_mass(),
+            Self::NanoSampleDraw => emitter.emit_nano_sample_draw(),
+            Self::NanoSampleSend => emitter.emit_nano_sample_send(),
             Self::NanoStepRoute => emitter.emit_nano_step_route(),
             Self::NanoStepRates => emitter.emit_nano_step_rates(),
             Self::NanoStepStore => emitter.emit_nano_step_store(),
@@ -2984,6 +3000,10 @@ impl Program {
             Self::NanoRowsFold => Some("nano_rows_fold_gfx1201_v1.s"),
             Self::NanoPickPeaks => Some("nano_pick_peaks_gfx1201_v1.s"),
             Self::NanoPickGreedy => Some("nano_pick_greedy_gfx1201_v1.s"),
+            Self::NanoSamplePeak => Some("nano_sample_peak_gfx1201_v1.s"),
+            Self::NanoSampleMass => Some("nano_sample_mass_gfx1201_v1.s"),
+            Self::NanoSampleDraw => Some("nano_sample_draw_gfx1201_v1.s"),
+            Self::NanoSampleSend => Some("nano_sample_send_gfx1201_v1.s"),
             Self::NanoStepRoute => Some("nano_step_route_gfx1201_v1.s"),
             Self::NanoStepRates => Some("nano_step_rates_gfx1201_v1.s"),
             Self::NanoStepStore => Some("nano_step_store_gfx1201_v1.s"),
@@ -3488,6 +3508,10 @@ impl Program {
             Self::NanoRowsFold => 32,
             Self::NanoPickPeaks => 32,
             Self::NanoPickGreedy => 32,
+            Self::NanoSamplePeak => 32,
+            Self::NanoSampleMass => 128,
+            Self::NanoSampleDraw => 256,
+            Self::NanoSampleSend => 32,
             Self::NanoStepRoute => 32,
             Self::NanoStepRates => 32,
             Self::NanoStepStore => 32,
@@ -3945,6 +3969,10 @@ impl Program {
             Self::NanoRowsFold => 0,
             Self::NanoPickPeaks => 0,
             Self::NanoPickGreedy => 0,
+            Self::NanoSamplePeak => 0,
+            Self::NanoSampleMass => 1024,
+            Self::NanoSampleDraw => 2152,
+            Self::NanoSampleSend => 0,
             Self::NanoStepRoute => 0,
             Self::NanoStepRates => 0,
             Self::NanoStepStore => 0,
