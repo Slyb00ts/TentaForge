@@ -1811,6 +1811,10 @@ pub struct BackendRules {
     /// about a round's time lies between their ends and no prompt's call ran there. A measured row of the backend; `false`
     /// takes any two such rounds for a price that fell.
     pub late_rounds_keep_price: bool,
+    /// **Whether the backend gives a live seat's verify records to a request that waits for room** (ABI 92's
+    /// `hold_drafting`). `false` for one that answers every such word with zero: it is never asked. The word's zero alone does
+    /// not say so, since a backend that gives answers it too for a seat whose verify waits for its commit.
+    pub drafts_give_room: bool,
     /// **Whether each token of a draft costs the attached drafter a pass of its own**, as a prediction head's does, which reads
     /// the token before it: a request then asks it for the tokens its round verifies and no more. `false` for a drafter that
     /// proposes a block in one pass: that is asked for every request's share, so a pass that drafts for others drafts what they
@@ -2039,6 +2043,7 @@ impl BackendRules {
         drafts_end_at_gap: 0,
         first_texts_lead: false,
         late_rounds_keep_price: false,
+        drafts_give_room: false,
         draft_verify_share: 0.0,
         draft_rounds: None,
         drafter_ends_drafts: false,

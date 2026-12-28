@@ -43,6 +43,16 @@ fn three(budget: Option<usize>, speculating: bool) -> Seen {
 
 /// [`three`] with these texts.
 fn three_of(scripts: Vec<Vec<u32>>, budget: Option<usize>, speculating: bool) -> Seen {
+    three_over(scripts, budget, speculating, false)
+}
+
+/// [`three_of`] over a backend that keeps its records, or gives them.
+fn three_over(
+    scripts: Vec<Vec<u32>>,
+    budget: Option<usize>,
+    speculating: bool,
+    keeps_records: bool,
+) -> Seen {
     let mut steps = ScriptedSteps::new(Vec::new())
         .holding(scripts)
         .verifying()
@@ -52,6 +62,7 @@ fn three_of(scripts: Vec<Vec<u32>>, budget: Option<usize>, speculating: bool) ->
         .holding_lanes(8);
     steps.budget = budget;
     steps.verify_record = if speculating { RECORD } else { 0 };
+    steps.keeps_records = keeps_records;
     let mut world = speculating_world(steps, 3, 400, speculating);
     let request =
         || ServingRequest::generation(credential(), MODEL, vec![PromptTurn::of("user", "Witaj")]);
@@ -137,6 +148,22 @@ fn a_request_that_lacks_one_seats_record_waits_a_round() {
         .map(|(_, held, _)| if *held { 1 } else { -1 })
         .sum();
     assert_eq!(still, 0, "{:?}", kept.told);
+}
+
+/// **A backend that gives no records is never asked for them** (two R9700s, 2026-12-28: 96 and 186 lines in one cell of 32
+/// requests, nothing given): a request that lacks one seat's record is refused round after round until an answer ends, no seat
+/// is asked, and the texts are those of speculation off.
+///
+/// **Mutation caught.** The backend's row not read: both seats are asked at every retry.
+#[test]
+fn a_backend_that_gives_no_records_is_not_asked() {
+    let scripts = || vec![text(3, 300), text(5, 300), text(1, 20)];
+    let plain = three(None, false);
+    let short = Some(3 * (plain.promise + RECORD) - RECORD);
+    let kept = three_over(scripts(), short, true, true);
+    assert_eq!(kept.texts, plain.texts);
+    assert!(kept.waited > 32, "{}", kept.waited);
+    assert!(kept.told.is_empty(), "{:?}", kept.told);
 }
 
 /// **A seat whose drafts gave way copies off the chain** (Qwen4-35B-A3B on one RTX 3090, 2026-12-26: one of eight answers ended in a

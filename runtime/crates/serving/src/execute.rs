@@ -719,7 +719,7 @@ const HOST_STALL_ROUNDS: u32 = 8;
 /// `slow` counts the rounds of its kind that were in a row. Nine rounds of 200 to 800 ms among 52 of 45 set the price of
 /// Qwen4-35B-A3B's drafts at 4 to 12.7 plain steps on a loaded RTX 3090, and the gate drafted nothing for the rest of the
 /// conversation. A round dearer for good is followed after [`HOST_STALL_ROUNDS`], and one as far below its price takes the
-/// price's place at once: nothing but another load makes a round that cheap. A width no slope reaches is not judged.
+/// price's place at once, a plain one of several seats only behind another ([`chain_closed`]). A width no slope reaches is not judged.
 fn host_stalled(fit: &mut CostFit, slow: &mut u32, rows: usize, seconds: f64) -> bool {
     let near = |mean: f64| fit.last_slope.is_some() || (rows as f64 - mean).abs() <= 1.0;
     let price = fit
@@ -745,6 +745,22 @@ fn host_stalled(fit: &mut CostFit, slow: &mut u32, rows: usize, seconds: f64) ->
         };
     }
     false
+}
+
+/// **Whether a plain round of `seconds` over `seats` seats only closed the chain** (ADR-0062 amendment of 2026-12-26, note of
+/// 2026-12-28): far below `price` where the plain round right behind which it ran, `before`, was not. The step that answers it
+/// ran while the round before it was open, so it takes 2 ms and the one behind it two steps, 45. On two R9700s one of 2.59 ms
+/// among rounds of 23 became the plain price of 30 seats of NemoChonk Nano, the checks of 29, which are scaled by it, were
+/// priced at 340 ms instead of 39, and the gate drafted nothing for a third of the cell. The chain runs one step ahead, so no
+/// two such rounds stand behind each other: none did among 240 in 22 traces.
+fn chain_closed(
+    price: Option<f64>,
+    before: Option<(usize, f64)>,
+    seats: usize,
+    seconds: f64,
+) -> bool {
+    let cheap = |seconds: f64| price.is_some_and(|price| seconds * HOST_STALL_OVER_PRICE < price);
+    cheap(seconds) && !before.is_some_and(|(count, before)| count == seats && cheap(before))
 }
 
 /// **Records a verify round of a request alone, `last` the dispatch behind the one before it**: what was recorded more than
@@ -2377,6 +2393,13 @@ pub trait ModelStepExecutor: fmt::Debug {
         false
     }
 
+    /// **The probe that is due cannot run in the round being gathered**: a rule of the host's holds every seat plain
+    /// ([`SpeculationTally::holds_the_round_plain`]). Such a round says nothing of what drafts are worth, so it spends no
+    /// probe. Between the pieces of a burst's prompts every round is one: counted as probes that lost, the first four took
+    /// the wait from 16 rounds to 256, and 32 requests of 8K on two R9700s ran 247 plain rounds behind the burst before
+    /// their first check (2026-12-28).
+    fn note_probe_held(&self) {}
+
     /// **The load fell: the next round is a coordinated probe** ([`load_fell`], 2026-12-09), and the probe's backoff
     /// starts again, so the gate prices the new load by a verify round of its own instead of the verdict the old load
     /// left (8 clients after 32 on one R9700 ran Gemma 4 31B plain at 213 tok/s where 8 alone drafted at 230 to 236).
@@ -3515,6 +3538,11 @@ pub trait ModelStepExecutor: fmt::Debug {
     /// nothing: the device's idle rule lets the seat go as it did.
     fn let_go_drafting(&mut self, _slot: RequestSlotId) {}
 
+    /// **Whether [`Self::hold_drafting`] ever gives anything** (`BackendRules::drafts_give_room`): where not, no seat is asked.
+    fn drafts_give_room(&self) -> bool {
+        false
+    }
+
     /// **Seat `slot`'s verify records go to a waiting request** (group 22's `hold_drafting`, ABI 92; `held`), or are promised to
     /// it again. Answers the bytes moved: zero after a hold, the seat gave nothing and drafts on; zero after a release, there
     /// is no room and it stays held ([`crate::room_hold`]).
@@ -4519,6 +4547,8 @@ pub struct AdapterModelStepExecutor {
     /// that does not pay costs a whole verify round of every seat (on Metal with eight clients on
     /// prose, one in sixteen rounds cost 9%).
     probe_backoff: usize,
+    /// Whether the round being gathered was held plain though a probe was due ([`ModelStepExecutor::note_probe_held`]).
+    probe_held: std::cell::Cell<bool>,
     /// **Rounds a probe the gate asked for because the load moved stays due** ([`ModelStepExecutor::reprobe`]): from the
     /// next round over several seats, spent by the next verify pass, or given up after [`ROUND_PROBE_PLAIN_ROUNDS`]
     /// rounds where no seat drafted (a drafter that proposes nothing). While due, no step rides the chain: a chained
@@ -4585,6 +4615,8 @@ pub struct AdapterModelStepExecutor {
     decode_gap: Option<std::time::Duration>,
     /// Up to how many requests of a round it ends the drafts of a check too (`BackendRules::drafts_end_at_gap`).
     drafts_end_at_gap: usize,
+    /// Whether the backend gives a live seat's verify records (`BackendRules::drafts_give_room`).
+    drafts_give_room: bool,
     /// What the checks of several seats behind plain rounds took over their price, faded ([`ModelStepExecutor::cold_check_seconds`]).
     cold_check: Option<f64>,
     /// **Dispatches recorded so far, and the one that opened the current round** (TF-P02-130): a
@@ -5142,6 +5174,7 @@ impl AdapterModelStepExecutor {
             steps_since_ask: 0,
             round_fed: true,
             probe_backoff: 1,
+            probe_held: std::cell::Cell::new(false),
             probe_now: 0,
             no_room: std::cell::Cell::new(0),
             verify_rounds_since_plain: 0,
@@ -5164,6 +5197,7 @@ impl AdapterModelStepExecutor {
             round_warm: false,
             decode_gap: None,
             drafts_end_at_gap: 0,
+            drafts_give_room: false,
             cold_check: None,
             dispatches: 0,
             round_dispatch: 0,
@@ -8026,6 +8060,12 @@ impl AdapterModelStepExecutor {
         self.dispatch_chained = true;
     }
 
+    /// The plain rounds a coordinated probe waits by its backoff alone, for a test.
+    #[cfg(test)]
+    pub(crate) const fn probe_waits_for_test(&self) -> usize {
+        ROUND_PROBE_PLAIN_ROUNDS * self.probe_backoff
+    }
+
     /// A chained step of `seats` seats whose answers the host took at `at`.
     #[cfg(test)]
     pub(crate) fn a_step_landed(&mut self, at: std::time::Instant, seats: usize) {
@@ -8942,6 +8982,36 @@ impl AdapterModelStepExecutor {
             } else {
                 None
             };
+            // (a count's first round too is held against the price of the counts near it, and none against a price that one
+            // unconfirmed round left: 41 ms behind the prompts would refuse the true 13)
+            let closed = !was_verify
+                && was_seats > 1
+                && {
+                    let own = self.plain_costs.get(&was_seats).filter(|fit| fit.followed);
+                    let price = own
+                        .and_then(CostFit::mean)
+                        .map(|(_, price)| price)
+                        .or_else(|| {
+                            plain_followed_near(&self.plain_costs, was_seats)
+                                .then(|| plain_seconds_near(&self.plain_costs, was_seats))
+                                .flatten()
+                        });
+                    let closed = chain_closed(price, self.plain_before, was_seats, seconds);
+                    // (two closing rounds behind each other would look like a cheaper load: the trace says what was believed)
+                    if gate_trace()
+                        && !closed
+                        && let Some(price) = price
+                        && seconds * HOST_STALL_OVER_PRICE < price
+                    {
+                        eprintln!(
+                            "tenta plain_price believed seats={was_seats} seconds_ms={:.2} price_ms={:.2} before_ms={:.2}",
+                            seconds * 1e3,
+                            price * 1e3,
+                            self.plain_before.map_or(0.0, |(_, before)| before * 1e3),
+                        );
+                    }
+                    closed
+                };
             let costs = if was_verify {
                 &mut self.verify_costs
             } else {
@@ -8951,7 +9021,7 @@ impl AdapterModelStepExecutor {
             let priced_before = fit.weight;
             let [plain_slow, verify_slow, _] = &mut self.stalled_rounds;
             let slow = if was_verify { verify_slow } else { plain_slow };
-            let stalled = host_stalled(fit, slow, was_rows, seconds);
+            let stalled = closed || host_stalled(fit, slow, was_rows, seconds);
             if let Some(expected) = expected.filter(|_| !was_warm && was_seats > 1 && !stalled) {
                 let over = (seconds - expected).max(0.0);
                 let before = self.cold_check.unwrap_or(over);
@@ -9209,14 +9279,20 @@ impl AdapterModelStepExecutor {
         // or a seat start) runs no verify pass, so the count would stay past its threshold and hold the
         // gate open for good (295 of ~315 rounds at 32 clients on the GB10). It backs off like a
         // probe that lost. **One whose check found no room is asked again as soon as before** ([`Self::no_room`]).
-        let (count, backoff) = probe_state_after(
-            self.plain_rounds_since_verify,
-            self.probe_backoff,
-            verify,
-            seats,
-            was_due,
-            self.no_room.get() > 0,
-        );
+        // **One the host held plain was none** ([`Self::note_probe_held`]): it stays due for the first round that may draft.
+        let held = self.probe_held.replace(false) && !verify;
+        let (count, backoff) = if held {
+            (self.plain_rounds_since_verify, self.probe_backoff)
+        } else {
+            probe_state_after(
+                self.plain_rounds_since_verify,
+                self.probe_backoff,
+                verify,
+                seats,
+                was_due,
+                self.no_room.get() > 0,
+            )
+        };
         self.no_room.set(if verify {
             0
         } else {
@@ -9229,7 +9305,7 @@ impl AdapterModelStepExecutor {
         self.probe_now = if verify && seats > 1 {
             0
         } else {
-            self.probe_now.saturating_sub(1)
+            self.probe_now.saturating_sub(usize::from(!held))
         };
     }
 
@@ -11382,6 +11458,10 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
             })
     }
 
+    fn note_probe_held(&self) {
+        self.probe_held.set(true);
+    }
+
     fn reprobe(&mut self) {
         self.probe_now = ROUND_PROBE_PLAIN_ROUNDS;
         self.probe_backoff = 1;
@@ -12133,6 +12213,7 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         self.pass_rows_of_a_verify = rules.verify_pass_rows;
         self.decode_gap = rules.decode_gap;
         self.drafts_end_at_gap = rules.drafts_end_at_gap;
+        self.drafts_give_room = rules.drafts_give_room;
         self.depth_prices = rules
             .draft_rounds
             .filter(|_| rules.draft_pass_a_token)
@@ -14486,6 +14567,10 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
                     .map_or_else(|refusal| format!("{refusal:?}"), |()| "ok".to_owned())
             );
         }
+    }
+
+    fn drafts_give_room(&self) -> bool {
+        self.drafts_give_room
     }
 
     fn hold_drafting(&mut self, slot: RequestSlotId, held: bool) -> u64 {
@@ -37171,11 +37256,15 @@ pub(crate) fn copy_lengths(
 
 impl ExecutorFlowRuntime {
     /// **The drafts of a round's seats give way to a waiting request, and come back when nobody waits** ([`crate::room_hold`]):
-    /// a held seat is taken out of the seats that draft and steps on the chain.
+    /// a held seat is taken out of the seats that draft and steps on the chain. Nothing is asked of a backend that gives none
+    /// ([`ModelStepExecutor::drafts_give_room`]).
     fn drafts_give_way(&self, tally: &SpeculationTally, seats: &[RequestSlotId]) {
         let Ok(mut executor) = self.executor.try_borrow_mut() else {
             return;
         };
+        if !executor.drafts_give_room() {
+            return;
+        }
         let gain = |slot: RequestSlotId| tally.expected_rate(slot) * tally.yield_of(slot);
         for slot in tally.room_hold.pass(seats) {
             if tally.let_go_for_good(slot) {
@@ -37347,6 +37436,9 @@ impl ExecutorFlowRuntime {
             let executor = self.executor.try_borrow().ok()?;
             tally.calibrate(executor.last_verify_round());
             if !executor.verifies_rows() || executor.round_probe_due() {
+                if tally.holds_the_round_plain() {
+                    executor.note_probe_held();
+                }
                 if gate_trace() {
                     eprintln!(
                         "tenta gate seats={} none=probe_due={} verifies_rows={}",

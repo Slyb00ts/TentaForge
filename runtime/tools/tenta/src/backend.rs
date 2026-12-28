@@ -3149,6 +3149,7 @@ pub(crate) fn compose_pass_rules(
         drafts_end_at_gap: drafts_end_at_gap(backend, &facts, compute_capability),
         first_texts_lead: first_texts_lead(backend, &facts),
         late_rounds_keep_price: late_rounds_keep_price(backend, &facts, compute_capability),
+        drafts_give_room: drafts_give_room(backend),
         draft_pass_a_token: facts.drafter_table == DrafterTable::PassAToken,
         drafter_ends_drafts: drafter_ends_drafts(backend, &facts, compute_capability),
         draft_verify_share: draft_verify_share(backend, &facts),
@@ -3191,6 +3192,13 @@ const NANO_FIRST_TEXTS_LEAD: &[(&str, u32)] = &[("amd", 2)];
 
 fn first_texts_lead(backend: Backend, facts: &PassFacts<'_>) -> bool {
     facts.shape.gdp != [0; 4] && NANO_FIRST_TEXTS_LEAD.contains(&(backend.as_str(), facts.cards))
+}
+
+/// **Which backend gives a live seat's verify records to a request that waits for room**
+/// ([`tenta_serving::concurrent::BackendRules::drafts_give_room`], ABI 92): NVIDIA. AMD, the Apple GPU and the CPU answer zero
+/// for every seat, and were asked for each of them at every retry of a refused request.
+fn drafts_give_room(backend: Backend) -> bool {
+    backend.as_str() == "nvidia"
 }
 
 /// **Where rounds of NemoChonk Nano the driver came late to keep their price**
@@ -10676,6 +10684,7 @@ mod pass_rules_tests {
                 drafts_end_at_gap(backend, &facts, capability),
             );
             assert_eq!(own, rows, "{} on {cards} cards", backend.as_str());
+            assert_eq!(drafts_give_room(backend), backend.as_str() == "nvidia");
         }
     }
 
@@ -11659,6 +11668,7 @@ mod pass_rules_tests {
                 drafts_end_at_gap: 0,
                 first_texts_lead: false,
                 late_rounds_keep_price: false,
+                drafts_give_room: true,
                 draft_verify_share: 0.0,
                 draft_rounds: None,
                 late_probes: false,

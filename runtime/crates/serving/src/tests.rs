@@ -3115,6 +3115,8 @@ struct ScriptedSteps {
     let_go_told: Vec<u32>,
     /// **The positions of the budget the verify record of a promised seat takes** (`hold_drafting`, ABI 92), zero for none.
     verify_record: usize,
+    /// Whether the backend's row says that it gives none of them (`BackendRules::drafts_give_room`).
+    keeps_records: bool,
     /// The seats whose record stands, and those whose drafts gave way.
     recorded: std::collections::BTreeSet<u32>,
     gave_way: std::collections::BTreeSet<u32>,
@@ -3124,6 +3126,9 @@ struct ScriptedSteps {
     imported: Vec<(u32, Vec<u32>)>,
     /// How many times the runtime asked for a coordinated probe ([`ModelStepExecutor::reprobe`]).
     reprobes: u32,
+    /// Whether a coordinated probe is due, and the rounds that said it was held ([`ModelStepExecutor::note_probe_held`]).
+    probe_due: bool,
+    probes_held: std::cell::Cell<u32>,
     /// Times the round clock was restarted ([`crate::execute::ModelStepExecutor::restart_round_clock`]).
     round_clock_restarts: u32,
     /// **Prompt chunks written while the card lacked their room** (the backend's own spill of the live seat inside a
@@ -3774,11 +3779,14 @@ impl ScriptedSteps {
             drafting_told: Vec::new(),
             let_go_told: Vec::new(),
             verify_record: 0,
+            keeps_records: false,
             recorded: std::collections::BTreeSet::new(),
             gave_way: std::collections::BTreeSet::new(),
             hold_told: Vec::new(),
             imported: Vec::new(),
             reprobes: 0,
+            probe_due: false,
+            probes_held: std::cell::Cell::new(0),
             round_clock_restarts: 0,
             misses_publications: false,
             snapshot_pages: None,
@@ -5230,9 +5238,15 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
         self.let_go_told.push(slot.get());
     }
 
+    fn drafts_give_room(&self) -> bool {
+        !self.keeps_records
+    }
+
     fn hold_drafting(&mut self, slot: tenta_executor::slot::RequestSlotId, held: bool) -> u64 {
         let seat = slot.get();
-        let moved = if held {
+        let moved = if self.keeps_records {
+            false
+        } else if held {
             self.recorded.remove(&seat) && self.gave_way.insert(seat)
         } else {
             let promised: usize = self.promised.iter().sum();
@@ -5256,6 +5270,14 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
 
     fn reprobe(&mut self) {
         self.reprobes += 1;
+    }
+
+    fn round_probe_due(&self) -> bool {
+        self.probe_due
+    }
+
+    fn note_probe_held(&self) {
+        self.probes_held.set(self.probes_held.get() + 1);
     }
 
     fn last_crowd_round(&self) -> Option<tenta_speculative::CrowdRound> {

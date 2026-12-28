@@ -1151,6 +1151,41 @@ fn a_fallen_load_is_probed_after_a_round_of_no_decode_seat() {
     assert_eq!(world.steps.borrow().reprobes, 1, "the probe was lost");
 }
 
+/// **The gate says when a prompt's pieces hold the round its probe is due in** ([`ModelStepExecutor::note_probe_held`]): with a
+/// cut prompt waiting once a round, with none never.
+///
+/// **Mutation.** The word left out, or said of a round that may draft.
+#[test]
+fn a_probe_due_beside_a_cut_prompt_is_said_to_be_held() {
+    use crate::ports::FlowRuntime;
+    let steps = ScriptedSteps::new(Vec::new())
+        .holding((0..2).map(|seat| script(seat, 40)).collect())
+        .not_rewinding()
+        .verifying()
+        .drafting_per_seat(vec![99; 2])
+        .pricing_rows(ROW_COST)
+        .pricing_rounds(0.2)
+        .cutting_rounds(1);
+    let mut world = speculating_world(steps, 2, 32, true);
+    for _ in 0..2 {
+        let turn = vec![PromptTurn::of("user", "Witaj")];
+        let request = ServingRequest::generation(credential(), MODEL, turn);
+        world.seat(&request).expect("a request is seated");
+    }
+    while world.steps.borrow().opened.len() < 2 {
+        assert_ne!(world.advance().expect("a round"), Turn::Idle);
+    }
+    world.steps.borrow_mut().probe_due = true;
+    let seats: Vec<_> = (0..2)
+        .map(tenta_executor::slot::RequestSlotId::new)
+        .collect();
+    for (waits, held) in [(false, 0), (true, 1), (false, 1), (true, 2)] {
+        world.runtime.note_cut_prompt_waits(waits);
+        world.runtime.gate_round(Some(&seats));
+        assert_eq!(world.steps.borrow().probes_held.get(), held, "{waits}");
+    }
+}
+
 /// **A fallen load's probe waits through the rounds the break-even holds undrafted and is asked at the first round with
 /// a seat that drafts** (the review of cda89ea68, Medium 2): four requests past a break-even of two that is never met
 /// are held undrafted; the load is marked fallen and the held rounds ask no probe; once the two short requests end (the

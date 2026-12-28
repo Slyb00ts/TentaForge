@@ -911,6 +911,10 @@ impl<E: ModelStepExecutor> ModelStepExecutor for MirroredExecutor<E> {
         self.inner.round_probe_due()
     }
 
+    fn note_probe_held(&self) {
+        self.inner.note_probe_held();
+    }
+
     fn price_round_due(&self) -> bool {
         self.inner.price_round_due()
     }

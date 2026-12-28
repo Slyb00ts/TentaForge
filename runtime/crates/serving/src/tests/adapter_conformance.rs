@@ -11186,6 +11186,81 @@ fn slow_rounds_of_a_loaded_host_leave_the_gate_where_it_was() {
     }
 }
 
+/// **The round that closes a chain is no plain price** (ADR-0062 amendment of 2026-12-26, note of 2026-12-28): thirty seats of
+/// NemoChonk Nano on two R9700s step plain in 23 ms; where the chain ends one round takes 2 ms and the next 45. Twice in a row,
+/// each right before a check, and as the first round of a new count of seats it leaves the price, and the check of the seats
+/// beside, where they were. A load that is that much cheaper is believed at its second round.
+///
+/// **Mutations caught:** such a round taken at once (the check of 29 seats is priced at ten times its time), one confirmed by
+/// the last such round though a check or a step of the load's own ran between them, the counts near a new one not asked, a
+/// cheaper load never believed.
+#[test]
+fn a_round_that_closes_a_chain_prices_no_plain_step() {
+    let (mut fixture, executor, _execution) = create_conforming_executor(16);
+    let mut rounds = RoundClock {
+        executor,
+        now: Instant::now(),
+        seats: 30,
+    };
+    let plain = |rounds: &RoundClock, seats: usize| {
+        let prices = rounds.executor.copy_prices(seats).expect("a plain step");
+        prices.plain * 1e3
+    };
+    let near = |found: f64, wanted: f64| (found - wanted).abs() < wanted * 0.1;
+    rounds.seats = 29;
+    rounds.run(6, 29, 22);
+    rounds.seats = 30;
+    rounds.run(1, 30, 2);
+    rounds.run(1, 30, 45);
+    assert!(near(plain(&rounds, 30), 22.0), "{}", plain(&rounds, 30));
+    rounds.run(6, 30, 23);
+    for _ in 0..2 {
+        rounds.run(1, 30, 2);
+        rounds.run(1, 30, 45);
+        rounds.run(1, 30, 23);
+        assert!(near(plain(&rounds, 30), 23.0), "{}", plain(&rounds, 30));
+    }
+    rounds.run(1, 60, 37);
+    for _ in 0..3 {
+        rounds.run(1, 30, 2);
+        rounds.run(3, 60, 37);
+        assert!(near(plain(&rounds, 30), 23.0), "{}", plain(&rounds, 30));
+        let beside = rounds.executor.round_prices(29).expect("a check's price");
+        let check = beside.verify[0].seconds * 1e3;
+        assert!(near(check, 37.0 * 22.0 / 23.0), "{check}");
+    }
+    rounds.run(3, 30, 8);
+    assert!(near(plain(&rounds, 30), 8.0), "{}", plain(&rounds, 30));
+    fixture.shutdown();
+}
+
+/// **A round the host holds plain spends no probe** (2026-12-28): between the pieces of a burst's prompts no seat may draft.
+/// Counted as probes that lost, the first four of those rounds took the wait from 16 plain rounds to 256. The probe stays due
+/// for the first round that may draft, and one that verified nothing there is spent as before.
+///
+/// **Mutations caught:** a held round counted, or its share of the window taken; a round that was free to draft not counted.
+#[test]
+fn a_round_the_host_holds_plain_spends_no_probe() {
+    let (mut fixture, mut executor, _execution) = create_conforming_executor(16);
+    executor.reprobe();
+    let mut rounds = RoundClock {
+        executor,
+        now: Instant::now(),
+        seats: 8,
+    };
+    rounds.run(1, 8, 23);
+    let after_one = rounds.executor.probe_waits_for_test();
+    for _ in 0..40 {
+        rounds.executor.note_probe_held();
+        rounds.run(1, 8, 23);
+        assert!(rounds.executor.round_probe_due());
+    }
+    assert_eq!(rounds.executor.probe_waits_for_test(), after_one);
+    rounds.run(4, 8, 23);
+    assert!(rounds.executor.probe_waits_for_test() > after_one);
+    fixture.shutdown();
+}
+
 /// **A backend's row says up to how many requests a round's drafts end at the gap** (`BackendRules::drafts_end_at_gap`); a
 /// larger round ends them as the gate chose, and so does every round without the row.
 ///
