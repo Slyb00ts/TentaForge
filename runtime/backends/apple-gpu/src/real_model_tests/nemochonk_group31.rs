@@ -79,7 +79,8 @@ pub(super) const VOCABULARY: usize = 262_144;
 pub(super) const HIDDEN: usize = 3_072;
 /// Positions a row attends to whole; the index picks the best ones beyond.
 const LIMIT: usize = 2_048;
-/// Tokens of one prompt call for one seat, the server's.
+/// Tokens of one prompt call for one seat. The server writes a new prompt in chunks of 2,048, and one that continues a
+/// cached prefix in chunks of 256.
 pub(super) const CHUNK: usize = 512;
 /// One more than a decode pass has rows.
 pub(super) const SEATS: u32 = 33;
@@ -1380,7 +1381,8 @@ fn several_prompts_a_pass(stepping: &mut Stepping, report: &mut Report, asked: &
         }
     };
 
-    for portion in [CHUNK, 77] {
+    // (three chunks of one prompt as one entry too, beside the others': `BackendRules::packed_runs`)
+    for portion in [CHUNK, 77, 3 * CHUNK] {
         for portions in calls(portion) {
             let rows = ran(
                 "several prompts a pass",

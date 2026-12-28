@@ -1133,7 +1133,11 @@ mod tests {
             .map(run)
             .collect();
         let all: Vec<_> = (0..SEATS).collect();
-        while engine.step_prompts(&runs, &all, None).unwrap() {}
+        engine
+            .step_prompts(&runs, &all, None)
+            .unwrap()
+            .whole()
+            .unwrap();
         let mut held = [PROMPT; SEATS];
         let mut last = draw(&mut engine, &[0, 1, 2, 3].map(|seat| (seat, PROMPT)));
         let (mut waited, mut other) = (0, 0);
@@ -1282,7 +1286,11 @@ mod tests {
                 let deciding: Vec<_> = deciding.iter().map(|(run, own)| (*run, own.0)).collect();
                 let runs_of: Vec<_> = deciding.iter().map(|own| own.0).collect();
                 let budget = Some(std::time::Duration::from_millis(5));
-                while engine.step_prompts(&runs, &runs_of, budget).unwrap() {}
+                while engine
+                    .step_prompts(&runs, &runs_of, budget)
+                    .unwrap()
+                    .stopped()
+                {}
                 let answers = engine
                     .greedy_picks(runs_of.len())
                     .unwrap()
@@ -1520,7 +1528,11 @@ mod tests {
                 tokens,
                 decode: false,
             };
-            assert!(!engine.step_prompts(&[run], &[0], None).unwrap());
+            engine
+                .step_prompts(&[run], &[0], None)
+                .unwrap()
+                .whole()
+                .unwrap();
             engine.greedy_picks(1).unwrap().unwrap()[0][0]
         };
         // the answer that begins with `token` at `position`, the tokens drafted for it, and where the seat stands then
@@ -1612,7 +1624,11 @@ mod tests {
                 tokens: &tokens,
                 decode: false,
             };
-            while engine.step_prompts(&[run], &[0], None).unwrap() {}
+            engine
+                .step_prompts(&[run], &[0], None)
+                .unwrap()
+                .whole()
+                .unwrap();
             *first = engine.greedy_picks(1).unwrap().unwrap()[0][0];
         }
         let draws = |turn: usize| -> Vec<(u32, SamplingParamsRepr)> {

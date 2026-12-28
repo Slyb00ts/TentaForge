@@ -1174,7 +1174,28 @@ fn seated_together_in_calls_of(
     Vec<Vec<(u64, usize, bool)>>,
     Vec<Vec<u32>>,
 ) {
-    let scripts: Vec<Vec<u32>> = (0..words.len())
+    seated_together_under(
+        words,
+        (packed, refused),
+        crate::concurrent::BackendRules {
+            prefill_call_rows: call_rows,
+            ..crate::concurrent::BackendRules::UNBATCHED
+        },
+    )
+}
+
+/// [`seated_together`] on a driver under `rules`.
+#[allow(clippy::type_complexity)]
+fn seated_together_under(
+    words: &[usize],
+    (packed, refused): (bool, bool),
+    rules: crate::concurrent::BackendRules,
+) -> (
+    Vec<Vec<(u32, u64, usize, bool)>>,
+    Vec<Vec<(u64, usize, bool)>>,
+    Vec<Vec<u32>>,
+) {
+    let scripts: Vec<Vec<u32>> = (0..words.len().max(2))
         .map(|seat| (0..4).map(|step| ((seat + step) % 2) as u32).collect())
         .collect();
     let mut steps = ScriptedSteps::new(Vec::new()).holding(scripts);
@@ -1186,10 +1207,7 @@ fn seated_together_in_calls_of(
     }
     let mut world = ConcurrentWorld::over(steps).expect("a world of every seat");
     world.serving.set_prefill_slice(Duration::from_secs(3600));
-    world.serving.set_rules(&crate::concurrent::BackendRules {
-        prefill_call_rows: call_rows,
-        ..crate::concurrent::BackendRules::UNBATCHED
-    });
+    world.serving.set_rules(&rules);
     for (seat, count) in words.iter().enumerate() {
         world
             .seat(&prompt_of(*count))
@@ -1322,6 +1340,172 @@ fn a_backend_declaring_wide_calls_has_full_chunks_of_several_seats_ride_together
     }
     assert_eq!(chunks, alone, "packing moved where a prompt is cut");
     assert_eq!(answers, alone_answers, "packing changed an answer");
+}
+
+/// Runs as long as a call, on a backend that runs an entry as one pass.
+const WHOLE_RUNS: crate::concurrent::PackedRuns = crate::concurrent::PackedRuns {
+    entry: usize::MAX,
+    pass_ends: 0,
+    rounds: 0,
+};
+
+/// **Where the backend's calls pack runs, a call carries one prompt whole and then the next** ([`BackendRules::packed_runs`]):
+/// of three prompts of one size the oldest is written first, though a later one is shorter, the longest of all last. The
+/// chunks stay each prompt's own pinned cut and the answers the lone road's, where a call was refused too.
+///
+/// **Mutations caught.** One chunk a prompt (`count` 1 in `prompts_ready`): no prompt ends in the first call. The fewest
+/// tokens left first (`prefill_order` without the size's class): the second prompt goes before the first.
+#[test]
+fn a_call_that_packs_runs_writes_prompt_after_prompt() {
+    let words = [150, 140, 300, 145];
+    let rules = |packed_runs: bool| crate::concurrent::BackendRules {
+        prefill_call_rows: 2_048,
+        packed_runs: packed_runs.then_some(WHOLE_RUNS),
+        ..crate::concurrent::BackendRules::UNBATCHED
+    };
+    let (calls, chunks, answers) = seated_together_under(&words, (true, false), rules(true));
+    let (_, alone, alone_answers) = seated_together_in_calls_of(&words, false, false, 0);
+    assert_eq!(chunks, alone, "a run moved where a prompt is cut");
+    assert_eq!(answers, alone_answers, "a run changed an answer");
+    let (one_each, ..) = seated_together_under(&words, (true, false), rules(false));
+    let ends = |calls: &[Vec<(u32, u64, usize, bool)>]| -> Vec<(u32, usize)> {
+        let ended = calls.iter().enumerate().flat_map(|(at, call)| {
+            let deciding = call.iter().filter(|(.., decides)| *decides);
+            deciding.map(move |(seat, ..)| (*seat, at))
+        });
+        ended.collect()
+    };
+    let (runs, one_each) = (ends(&calls), ends(&one_each));
+    let order: Vec<u32> = runs.iter().map(|(seat, _)| *seat).collect();
+    assert_eq!(order, [0, 1, 3, 2], "{calls:?}");
+    assert_eq!(
+        runs[0].1, 0,
+        "the oldest prompt ends in the first call: {calls:?}"
+    );
+    assert!(
+        one_each[0].1 > runs[0].1 && one_each[3].1 >= runs[3].1,
+        "{one_each:?} {runs:?}"
+    );
+    for call in &calls {
+        let rows: usize = call.iter().map(|(_, _, tokens, _)| tokens).sum();
+        let seats = call.chunk_by(|one, other| one.0 == other.0).count();
+        let mut named: Vec<u32> = call.iter().map(|(seat, ..)| *seat).collect();
+        named.sort_unstable();
+        named.dedup();
+        assert!(rows <= 2_048 && seats == named.len(), "{call:?}");
+    }
+    let (_, refused, refused_answers) = seated_together_under(&words, (true, true), rules(true));
+    assert_eq!(
+        (refused, refused_answers),
+        (alone, alone_answers),
+        "a refused run"
+    );
+}
+
+/// **No entry of a call is longer than the word takes, and the rest of the call is the next prompt's**
+/// ([`crate::concurrent::PackedRuns::entry`]): with entries of 256 rows in calls of 1,024, four prompts of five chunks lie in the first
+/// call, two chunks each.
+///
+/// **Mutation caught.** A run as long as the call holds: the first prompt's five chunks are one entry.
+#[test]
+fn a_run_ends_at_the_longest_entry_and_the_next_prompt_rides() {
+    let words = [100, 100, 100, 100];
+    let rules = crate::concurrent::BackendRules {
+        prefill_call_rows: 1_024,
+        packed_runs: Some(crate::concurrent::PackedRuns {
+            entry: 256,
+            pass_ends: 0,
+            rounds: 0,
+        }),
+        ..crate::concurrent::BackendRules::UNBATCHED
+    };
+    let (calls, chunks, answers) = seated_together_under(&words, (true, false), rules);
+    let entries = |call: &Vec<(u32, u64, usize, bool)>| -> Vec<(u32, usize)> {
+        call.chunk_by(|one, other| one.0 == other.0)
+            .map(|run| (run[0].0, run.iter().map(|chunk| chunk.2).sum()))
+            .collect()
+    };
+    assert_eq!(entries(&calls[0]), [(0, 256), (1, 256), (2, 256), (3, 256)]);
+    let longest = calls.iter().flat_map(entries).map(|entry| entry.1).max();
+    assert_eq!(longest, Some(256), "{calls:?}");
+    let (_, alone, alone_answers) = seated_together_in_calls_of(&words, false, false, 0);
+    assert_eq!((chunks, answers), (alone, alone_answers));
+}
+
+/// **A lone prompt's run is no burst** ([`crate::concurrent::PackedCut::burst_lead`]): its chunks are one seat's, so its first call
+/// carries as many as fit, where a burst's head goes a chunk ahead.
+///
+/// **Mutation caught.** Every chunk counted as a waiting seat: the first call is one chunk.
+#[test]
+fn a_lone_prompts_run_leads_no_burst() {
+    let rules = crate::concurrent::BackendRules {
+        prefill_call_rows: 1_024,
+        packed_runs: Some(WHOLE_RUNS),
+        packed_cut: Some(crate::concurrent::PackedCut {
+            runs: 4,
+            least: 32,
+            seats: 4,
+            burst_lead: usize::MAX,
+            led_whole: usize::MAX,
+        }),
+        ..crate::concurrent::BackendRules::UNBATCHED
+    };
+    let (lone, ..) = seated_together_under(&[100], (true, false), rules);
+    assert!(lone[0].len() > 1, "{lone:?}");
+    let (burst, ..) = seated_together_under(&[100, 100], (true, false), rules);
+    assert_eq!(burst[0].len(), 1, "{burst:?}");
+}
+
+/// **A slice is handed on to the prompt the next call begins with** ([`crate::concurrent::PackedRuns`]): the oldest and longest prompt has
+/// one chunk left, a short one is written, and the order names a prompt of the size between, which does not fit what the
+/// slice has left. The slice ends there; the rest of the oldest, which would fit, comes after it.
+///
+/// **Mutation caught.** The hand-on asked of the prompt with the fewest tokens left: the slice goes on, and its next call
+/// begins the prompt that does not fit.
+#[test]
+fn a_slice_is_handed_on_to_the_prompt_the_next_call_begins() {
+    let steps = ScriptedSteps::new(Vec::new())
+        .holding(vec![vec![0, 1, 0, 1]; 3])
+        .pausing_prefill(Duration::from_millis(100))
+        .on_virtual_time()
+        .packing_prefill();
+    let mut world = ConcurrentWorld::over(steps).expect("a three-seat world");
+    world.serving.set_rules(&crate::concurrent::BackendRules {
+        prefill_call_rows: 128,
+        packed_runs: Some(WHOLE_RUNS),
+        ..crate::concurrent::BackendRules::UNBATCHED
+    });
+    // a chunk a slice, until the oldest has its last one left
+    world.serving.set_prefill_slice(Duration::from_millis(50));
+    let written = |world: &ConcurrentWorld| world.steps.borrow().prefill_calls.len();
+    world
+        .seat(&prompt_of(180))
+        .expect("the oldest, over 1,024 tokens");
+    while written(&world) < 8 {
+        world.advance().expect("the oldest is written");
+    }
+    let left = world.serving.prompt_run_for_test(4);
+    assert_eq!(left.len(), 1, "one chunk of the oldest is left: {left:?}");
+    world.seat(&prompt_of(15)).expect("the short one");
+    world
+        .seat(&prompt_of(75))
+        .expect("the one between, four chunks");
+    world.serving.set_prefill_slice(Duration::from_millis(350));
+    let before = written(&world);
+    while written(&world) == before {
+        world.advance().expect("a turn");
+    }
+    let heads: Vec<u32> = world.steps.borrow().prefill_calls[before..]
+        .iter()
+        .map(|call| call[0].0)
+        .collect();
+    assert_eq!(heads, [1], "the slice ends behind the short prompt");
+    drain(&mut world);
+    let order: Vec<u32> = world.steps.borrow().prefill_calls[before..]
+        .iter()
+        .map(|call| call[0].0)
+        .collect();
+    assert_eq!(order, [1, 2, 2, 2, 2, 0], "by size, then the oldest");
 }
 
 /// **A refused call is not a refused slice**: every seat then writes its own chunk, and the

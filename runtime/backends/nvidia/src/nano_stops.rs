@@ -143,10 +143,10 @@ impl NanoSession {
 
     /// What tells the time of a pass over `runs`.
     fn pass_rows(&self, runs: &[SeatRows<'_>]) -> WalkRows {
-        WalkRows {
-            count: rows_of(runs),
-            selects: runs.iter().any(|run| self.position(run.seat) >= PICKS),
-        }
+        WalkRows::of(
+            runs.iter()
+                .map(|run| (self.position(run.seat), run.tokens.len())),
+        )
     }
 
     /// The seat, the first position and the rows of each run.
@@ -194,7 +194,7 @@ impl NanoSession {
         // A copy, because an operator takes the whole session.
         let mut times = self.stops.times;
         let told = self.pass_rows(runs);
-        let mut clock = until.map(|until| Clock::begins(until, told, &mut times, Instant::now()));
+        let mut clock = until.map(|_| Clock::begins(until, told, &mut times, Instant::now()));
         let scores = usize::from(!scored.is_empty());
         let first = ran;
         if clock.is_some() {

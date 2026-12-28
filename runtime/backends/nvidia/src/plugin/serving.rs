@@ -466,7 +466,8 @@ pub(crate) trait StepEngine {
         false
     }
     /// **The prompt chunks of one call**, one a seat: to their end, or under a `budget` until a layer's end near it, which
-    /// answers `true` with nothing committed, and the same call goes on from there. Another call gives the stopped one up.
+    /// answers that it stopped, with nothing committed, and the same call goes on from there. Another call gives the stopped
+    /// one up.
     /// At the end [`Self::logits`]`(j)` and [`Self::greedy_picks`] answer the last row of the `j`-th chunk of `deciding`.
     ///
     /// # Errors
@@ -476,7 +477,7 @@ pub(crate) trait StepEngine {
         _runs: &[crate::engine::MixedRun<'_>],
         _deciding: &[usize],
         _budget: Option<std::time::Duration>,
-    ) -> Result<bool, EngineError> {
+    ) -> Result<crate::engine::PromptReturn, EngineError> {
         Err("this engine packs no prompt chunks".into())
     }
     /// Whether the engine can run runs of different lengths in one pass ([`Self::step_runs`]): a hybrid engine with
@@ -1945,8 +1946,8 @@ impl StepEngine for Engine {
         runs: &[crate::engine::MixedRun<'_>],
         deciding: &[usize],
         budget: Option<std::time::Duration>,
-    ) -> Result<bool, EngineError> {
-        Self::step_prompts(self, runs, deciding, budget)
+    ) -> Result<crate::engine::PromptReturn, EngineError> {
+        Self::step_prompts(self, runs, deciding, budget).map(crate::engine::PromptReturn::of)
     }
 
     fn drop_prompt_cut(&mut self, slot: usize) {
@@ -7313,6 +7314,8 @@ mod tests {
         /// stands stopped, each chunk's seat, first position and rows, with the stops it has left.
         prompt_stops: Option<usize>,
         stopped: Option<(Vec<[usize; 3]>, usize)>,
+        /// It stops a call that was given no budget too, as no engine may, and its wide passes are such calls.
+        stops_unasked: bool,
         /// The position whose row the card has no room for ([`StepEngine::has_room_for`]).
         no_room_at: Option<usize>,
         /// An engine that reads image rows in place, on card zero: the rows named for the next call, and what each pass had.
@@ -8029,6 +8032,16 @@ mod tests {
             pieces: &[usize],
             _headless: bool,
         ) -> Result<(), EngineError> {
+            if self.stops_unasked {
+                let tokens: Vec<u32> = rows.iter().map(|row| row.token).collect();
+                let run = crate::engine::MixedRun {
+                    slot: rows[0].slot,
+                    first: rows[0].position,
+                    tokens: &tokens,
+                    decode: false,
+                };
+                self.step_prompts(&[run], &[], None)?.whole()?;
+            }
             self.wide_passes.push(pieces.to_vec());
             self.step(rows, rows.len())
         }
@@ -9136,7 +9149,8 @@ mod tests {
             runs: &[crate::engine::MixedRun<'_>],
             deciding: &[usize],
             budget: Option<std::time::Duration>,
-        ) -> Result<bool, EngineError> {
+        ) -> Result<crate::engine::PromptReturn, EngineError> {
+            use crate::engine::PromptReturn;
             let goes_on = self.resumes_prompts(runs, deciding);
             self.placed_passes.extend(self.placed.clone());
             let left = self
@@ -9145,9 +9159,9 @@ mod tests {
                 .filter(|_| goes_on)
                 .map(|(_, left)| left);
             let left = left.or(self.prompt_stops).unwrap_or(0);
-            if budget.is_some() && left > 0 {
+            if (budget.is_some() || self.stops_unasked) && left > 0 {
                 self.stopped = Some((places(runs), left - 1));
-                return Ok(true);
+                return Ok(PromptReturn::Stopped);
             }
             let ends = runs.iter().scan(0, |end, run| {
                 *end += run.tokens.len() as u32;
@@ -9155,7 +9169,7 @@ mod tests {
             });
             let ends: Vec<_> = ends.collect();
             let heads: Vec<_> = deciding.iter().map(|&run| ends[run]).collect();
-            self.step_runs(runs, &heads).map(|()| false)
+            self.step_runs(runs, &heads).map(|()| PromptReturn::Ended)
         }
 
         fn step_runs(
@@ -15551,6 +15565,39 @@ mod tests {
         let mut unasked = served(5, 20, 16);
         unasked.engine.prompt_stops = Some(2);
         assert_eq!(ask(&mut unasked, 0), (row, 3, None));
+    }
+
+    /// **A stop that nobody allowed is refused, and no chunk counts for written**: an engine that stops a call without a budget,
+    /// whether the run's chunks cross as one wide pass or a call packs the prompts of two seats.
+    ///
+    /// **Mutation:** drop the engine's word ([`crate::engine::PromptReturn`]): the run answers three chunks written and its seat
+    /// stands behind rows that no layer has finished (the coordinator's review of 2026-12-28).
+    #[test]
+    fn a_stop_without_a_budget_moves_no_seat_and_counts_no_chunk() {
+        let mut served = served(5, 20, 16);
+        served.engine.wide_words = vec![32, 64];
+        served.engine.prompt_stops = Some(1);
+        served.engine.stops_unasked = true;
+        let chunks = [
+            chunk_of(0, false, 0, 16, 1),
+            chunk_of(0, false, 16, 16, 5),
+            chunk_of(0, true, 32, 3, 9),
+        ];
+        let mut row = vec![0.0f32; VOCABULARY];
+        let (written, stopped) = served.prefill_chunk_run_cut(&chunks, &mut [&mut row], 0);
+        assert_eq!(written, 0);
+        assert!(stopped.is_some_and(|refusal| !matches!(refusal, NvidiaRefusal::StepInFlight(_))));
+        assert_eq!(served.seats().held(0), 0);
+        assert!(served.engine.wide_passes.is_empty() && served.engine.calls.is_empty());
+
+        served.engine.stopped = None;
+        let packed = [chunk_of(1, true, 0, 3, 5), chunk_of(2, true, 0, 4, 2)];
+        let mut rows = [vec![0.0f32; VOCABULARY], vec![0.0f32; VOCABULARY]];
+        let mut views: Vec<&mut [f32]> = rows.iter_mut().map(Vec::as_mut_slice).collect();
+        let refused = served.prefill_rows(&packed, &mut views);
+        assert!(refused.is_err_and(|refusal| !matches!(refusal, NvidiaRefusal::StepInFlight(_))));
+        assert_eq!([1, 2].map(|seat| served.seats().held(seat)), [0, 0]);
+        assert!(served.engine.calls.is_empty());
     }
 
     /// **A packed prompt call names its image rows where they lie** to an engine that reads them there, beside the text of

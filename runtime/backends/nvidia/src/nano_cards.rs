@@ -8,8 +8,8 @@
 //! are the same. A group says no to those that it has no part for.
 
 use crate::driver::{Card, DeviceBuffer, PinnedBuffer};
-use crate::engine::EngineError;
 use crate::engine::pages::PageTake;
+use crate::engine::{EngineError, PromptReturn};
 use crate::nano_arena::{
     HeadInput, HeadPick, NanoSpan, PageCopy, Readout, SeatRows, SpanRow, SpanRun,
 };
@@ -171,8 +171,8 @@ impl NanoCards {
         chunks: &[SeatRows<'_>],
         scored: &[usize],
         budget: Option<Duration>,
-    ) -> Result<bool, EngineError> {
-        both!(self.prompt(chunks, scored, budget))
+    ) -> Result<PromptReturn, EngineError> {
+        both!(self.prompt(chunks, scored, budget)).map(PromptReturn::of)
     }
 
     pub(crate) fn prompt_picks(&mut self) -> Result<Vec<[u32; 4]>, EngineError> {

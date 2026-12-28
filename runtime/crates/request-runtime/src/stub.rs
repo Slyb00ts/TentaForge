@@ -206,10 +206,10 @@ pub trait FlowBackend {
         false
     }
 
-    /// **Whether another request waits for the handle that this one publishes at `through`**: it has no seat yet and takes its
-    /// beginning from there. `false` from any backend that keeps nobody waiting, the default.
-    fn awaited_at(&self, _through: u64) -> bool {
-        false
+    /// **The positions another request gains that was told to wait for a handle this one publishes inside a run** from
+    /// position `_from` to `_through`, neither end counted; zero where nobody waits for one there.
+    fn waited_for_inside(&self, _from: u64, _through: u64) -> usize {
+        0
     }
 
     /// **Takes back a row this backend answered, once the step that read it is over.**

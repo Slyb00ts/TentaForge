@@ -7879,6 +7879,74 @@ fn a_rider_pick_past_the_vocabulary_refuses_the_mixed_call() {
     fixture.shutdown();
 }
 
+/// **Consecutive chunks of one prompt cross as one entry of a packed call, beside another seat's**, and each is held for the
+/// seat's own prefill in turn: the last one's row is the row the whole entry answers, and nothing is dispatched again. A
+/// chunk that does not begin where the one before it ends is refused, and so is one without tokens or past the last position,
+/// which the joined entry would hide: nothing is dispatched and nothing held.
+///
+/// **Mutations caught.** The chunks not admitted before they are joined: an empty one counts as prepared. The entry's decision read from its first chunk: it answers no row. The entry held as one chunk: the
+/// seat's first prefill finds another.
+#[test]
+fn chunks_of_one_prompt_cross_as_one_entry_and_are_taken_one_by_one() {
+    let vocab = 8;
+    let (mut fixture, mut executor, _binding) = create_model_bound_executor_with_seats(vocab, 2);
+    let seats = [0, 1].map(RequestSlotId::new);
+    for slot in seats {
+        assert_eq!(executor.reserve_seat(slot, 64).expect("an answer"), None);
+    }
+    let chunk = |slot, first_position, tokens: &[u32], decides| crate::execute::PrefillChunk {
+        slot,
+        first_position,
+        tokens: tokens.to_vec(),
+        decides,
+        prompt_end: 5,
+    };
+    let before = fixture::prefill_batches().len();
+    let apart = [
+        chunk(seats[0], 0, &[1, 2], false),
+        chunk(seats[0], 3, &[4, 5], true),
+    ];
+    assert!(executor.prepare_prefill_batch(&apart).is_err());
+    let empty = [
+        chunk(seats[0], 0, &[], false),
+        chunk(seats[0], 0, &[1, 2, 3, 4, 5], true),
+    ];
+    assert!(executor.prepare_prefill_batch(&empty).is_err());
+    let past = [
+        chunk(seats[0], u64::MAX, &[1, 2], false),
+        chunk(seats[0], 1, &[3, 4, 5, 6], true),
+    ];
+    assert!(executor.prepare_prefill_batch(&past).is_err());
+    assert_eq!(fixture::prefill_batches().len(), before);
+    let run = [
+        chunk(seats[0], 0, &[1, 2], false),
+        chunk(seats[0], 2, &[3, 4], false),
+        chunk(seats[0], 4, &[5], true),
+        chunk(seats[1], 0, &[6, 7], false),
+    ];
+    assert_eq!(executor.prepare_prefill_batch(&run).expect("a call"), 4);
+    assert_eq!(
+        fixture::prefill_batches()[before..],
+        [vec![(0, 0, 5, true), (1, 0, 2, false)]]
+    );
+    for (first, tokens) in [(0, &[1, 2][..]), (2, &[3, 4])] {
+        let held = executor.prefill(seats[0], tokens, first, false);
+        assert!(held.expect("the held chunk").is_none());
+    }
+    let row = executor.prefill(seats[0], &[5], 4, true);
+    let row = row.expect("the held chunk").expect("a deciding row");
+    let whole = fixture::fixture_prefill_row(0, 0, &[1, 2, 3, 4, 5], 0, vocab as usize);
+    assert_eq!(bits_of(&row), bits_of(&whole));
+    let second = executor.prefill(seats[1], &[6, 7], 0, false);
+    assert!(second.expect("the other seat's chunk").is_none());
+    assert_eq!(
+        fixture::prefill_batches().len(),
+        before + 1,
+        "dispatched again"
+    );
+    fixture.shutdown();
+}
+
 /// **A call naming a seat twice, or a seat still holding a chunk, is refused before it crosses**,
 /// and holds nothing.
 ///

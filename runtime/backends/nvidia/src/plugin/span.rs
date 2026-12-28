@@ -2652,10 +2652,12 @@ impl StepEngine for NvidiaResidentEngine {
         runs: &[crate::engine::MixedRun<'_>],
         deciding: &[usize],
         budget: Option<std::time::Duration>,
-    ) -> Result<bool, EngineError> {
+    ) -> Result<crate::engine::PromptReturn, EngineError> {
         match self {
             Self::Nano(engine) => engine.step_prompts(runs, deciding, budget),
-            Self::Card(engine) => engine.step_prompts(runs, deciding, budget),
+            Self::Card(engine) => engine
+                .step_prompts(runs, deciding, budget)
+                .map(crate::engine::PromptReturn::of),
             _ => Err("this engine packs no prompt chunks".into()),
         }
     }

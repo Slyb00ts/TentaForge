@@ -54,6 +54,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tenta_core_types::ContentHash;
 use tenta_execution_artifact::{ManifestTensorDescriptor, nemochonk_branches};
+use tenta_schedule::nemochonk::{BlockTimes, Clock, WalkRows};
 use tenta_tensor_parallel::nemochonk::NanoRankLayout;
 use tenta_tensor_parallel::nemochonk::pass::{NanoPassShare, NanoPassShares};
 
@@ -65,8 +66,11 @@ const PICKED: usize = 10;
 /// Bytes of a latent row in codes, and of a line of an expert or of a part of a sum.
 const CODED: usize = int8_row_bytes(LATENT);
 const LINE: usize = 4 * LATENT;
-/// Layers that the host queues ahead of the last one that a card has ended.
-const AHEAD: usize = 2;
+/// The ends of layers that the host still reads: of the one that runs, of the one that it queues behind it, and of the one before
+/// both, where the first began.
+const ENDS: usize = 3;
+/// What a pass costs beside its rows, in rows, against one of up to twice as many.
+const PASS_ROWS: usize = 256;
 
 /// Whether the layer ahead of this one is sparse without experts: nothing of it comes back to the owners, so nothing else says
 /// that its planes have been handed out and read.
@@ -89,6 +93,17 @@ fn stretches(left: impl IntoIterator<Item = (usize, u64)>) -> Vec<(Range<usize>,
         }
     }
     all
+}
+
+/// How far a call has walked a pass: up to the layer it stopped in front of, or to its end, whose last layer was done then.
+enum Walked {
+    Stopped(usize),
+    Ended(Instant),
+}
+
+/// One where the pass leaves readouts for the head, which takes longer behind the last layer, and zero where it leaves none.
+fn scored(head: Option<&GroupHead>, runs: &[WideRun<'_>]) -> usize {
+    usize::from(head.is_some() && runs.iter().any(|run| !run.left.is_empty()))
 }
 
 fn invalid() -> EngineError {
@@ -343,7 +358,8 @@ struct WideRank {
     /// The embeddings of the card's own rows of each lane.
     embedded: Vec<PinnedBuffer>,
     marks: Vec<Marks>,
-    /// The ends of the last layers that the host has queued, each in the place of its number among [`AHEAD`].
+    /// Where the card stood in front of the last layers that the host has queued and behind them, in front of a layer in the place
+    /// of its number among [`ENDS`].
     ends: Vec<Event>,
 }
 
@@ -354,14 +370,23 @@ pub(super) struct Wide {
     /// The most rows that a card owns in a lane.
     own: usize,
     /// A pass that stopped in front of a layer, with everything of the layers behind it done.
-    stands: Option<(Cut, Pace)>,
-    /// The rows of the last pass and its longest layer.
-    paced: (usize, Duration),
+    stands: Option<(Cut, usize)>,
+    /// What each layer took in the last passes.
+    times: BlockTimes,
+    /// What followed the last layer of the last pass that ended, for one that left no readout and one that did ([`scored`]).
+    closing: [Duration; 2],
     /// A pass stopped where nobody can go on.
     lost: bool,
     /// When the host began each layer of the last pass, and when the pass had ended, for a look at what the cards did.
     #[cfg(test)]
     pub turns: Vec<std::time::SystemTime>,
+    /// Of every layer of the last pass that ended: what the times of the passes before foretold, and what it took. Behind them, as
+    /// if it were one more layer, what comes behind the last one.
+    #[cfg(test)]
+    pub foretold: Vec<(usize, Option<Duration>, Duration)>,
+    /// The layer that the next pass that comes to it fails in front of, with the layers before it queued.
+    #[cfg(test)]
+    pub fails: Option<usize>,
     /// What the next pass leaves of every row, where a test asks for it.
     #[cfg(test)]
     pub seen: Option<Seen>,
@@ -369,21 +394,6 @@ pub(super) struct Wide {
     /// the same parts leaves.
     #[cfg(test)]
     pub order: [usize; tenta_tensor_parallel::nemochonk::group::SUM_PARTS],
-}
-
-/// The layer that a pass goes on with, and the longest time from the end of one of its layers to that of the next.
-#[derive(Clone, Copy, Default)]
-struct Pace {
-    layer: usize,
-    longest: Duration,
-    /// What it is taken for from the pass before, until its own layers take longer.
-    expected: Duration,
-}
-
-impl Pace {
-    fn most(&self) -> Duration {
-        self.longest.max(self.expected)
-    }
 }
 
 /// The picks of a pass's rows and the sums of their experts by routed layer, and the readouts behind the last one.
@@ -575,7 +585,7 @@ impl Wide {
                 marks: (0..LANES)
                     .map(|_| Marks::new(card, cards.len()))
                     .collect::<Result<_, _>>()?,
-                ends: (0..AHEAD)
+                ends: (0..ENDS)
                     .map(|_| card.create_event())
                     .collect::<Result<_, _>>()?,
                 share,
@@ -586,10 +596,15 @@ impl Wide {
             shares,
             own,
             stands: None,
-            paced: (1, Duration::ZERO),
+            times: BlockTimes::over(PASS_ROWS),
+            closing: [Duration::ZERO; 2],
             lost: false,
             #[cfg(test)]
             turns: Vec::new(),
+            #[cfg(test)]
+            foretold: Vec::new(),
+            #[cfg(test)]
+            fails: None,
             #[cfg(test)]
             seen: None,
             #[cfg(test)]
@@ -635,15 +650,11 @@ impl Wide {
         {
             return Err(invalid());
         }
-        let (cut, pace) = self.stands.take().unwrap_or_else(|| {
+        let (cut, from) = self.stands.take().unwrap_or_else(|| {
             let lanes = self.shares.lanes(rows, self.own);
             let whole = |lane: &Vec<Range<usize>>| inside(&lengths, &whole(lane)).len();
             let runs = lanes.iter().map(whole).collect();
-            let pace = Pace {
-                expected: self.expected(rows),
-                ..Pace::default()
-            };
-            (Cut { runs, lanes }, pace)
+            (Cut { runs, lanes }, 0)
         });
         if cut.lanes.iter().flatten().map(Range::len).sum::<usize>() != rows {
             return Err(invalid());
@@ -652,23 +663,32 @@ impl Wide {
             (cards, embeddings, head),
             (runs, &lengths, blocks),
             &cut,
-            (pace, until),
+            (from, until),
         );
         // whatever was queued ends before anybody else uses the cards or their rooms
         let ended = self.rest();
         self.lost = true;
-        let stopped = ran?;
+        let ran = ran?;
         ended?;
         self.lost = false;
-        let (stopped, longest) = stopped;
-        self.paced = (rows, longest);
-        if let Some(pace) = stopped {
-            self.stands = Some((cut, pace));
-            return Ok(false);
-        }
+        let closes = match ran {
+            Walked::Stopped(layer) => {
+                self.stands = Some((cut, layer));
+                return Ok(false);
+            }
+            Walked::Ended(closes) => closes,
+        };
         #[cfg(test)]
         self.turns.push(std::time::SystemTime::now());
         self.poison(cards, (runs, &lengths), &cut)?;
+        let (closing, took) = (scored(head, runs), closes.elapsed());
+        #[cfg(test)]
+        self.foretold.push((
+            cards.first().map_or(0, |card| card.layers.len()),
+            Some(self.closing[closing]).filter(|told| !told.is_zero()),
+            took,
+        ));
+        self.closing[closing] = took;
         Ok(true)
     }
 
@@ -685,29 +705,44 @@ impl Wide {
         ended
     }
 
-    /// How long a layer of a pass of so many rows takes at most, by those of the pass before. A small pass has work of its own
-    /// that no row asks for.
-    fn expected(&self, rows: usize) -> Duration {
-        let (last, longest) = self.paced;
-        longest.mul_f64((rows as f64 / last as f64).clamp(0.25, 1.))
-    }
-
-    /// The least time a new pass of so many rows takes before it can stop: its embeddings, the first layer and those that are
-    /// queued behind it.
+    /// The least time a new pass of so many rows takes before it can stop: its runs placed, their embeddings and the first layer.
     pub fn first(&self, rows: usize) -> Duration {
-        self.expected(rows.min(self.most())) * (AHEAD as u32 + 1)
+        let rows = WalkRows {
+            count: rows.min(self.most()),
+            depth: None,
+        };
+        self.times.expected(0, rows).unwrap_or_default()
     }
 
-    /// Queue the layers from the one of `pace` on. The answer is the one in front of which the pass stops, and the longest layer.
+    /// Wait until every card stands in front of layer `mark`, and answer what the layer before it took the slowest.
+    fn waited(&self, mark: usize) -> Result<Duration, EngineError> {
+        let mut most = 0.0_f32;
+        for rank in &self.ranks {
+            let end = &rank.ends[mark % ENDS];
+            end.synchronize()?;
+            most = most.max(end.elapsed_ms_since(&rank.ends[(mark - 1) % ENDS])?);
+        }
+        Ok(Duration::from_secs_f32(most / 1e3))
+    }
+
+    /// Mark where every card stands in front of `layer`.
+    fn mark(&self, layer: usize) -> Result<(), DriverError> {
+        let mut ranks = self.ranks.iter();
+        ranks.try_for_each(|rank| rank.ends[layer % ENDS].record(None))
+    }
+
+    /// Queue the layers from `from` on. Where the pass stops every card stops in front of the same, because each hands the
+    /// others what they go on with. Behind the last layer the readouts leave, which the clock keeps time for ([`Self::closing`]).
     fn walk(
         &mut self,
         (cards, embeddings, head): (&[WideCard<'_>], &Embeddings, Option<&GroupHead>),
         (runs, lengths, blocks): (&[WideRun<'_>], &[usize], usize),
         cut: &Cut,
-        (mut pace, until): (Pace, Option<Instant>),
-    ) -> Result<(Option<Pace>, Duration), EngineError> {
-        let from = pace.layer;
-        let mut ended = Instant::now();
+        (from, until): (usize, Option<Instant>),
+    ) -> Result<Walked, EngineError> {
+        let begins = Instant::now();
+        // in front of what opens a pass: whoever waits for the first layer waits for that too
+        self.mark(from)?;
         if from == 0 {
             self.open(cards, (runs, lengths, blocks), cut)?;
         }
@@ -716,33 +751,35 @@ impl Wide {
         #[cfg(test)]
         if from == 0 {
             self.turns.clear();
+            self.foretold.clear();
         }
+        // A copy, because a layer takes the whole pass.
+        let mut times = self.times;
+        let rows = WalkRows::of(runs.iter().map(|run| (run.first, run.tokens.len())));
+        let mut clock = Clock::begins(until, rows, &mut times, begins);
+        let mut stopped = None;
         for id in from..layers {
-            // a pass that nobody has timed yet waits for each of its layers where it may have to stop
-            let behind = match until {
-                Some(_) if pace.most().is_zero() => 1,
-                _ => AHEAD,
-            };
-            if id >= from + behind {
-                for rank in &self.ranks {
-                    rank.ends[(id - behind) % AHEAD].synchronize()?;
-                }
-                let now = Instant::now();
-                // the first layer has the embeddings to bring
-                if id > behind {
-                    pace.longest = pace.longest.max(now - ended);
-                }
-                ended = now;
+            while let Some(mark) = clock.awaited(id) {
+                let took = self.waited(mark)?;
+                #[cfg(test)]
+                self.foretold
+                    .push((mark - 1, self.times.expected(mark - 1, rows), took));
+                clock.ends(Instant::now(), Some(took));
             }
-            // what may be queued still, and this layer
-            if id > from
-                && until.is_some_and(|until| Instant::now() + AHEAD as u32 * pace.most() > until)
-            {
-                pace.layer = id;
-                return Ok((Some(pace), pace.longest));
+            if id + 1 == layers {
+                clock.closes_in(self.closing[scored(head, runs)]);
+            }
+            if !clock.holds(id, id == from) {
+                stopped = Some(id);
+                break;
             }
             #[cfg(test)]
-            self.turns.push(std::time::SystemTime::now());
+            {
+                self.turns.push(std::time::SystemTime::now());
+                if self.fails.take_if(|layer| *layer == id).is_some() {
+                    return Err("a layer that fails".into());
+                }
+            }
             for lane in lanes.clone() {
                 if id == 0 {
                     self.embed(cards, embeddings, (runs, lengths), (lane, &cut.lanes[lane]))?;
@@ -778,9 +815,8 @@ impl Wide {
                 self.recur(cards, (runs, lengths), id, (lane, cut))?;
             }
             self.experts(cards, id, cut)?;
-            for rank in &self.ranks {
-                rank.ends[id % AHEAD].record(None)?;
-            }
+            self.mark(id + 1)?;
+            clock.runs(id, id + 1);
             #[cfg(test)]
             if matches!(nemochonk_branches(id), Some((_, 2))) {
                 for lane in lanes.clone() {
@@ -788,6 +824,8 @@ impl Wide {
                 }
             }
         }
+        // (the readouts of an ended pass are queued before anybody waits for its last layer)
+        let lanes = if stopped.is_some() { 0..0 } else { lanes };
         for lane in lanes {
             for index in 0..self.ranks.len() {
                 if self.ranks[index].owner.own(lane) == 0 {
@@ -817,7 +855,15 @@ impl Wide {
                 self.hand_out_readouts(head, (index, lane), &stretches(left))?;
             }
         }
-        Ok((None, pace.longest))
+        while let Some(mark) = clock.oldest() {
+            let took = self.waited(mark)?;
+            #[cfg(test)]
+            self.foretold
+                .push((mark - 1, self.times.expected(mark - 1, rows), took));
+            clock.ends(Instant::now(), Some(took));
+        }
+        self.times = times;
+        Ok(stopped.map_or_else(|| Walked::Ended(Instant::now()), Walked::Stopped))
     }
 
     /// Queue the copies of a card's readouts of a lane to their places on every card, each stretch as one. The other lane's rows

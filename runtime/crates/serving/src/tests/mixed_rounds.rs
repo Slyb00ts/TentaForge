@@ -620,6 +620,7 @@ fn a_prompt_in_pieces_gives_no_ring_room_to_the_queue() {
                 let ready = ChunkReady {
                     tokens: chunk - at % chunk,
                     grid: chunk,
+                    follows: false,
                 };
                 let round = Piece {
                     least: piece.beside(riders),

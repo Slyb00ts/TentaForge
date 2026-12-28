@@ -715,7 +715,9 @@ impl NanoSession {
         for cut in cuts.flat_map(super::context::split_selection) {
             let tokens = &rows.tokens[cut.start - start..cut.end - start];
             let scored: &[usize] = if scores && cut.end == end { &[0] } else { &[] };
-            self.walk_pass(&[SeatRows { tokens, ..rows }], (scored, &[]), None)?;
+            if !self.walk_pass(&[SeatRows { tokens, ..rows }], (scored, &[]), None)? {
+                return Err("a prompt pass without a budget stopped before its end".into());
+            }
         }
         Ok(())
     }

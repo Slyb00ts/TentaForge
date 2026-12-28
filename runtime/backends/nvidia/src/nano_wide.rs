@@ -136,6 +136,9 @@ impl Clock {
 pub(super) struct Wide {
     stopped: Option<Stopped>,
     paces: Paces,
+    /// The next walk fails behind so many steps, which are queued then.
+    #[cfg(test)]
+    fails: Option<usize>,
 }
 
 /// The rows of a wide pass, and what of them stays.
@@ -154,6 +157,12 @@ impl NanoSession {
     /// The most slices of a pass. One where every pass is a block.
     pub(in super::super) fn most_slices(&self) -> usize {
         self.ops.weights.prompt().slices
+    }
+
+    /// Let the next wide pass, or the one that stands, fail behind `steps` more steps.
+    #[cfg(test)]
+    pub(in super::super) fn fail_slices(&mut self, steps: usize) {
+        self.wide.fails = Some(steps);
     }
 
     /// Forget the wide pass that stands between two of its steps, where it has rows of the seat.
@@ -289,6 +298,10 @@ impl NanoSession {
                 if steps > 0 && !clock.holds(&self.wide.paces, step) {
                     break false;
                 }
+            }
+            #[cfg(test)]
+            if self.wide.fails.take_if(|behind| *behind == steps).is_some() {
+                return Err("a step that fails".into());
             }
             match (cut, next) {
                 (Some(_), _) => self.walk_slice(rows, &mut walk, &rest[..own], next)?,

@@ -357,6 +357,107 @@ fn a_longer_prompt_waits_for_the_run_that_stands() {
     assert_eq!(late.ended[0], (0, 6));
 }
 
+/// **A run that stands keeps its chunks though a prompt that arrives meanwhile wants a snapshot inside it** (ABI 93): it goes
+/// on to its end in its four segments, and the point inside is written past.
+///
+/// **Mutation caught.** The run made anew from the prompt's next chunks between two segments: it ends at the wanted point, is
+/// no longer the run the backend holds, and what was done is lost.
+#[test]
+fn a_snapshot_wanted_inside_a_run_that_stands_does_not_cut_it() {
+    let turn = |content: String| {
+        ServingRequest::generation(credential(), MODEL, vec![PromptTurn::of("user", &content)])
+    };
+    let shares = turn(format!("{}{}", "Witaj ".repeat(50), "Inny ".repeat(60)));
+    let steps = ScriptedSteps::new(Vec::new())
+        .holding(vec![vec![super::SCRIPT_END_OF_SEQUENCE]; 2])
+        .packing_prefill()
+        .stopping_runs(4)
+        .sharing_at_own_end();
+    let mut world = ConcurrentWorld::over(steps).expect("a world");
+    world.serving.set_rules(&crate::concurrent::BackendRules {
+        chunk_run: true,
+        run_word: 512,
+        run_segment: Some(Duration::from_millis(250)),
+        ..crate::concurrent::BackendRules::UNBATCHED
+    });
+    world
+        .seat(&turn("Witaj ".repeat(100)))
+        .expect("the long prompt");
+    world.advance().expect("the run's first segment");
+    let rows = |world: &ConcurrentWorld| {
+        // (the prompt has five chunks, and a run leaves no lone one behind it)
+        let run = world.serving.prompt_run_for_test(3);
+        run.iter().map(|chunk| chunk.tokens.len()).sum::<usize>()
+    };
+    let whole = rows(&world);
+    world.note(&shares);
+    world.note(&shares);
+    assert!(rows(&world) < whole, "a point inside the run is wanted now");
+    drain(&mut world);
+    let steps = world.steps.borrow();
+    let first = &steps.chunk_run_calls[0];
+    let wrote = first.iter().map(|chunk| chunk.2).sum::<usize>();
+    assert_eq!(
+        (first[0].1, wrote),
+        (0, whole),
+        "{:?}",
+        steps.chunk_run_calls
+    );
+    let segments = steps.run_offers.iter().filter(|offer| offer.0 == 0).count();
+    assert_eq!(
+        segments % 4,
+        0,
+        "no segment was lost: {:?}",
+        steps.run_offers
+    );
+}
+
+/// **A run that stands ends at the point a request was told to wait for inside it** (ABI 93): the run begins anew, ends there,
+/// and the request writes only what it does not share.
+///
+/// **Mutation caught.** The run kept as it was offered whoever waits: it is written past the point.
+#[test]
+fn a_run_that_stands_ends_where_a_request_waits_for_it() {
+    let turn = |content: String| {
+        ServingRequest::generation(credential(), MODEL, vec![PromptTurn::of("user", &content)])
+    };
+    let follower = turn(format!("{}{}", "Witaj ".repeat(50), "Inny ".repeat(60)));
+    let steps = ScriptedSteps::new(Vec::new())
+        .holding(vec![vec![super::SCRIPT_END_OF_SEQUENCE]; 2])
+        .packing_prefill()
+        .stopping_runs(4)
+        .sharing_at_own_end();
+    let mut world = ConcurrentWorld::over(steps).expect("a world");
+    world.serving.set_rules(&crate::concurrent::BackendRules {
+        chunk_run: true,
+        run_word: 512,
+        run_segment: Some(Duration::from_millis(250)),
+        ..crate::concurrent::BackendRules::UNBATCHED
+    });
+    world
+        .seat(&turn("Witaj ".repeat(100)))
+        .expect("the long prompt");
+    world.advance().expect("the run's first segment");
+    let refused = world.seat(&follower).err();
+    assert!(
+        matches!(
+            refused,
+            Some(ServingRefusal::PrefixLeaderPrefilling { positions: 256 })
+        ),
+        "{refused:?}"
+    );
+    while world.seat(&follower).is_err() {
+        world.advance().expect("the long prompt goes on");
+    }
+    drain(&mut world);
+    let steps = world.steps.borrow();
+    let first = &steps.chunk_run_calls[0];
+    let wrote = first.iter().map(|chunk| chunk.2).sum::<usize>();
+    assert_eq!((first[0].1, wrote), (0, 256), "{:?}", steps.chunk_run_calls);
+    let from = steps.wrote.iter().find(|wrote| wrote.0 == 1);
+    assert_eq!(from.expect("the follower's first row").1, 256);
+}
+
 /// **A run whose request leaves is not offered again** (ABI 93): the late prompt goes on alone, and the seat of the run is
 /// given back whole, as one that wrote nothing.
 ///

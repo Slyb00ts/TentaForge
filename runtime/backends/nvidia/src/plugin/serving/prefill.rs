@@ -26,7 +26,7 @@
 use std::time::{Duration, Instant};
 
 use super::{ServedModel, StepEngine, engine_failed, index};
-use crate::engine::{MixedRun, StepRow};
+use crate::engine::{MixedRun, PromptReturn, StepRow};
 use crate::plugin::error::{AfterEffect, NvidiaRefusal, NvidiaResult};
 use crate::plugin::seats::RoomRun;
 use tenta_device::plugin::repr::GreedyPickRepr;
@@ -673,8 +673,11 @@ impl<E: StepEngine> ServedModel<E> {
                     ))));
                 }
                 served.make_ring_room(seats.iter().copied())?;
-                let stopped = match road {
-                    Together::Mixed => served.engine.step_runs(&runs, &heads).map(|()| false),
+                let call = match road {
+                    Together::Mixed => served
+                        .engine
+                        .step_runs(&runs, &heads)
+                        .map(|()| PromptReturn::Ended),
                     Together::Prompts(budget) => {
                         // as on the road of passes by length: a call every chunk of which ends a ring before its
                         // prompt's end is passed over by the drafter
@@ -689,11 +692,17 @@ impl<E: StepEngine> ServedModel<E> {
                         served.engine.pass_over_drafter(over);
                         let stepped = served.engine.step_prompts(&runs, &deciding, budget);
                         served.engine.pass_over_drafter(false);
-                        stepped
+                        // no seat moves behind a stop that nobody allowed
+                        stepped.and_then(|call| {
+                            if budget.is_none() {
+                                call.whole()?;
+                            }
+                            Ok(call)
+                        })
                     }
                 }
                 .map_err(engine_failed("engine-step"))?;
-                if stopped {
+                if call.stopped() {
                     served.hold_image_rows(&images);
                     return Ok(None);
                 }

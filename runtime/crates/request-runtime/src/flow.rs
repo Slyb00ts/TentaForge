@@ -775,10 +775,9 @@ impl<S: StepCommitStore, B: FlowBackend> RequestFlow<S, B> {
     /// pinned chunks in order, each cut where [`Self::prefill_chunks`] would cut it, as the backend spells them; fewer
     /// where the prompt ends first or the backend cannot name one, empty where [`Self::pending_prefill`] is `None`. The
     /// run ends with the chunk ending where the backend publishes a handle ([`crate::stub::FlowBackend::publishes_at`]):
-    /// the seat stands exactly there when that chunk lands. With `past` it goes on behind one: a run that a device has begun
-    /// is named as it was, whatever has been asked of the backend since.
+    /// the seat stands exactly there when that chunk lands.
     #[must_use]
-    pub fn pending_prefill_run(&self, most: usize, past: bool) -> Vec<crate::stub::PendingPrefill> {
+    pub fn pending_prefill_run(&self, most: usize) -> Vec<crate::stub::PendingPrefill> {
         let mut run = Vec::new();
         if self.cancelled || self.outcome.is_some() {
             return run;
@@ -792,21 +791,18 @@ impl<S: StepCommitStore, B: FlowBackend> RequestFlow<S, B> {
             };
             run.push(chunk);
             from = to;
-            if !past && self.backend.publishes_at(to as u64) {
+            if self.backend.publishes_at(to as u64) {
                 break;
             }
         }
         run
     }
 
-    /// **Whether another request waits for a handle that ends inside this flow's next `chunks` prefill chunks**, before the last
-    /// one's end ([`crate::stub::FlowBackend::awaited_at`]): a run of them would write past it.
+    /// What another request gains that waits for a handle published inside a run from `from` to `through`
+    /// ([`crate::stub::FlowBackend::waited_for_inside`]).
     #[must_use]
-    pub fn is_awaited_within(&self, chunks: usize) -> bool {
-        let run = self.pending_prefill_run(chunks, true);
-        run.iter()
-            .skip(1)
-            .any(|chunk| self.backend.awaited_at(chunk.first_position))
+    pub fn waited_for_inside(&self, from: u64, through: u64) -> usize {
+        self.backend.waited_for_inside(from, through)
     }
 
     /// Reads what the request's own text proposes for the next step, where [`Self::pending_draft`] would ask for a draft.

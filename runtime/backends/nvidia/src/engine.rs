@@ -38,6 +38,7 @@ pub(crate) mod pool_device;
 #[cfg(test)]
 mod prompt_class_tests;
 pub(crate) mod prompt_cut;
+mod prompt_return;
 mod runs;
 pub(crate) mod staged_reads;
 pub(crate) mod tier_store;
@@ -69,6 +70,7 @@ pub(crate) use held::held_allocations;
 pub use held::held_bytes;
 pub(crate) use held::step_zeros;
 pub use held::weights_on_card_bytes;
+pub(crate) use prompt_return::PromptReturn;
 pub use runs::{MIXED_ROW_QUANTUM, MixedRun};
 pub use verify::{
     ALLOCATION_GRANULE, SpeculativeRun, VERIFY_LANES, VERIFY_LANES_ARE_RECORDS, VERIFY_MAX_TOKENS,

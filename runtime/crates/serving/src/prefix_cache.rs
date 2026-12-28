@@ -1018,8 +1018,8 @@ struct PrefixLeader {
     /// **When its prompt last advanced** (its seating, then every position it writes): [`PREFIX_LEADER_PATIENCE`]'s clock.
     progressed: std::time::Instant,
     /// **The owed points a newcomer was put off for** (TF-P02-133): published when they land,
-    /// whatever the tree has seen of prompts, because a request is waiting for them.
-    wanted: Vec<usize>,
+    /// whatever the tree has seen of prompts, because a request is waiting for them; and the most positions one gains.
+    wanted: Vec<(usize, usize)>,
 }
 
 /// **A leader whose prompt a newcomer waits for, as [`SharedPrefixes::lead`] registers it.**
@@ -1891,7 +1891,11 @@ impl SharedPrefixes {
         if ends_here {
             return Weight::Skip;
         }
-        if self.is_waited_for(leader, point) {
+        if self
+            .leaders
+            .iter()
+            .any(|held| held.id == leader && held.wanted.iter().any(|(at, _)| *at == point))
+        {
             return Weight::Wanted;
         }
         // What other prompts than this one could attach at `at`: this one is counted wherever it
@@ -1939,21 +1943,21 @@ impl SharedPrefixes {
         self.counts.publish_skipped = self.counts.publish_skipped.saturating_add(1);
     }
 
-    /// **Whether a newcomer was put off for the handle that leader `id` publishes at `point`** ([`Self::want_from_leaders`]).
-    #[must_use]
-    pub fn is_waited_for(&self, id: u64, point: usize) -> bool {
-        let mut leaders = self.leaders.iter();
-        leaders.any(|leader| leader.id == id && leader.wanted.contains(&point))
+    /// **A point is not published because its seat was written past it**: a request may have been put off for it while the
+    /// run lay on the device, so the epoch moves and it is asked again.
+    pub fn publication_passed(&mut self) {
+        self.publication_skipped();
+        self.leader_epoch = self.leader_epoch.wrapping_add(1);
     }
 
     /// **Marks `positions` wanted of every in-flight leader of `scope` that owes it and shares it
     /// with `tokens`** (TF-P02-133): a newcomer was put off for it, so the leader publishes it when
-    /// it lands whatever else the tree has seen.
+    /// it lands whatever else the tree has seen. `gain` are the positions the newcomer has not got without it.
     pub fn want_from_leaders(
         &mut self,
         (scope, root): (PrefixScope, BlockKey),
         tokens: &[u32],
-        positions: usize,
+        (positions, gain): (usize, usize),
     ) {
         for leader in &mut self.leaders {
             if leader.key != (scope, root) || !leader.owed.contains(&positions) {
@@ -1965,10 +1969,27 @@ impl SharedPrefixes {
                     .get(..positions)
                     .is_some_and(|theirs| theirs == mine)
             });
-            if shares && !leader.wanted.contains(&positions) {
-                leader.wanted.push(positions);
+            if !shares {
+                continue;
+            }
+            match leader.wanted.iter_mut().find(|(at, _)| *at == positions) {
+                Some((_, most)) => *most = gain.max(*most),
+                None => leader.wanted.push((positions, gain)),
             }
         }
+    }
+
+    /// **What a newcomer gains that was put off for a point leader `id` still owes** past `from` and short of `through`
+    /// ([`Self::want_from_leaders`]): the most of them, zero where nobody waits for one there.
+    #[must_use]
+    pub(crate) fn put_off_inside(&self, id: u64, from: usize, through: usize) -> usize {
+        let leader = self.leaders.iter().find(|leader| leader.id == id);
+        leader.map_or(0, |leader| {
+            let inside = leader.wanted.iter().filter(|(point, _)| {
+                *point > from && *point < through && leader.owed.contains(point)
+            });
+            inside.map(|(_, gain)| *gain).max().unwrap_or(0)
+        })
     }
 
     /// A branch-point publication landed.
@@ -2210,7 +2231,7 @@ impl SharedPrefixes {
         let point = tokens.len();
         if self.leaders.iter().any(|leader| {
             leader.key == (scope, root)
-                && leader.wanted.contains(&point)
+                && leader.wanted.iter().any(|(at, _)| *at == point)
                 && leader.tokens.get(..point) == Some(tokens)
         }) {
             self.awaited_handles
@@ -3319,7 +3340,7 @@ mod tests {
         };
         let id = cache.lead(key, plan, std::time::Instant::now());
         assert!(!want(&cache, key, &keys, &prompt, 512, id));
-        cache.want_from_leaders(key, &prompt, 512);
+        cache.want_from_leaders(key, &prompt, (512, 512));
         assert!(want(&cache, key, &keys, &prompt, 512, id));
         assert!(!want(&cache, key, &keys, &prompt, 256, id));
         // Another leader's number is not this one's.
@@ -3540,7 +3561,7 @@ mod tests {
         let start = std::time::Instant::now();
         let _leader = tree.lead(key, plan, start);
         let question: Vec<u32> = (0..512).chain(9_000..9_040).collect();
-        tree.want_from_leaders(key, &question, 512);
+        tree.want_from_leaders(key, &question, (512, 512));
         let held = tree.mint();
         let gone = tree.published(key, &document, held);
         assert!(gone.is_empty());

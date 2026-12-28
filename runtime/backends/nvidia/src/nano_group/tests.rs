@@ -151,6 +151,9 @@ fn loaded<L: Upload, T>(
     made
 }
 
+/// The blocks of the window that a server gives a seat of this model.
+const SERVED_WINDOW: usize = 1 << 16;
+
 fn seats_of(seats: usize, positions: usize) -> NanoSeatPlaces {
     let window = positions / BLOCK_POSITIONS;
     NanoSeatPlaces {
@@ -930,6 +933,185 @@ fn cards_with_uneven_shares_leave_the_states_of_equal_ones() {
     }
 }
 
+/// **A prompt whose passes stop leaves the bits of one that never stops**, in front of every layer of some passes and wherever a
+/// budget ends in the others, over four cards and over three, as deep as 200,000 positions. Printed with it: what the times of
+/// the passes before foretold of a pass at three depths and what it took, and how far a call ran past its budget.
+#[test]
+#[ignore = "opens the first four cards and reads the whole MXFP4 model twice"]
+fn passes_that_stop_leave_the_bits_of_whole_ones_at_any_depth() {
+    use std::time::Duration;
+    const PASSES: usize = 25;
+    const PASS: usize = 8192;
+    /// The passes that are timed: they end at 8K, 32K and 200K.
+    const TIMED: [usize; 3] = [0, 3, PASSES - 1];
+    let (words, _) = text();
+    let words: Vec<_> = words.iter().copied().cycle().take(PASSES * PASS).collect();
+    let ms = |time: Duration| time.as_secs_f64() * 1e3;
+    for count in [4, 3] {
+        let shares = NanoPassShares::equal(count).unwrap();
+        let heads: Vec<_> = shares.ranks().iter().map(|own| own.heads.len()).collect();
+        let mut alone = WideAlone::open(&shares, 2, words.len());
+        // three cards take two rows fewer
+        let most = alone.wide.most().min(PASS) / 16 * 16;
+        let same = |alone: &WideAlone| {
+            let own = alone.own.iter().zip(&heads);
+            let records: Vec<_> = own.map(|(own, &n)| (&own.0, n)).collect();
+            let [whole, cut] = [0, 1].map(|slot| states(&records, slot));
+            let mut both = whole.iter().zip(&cut);
+            assert!(whole.iter().any(|x| *x != 0.0) && whole.iter().all(|x| x.is_finite()));
+            both.all(|(a, b)| a.to_bits() == b.to_bits())
+        };
+        // passes of two depths that share a time: what is foretold of the longest layer must not run away
+        let mut longest = Vec::new();
+        for turn in 0..20 {
+            let first = [3076, 7076][turn % 2];
+            alone.walk([0, 2], first, &words[first..first + 1024], None);
+            let layers = alone.wide.foretold.iter();
+            let told = layers.filter_map(|&(_, told, took)| Some((ms(told?), ms(took))));
+            longest.extend(told.max_by(|a, b| a.0.total_cmp(&b.0)));
+        }
+        eprintln!(
+            "{count} cards, 1,024 rows that end at 4,100 and at 8,100 in turn, the longest foretold and what it took: {longest:.1?}"
+        );
+        let (mut stops, mut over) = (0, Vec::new());
+        for (pass, tokens) in words.chunks(most).take(PASSES).enumerate() {
+            let first = pass * most;
+            if TIMED.contains(&pass) {
+                for turn in ["first", "second", "third"] {
+                    let took = alone.walk([0, 2], first, tokens, None);
+                    let layers = &alone.wide.foretold;
+                    let told: Vec<_> = layers
+                        .iter()
+                        .filter_map(|&(id, told, took)| Some((id, ms(told?), ms(took))))
+                        .collect();
+                    let sum = |of: fn(&(usize, f64, f64)) -> f64| told.iter().map(of).sum::<f64>();
+                    let apart = |a: &(usize, f64, f64)| a.2 - a.1;
+                    let late = told.iter().max_by(|a, b| apart(a).total_cmp(&apart(b)));
+                    let early = told.iter().min_by(|a, b| apart(a).total_cmp(&apart(b)));
+                    eprintln!(
+                        "{count} cards, {turn} pass of {most} rows behind {first}: {:.1} ms, {} of {} layers foretold, {:.1} ms of them \
+                         and {:.1} taken; latest {late:.1?}, earliest {early:.1?}",
+                        ms(took[0]),
+                        told.len(),
+                        layers.len(),
+                        sum(|own| own.1),
+                        sum(|own| own.2),
+                    );
+                }
+            }
+            // how the longest layer behind a long text follows the rows of the pass
+            if pass == PASSES - 1 {
+                for rows in [2048, 4096, most, 2048, 4096, most] {
+                    alone.walk([0, 2], first, &tokens[..rows], None);
+                    let layers = alone.wide.foretold.iter();
+                    let lone = layers.map(|&(id, _, took)| (id, ms(took)));
+                    let lone = lone.max_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
+                    eprintln!(
+                        "{count} cards, {rows} rows behind {first}: the longest layer {:.1} ms (layer {})",
+                        lone.1, lone.0
+                    );
+                }
+            }
+            alone.walk([0, 0], first, tokens, None);
+            let budget = if TIMED.contains(&pass) {
+                Duration::ZERO
+            } else {
+                Duration::from_millis([40, 75, 110, 160][pass % 4])
+            };
+            let calls = alone.walk([1, 1], first, tokens, Some(budget));
+            stops += calls.len() - 1;
+            if budget > Duration::ZERO {
+                // a call runs a layer at least, also one that lasts longer than the budget
+                let lone = alone.wide.foretold.iter().map(|&(_, _, took)| took);
+                let lone = ms(lone.max().unwrap());
+                over.extend(
+                    calls
+                        .iter()
+                        .map(|&took| (ms(took) - ms(budget), pass, ms(budget), lone)),
+                );
+            }
+            if TIMED.contains(&pass) {
+                // in front of every layer but the first
+                assert_eq!(calls.len(), places::LAYERS);
+                assert!(same(&alone), "{count} cards: other bits behind {first}");
+            }
+        }
+        assert!(same(&alone));
+        over.sort_by(|a, b| b.0.total_cmp(&a.0));
+        eprintln!(
+            "{count} cards: {stops} stops, the same bits; past the budget by, ms, in pass, of budget, the pass's longest layer: {:.1?} of {} calls",
+            &over[..6],
+            over.len()
+        );
+    }
+}
+
+/// What the times of the passes before foretell of the first layer, of the last and of what follows it, and what each takes: of
+/// passes whose rows leave readouts for the head and of passes that leave none, at three depths. A diagnostic.
+#[test]
+#[ignore = "opens the first four cards and reads the whole MXFP4 model and the pinned drafter"]
+fn the_ends_of_a_pass_take_what_is_foretold() {
+    use tenta_pool_runtime::head_drafts::HeadSeat;
+    use tenta_serving::dflash::{CATALOGUE, SERVING_NEMOCHONK_MTP, drafter_by_id};
+    const ROWS: usize = 2048;
+    const DEPTHS: [usize; 3] = [0, 28 * 1024, 196 * 1024];
+    let entry = drafter_by_id(CATALOGUE, SERVING_NEMOCHONK_MTP).unwrap();
+    let place = format!("drafters/{SERVING_NEMOCHONK_MTP}");
+    let place = std::path::Path::new(tenta_test_models::cached(&place));
+    let image = tenta_serving::mtp::NanoMtpImage::load_pinned(entry, place).unwrap();
+    let window = DEPTHS[2] + 9 * ROWS;
+    let (words, _) = text();
+    let ids = words.iter().copied().cycle().take(window);
+    let ids: Vec<_> = ids.map(RowToken::Id).collect();
+    let mut group = group(4, 1, window);
+    group.attach_head(&image.head, &image.bytes).unwrap();
+    let joined = group.drafts_mut().unwrap();
+    assert!(joined.joins(0, &mut HeadSeat::default()));
+    let pass = |group: &mut NanoGroup, rows: usize, leaves: bool| {
+        let drafts = group.drafts_mut().unwrap();
+        let places = drafts.readouts(if leaves { 64 } else { 0 }, 0);
+        drafts.leave(0, places);
+        let first = group.position(0);
+        let chunk = SeatRows {
+            seat: 0,
+            tokens: &ids[first..first + rows],
+        };
+        assert!(!group.prompt(&[chunk], &[], None).unwrap());
+    };
+    for depth in DEPTHS {
+        if depth < group.position(0) {
+            group.reset(0).unwrap();
+        }
+        while group.position(0) < depth {
+            let rows = (depth - group.position(0)).min(8192);
+            pass(&mut group, rows, false);
+        }
+        for turn in 0..8 {
+            let leaves = turn % 2 == 1;
+            if depth == 0 {
+                group.reset(0).unwrap();
+            }
+            pass(&mut group, ROWS, leaves);
+            let layers = &group.wide.as_ref().unwrap().foretold;
+            let ms = |time: std::time::Duration| time.as_secs_f64() * 1e3;
+            let both = layers
+                .iter()
+                .filter_map(|&(_, told, took)| Some((ms(told?), ms(took))));
+            let all = both.fold((0., 0.), |sum, own| (sum.0 + own.0, sum.1 + own.1));
+            let ends = [0, places::LAYERS - 1, places::LAYERS].map(|id| {
+                let own = layers.iter().find(|own| own.0 == id);
+                own.map(|&(_, told, took)| (told.map(ms), ms(took)))
+            });
+            eprintln!(
+                "{ROWS} rows behind {depth}, turn {turn}, readouts {leaves}: foretold and taken, ms, first layer {:.2?}, last {:.2?}, \
+                 behind it {:.2?}, all that was foretold {all:.1?}",
+                ends[0], ends[1], ends[2]
+            );
+        }
+    }
+    group.prompt_picks().unwrap();
+}
+
 /// The wide pass of a prompt over shares of any size, with nothing that runs decode rows beside it.
 struct WideAlone {
     wide: Wide,
@@ -945,6 +1127,11 @@ struct WideAlone {
 impl WideAlone {
     fn open(shares: &NanoPassShares, seats: usize, positions: usize) -> Self {
         let places = seats_of(seats, positions);
+        // the room for the scores of a row goes by the window, which on a server is longer than any seat's blocks
+        let bound = NanoSeatPlaces {
+            window: SERVED_WINDOW,
+            ..places
+        };
         let mut output = Vec::new();
         let (mut wide, held, embeddings, cards) = loaded(
             shares.ranks().len(),
@@ -960,7 +1147,7 @@ impl WideAlone {
                     }
                 }
                 let tensors = &manifest.tensors;
-                let wide = Wide::bind(cards, shares.clone(), rows, tensors, &places).unwrap();
+                let wide = Wide::bind(cards, shares.clone(), rows, tensors, &bound).unwrap();
                 (wide, held, embeddings, cards.to_vec())
             },
         );
@@ -971,7 +1158,8 @@ impl WideAlone {
         };
         let own = cards.iter().zip(shares.ranks()).map(|(card, share)| {
             (
-                zeroed(card, seats * record_bytes(share.heads.len())),
+                // one more, for a pass whose state nobody goes on from
+                zeroed(card, (seats + 1) * record_bytes(share.heads.len())),
                 zeroed(card, places.blocks * BLOCK),
                 card.create_stream(StreamKind::blocking()).unwrap(),
             )
@@ -992,6 +1180,20 @@ impl WideAlone {
 
     /// One pass of a seat's rows from position `first` on, and what was seen inside it where that is asked for.
     fn pass(&mut self, seat: usize, first: usize, tokens: &[u32], look: bool) -> Option<Seen> {
+        self.wide.seen = look.then(Seen::default);
+        self.walk([seat, seat], first, tokens, None);
+        self.wide.seen.take()
+    }
+
+    /// One pass from the state of the first of `slots` to the second. Each of its calls may take `budget`; the answer is how long
+    /// each took.
+    fn walk(
+        &mut self,
+        slots: [usize; 2],
+        first: usize,
+        tokens: &[u32],
+        budget: Option<std::time::Duration>,
+    ) -> Vec<std::time::Duration> {
         let cards = self.held.iter().zip(&self.own);
         let cards = cards.map(|((layers, _), (records, cache, stream))| WideCard {
             layers,
@@ -1002,17 +1204,26 @@ impl WideAlone {
         let cards: Vec<_> = cards.collect();
         let run = WideRun {
             keeps: None,
-            seat,
+            seat: slots[0],
             first,
             tokens: tokens.to_vec(),
-            from: seat,
-            to: seat,
+            from: slots[0],
+            to: slots[1],
             left: Vec::new(),
         };
-        self.wide.seen = look.then(Seen::default);
-        let given = (&cards[..], &self.embeddings, None);
-        assert!(self.wide.pass(given, &[run], self.blocks, None).unwrap());
-        self.wide.seen.take()
+        let mut calls = Vec::new();
+        loop {
+            let began = Instant::now();
+            let until = budget.map(|budget| began + budget);
+            let given = (&cards[..], &self.embeddings, None);
+            let ended = self
+                .wide
+                .pass(given, std::slice::from_ref(&run), self.blocks, until);
+            calls.push(began.elapsed());
+            if ended.unwrap() {
+                return calls;
+            }
+        }
     }
 }
 
@@ -2185,6 +2396,21 @@ fn a_pass_that_fails_ends_the_group() {
     let (words, _) = text();
     let places = seats_of(3, 4 * BLOCK_POSITIONS);
     let mut group = group(4, 3, 4 * BLOCK_POSITIONS);
+    // a wide pass with layers of it on their way
+    let tokens: Vec<_> = words[..40].iter().map(|&word| RowToken::Id(word)).collect();
+    let call = [SeatRows {
+        seat: 0,
+        tokens: &tokens,
+    }];
+    group.wide.as_mut().unwrap().fails = Some(9);
+    assert!(group.prompt(&call, &[0], None).is_err());
+    assert_eq!(group.wide.as_ref().unwrap().fails, None);
+    group.idle().unwrap();
+    assert!(group.prompt(&call, &[0], None).is_err());
+    let row = [decode_row(&group, 1, words[0])];
+    assert!(group.step(&row).is_err() && group.submit(&row, &[], 0).is_err());
+    assert!(group.page(0).is_err());
+    assert_eq!(group.position(0), 0);
     group.wide = None;
     let again = |group: &mut NanoGroup| {
         group.lost.store(false, Ordering::Release);
@@ -2198,11 +2424,7 @@ fn a_pass_that_fails_ends_the_group() {
             group.reset(seat).unwrap();
         }
     };
-    let tokens: Vec<_> = words[..40].iter().map(|&word| RowToken::Id(word)).collect();
-    let call = [SeatRows {
-        seat: 0,
-        tokens: &tokens,
-    }];
+    again(&mut group);
     for card in 0..4 {
         group.ranks[card].refused.set(true);
         assert!(group.prompt(&call, &[0], None).is_err());

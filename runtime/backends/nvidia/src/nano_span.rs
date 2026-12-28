@@ -2579,6 +2579,41 @@ mod tests {
         }
     }
 
+    /// A wide pass that fails with steps of it on their way ends the span: whoever asks then is answered and refused, a pass that
+    /// stood before it failed as one that never did, and no seat has moved.
+    #[test]
+    #[ignore = "opens card 0 and reads the retained Nano MXFP4 target"]
+    fn a_wide_pass_that_fails_ends_the_span() {
+        for budget in [None, Some(Duration::ZERO)] {
+            let mut targets = sliced_targets(&[(&[8], 4)]);
+            let span = &mut targets[0];
+            start(span);
+            span.step(&[row(span, 1)]).unwrap();
+            let own = &tokens(span, 0, 9000);
+            let chunk = [SeatRows {
+                seat: 0,
+                tokens: own,
+            }];
+            if budget.is_some() {
+                assert!(span.prompt(&chunk, &[0], budget).unwrap());
+            }
+            // under a budget of nothing each walk has one step, so only the first of them can fail
+            let steps = if budget.is_some() { 0 } else { 7 };
+            let fails = move |stage: &mut Stage| {
+                stage.card.session.fail_slices(steps);
+                Ok(())
+            };
+            let job = span.queues.push(0, fails).unwrap();
+            span.queues.wait(&[job]).unwrap();
+            let failed = (0..3).any(|_| span.prompt(&chunk, &[0], budget).is_err());
+            assert!(failed, "{budget:?}");
+            assert_eq!(span.position(0), 0);
+            assert!(span.prompt(&chunk, &[0], budget).is_err());
+            assert!(span.step(&[row(span, 1)]).is_err());
+            assert!(span.settle().is_err());
+        }
+    }
+
     /// **The state that a wide pass keeps on its way is that of a prompt which ends there**: inside a slice, at a slice's end
     /// and behind its first rows, in one walk and stopped behind every step beside another seat's rows. The prompt leaves what
     /// it does where nothing is kept.

@@ -1823,13 +1823,10 @@ impl NanoOnDevice {
             ..
         } = self;
         let staged = row_picks.stage(device, picks)?;
-        let rows = WalkRows {
-            count,
-            selects: held.iter().any(|own| own.span.base >= LIMIT),
-        };
+        let rows = WalkRows::of(held.iter().map(|own| (own.span.base, own.span.rows)));
         let clock = stretch
             .until
-            .map(|until| Clock::begins(until, rows, times, Instant::now()));
+            .map(|until| Clock::begins(Some(until), rows, times, Instant::now()));
         // the seats' buffers stand in the pass's set while it runs, the extents of all of them first
         let shared = room.len();
         room.append(extents_of);

@@ -3396,12 +3396,11 @@ struct ScriptedSteps {
     run_offers: Vec<(usize, u16)>,
     /// **Its prompt passes cut by their layers** (ABI 80, [`Self::cutting_passes`]): the segments a pass of one chunk
     /// takes under a budget (zero: never cut), whether a packed call's pass is cut too (ABI 82,
-    /// [`Self::cutting_packed_passes`]), the cut it holds (each chunk's `(slot, first position)` in call order, and the
-    /// segments run), every cut it answered as its call's chunks, and every held cut a call gave up: a call that runs a
+    /// [`Self::cutting_packed_passes`]), the cut it holds (its call's chunks whole, and the segments run), every cut it answered as its call's chunks, and every held cut a call gave up: a call that runs a
     /// chunk of one of the cut's seats from its first layer, or another call's first segment.
     cut_segments: usize,
     cuts_packed: bool,
-    held_cut: Option<(Vec<(u32, u64)>, usize)>,
+    held_cut: Option<(Vec<crate::execute::PrefillChunk>, usize)>,
     /// **What the pass of the held cut has still to run**, where a segment lasts as long as its budget
     /// ([`Self::cutting_by_budget`]) and not a fixed part of the pass.
     cut_left: Option<Duration>,
@@ -3416,7 +3415,7 @@ struct ScriptedSteps {
     cut_offers: Vec<(u16, Duration, Duration)>,
     /// Whether it counts its device passes ([`Self::counting_passes`]); a runtime that counts none answers zero.
     counts_passes: bool,
-    cuts_given_up: Vec<(Vec<(u32, u64)>, usize)>,
+    cuts_given_up: Vec<(Vec<crate::execute::PrefillChunk>, usize)>,
     /// The slot whose own prefill step is refused, after any chunk a batched call held for it was taken.
     failing_prefill_slot: Option<u32>,
     /// **Whether decode rows may ride a batched prefill call** (TF-P02-128): a one-token deciding
@@ -4689,7 +4688,7 @@ impl ScriptedSteps {
     /// (`seat` `Some`), or another cut's first segment (`None`).
     fn give_up_cut(&mut self, seat: Option<u32>) {
         if self.held_cut.as_ref().is_some_and(|(key, _)| {
-            seat.is_none_or(|seat| key.iter().any(|(slot, _)| *slot == seat))
+            seat.is_none_or(|seat| key.iter().any(|chunk| chunk.slot.get() == seat))
         }) && let Some(held) = self.held_cut.take()
         {
             self.cuts_given_up.push(held);
@@ -7203,8 +7202,9 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
             .iter()
             .map(|chunk| (chunk.slot.get(), chunk.first_position))
             .collect();
+        // (the whole chunks: their lengths, whether they decide and where their prompts end)
         let ran = match &self.held_cut {
-            Some((held, ran)) if *held == key => *ran,
+            Some((held, ran)) if held == chunks => *ran,
             _ => {
                 // another cut's first segment gives the held one up (one set of kept rows), and so does a call that
                 // names one of its seats
@@ -7231,11 +7231,11 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
         };
         let began = self.virtual_elapsed();
         self.spend(share);
-        self.cut_calls.push(key.clone());
+        self.cut_calls.push(key);
         self.cut_offers
             .push((cut_ms, began, self.virtual_elapsed()));
         if ran + 1 < self.cut_segments {
-            self.held_cut = Some((key, ran + 1));
+            self.held_cut = Some((chunks.to_vec(), ran + 1));
             self.cuts_answered += 1;
             return Ok(crate::execute::PrefillCut::Cut);
         }

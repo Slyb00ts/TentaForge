@@ -3141,6 +3141,7 @@ pub(crate) fn compose_pass_rules(
             !packed_cut.is_some_and(|cut| a_long_prompt_takes_the_gap(backend, facts.shape, &cut))
         }),
         packed_cut,
+        packed_runs: packed_runs(backend, facts.shape, facts.cards),
         cut_share_percent: cut_share_percent(backend, facts.shape, facts.cards, compute_capability),
         share_outlasts_hold: share_outlasts_hold(backend),
         leaves_room_for_rows: leaves_room_for_rows(
@@ -3199,6 +3200,44 @@ const NANO_FIRST_TEXTS_LEAD: &[(&str, u32)] = &[("amd", 2)];
 
 fn first_texts_lead(backend: Backend, facts: &PassFacts<'_>) -> bool {
     facts.shape.gdp != [0; 4] && NANO_FIRST_TEXTS_LEAD.contains(&(backend.as_str(), facts.cards))
+}
+
+/// The decode rounds beside which a call of NemoChonk Nano that carries a prompt longer than a whole call may stand on several
+/// NVIDIA cards; a call of shorter prompts is full, as a limit on every call cost 32 prompts of 5K 15 to 19 % of the rate on
+/// four RTX 3090s. Calculated for four RTX 3090s with
+/// prompts of 1K beside one of 200K: a full call of the long one holds a newcomer 1.1 s in the median, one of four rounds 0.45 s
+/// and one chunk a prompt 0.48 s; the long prompt has its first text after 35, 36 and 43 s
+/// (`evidence/TF-P02-142/order-in-a-packed-call-20261228.md`).
+const NVIDIA_NANO_CALL_ROUNDS: u32 = 4;
+
+/// **Where a packed call of NemoChonk Nano carries whole prompts, one behind the other**
+/// ([`tenta_serving::concurrent::BackendRules::packed_runs`]): on a tensor group of `cards` NVIDIA cards, whose call holds
+/// several of the prompts' chunks and runs an entry as one pass. Cards joined by layers overlap their passes and are not
+/// measured with whole prompts. One GB10 and AMD fill a call with one chunk. The Apple GPU's passes end at multiples of
+/// 2,048 positions; its row serves the later turns of a chat, whose chunks are of 256
+/// (`evidence/TF-P02-142/order-in-a-packed-call-20261228.md`).
+fn packed_runs(
+    backend: Backend,
+    shape: &tenta_serving::plugin::ModelShapeRepr,
+    cards: u32,
+) -> Option<tenta_serving::concurrent::PackedRuns> {
+    let runs = tenta_serving::concurrent::PackedRuns {
+        entry: tenta_serving::execute::PREFILL_ENTRY_MOST_TOKENS,
+        pass_ends: 0,
+        rounds: NVIDIA_NANO_CALL_ROUNDS,
+    };
+    if shape.gdp == [0; 4] {
+        return None;
+    }
+    match backend.as_str() {
+        "nvidia" if cards >= 2 => Some(runs),
+        "apple-gpu" => Some(tenta_serving::concurrent::PackedRuns {
+            pass_ends: 2_048,
+            rounds: 0,
+            ..runs
+        }),
+        _ => None,
+    }
 }
 
 /// **Which backend gives a live seat's verify records to a request that waits for room**
@@ -3432,6 +3471,12 @@ pub(crate) fn span_rules(
     #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
     if backend.is_nvidia() && stages >= 2 && shape.gdp != [0; 4] {
         let (seats, rows) = tenta_backend_nvidia::plugin::nano_prompt_call(stages);
+        let split = cards >= 2;
+        let rows = if split {
+            rows.min(NVIDIA_NANO_SPLIT_CALL_ROWS)
+        } else {
+            rows
+        };
         rules.prefill_call_rows = rows;
         rules.packed_cut = Some(tenta_serving::concurrent::PackedCut {
             runs: seats,
@@ -3454,6 +3499,13 @@ pub(crate) fn span_rules(
 /// (`evidence/TF-P02-142/nvidia-span-seats-20261224.md`).
 #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
 const NVIDIA_NANO_SPAN_GAP: std::time::Duration = std::time::Duration::from_millis(105);
+
+/// **The rows of a packed prompt call of NemoChonk Nano on a tensor group of NVIDIA cards**, half of a span's by layers. Every
+/// card computes the whole call, so a longer one keeps no stage busy, and the first text of a short prompt waits for its end:
+/// 1.4 s at the median with 16,384 rows against 0.7 at 32 prompts of 1K (calculated,
+/// `evidence/TF-P02-142/order-in-a-packed-call-20261228.md`).
+#[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+const NVIDIA_NANO_SPLIT_CALL_ROWS: usize = 8_192;
 
 /// The rows of NemoChonk Nano's chunk run on an NVIDIA span by layers. Cut at 24,576 rows on three RTX 3090s, a 32K
 /// prompt drained the stages once more, 0.4 of its 5.1 s (`evidence/TF-P02-142/nvidia-span-20261223.md`). A request that
@@ -10936,6 +10988,34 @@ mod pass_rules_tests {
         }
     }
 
+    /// Whole prompts lie behind one another in a call only for NemoChonk Nano, on a tensor group of NVIDIA cards and on the
+    /// Apple GPU, no entry longer than the word takes.
+    #[test]
+    fn whole_prompts_are_packed_on_a_tensor_group_and_on_the_apple_gpu() {
+        let nano = tenta_serving::plugin::ModelShapeRepr::nemochonk_nano();
+        let runs = |backend, cards| super::packed_runs(backend, &nano, cards);
+        assert_eq!(runs(Backend::Amd, 2), None);
+        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+        {
+            let row = runs(Backend::AppleGpu, 1).expect("a row");
+            assert!(row.entry <= 8_192 && row.pass_ends == 2_048);
+            assert_eq!(
+                super::packed_runs(Backend::AppleGpu, &qwen38_27b(), 1),
+                None
+            );
+        }
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        {
+            for cards in [2, 3, 4] {
+                let row = runs(Backend::Nvidia, cards).expect("a row");
+                assert!(row.entry <= 8_192 && row.pass_ends == 0);
+            }
+            assert_eq!(runs(Backend::Nvidia, 1), None);
+            let other = super::packed_runs(Backend::Nvidia, &qwen38_27b(), 4);
+            assert_eq!(other, None);
+        }
+    }
+
     /// A span of NemoChonk Nano takes larger packed calls and a shorter decode gap than one card, and says so. One card's
     /// rules, and those of a stream model's span but for its run, stay as they were.
     #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
@@ -10957,6 +11037,7 @@ mod pass_rules_tests {
         let (rules, words) = of(3, &nano);
         let seats = rules.packed_cut.map(|cut| (cut.runs, cut.seats));
         assert_eq!((rules.prefill_call_rows, seats), (16_384, Some((16, 16))));
+        assert_eq!(rules.packed_runs, None);
         assert_eq!(
             (rules.decode_gap, rules.run_word),
             (Some(NVIDIA_NANO_SPAN_GAP), 32_768)
@@ -10965,6 +11046,13 @@ mod pass_rules_tests {
             words,
             " span_stages=3 span_call_rows=16384 span_call_seats=16 span_gap_ms=105"
         );
+        // (a tensor group's call is half as long)
+        for cards in [2, 4] {
+            let mut rules = one;
+            let words = span_rules(Backend::Nvidia, (1, cards), &nano, &mut rules);
+            assert_eq!(rules.prefill_call_rows, NVIDIA_NANO_SPLIT_CALL_ROWS);
+            assert!(words.contains(" span_call_rows=8192 "), "{words}");
+        }
         let (rules, words) = of(2, &qwen38_27b());
         let run_word = 16_384;
         assert_eq!(
@@ -11729,6 +11817,7 @@ mod pass_rules_tests {
                 first_texts_lead: false,
                 late_rounds_keep_price: false,
                 drafts_give_room: true,
+                packed_runs: None,
                 draft_verify_share: 0.0,
                 draft_rounds: None,
                 late_probes: false,

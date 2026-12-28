@@ -14,9 +14,9 @@
 //! layer is no part of this: it answers logits, drafts and snapshots by the pass's own road, a block at a time.
 
 use super::{
-    BLOCKS, BatchSet, Build, Clock, Instant, LIMIT, Lane, Lost, MetalBuffer, MetalDevice,
-    NanoAttention, NanoOnDevice, Parts, Pass, PassSpan, PlannedBlock, RoutedFeed, RowKind,
-    SeatRows, Stretch, WalkRows, build, encode, wide,
+    BLOCKS, BatchSet, Build, Clock, Instant, Lane, Lost, MetalBuffer, MetalDevice, NanoAttention,
+    NanoOnDevice, Parts, Pass, PassSpan, PlannedBlock, RoutedFeed, RowKind, SeatRows, Stretch,
+    WalkRows, build, encode, wide,
 };
 use crate::nano::pass::{CLEAN, EXPERT_READ, site, sites};
 use crate::nano_price::{CROSSING, JOINED, PROMPT_ROWS, RECURRENT_BLOCKS, TOGETHER, extents};
@@ -252,13 +252,10 @@ impl NanoOnDevice {
             joined: times,
             ..
         } = self;
-        let rows = WalkRows {
-            count: spans.iter().map(|own| own.rows).sum(),
-            selects: spans.iter().any(|own| own.base >= LIMIT),
-        };
+        let rows = WalkRows::of(spans.iter().map(|own| (own.base, own.rows)));
         let clock = stretch
             .until
-            .map(|until| Clock::begins(until, rows, times, Instant::now()));
+            .map(|until| Clock::begins(Some(until), rows, times, Instant::now()));
         // the set: the pass's slots, the extents, the state, the page, the loan
         let shared = room.len();
         room.append(borrowed);

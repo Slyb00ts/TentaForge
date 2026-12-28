@@ -370,6 +370,33 @@ pub struct PrefillChunk {
     pub prompt_end: u64,
 }
 
+impl PrefillChunk {
+    /// The position one past its last token, and none past the last position there is.
+    fn end(&self) -> Option<u64> {
+        self.first_position.checked_add(self.tokens.len() as u64)
+    }
+}
+
+/// Whether `next` is the chunk of the same prompt behind `chunk`.
+fn continues(chunk: &PrefillChunk, next: &PrefillChunk) -> bool {
+    chunk.slot == next.slot
+        && chunk.prompt_end == next.prompt_end
+        && !chunk.decides
+        && chunk.end() == Some(next.first_position)
+}
+
+/// The tokens of a run of chunks ([`continues`]) as one entry of a word holds them.
+fn tokens_of_run(run: &[PrefillChunk]) -> std::borrow::Cow<'_, [u32]> {
+    match run {
+        [chunk] => chunk.tokens.as_slice().into(),
+        run => run
+            .iter()
+            .flat_map(|chunk| chunk.tokens.iter().copied())
+            .collect::<Vec<u32>>()
+            .into(),
+    }
+}
+
 /// **One decode step riding a mixed prefill call** (TF-P02-128, ABI 65), with the mark it crosses with: the planner's
 /// word sets `decode_row` (`tenta_schedule::planner::RidingRow`), and [`ModelStepExecutor::prepare_mixed_prefill_batch`]
 /// writes it as it stands.
@@ -383,6 +410,11 @@ pub struct MixedStep {
 /// [`tenta_device::plugin::repr::BATCHED_PREFILL_MAX_CHUNKS`]).
 pub const PREFILL_CALL_MOST_CHUNKS: usize =
     tenta_device::plugin::repr::BATCHED_PREFILL_MAX_CHUNKS as usize;
+
+/// **The most tokens one entry of a batched prefill call carries**
+/// ([`tenta_device::plugin::repr::BATCHED_PREFILL_MAX_CHUNK_TOKENS`]): the consecutive chunks of one prompt cross as one.
+pub const PREFILL_ENTRY_MOST_TOKENS: usize =
+    tenta_device::plugin::repr::BATCHED_PREFILL_MAX_CHUNK_TOKENS as usize;
 
 /// The rounds with a likely copy that step plain at a measured price before that price is asked again.
 const COPY_PASSED_OVER: usize = 32;
@@ -15273,21 +15305,40 @@ impl AdapterModelStepExecutor {
         chunks: &[PrefillChunk],
         steps: &[MixedStep],
     ) -> ServingResult<usize> {
+        // each chunk as it was handed over: what the word admits is what several of them join to
+        for chunk in chunks {
+            if chunk.tokens.is_empty() || chunk.end().is_none() {
+                return Err(ServingRefusal::ExecutorRefused {
+                    subject,
+                    reason: format!(
+                        "slot {} has a chunk of {} tokens at position {}",
+                        chunk.slot.get(),
+                        chunk.tokens.len(),
+                        chunk.first_position
+                    ),
+                });
+            }
+        }
         let prompt = PromptTime(Rc::clone(&self.prompt_seconds), std::time::Instant::now());
         for chunk in chunks {
             self.cut_adopted(chunk.slot);
         }
         self.flush_commits();
         self.admit_vocabulary_head()?;
-        let slots: Vec<RequestSlotId> = chunks
+        // **a seat's consecutive chunks cross as one entry** (`BackendRules::packed_runs`): the word names a seat once
+        let runs: Vec<&[PrefillChunk]> = chunks.chunk_by(continues).collect();
+        let joined: Vec<std::borrow::Cow<'_, [u32]>> =
+            runs.iter().map(|run| tokens_of_run(run)).collect();
+        let slots: Vec<RequestSlotId> = runs
             .iter()
+            .filter_map(|run| run.first())
             .map(|chunk| chunk.slot)
             .chain(steps.iter().map(|riding| riding.step.slot))
             .collect();
         for (index, slot) in slots.iter().enumerate() {
             self.validate_slot(*slot)?;
             self.admit_unpoisoned(*slot)?;
-            // One chunk a seat, and none over a chunk still held: its seat has already moved.
+            // One run of chunks a seat, and none over a chunk still held: its seat has already moved.
             if slots
                 .get(..index)
                 .is_some_and(|earlier| earlier.contains(slot))
@@ -15311,16 +15362,20 @@ impl AdapterModelStepExecutor {
         })?;
         let seat = self.seat_context(first)?;
         let step_tokens: Vec<[u32; 1]> = steps.iter().map(|riding| [riding.step.token]).collect();
-        let inputs: Vec<tenta_device::plugin::repr::PrefillChunkInput<'_>> = chunks
+        let inputs: Vec<tenta_device::plugin::repr::PrefillChunkInput<'_>> = runs
             .iter()
-            .map(|chunk| tenta_device::plugin::repr::PrefillChunkInput {
-                slot: chunk.slot.get(),
-                decides: chunk.decides,
-                decode_row: false,
-                first_position: chunk.first_position,
-                tokens: &chunk.tokens,
-                prompt_end: chunk.prompt_end,
-            })
+            .zip(&joined)
+            .filter_map(|(run, tokens)| run.first().zip(run.last()).zip(Some(tokens)))
+            .map(
+                |((first, last), tokens)| tenta_device::plugin::repr::PrefillChunkInput {
+                    slot: first.slot.get(),
+                    decides: last.decides,
+                    decode_row: false,
+                    first_position: first.first_position,
+                    tokens,
+                    prompt_end: first.prompt_end,
+                },
+            )
             .chain(steps.iter().zip(&step_tokens).map(|(riding, token)| {
                 tenta_device::plugin::repr::PrefillChunkInput {
                     slot: riding.step.slot.get(),
@@ -15354,7 +15409,7 @@ impl AdapterModelStepExecutor {
                 u8::from(self.greedy_offered != Some(false) && self.argmax_marked(riding.step.slot))
             })
             .collect();
-        let flags: Vec<u8> = chunks
+        let flags: Vec<u8> = runs
             .iter()
             .map(|_| 0)
             .chain(rider_flags.iter().copied())
@@ -21119,7 +21174,7 @@ impl ExecutorBackend {
             due.into_iter()
                 .filter_map(|(point, branch)| {
                     if passed {
-                        shared.publication_skipped();
+                        shared.publication_passed();
                         return None;
                     }
                     let want = crate::prefix_cache::SnapshotWant {
@@ -22902,16 +22957,19 @@ impl FlowBackend for ExecutorBackend {
         })
     }
 
-    /// Whether a newcomer was put off for the handle at `through` ([`crate::prefix_cache::SharedPrefixes::is_waited_for`]). One
-    /// that shares less of its prompt than is worth a wait has its seat and writes the shared part itself: nobody attaches
-    /// that handle now.
-    fn awaited_at(&self, through: u64) -> bool {
-        let (Some(publisher), Ok(point)) = (self.publisher.as_ref(), usize::try_from(through))
-        else {
-            return false;
-        };
-        let shared = publisher.shared.try_borrow();
-        shared.is_ok_and(|shared| shared.is_waited_for(publisher.leader, point))
+    /// What a request gains that was put off for a point this one still owes between the two positions
+    /// ([`crate::prefix_cache::SharedPrefixes::put_off_inside`]).
+    fn waited_for_inside(&self, from: u64, through: u64) -> usize {
+        let publisher = self
+            .publisher
+            .as_ref()
+            .filter(|publisher| publisher.snapshots);
+        publisher.map_or(0, |publisher| {
+            let shared = publisher.shared.try_borrow();
+            shared.map_or(0, |shared| {
+                shared.put_off_inside(publisher.leader, from as usize, through as usize)
+            })
+        })
     }
 
     fn note_own_text(&self, position: u64, continuation: &[u32]) {
@@ -24806,7 +24864,7 @@ impl ExecutorFlowRuntime {
             return None;
         }
         // The leader publishes the point it is waited for (TF-P02-133).
-        shared.want_from_leaders(key, tokens, awaited);
+        shared.want_from_leaders(key, tokens, (awaited, awaited.saturating_sub(have)));
         shared.leader_waited();
         Some(ServingRefusal::PrefixLeaderPrefilling { positions: awaited })
     }

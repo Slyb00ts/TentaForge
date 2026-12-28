@@ -12,6 +12,7 @@
 use super::{ConcurrentWorld, ScriptedSteps, StepKind, credential, generation};
 use crate::concurrent::{BackendRules, MixedRounds, Turn};
 use crate::config::ConfigKey;
+use crate::error::ServingRefusal;
 use crate::fixture::MODEL;
 use crate::ports::PromptTurn;
 use crate::request::ServingRequest;
@@ -1160,6 +1161,18 @@ struct PackedCut {
 /// `late`, a third, shorter prompt is seated once the first cut is held: it has fewer tokens left, so the host's order
 /// names it first.
 fn packed_cut_beside(packed: bool, late: bool, line: usize) -> PackedCut {
+    packed_cut_of((packed, false), late, line)
+}
+
+/// Runs as long as a call, on a backend that runs an entry as one pass.
+const WHOLE_RUNS: crate::concurrent::PackedRuns = crate::concurrent::PackedRuns {
+    entry: usize::MAX,
+    pass_ends: 0,
+    rounds: 0,
+};
+
+/// [`packed_cut_beside`] whose calls pack runs where `runs` ([`BackendRules::packed_runs`]).
+fn packed_cut_of((packed, runs): (bool, bool), late: bool, line: usize) -> PackedCut {
     let mut steps = ScriptedSteps::new(Vec::new())
         .holding(vec![
             vec![0; 600],
@@ -1180,6 +1193,7 @@ fn packed_cut_beside(packed: bool, late: bool, line: usize) -> PackedCut {
     world.serving.set_rules(&BackendRules {
         decode_gap: Some(Duration::from_millis(250)),
         prefill_call_rows: 512,
+        packed_runs: runs.then_some(WHOLE_RUNS),
         prompt_cut: Some(line),
         packed_cut: packed.then_some(tenta_schedule::planner::PackedCut {
             runs: 4,
@@ -1286,6 +1300,456 @@ fn a_packed_call_beside_a_decoder_carries_every_seats_chunk_where_the_backend_cu
         whole.written.iter().all(|call| call.len() == 1),
         "a backend that cuts no packed call writes one chunk a call beside a decoder: {:?}",
         whole.written
+    );
+}
+
+/// **A cut call that carries a prompt's run goes on exactly as it was offered** ([`BackendRules::packed_runs`]): its first
+/// prompt's three chunks lie in one call, decode rounds stand between its segments, a shorter prompt that is seated
+/// meanwhile does not join it, and every chunk is written once.
+///
+/// **Mutation caught.** A held call re-issued with each seat's next chunk alone (`held_call` asking [`next_chunks`] for
+/// one): the backend gives the cut up.
+#[test]
+fn a_cut_call_with_a_run_is_reissued_whole() {
+    let cut = packed_cut_of((true, true), true, 100);
+    assert!(cut.cuts > 1, "the call was cut");
+    assert_eq!(
+        cut.given_up, 0,
+        "no held cut was given up: {:?}",
+        cut.segments
+    );
+    let slot = cut.written[0][0].0;
+    assert_eq!(cut.written[0][..3], [(slot, 0), (slot, 128), (slot, 256)]);
+    let mut chunks: Vec<(u32, u64)> = cut.written.iter().flatten().copied().collect();
+    let all = chunks.len();
+    chunks.sort_unstable();
+    chunks.dedup();
+    assert_eq!((chunks.len(), all), (8, 8), "{:?}", cut.written);
+}
+
+/// What [`runs_beside`] left: the calls that were written as `(slot, first position, rows)`, the held cuts given up as
+/// `(slot, rows)` a seat, the rows every seat's prompt was written of, and the seats of each cut call offered since `held` was done.
+struct RunsBeside {
+    written: Vec<Vec<(u32, u64, usize)>>,
+    given_up: Vec<Vec<(u32, usize)>>,
+    rows: Vec<usize>,
+    offered: Vec<Vec<u32>>,
+}
+
+/// The runs of a call: each seat's chunks as `(slot, first position, rows)`.
+fn runs_of(call: &[(u32, u64, usize)]) -> Vec<(u32, u64, usize)> {
+    call.chunk_by(|one, other| one.0 == other.0)
+        .map(|run| (run[0].0, run[0].1, run.iter().map(|chunk| chunk.2).sum()))
+        .collect()
+}
+
+/// A decoding seat beside `prompts`, on a driver whose calls of up to `call` rows pack `runs` and whose every pass under a
+/// budget is cut into three segments; `held` is done once, as soon as a cut call is held.
+fn runs_beside(
+    steps: impl FnOnce(ScriptedSteps) -> ScriptedSteps,
+    prompts: &[ServingRequest],
+    (call, runs): (usize, crate::concurrent::PackedRuns),
+    held: impl FnOnce(&mut ConcurrentWorld, &[tenta_core_types::RequestId]),
+) -> RunsBeside {
+    let script = steps(
+        ScriptedSteps::new(Vec::new())
+            .holding(vec![vec![0; 600]; 4])
+            .pausing_prefill_per_token(Duration::from_micros(150))
+            .pausing_decode(Duration::from_millis(2))
+            .on_virtual_time()
+            .packing_prefill()
+            .cutting_passes(3)
+            .cutting_packed_passes(),
+    );
+    let mut world = ConcurrentWorld::over(script).expect("a four-seat world");
+    world.serving.set_rules(&BackendRules {
+        decode_gap: Some(Duration::from_millis(250)),
+        prefill_call_rows: call,
+        packed_runs: Some(runs),
+        packed_cut: Some(tenta_schedule::planner::PackedCut {
+            runs: 4,
+            least: 32,
+            seats: 4,
+            burst_lead: 0,
+            led_whole: 0,
+        }),
+        ..BackendRules::UNBATCHED
+    });
+    world
+        .seat(&generation().overriding(ConfigKey::MaxTokens, 32))
+        .expect("the decoding request, seat 0");
+    for _ in 0..2 {
+        world.advance().expect("seat 0 steps");
+    }
+    let from = world.steps.borrow().prefill_calls.len();
+    let requests: Vec<_> = prompts
+        .iter()
+        .map(|prompt| world.seat(prompt).expect("a prompt"))
+        .collect();
+    let mut held = Some(held);
+    let mut offers = 0;
+    for _ in 0..100_000 {
+        let turn = world.advance().expect("a turn");
+        if world.steps.borrow().held_cut.is_some()
+            && let Some(held) = held.take()
+        {
+            offers = world.steps.borrow().cut_calls.len();
+            held(&mut world, &requests);
+        }
+        if turn == Turn::Idle || world.serving.in_flight() == 0 {
+            break;
+        }
+    }
+    assert!(held.is_none(), "a call was held between two segments");
+    let steps = world.steps.borrow();
+    let mut rows = vec![0; 4];
+    for (slot, ..) in steps.wrote.iter().skip_while(|wrote| wrote.0 == 0) {
+        rows[*slot as usize] += 1;
+    }
+    let seats = |chunks: &Vec<crate::execute::PrefillChunk>| {
+        chunks
+            .iter()
+            .map(|chunk| (chunk.slot.get(), chunk.tokens.len()))
+            .collect()
+    };
+    RunsBeside {
+        written: steps.prefill_calls[from..]
+            .iter()
+            .map(|call| {
+                call.iter()
+                    .map(|chunk| (chunk.0, chunk.1, chunk.2))
+                    .collect()
+            })
+            .collect(),
+        given_up: steps
+            .cuts_given_up
+            .iter()
+            .map(|(held, _)| seats(held))
+            .collect(),
+        rows,
+        offered: steps.cut_calls[offers..]
+            .iter()
+            .map(|call| call.iter().map(|chunk| chunk.0).collect())
+            .collect(),
+    }
+}
+
+/// **Beside a decoder no run crosses a position at which the backend cuts its pass** ([`PackedRuns::pass_ends`]), so every
+/// call is one pass and its budget holds: with passes that end at multiples of 384 rows and calls of 640, the first
+/// prompt's run stops at 384, the second's first two chunks fill the call, and that prompt goes on from 256 up to 384 and
+/// no further, though the call has room.
+///
+/// **Mutation caught.** A run cut without its pass's end (`pass_ends` zero): the first run is 640 rows long.
+#[test]
+fn a_run_beside_a_decoder_ends_with_the_backends_pass() {
+    let runs = crate::concurrent::PackedRuns {
+        entry: usize::MAX,
+        pass_ends: 384,
+        rounds: 0,
+    };
+    let served = runs_beside(
+        |steps| steps,
+        &[prompt_of(150), prompt_of(150)],
+        (640, runs),
+        |_, _| {},
+    );
+    let all: Vec<_> = served
+        .written
+        .iter()
+        .flat_map(|call| runs_of(call))
+        .collect();
+    let first = [(1, 0, 384), (2, 0, 256), (1, 384, 384), (2, 256, 128)];
+    assert_eq!(all[..4], first, "{all:?}");
+    for (_, from, rows) in &all {
+        let from = *from as usize;
+        assert!(from / 384 == (from + rows - 1) / 384, "{all:?}");
+    }
+    assert!(served.given_up.is_empty(), "{:?}", served.given_up);
+}
+
+/// **Beside a decoder a call with a long prompt is no longer than the rounds a newcomer may wait for it**
+/// ([`crate::concurrent::PackedRuns::rounds`]), by what the call before took: at 150 us a token a gap of 250 ms leaves about 1,650 tokens a round,
+/// so with one round the second call of a prompt of 3,850 tokens has no more than that, where the calls hold 1,920. A row without
+/// the limit fills them, and so do prompts that are shorter than a call, whatever the limit (four RTX 3090s, 32 prompts of 5K:
+/// 15 to 19 % less rate with every call held, 2026-12-28).
+///
+/// **Mutations caught.** The last call's speed not handed to the planner: the second call is full. Every call held: the short
+/// prompts' second one is not.
+#[test]
+fn a_call_beside_a_decoder_ends_within_the_rounds_a_newcomer_waits() {
+    let calls_of = |rounds, prompts: &[ServingRequest]| -> Vec<usize> {
+        let runs = crate::concurrent::PackedRuns {
+            rounds,
+            ..WHOLE_RUNS
+        };
+        let served = runs_beside(|steps| steps, prompts, (1_920, runs), |_, _| {});
+        let rows = |call: &Vec<(u32, u64, usize)>| call.iter().map(|chunk| chunk.2).sum();
+        served.written.iter().map(rows).collect()
+    };
+    let calls = |rounds| calls_of(rounds, &[prompt_of(640)]);
+    let (free, limited) = (calls(0), calls(1));
+    assert_eq!(free[..2], [1_920, 1_920], "{free:?}");
+    assert_eq!(limited[0], 1_920, "no call has told a speed: {limited:?}");
+    assert!(
+        limited[1..].iter().all(|&rows| rows <= 1_700) && limited[1] >= 1_024,
+        "{limited:?}"
+    );
+    assert_eq!(free.iter().sum::<usize>(), limited.iter().sum::<usize>());
+    let short = || [prompt_of(300), prompt_of(300), prompt_of(300)];
+    let full = calls_of(1, &short());
+    assert!(full[1..].iter().any(|&rows| rows > 1_700), "{full:?}");
+    assert_eq!(full, calls_of(0, &short()));
+}
+
+/// **A held call keeps its chunks though a prompt that arrives meanwhile would like a snapshot inside its run**: the call of
+/// four chunks goes on to its end, the point inside is written past, and nothing is given up.
+///
+/// **Mutation caught.** A held call made anew from [`next_chunks`]: the run ends at the wanted point, the call no longer
+/// is the one the backend holds, and its segments are lost.
+#[test]
+fn a_snapshot_wanted_inside_a_held_run_does_not_cut_it() {
+    let turn = |content: String| {
+        ServingRequest::generation(credential(), MODEL, vec![PromptTurn::of("user", &content)])
+    };
+    let own = "Witaj ".repeat(100);
+    let shares = format!("{}{}", "Witaj ".repeat(50), "Inny ".repeat(60));
+    let (own, shares) = (turn(own), turn(shares));
+    let served = runs_beside(
+        |steps| steps.sharing_at_own_end(),
+        &[own],
+        (512, WHOLE_RUNS),
+        |world, _| {
+            let ends = |world: &ConcurrentWorld| {
+                let seat = world.serving.prompt_run_for_test(4);
+                seat.iter().map(|chunk| chunk.tokens.len()).sum::<usize>()
+            };
+            assert_eq!(ends(world), 512, "nothing inside the run is wanted yet");
+            world.note(&shares);
+            world.note(&shares);
+            assert!(ends(world) < 512, "a point inside the run is wanted now");
+        },
+    );
+    assert!(served.given_up.is_empty(), "{:?}", served.given_up);
+    assert_eq!(
+        runs_of(&served.written[0]),
+        [(1, 0, 512)],
+        "{:?}",
+        served.written
+    );
+}
+
+/// A prompt of four chunks in one held call and a request told to wait for the point behind its second chunk, which arrives
+/// after `segments` of the call's three; a call of another prompt ended before, so the price of a row is known. Answers what
+/// was served, and whether the epoch moved before anything was published.
+fn a_follower_after(segments: usize) -> (RunsBeside, bool) {
+    let turn = |content: String| {
+        ServingRequest::generation(credential(), MODEL, vec![PromptTurn::of("user", &content)])
+    };
+    let before = turn("Hallo ".repeat(50));
+    let leader = turn("Witaj ".repeat(150));
+    let follower = turn(format!("{}{}", "Witaj ".repeat(50), "Inny ".repeat(60)));
+    let mut asked_again = false;
+    let served = runs_beside(
+        |steps| steps.sharing_at_own_end(),
+        &[before],
+        (512, WHOLE_RUNS),
+        |world, _| {
+            let calls = |world: &ConcurrentWorld| world.steps.borrow().prefill_calls.len();
+            let offers = |world: &ConcurrentWorld| world.steps.borrow().cut_calls.len();
+            let written = |world: &ConcurrentWorld| {
+                let steps = world.steps.borrow();
+                let mut chunks = steps.prefill_calls.iter().flatten();
+                chunks.any(|(slot, _, _, last)| *slot == 1 && *last)
+            };
+            while !written(world) {
+                world.advance().expect("the first prompt's calls");
+            }
+            let (ended, begun) = (calls(world), offers(world));
+            world.seat(&leader).expect("the leader");
+            while offers(world) < begun + segments {
+                world.advance().expect("a segment of the leader's call");
+            }
+            assert_eq!(calls(world), ended, "the call still stands");
+            let refused = world.seat(&follower).err();
+            assert!(
+                matches!(
+                    refused,
+                    Some(ServingRefusal::PrefixLeaderPrefilling { positions: 256 })
+                ),
+                "{refused:?}"
+            );
+            let epoch = world.runtime.prefix_leader_epoch();
+            let published = super::share_words(world, "publish").len();
+            while calls(world) == ended {
+                world.advance().expect("the leader's call");
+            }
+            // (the serve loop asks a request put off for a leader again once the epoch moves)
+            for _ in 0..8 {
+                if world.runtime.prefix_leader_epoch() != epoch {
+                    break;
+                }
+                world.advance().expect("the leader's chunks land");
+            }
+            asked_again = world.runtime.prefix_leader_epoch() != epoch
+                && super::share_words(world, "publish").len() == published;
+            if let Err(refused) = world.seat(&follower) {
+                let steps = world.steps.borrow();
+                let written = steps.prefill_calls.iter().skip(ended).collect::<Vec<_>>();
+                panic!("behind {segments} segments: {refused:?}, written {written:?}");
+            }
+        },
+    );
+    (served, asked_again)
+}
+
+/// **A request told to wait for a point inside a held run gets it where that saves more than it costs**: a third of a call of
+/// 512 rows is given up for 256 rows, once, the run ends at the point and the request writes 256 rows fewer. Behind two
+/// thirds of the call the run is finished past the point, nothing is given up, and the request is asked again at once, though
+/// nothing was published.
+///
+/// **Mutations caught.** A held call never cut anew: the first request writes its whole prompt. One cut wherever somebody
+/// waits: the second call is given up. The point skipped without a word (`publication_skipped` for `publication_passed`): the
+/// epoch stands still.
+#[test]
+fn a_request_told_to_wait_for_a_point_in_a_held_run_gets_it_where_it_pays() {
+    let (early, _) = a_follower_after(1);
+    let (late, asked_again) = a_follower_after(2);
+    let of_leader = |served: &RunsBeside| {
+        let calls = served.written.iter();
+        let mut own = calls
+            .flat_map(|call| runs_of(call))
+            .filter(|run| run.0 == 2);
+        own.next().expect("the leader's first run")
+    };
+    assert_eq!(of_leader(&early), (2, 0, 256), "{:?}", early.written);
+    assert_eq!(early.given_up.len(), 1, "{:?}", early.given_up);
+    assert_eq!(of_leader(&late), (2, 0, 512), "{:?}", late.written);
+    assert!(late.given_up.is_empty(), "{:?}", late.given_up);
+    assert!(asked_again, "the point was written past");
+    assert_eq!(late.rows[3], early.rows[3] + 256);
+}
+
+/// **A held call whose seat has left, or whose run the card no longer holds, is packed afresh**: the other prompt's chunks
+/// are written, each once, and a run is never longer than the card's room.
+///
+/// **Mutations caught.** A held call that does not ask for its requests: the call names a seat that is gone. One whose room
+/// is asked for its first chunk alone: the whole run is written past the card.
+#[test]
+fn a_held_call_that_lost_a_seat_or_its_room_is_packed_afresh() {
+    let whole = |world: &ConcurrentWorld| world.steps.borrow().held_cut.clone().expect("a call").0;
+    let cancelled = runs_beside(
+        |steps| steps,
+        &[prompt_of(40), prompt_of(60)],
+        (1_024, WHOLE_RUNS),
+        |world, requests| {
+            assert!(whole(world).iter().any(|chunk| chunk.slot.get() == 1));
+            assert!(whole(world).iter().any(|chunk| chunk.slot.get() == 2));
+            let gone = ServingRefusal::ExecutorRefused {
+                subject: "a request",
+                reason: "its client left".to_owned(),
+            };
+            let left = world.serving.abandon(requests[0], gone, &world.runtime);
+            assert!(left.expect("abandoned"));
+        },
+    );
+    assert_eq!(cancelled.given_up.len(), 1, "{:?}", cancelled.given_up);
+    assert_eq!(cancelled.rows[1], 0, "the seat that left is not written");
+    assert!(
+        cancelled.offered.iter().flatten().all(|slot| *slot != 1),
+        "no call offered names it either: {:?}",
+        cancelled.offered
+    );
+    let second: Vec<_> = cancelled
+        .written
+        .iter()
+        .flatten()
+        .filter(|chunk| chunk.0 == 2)
+        .collect();
+    let mut end = 0;
+    for (_, from, rows) in &second {
+        assert_eq!(
+            *from as usize, end,
+            "its prompt is written once: {second:?}"
+        );
+        end += rows;
+    }
+    assert!(end > 360, "and whole: {second:?}");
+
+    let short = runs_beside(
+        |steps| steps,
+        &[prompt_of(100)],
+        (1_024, WHOLE_RUNS),
+        |world, _| {
+            assert!(whole(world).len() > 2, "a run of several chunks is held");
+            let mut steps = world.steps.borrow_mut();
+            steps.card_blocks = Some(steps.pool_used() + 300);
+        },
+    );
+    assert_eq!(short.given_up.len(), 1, "{:?}", short.given_up);
+    let first = runs_of(&short.written[0]);
+    assert!(
+        first[0].2 <= 300 && first[0].2 >= 128,
+        "{:?}",
+        short.written
+    );
+}
+
+/// **A refused call's chunks give way to the decoders between them**: two prompts of five chunks of 50 ms lie in one call that the
+/// backend refuses, so each chunk runs by itself, and no turn runs more of them than the gap of 250 ms holds.
+///
+/// **Mutation caught.** A refused call claimed whole (`alone` `None`): the decoder waits for all ten chunks.
+#[test]
+fn a_refused_calls_chunks_give_way_to_the_decoders() {
+    let steps = ScriptedSteps::new(Vec::new())
+        .holding(vec![vec![0; 600]; 3])
+        .pausing_prefill(Duration::from_millis(50))
+        .pausing_decode(Duration::from_millis(2))
+        .on_virtual_time()
+        .packing_prefill()
+        .refusing_prefill_calls();
+    let mut world = ConcurrentWorld::over(steps).expect("a three-seat world");
+    world.serving.set_rules(&BackendRules {
+        decode_gap: Some(Duration::from_millis(250)),
+        prefill_call_rows: 2_048,
+        packed_runs: Some(WHOLE_RUNS),
+        packed_cut: Some(tenta_schedule::planner::PackedCut {
+            runs: 4,
+            least: 32,
+            seats: 4,
+            burst_lead: 0,
+            led_whole: 0,
+        }),
+        ..BackendRules::UNBATCHED
+    });
+    world
+        .seat(&generation().overriding(ConfigKey::MaxTokens, 32))
+        .expect("the decoding request, seat 0");
+    for _ in 0..4 {
+        world.advance().expect("seat 0 steps");
+    }
+    for _ in 0..2 {
+        world.seat(&prompt_of(100)).expect("a prompt");
+    }
+    let chunks = |world: &ConcurrentWorld| {
+        let steps = world.steps.borrow();
+        let own = |step: &&(u32, StepKind)| step.0 != 0 && step.1 == StepKind::Prefill;
+        steps.order.iter().filter(own).count()
+    };
+    // (counted a turn: the round between two of them may hand out a first token, which asks the device for nothing)
+    let mut turns = Vec::new();
+    for _ in 0..100_000 {
+        let before = chunks(&world);
+        let turn = world.advance().expect("a turn");
+        turns.push(chunks(&world) - before);
+        if turn == Turn::Idle || world.serving.in_flight() == 0 {
+            break;
+        }
+    }
+    assert_eq!(turns.iter().sum::<usize>(), 10, "{turns:?}");
+    let longest = turns.iter().max();
+    assert!(
+        longest.is_some_and(|most| (2..=5).contains(most)),
+        "{turns:?}"
     );
 }
 

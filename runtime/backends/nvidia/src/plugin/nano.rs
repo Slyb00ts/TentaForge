@@ -33,7 +33,7 @@ use crate::engine::pool_device::{NvidiaPoolDevice, PoolEngine, StoreSpots, pool_
 use crate::engine::transfer::TransferJobs;
 use crate::engine::{
     CUDA_POOL_BLOCK_POSITIONS, CardStepFlight, ChainPlan, EngineError, EngineLimits, EngineShape,
-    MixedRun, NO_STATE_PAGE, NO_STATE_PAGE_ROOM, POOL_FULL, SpeculativeRun, StepRow,
+    MixedRun, NO_STATE_PAGE, NO_STATE_PAGE_ROOM, POOL_FULL, PromptReturn, SpeculativeRun, StepRow,
 };
 use crate::nano_arena::{
     NanoCopies, NanoSeatPlan, NanoTargetUpload, ROUND_ROWS, RowToken, SeatRows, SpanRow, SpanRun,
@@ -1298,7 +1298,8 @@ impl CudaNanoEngine {
             tokens: &tokens,
             decode: false,
         };
-        self.prompts(&[run], if scores { &[0] } else { &[] }, None)?;
+        self.prompts(&[run], if scores { &[0] } else { &[] }, None)?
+            .whole()?;
         if scores {
             self.answered = Answered::Last(rows.len() - 1);
         }
@@ -1315,24 +1316,24 @@ impl CudaNanoEngine {
         Ok(())
     }
 
-    /// Run chunks of prompts, or go on with the call that stopped. Answers whether it stopped.
+    /// Run chunks of prompts, or go on with the call that stopped.
     fn prompts(
         &mut self,
         runs: &[MixedRun<'_>],
         scored: &[usize],
         budget: Option<Duration>,
-    ) -> Result<bool, EngineError> {
+    ) -> Result<PromptReturn, EngineError> {
         if !self.resumes_prompts(runs, scored) {
             self.opens_call(runs, scored);
         }
-        let stopped = with_chunks(&self.placed, runs, |chunks| {
+        let call = with_chunks(&self.placed, runs, |chunks| {
             self.span.prompt(chunks, scored, budget)
         })?;
-        if !stopped {
+        if !call.stopped() {
             self.picks = self.span.prompt_picks()?;
             self.sees_call();
         }
-        Ok(stopped)
+        Ok(call)
     }
 
     /// Tell the span which blocks the seat has, where they are not the ones it was told. A block that moved ends the prompt
@@ -1643,16 +1644,16 @@ impl StepEngine for CudaNanoEngine {
         runs: &[MixedRun<'_>],
         deciding: &[usize],
         budget: Option<Duration>,
-    ) -> Result<bool, EngineError> {
+    ) -> Result<PromptReturn, EngineError> {
         self.answered = Answered::Nothing;
         for run in runs {
             self.stand(run.slot as usize, run.first as usize)?;
         }
-        let stopped = self.prompts(runs, deciding, budget)?;
-        if !stopped {
+        let call = self.prompts(runs, deciding, budget)?;
+        if !call.stopped() {
             self.answered = Answered::Rows(deciding.len());
         }
-        Ok(stopped)
+        Ok(call)
     }
 
     fn drop_prompt_cut(&mut self, slot: usize) {
