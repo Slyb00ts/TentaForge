@@ -53,6 +53,11 @@ impl NanoCards {
         both!(self.card(card))
     }
 
+    /// Why nobody goes on from what the cards have, `None` while they run.
+    pub(crate) fn lost(&self) -> Option<String> {
+        both!(self.lost()).map(|error| error.0)
+    }
+
     /// The tokens that no later pick answers.
     pub(crate) fn suppress(&mut self, tokens: &[u32]) -> Result<(), EngineError> {
         match self {

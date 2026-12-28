@@ -396,6 +396,11 @@ impl NanoGroup {
         Ok(())
     }
 
+    /// The failure that ended the group.
+    pub(crate) fn lost(&self) -> Option<EngineError> {
+        self.stands().err()
+    }
+
     /// End the group behind a failure of work that a card may have: nobody goes on from what it left, and it lies still before
     /// anybody hears of it. A card that waits for another gives up by itself, and its word of a lost pass stands, so that a pass
     /// queued behind that one gives up at once.

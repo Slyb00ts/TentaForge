@@ -357,6 +357,8 @@ struct WideRank {
     room: DeviceBuffer,
     /// The embeddings of the card's own rows of each lane.
     embedded: Vec<PinnedBuffer>,
+    /// The end of what the host has written for a pass, which the streams of the recurrence do not wait for by themselves.
+    placed: Event,
     marks: Vec<Marks>,
     /// Where the card stood in front of the last layers that the host has queued and behind them, in front of a layer in the place
     /// of its number among [`ENDS`].
@@ -390,6 +392,9 @@ pub(super) struct Wide {
     /// What the next pass leaves of every row, where a test asks for it.
     #[cfg(test)]
     pub seen: Option<Seen>,
+    /// The layer that a test has the next pass fail in, behind what the cards were handed of it.
+    #[cfg(test)]
+    pub refused: Option<usize>,
     /// Which of the four numbers that an owner adds each part of the experts' sums is, where a test asks what another order of
     /// the same parts leaves.
     #[cfg(test)]
@@ -580,6 +585,7 @@ impl Wide {
                 at,
                 room: card.alloc(at.bytes)?,
                 embedded: pinned(own * 4 * WIDTH)?,
+                placed: card.create_event()?,
                 copies: streams()?,
                 side: streams()?,
                 marks: (0..LANES)
@@ -608,6 +614,8 @@ impl Wide {
             #[cfg(test)]
             seen: None,
             #[cfg(test)]
+            refused: None,
+            #[cfg(test)]
             order: std::array::from_fn(|part| part),
         })
     }
@@ -615,6 +623,14 @@ impl Wide {
     /// The most rows of a pass.
     pub fn most(&self) -> usize {
         LANES * self.own * self.ranks.len()
+    }
+
+    /// Run again behind a failure that a test made.
+    #[cfg(test)]
+    pub fn mend(&mut self) {
+        self.stands = None;
+        self.ranks.iter_mut().for_each(|rank| rank.owner.forget());
+        self.lost = false;
     }
 
     /// Give up the pass that stopped. The slots behind its runs have no state then.
@@ -811,6 +827,10 @@ impl Wide {
                     rank.owner.front(lane, id)?;
                     rank.marks[lane].front.record(None)?;
                 }
+                #[cfg(test)]
+                if self.refused.take_if(|at| *at == id).is_some() {
+                    return Err("a launch that a test refused".into());
+                }
                 self.bring(id, lane, cut)?;
                 self.recur(cards, (runs, lengths), id, (lane, cut))?;
             }
@@ -942,6 +962,11 @@ impl Wide {
                 let table: Vec<u8> = table.collect();
                 let place = rank.at.at(lane, rank.at.runs);
                 rank.room.view(place, table.len())?.write(&table)?;
+            }
+            // a card without rows of its own has nothing else behind which its recurrence finds the tables written
+            rank.placed.record(None)?;
+            for side in &rank.side {
+                side.wait_event(&rank.placed)?;
             }
         }
         Ok(())

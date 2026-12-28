@@ -1318,7 +1318,7 @@ pub(crate) trait StepEngine {
     fn one_budget_fixed_slack(&self) -> u64 {
         0
     }
-    /// **Why the engine's devices are lost** (a tensor group fenced by a rank that stopped), `None` while they run: every
+    /// **Why the engine's devices are lost** (a tensor group or a span fenced by a card that stopped), `None` while they run: every
     /// later word fails on the device, so a read of the seat's figures answers the loss too.
     fn lost(&self) -> Option<String> {
         None

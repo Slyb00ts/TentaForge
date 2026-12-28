@@ -2469,6 +2469,99 @@ fn a_pass_that_fails_ends_the_group() {
     assert_eq!(picks, read(&mut group, 2, &[&tokens], None));
 }
 
+/// A wide pass that fails on one card ends the group, and whoever asks it hears that it is lost: a request that comes behind the
+/// failure is not taken. No card has work on its way then, so the same cards run the prompt again once they are mended.
+#[test]
+#[ignore = "opens the first four cards and reads the whole MXFP4 model"]
+fn a_wide_pass_that_fails_is_told_as_a_lost_group() {
+    let (words, _) = text();
+    let ids: Vec<_> = words.iter().map(|&word| RowToken::Id(word)).collect();
+    let ids: Vec<_> = ids.iter().copied().cycle().take(5000).collect();
+    let mut group = group(4, 2, 2 * 4096);
+    let whole = read(&mut group, 0, &[&ids], None);
+    for layer in [0, 1, 17, places::LAYERS - 1] {
+        // a pass of many rows, and one whose rows are the first card's alone
+        for rows in [5000, 1] {
+            let call = [SeatRows {
+                seat: 0,
+                tokens: &ids[..rows],
+            }];
+            group.reset(0).unwrap();
+            assert!(group.lost().is_none());
+            group.wide.as_mut().unwrap().refused = Some(layer);
+            let failed = group.prompt(&call, &[], None).unwrap_err().0;
+            assert!(failed.contains("a test refused"), "{failed}");
+            assert!(group.lost().is_some(), "layer {layer} rows {rows}");
+            let next = [SeatRows {
+                seat: 1,
+                tokens: &ids[..rows],
+            }];
+            assert!(group.prompt(&next, &[], None).is_err());
+            assert!(group.step(&[decode_row(&group, 1, words[0])]).is_err());
+            // a reset clears the seat's record and brings nothing back
+            group.reset(1).unwrap();
+            assert!(group.lost().is_some());
+            group.lost.store(false, Ordering::Release);
+            group.wide.as_mut().unwrap().mend();
+            group.stamp += 1000;
+        }
+    }
+    assert_eq!(whole, read(&mut group, 1, &[&ids], None));
+}
+
+/// A pass of one to three rows, which most cards have no row of, reads its own tables on every card right behind a pass of all
+/// rows for other seats: its states are those of the same rows in one pass.
+#[test]
+#[ignore = "opens the first four cards and reads the whole MXFP4 model"]
+fn a_pass_of_few_rows_reads_its_own_tables_behind_a_wide_one() {
+    const ROWS: usize = 48;
+    const ROUNDS: usize = 300;
+    let (words, _) = text();
+    let ids: Vec<_> = words.iter().map(|&word| RowToken::Id(word)).collect();
+    let ids: Vec<_> = ids.iter().copied().cycle().take(1024).collect();
+    let mut group = group(4, 6, 2 * 4096);
+    let page = |group: &mut NanoGroup, seat: usize| {
+        group.idle().unwrap();
+        group.page(seat).unwrap()
+    };
+    let unscored = |group: &mut NanoGroup, call: &[SeatRows<'_>]| {
+        assert!(!group.prompt(call, &[], None).unwrap());
+    };
+    let few = &ids[7..7 + ROWS];
+    unscored(
+        &mut group,
+        &[SeatRows {
+            seat: 5,
+            tokens: few,
+        }],
+    );
+    let alone = page(&mut group, 5);
+    let mut stands = 0;
+    for round in 0..ROUNDS {
+        if stands == 0 {
+            group.reset(0).unwrap();
+        }
+        for seat in 1..5 {
+            group.reset(seat).unwrap();
+        }
+        let wide: Vec<_> = (1..5)
+            .map(|seat| SeatRows {
+                seat,
+                tokens: &ids[round % 7..700 + 60 * seat],
+            })
+            .collect();
+        unscored(&mut group, &wide);
+        let rows = (1 + round % 3).min(ROWS - stands);
+        let tokens = &few[stands..stands + rows];
+        unscored(&mut group, &[SeatRows { seat: 0, tokens }]);
+        stands += rows;
+        if stands == ROWS {
+            assert!(page(&mut group, 0) == alone, "round {round}");
+            stands = 0;
+        }
+    }
+}
+
 /// The numbers of the exchanges begin again before they come round, and every row has the bits that it has in a new group. Behind a
 /// number of zero a row that chooses its positions would find the word of a row that met no number.
 #[test]

@@ -1116,6 +1116,17 @@ impl NanoSpan {
         Ok(Life { seat, number })
     }
 
+    /// The failure that ended the span.
+    pub(crate) fn lost(&self) -> Option<EngineError> {
+        self.queues.standing().err()
+    }
+
+    /// End the span as a stage that fails does.
+    #[cfg(test)]
+    pub(crate) fn fail(&self) {
+        self.queues.fail("a stage that a test failed".into());
+    }
+
     /// The first position that no pass of the seat has written.
     #[must_use]
     pub fn position(&self, seat: usize) -> usize {

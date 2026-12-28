@@ -4606,6 +4606,8 @@ impl StepEngine for NvidiaResidentEngine {
         match self {
             Self::Group(group) => group.engine.fenced(),
             Self::DenseGroup(group) => group.engine.fenced(),
+            Self::StreamGroup(group) => group.engine.fenced(),
+            Self::Nano(engine) => StepEngine::lost(&**engine),
             _ => None,
         }
     }

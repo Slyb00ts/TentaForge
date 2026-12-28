@@ -429,3 +429,19 @@ fn a_seat_is_published_at_every_other_block() {
     );
     assert!(store.grid_positions.is_multiple_of(BLOCK as u64));
 }
+
+/// The host hears of a span whose stage failed: every word that asks the engine finds it lost, with the failure that ended it.
+#[test]
+fn a_span_that_failed_is_told_to_the_host() {
+    use crate::plugin::serving::StepEngine;
+    use crate::plugin::span::NvidiaResidentEngine;
+    let engine = CudaNanoEngine::on_no_card();
+    let NanoCards::Layers(span) = &engine.span else {
+        unreachable!()
+    };
+    assert_eq!(engine.lost(), None);
+    span.fail();
+    let engine = NvidiaResidentEngine::Nano(Box::new(engine));
+    let lost = StepEngine::lost(&engine);
+    assert_eq!(lost.as_deref(), Some("a stage that a test failed"));
+}

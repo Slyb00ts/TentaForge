@@ -288,6 +288,12 @@ impl<S: Send + 'static> StageQueues<S> {
         self.progress.fault().map_or(Ok(()), Err)
     }
 
+    /// End the span as a job that fails does.
+    #[cfg(test)]
+    pub(crate) fn fail(&self, error: EngineError) {
+        self.progress.fail(error);
+    }
+
     /// Whether every one of `jobs` has ended.
     ///
     /// # Errors

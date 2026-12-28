@@ -1517,6 +1517,10 @@ fn took_record(taken: PageTake) -> Result<(), EngineError> {
 }
 
 impl StepEngine for CudaNanoEngine {
+    fn lost(&self) -> Option<String> {
+        self.span.lost()
+    }
+
     fn set_table_row(&mut self, slot: usize, row: &[u32]) -> Result<(), EngineError> {
         self.place(slot, row)
     }
