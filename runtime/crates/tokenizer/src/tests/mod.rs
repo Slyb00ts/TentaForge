@@ -12,6 +12,7 @@
 
 mod fail_closed;
 mod gemma4;
+mod markers;
 mod muse_glimmer;
 mod qwen4;
 mod streaming;

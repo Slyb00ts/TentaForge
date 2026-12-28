@@ -16,6 +16,7 @@ use crate::error::TokenizerError;
 use crate::fx_hash::FxBuildHasher;
 use crate::source::RawVocabulary;
 use std::collections::HashMap;
+use std::ops::Range;
 
 /// What kind of thing a token id is, as the model's `token_type` array declares it.
 ///
@@ -90,6 +91,10 @@ pub struct Vocabulary {
     char_spellings: HashMap<char, u32, FxBuildHasher>,
     byte_fallback: Box<[Option<u32>; 256]>,
     specials_longest_first: Vec<u32>,
+    /// Those of [`Self::specials_longest_first`] one pass over a text looks for ([`WALKED_BYTES`]).
+    specials_walked: SpellingIndex,
+    /// The same without the ones a caller has to ask for ([`TokenKind::needs_parse_special`]).
+    unasked_walked: SpellingIndex,
     bos: Option<u32>,
     eos: u32,
 }
@@ -285,6 +290,13 @@ impl Vocabulary {
                     .then(left.cmp(right))
             });
 
+            let specials_walked =
+                SpellingIndex::of(&raw.tokens, &original.specials_longest_first, |_| true);
+            let unasked_walked =
+                SpellingIndex::of(&raw.tokens, &original.specials_longest_first, |special| {
+                    !original.kinds[special as usize].needs_parse_special()
+                });
+
             let parts = (
                 original.by_text.take(),
                 original.merges.take(),
@@ -320,6 +332,8 @@ impl Vocabulary {
                 char_spellings,
                 byte_fallback,
                 specials_longest_first: std::mem::take(&mut original.specials_longest_first),
+                specials_walked,
+                unasked_walked,
                 bos: contract.special_tokens.bos,
                 eos: contract.special_tokens.eos,
             })
@@ -412,8 +426,67 @@ impl Vocabulary {
     }
 
     /// The ids that are split out of raw text before encoding, longest spelling first.
+    #[cfg(test)]
     pub(crate) fn specials_longest_first(&self) -> &[u32] {
         &self.specials_longest_first
+    }
+
+    /// **Which of the ids that are split out of raw text may be spelled whole inside one of `parts` of `text`**, longest
+    /// spelling first; without `asked` none that a caller has to ask for.
+    ///
+    /// One pass over the parts for every spelling of at most [`WALKED_BYTES`] together: at each byte the spellings that go
+    /// on as the text does are narrowed byte by byte, each such step told to `step`. A text costs at most so many steps a
+    /// byte, whatever a file spells. A longer spelling is answered without a look, for its own search to find or not.
+    pub(crate) fn specials_standing_in(
+        &self,
+        text: &[u8],
+        parts: impl Iterator<Item = Range<usize>>,
+        asked: bool,
+        mut step: impl FnMut(),
+    ) -> Vec<u32> {
+        let index = if asked {
+            &self.specials_walked
+        } else {
+            &self.unasked_walked
+        };
+        let spelling = |place: u32| {
+            let special = self.specials_longest_first[place as usize];
+            &self.tokens[special as usize]
+        };
+        let mut stands = vec![false; self.specials_longest_first.len()];
+        for part in parts {
+            let part = &text[part];
+            for (at, first) in part.iter().enumerate() {
+                let mut going_on = index.beginning_with(*first);
+                let mut read = 1;
+                // a spelling that ends here stands before every longer one it begins
+                while let Some((place, longer)) = going_on.split_first() {
+                    if spelling(*place).len() == read {
+                        stands[*place as usize] = true;
+                        going_on = longer;
+                        continue;
+                    }
+                    let Some(next) = part.get(at + read) else {
+                        break;
+                    };
+                    step();
+                    let from = going_on.partition_point(|place| spelling(*place)[read] < *next);
+                    let to = going_on.partition_point(|place| spelling(*place)[read] <= *next);
+                    going_on = &going_on[from..to];
+                    read += 1;
+                }
+            }
+        }
+        self.specials_longest_first
+            .iter()
+            .zip(stands)
+            .filter(|(special, stands)| {
+                *stands
+                    || self.tokens[**special as usize].len() > WALKED_BYTES
+                        && (asked || !self.is_parse_special_gated(**special))
+            })
+            .map(|(special, _)| *special)
+            .collect()
     }
 
     pub(crate) fn is_parse_special_gated(&self, token: u32) -> bool {
@@ -491,6 +564,49 @@ impl RuleSpellings {
             .ok_or(TokenizerError::MalformedSource("spelling id does not fit"))?;
         self.by_text.insert(text.into(), id);
         Ok(id)
+    }
+}
+
+/// The longest special spelling one pass over a text looks for. A file may spell one of any length, and the pass begins
+/// anew at every byte of the text, so this bounds what a byte costs; a longer spelling is searched for alone.
+pub(crate) const WALKED_BYTES: usize = 64;
+
+/// The special spellings of at most [`WALKED_BYTES`] in the order of their bytes.
+#[derive(Clone, Debug)]
+struct SpellingIndex {
+    /// Their places in the list, longest first, they were taken from.
+    places: Vec<u32>,
+    /// Which of [`Self::places`] begin with each byte, from and to.
+    from: Box<[(u32, u32); 256]>,
+}
+
+impl SpellingIndex {
+    /// Those of `longest_first` that `takes` takes.
+    fn of(tokens: &[Box<[u8]>], longest_first: &[u32], takes: impl Fn(u32) -> bool) -> Self {
+        let spelling = |place: u32| &tokens[longest_first[place as usize] as usize];
+        let mut places: Vec<u32> = (0_u32..)
+            .zip(longest_first)
+            .filter(|(place, special)| spelling(*place).len() <= WALKED_BYTES && takes(**special))
+            .map(|(place, _)| place)
+            .collect();
+        places.sort_by(|left, right| spelling(*left).cmp(spelling(*right)));
+        let mut from = Box::new([(0, 0); 256]);
+        for (at, place) in (0_u32..).zip(&places) {
+            let Some(first) = spelling(*place).first() else {
+                continue;
+            };
+            let range = &mut from[usize::from(*first)];
+            if range.1 == 0 {
+                range.0 = at;
+            }
+            range.1 = at + 1;
+        }
+        Self { places, from }
+    }
+
+    fn beginning_with(&self, first: u8) -> &[u32] {
+        let (from, to) = self.from[usize::from(first)];
+        &self.places[from as usize..to as usize]
     }
 }
 

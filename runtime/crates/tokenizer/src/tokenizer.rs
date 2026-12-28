@@ -401,7 +401,7 @@ impl PromptText {
 
 /// Where a marker the caller asks to be parsed may be recognised.
 #[derive(Clone, Copy, Debug)]
-enum MarkerGate<'a> {
+pub(crate) enum MarkerGate<'a> {
     /// Anywhere: [`SpecialTokenParsing::AsMarkers`].
     Everywhere,
     /// Nowhere: [`SpecialTokenParsing::AsText`].
@@ -410,7 +410,7 @@ enum MarkerGate<'a> {
     OutsideOf(&'a [std::ops::Range<usize>]),
 }
 
-impl MarkerGate<'_> {
+impl<'a> MarkerGate<'a> {
     const fn of(parsing: SpecialTokenParsing) -> Self {
         match parsing {
             SpecialTokenParsing::AsMarkers => Self::Everywhere,
@@ -418,20 +418,37 @@ impl MarkerGate<'_> {
         }
     }
 
-    /// Whether a gated marker spelled at `start..end` is parsed as the marker.
-    ///
-    /// The client ranges are sorted and disjoint ([`PromptText`] builds them so), so the only one
-    /// that can overlap `start..end` is the first that ends after `start`: one binary search.
-    fn admits(self, start: usize, end: usize) -> bool {
+    /// The client ranges no searched marker touches: a prompt's, and none for a text with one author.
+    const fn client(self) -> &'a [std::ops::Range<usize>] {
         match self {
-            Self::Everywhere => true,
-            Self::Nowhere => false,
-            Self::OutsideOf(content) => {
-                let first = content.partition_point(|range| range.end <= start);
-                content.get(first).is_none_or(|range| range.start >= end)
-            }
+            Self::Everywhere | Self::Nowhere => &[],
+            Self::OutsideOf(content) => content,
         }
     }
+}
+
+/// **The stretches of `within` that lie outside every one of the `client` ranges**, in order: a marker stands whole in
+/// one of them or is a client's text, so nothing else is searched, and a prompt costs what its template wrote.
+///
+/// The client ranges are sorted and disjoint ([`PromptText`] builds them so), so the first that ends after the start
+/// of `within` is found by one binary search.
+fn outside<'a>(
+    client: &'a [std::ops::Range<usize>],
+    within: std::ops::Range<usize>,
+) -> impl Iterator<Item = std::ops::Range<usize>> + 'a {
+    let first = client.partition_point(|range| range.end <= within.start);
+    let mut from = within.start;
+    let last = std::iter::once(within.end..within.end);
+    client[first..]
+        .iter()
+        .cloned()
+        .take_while(move |range| range.start < within.end)
+        .chain(last)
+        .map(move |range| {
+            let stretch = from..range.start.max(from);
+            from = range.end;
+            stretch
+        })
 }
 
 /// A frozen model's tokenizer: its contract, its vocabulary and the algorithm it declares.
@@ -1308,7 +1325,7 @@ impl Tokenizer {
         }
     }
 
-    fn partition(
+    pub(crate) fn partition(
         &self,
         text: &[u8],
         gate: MarkerGate<'_>,
@@ -1335,15 +1352,19 @@ impl Tokenizer {
             });
             start = cut;
         }
-        for special in self.vocabulary.specials_longest_first() {
-            let gated = self.vocabulary.is_parse_special_gated(*special);
-            if gated && matches!(gate, MarkerGate::Nowhere) {
-                continue;
-            }
-            // **a client's text never yields a marker** (ADR-0051, Gemma 4's row 8): under a prompt's gate a
-            // user-defined spelling (Gemma 4's `<|turn>`, `<|tool_response>`, `<|channel>`) touching a client's byte is
-            // that client's text, as a control spelling is; outside a prompt it is split as the model's tokenizer does
-            let gated = gated || matches!(gate, MarkerGate::OutsideOf(_));
+        // **a client's text never yields a marker** (ADR-0051, Gemma 4's row 8): under a prompt's gate a user-defined
+        // spelling (Gemma 4's `<|turn>`, `<|tool_response>`, `<|channel>`) touching a client's byte is that client's
+        // text, as a control spelling is; outside a prompt it is split as the model's tokenizer does
+        let client = gate.client();
+        let asked = !matches!(gate, MarkerGate::Nowhere);
+        // one pass says which spellings stand there at all; a vocabulary holds up to two thousand, a text a handful
+        let standing = self.vocabulary.specials_standing_in(
+            text,
+            outside(client, 0..text.len()),
+            asked,
+            || (),
+        );
+        for special in &standing {
             let marker = self.vocabulary.token_spelling(*special)?;
             let mut next = Vec::with_capacity(fragments.len());
             for fragment in fragments {
@@ -1353,15 +1374,9 @@ impl Tokenizer {
                 };
                 let end = start + length;
                 let mut cursor = start;
-                let mut search = start;
-                while let Some(offset) = find(&text[search..end], marker) {
-                    let at = search + offset;
-                    // A gated spelling that touches a client's byte is that client's text: it stays
-                    // in the fragment, and the search resumes one byte on, as `AsText` would read it.
-                    if gated && !gate.admits(at, at + marker.len()) {
-                        search = at + 1;
-                        continue;
-                    }
+                while let Some(at) = outside(client, cursor..end)
+                    .find_map(|part| Some(part.start + find(&text[part], marker)?))
+                {
                     if at > cursor {
                         next.push(Fragment::Text {
                             start: cursor,
@@ -1370,7 +1385,6 @@ impl Tokenizer {
                     }
                     next.push(Fragment::Marker(*special));
                     cursor = at + marker.len();
-                    search = cursor;
                 }
                 if cursor < end {
                     next.push(Fragment::Text {
@@ -1386,7 +1400,7 @@ impl Tokenizer {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Fragment {
+pub(crate) enum Fragment {
     Text { start: usize, length: usize },
     Marker(u32),
 }

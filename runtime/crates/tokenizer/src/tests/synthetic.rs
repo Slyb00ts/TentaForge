@@ -324,9 +324,9 @@ fn a_control_marker_is_parsed_only_in_the_deployments_part_of_a_prompt() {
 /// the ids are exactly the parts' worked-out ids. This drives the binary search over a long range
 /// list at every position.
 ///
-/// Mutation caught: an off-by-one in `MarkerGate::admits` (`<` for `<=` in the search, or `>` for
-/// `>=` in the overlap), which admits the content marker that starts where a markup part ends or
-/// refuses the markup marker that ends where a content part starts.
+/// Mutation caught: a stretch of `outside` that begins or ends a byte beside its client range, which
+/// admits the content marker that starts where a markup part ends or refuses the markup marker that
+/// ends where a content part starts.
 #[test]
 fn many_markers_over_many_parts_are_each_judged_by_their_own_part() {
     let tokenizer_original = Builder::sentence_piece()
