@@ -499,6 +499,16 @@ impl NativeQueue {
     }
 
     pub fn create(context: &NativeContext) -> io::Result<Self> {
+        Self::at_priority(context, 7)
+    }
+
+    /// The expert queue runs short routing work beside a large product on the same card.
+    /// Give that queue the first opportunity to issue its waves. Signals still order the queues.
+    pub(crate) fn create_preferred(context: &NativeContext) -> io::Result<Self> {
+        Self::at_priority(context, uapi::KFD_MAX_QUEUE_PRIORITY)
+    }
+
+    fn at_priority(context: &NativeContext, priority: u32) -> io::Result<Self> {
         // **The process event set and its card first.** A queue on another card is refused before
         // this call allocates anything on that card, and on the process's first queue this opens
         // the set, so the page is allocated before the ring.
@@ -534,7 +544,7 @@ impl NativeQueue {
             gpu_id: context.gpu_id(),
             queue_type: uapi::KFD_QUEUE_TYPE_COMPUTE_AQL,
             queue_percentage: 100,
-            queue_priority: 7,
+            queue_priority: priority,
             queue_id: 0,
             eop_buffer_address: eop.va(),
             eop_buffer_size: EOP_BYTES,
@@ -1534,13 +1544,27 @@ mod tests {
         let events = code("queue/events.rs");
         let inside = |(start, end): (usize, usize), at: usize| start < at && at < end;
 
-        // create: the set and its card before any allocation, the wake event before the registration.
+        // Neither entry may allocate before the common constructor admits the card.
+        for (entry, priority) in [
+            ("pubfncreate", "7"),
+            (
+                "pub(crate)fncreate_preferred",
+                "uapi::KFD_MAX_QUEUE_PRIORITY",
+            ),
+        ] {
+            let (start, end) = body_after(&queue, &format!("{entry}(context:&NativeContext)"), 0);
+            assert_eq!(
+                &queue[start + 1..end],
+                format!("Self::at_priority(context,{priority})")
+            );
+        }
         let create = body_after(
             &queue,
-            &format!("pubfn{}(context:&NativeContext)", "create"),
+            "fnat_priority(context:&NativeContext,priority:u32)",
             0,
         );
         let body = &queue[create.0..create.1];
+        assert!(body.contains("queue_priority:priority,"));
         let first_allocation = body
             .find("MemoryBuffer::allocate(")
             .expect("the first buffer");

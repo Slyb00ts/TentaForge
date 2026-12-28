@@ -1705,12 +1705,12 @@ impl DispatchRunner {
         &self.queue
     }
 
-    /// **A second runner on this one's card**, with a queue and argument blocks of its own and the same code. The caller orders
-    /// the two by signals.
+    /// The expert runner on this card, with its own higher-priority queue and argument blocks.
+    /// The two runners share code and the caller orders them by signals.
     pub(crate) fn open_beside(&self) -> io::Result<Self> {
         Self::open_over(
             self.context.clone(),
-            NativeQueue::create(&self.context)?,
+            NativeQueue::create_preferred(&self.context)?,
             std::rc::Rc::clone(&self.code),
             self.descriptor_vas,
         )

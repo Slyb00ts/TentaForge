@@ -866,3 +866,50 @@ fn deep_rows_are_as_many_steps() {
         assert_eq!(step(&mut target, 4), known[4], "behind refused rows");
     }
 }
+
+/// A row crossing the point at which the two cards share its expert input tiles has the logits of
+/// a step on its own. Ask for one full vocabulary row per seat at a time, keeping the whole group
+/// in a single check even when it has more rows than fit on the host's readout page.
+#[test]
+#[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"]
+fn shared_expert_tiles_preserve_every_row_across_the_boundary() {
+    use super::decode::SHARED_LATENT_ROWS;
+
+    let most = SHARED_LATENT_ROWS + 1;
+    let depth = most.div_ceil(MOST_STEP_SEATS);
+    let seats = most.div_ceil(depth);
+    let mut target = coded(UNIT_FILE, MOST_STEP_SEATS, 3072);
+    let short = |seat| 17 + seat;
+    filled_to(&mut target, seats, short);
+    let mut single = Vec::new();
+    for at in 0..most {
+        let seat = at / depth;
+        let given = token(seat, at % depth);
+        let mut rows = target.decode(&[(seat, given)]).unwrap();
+        single.push(digest(&rows.pop().unwrap().unwrap()));
+    }
+    filled_to(&mut target, seats, short);
+    for count in [SHARED_LATENT_ROWS - 1, SHARED_LATENT_ROWS, most] {
+        let back = (0..count.div_ceil(depth))
+            .map(|seat| (seat, 0))
+            .collect::<Vec<_>>();
+        for read in 0..depth {
+            let asked = (0..count).map(|at| {
+                let (seat, step) = (at / depth, at % depth);
+                let mut row = row_of(seat, token(seat, step));
+                if step != read {
+                    row.ask = StepAsk::Greedy;
+                }
+                row
+            });
+            let answers = target.verify(&asked.collect::<Vec<_>>(), &[]).unwrap();
+            assert_eq!(answers.len(), count);
+            for (at, answer) in answers.into_iter().enumerate().skip(read).step_by(depth) {
+                let row = answer.row().expect("a full vocabulary row");
+                assert_eq!(digest(&row), single[at], "row {at} of {count}");
+            }
+            target.keep(&back).unwrap();
+            target.settle();
+        }
+    }
+}

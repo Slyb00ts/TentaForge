@@ -79,6 +79,9 @@ use tenta_execution_artifact::NEMOCHONK_EXPERTS;
 
 /// The codes of a coded step.
 const WIDTH: CodeWidth = CodeWidth::Int16;
+/// From this many rows, send the expert input tiles made beside the route. Below it, sending
+/// the rows and making the same tiles on each card after its gather keeps the short schedule.
+pub(super) const SHARED_LATENT_ROWS: usize = 48;
 /// The most rows the visits also leave in the second card's memory. Their waves store a few bytes at a time there, so more
 /// rows the second card reads from the first one's and makes the tiles itself.
 const SENT_ROWS: usize = 8;
@@ -1028,6 +1031,16 @@ impl StepBench<'_> {
         .packet()
     }
 
+    /// When every up product takes the token by its number, all banks can read the same tiles, in step order.
+    /// Other products need the slot list of their own gather before they can lay out their tiles.
+    fn shared_latents(&self, layer: &ExpertLayer) -> bool {
+        self.kind.coded
+            && self.paired()
+            && self.rows() >= SHARED_LATENT_ROWS
+            && layer.banks.len() == self.planes.len()
+            && layer.banks.iter().all(|bank| picks(&bank.base.up))
+    }
+
     /// The stages of a card's experts behind the route. Each is one packet.
     fn experts(
         &self,
@@ -1116,12 +1129,13 @@ impl StepBench<'_> {
                 recorded_products(down, hidden, near.picks, downs, leaves)?,
             ]
         };
-        Ok(VecDeque::from([
-            gather.packet()?,
-            quantized(&rows, latents)?,
-            ups,
-            downs,
-        ]))
+        let mut packets = VecDeque::with_capacity(4);
+        packets.push_back(gather.packet()?);
+        if !self.shared_latents(layer) {
+            packets.push_back(quantized(&rows, latents)?);
+        }
+        packets.extend([ups, downs]);
+        Ok(packets)
     }
 
     /// The planes of a card's heads in a layer: the step's own, or those whose inputs wait for the rows that stay.
@@ -1490,7 +1504,15 @@ impl StepBench<'_> {
     fn first_experts(&self, desk: &mut Desk, id: usize, layer: &ExpertLayer) -> io::Result<()> {
         let near = self.near();
         desk.aside.wait(self.signal(id, StepEvent::Scored))?;
-        desk.aside.stage([self.route(id)?]);
+        // The narrow product and the scores are ready together. A picked up projection uses the same tiles on
+        // every card, so lay them beside the route, before the independent gathers and the copies to the peers.
+        let own = self.own(0);
+        let codes = if self.shared_latents(layer) {
+            self.coded(own.latent, LATENT_WORDS, own.gathered)?
+        } else {
+            None
+        };
+        desk.aside.stage([self.route(id)?].into_iter().chain(codes));
         if self.paired() {
             desk.aside.step_post(self.signal(id, StepEvent::Routed))?;
         }
@@ -1623,12 +1645,22 @@ impl StepBench<'_> {
         desk.written()
     }
 
-    /// The experts of a layer on the second card's queue for them. Those of a coded step are gathered beside the copy of their
-    /// rows. Those of an exact one read it.
+    /// A bank which takes tokens by number copies the finished tiles, including the zero slots of the last one.
+    /// A bank that reorders tokens and an exact step both need the original rows.
+    fn latent_copy(&self, rank: usize, layer: &ExpertLayer) -> io::Result<Dispatch> {
+        let (source, own) = (self.own(0), self.own(rank));
+        if self.shared_latents(layer) {
+            let bytes = self.rows().div_ceil(TILE_ROWS) * WIDTH.tile_bytes(LATENT_WORDS);
+            copied_quads(own.gathered, source.gathered, bytes / 16)
+        } else {
+            copied_quads(own.latent, source.latent, self.rows() * LATENT_WORDS / 4)
+        }
+    }
+
+    /// The experts of a layer on the second card's queue for them. A coded step gathers beside the copy.
     fn second_experts(&self, desk: &mut Desk, id: usize, layer: &ExpertLayer) -> io::Result<()> {
         desk.aside.wait(self.signal(id, StepEvent::Routed))?;
-        let words = self.rows() * LATENT_WORDS;
-        let latents = copied_quads(self.own(1).latent, self.own(0).latent, words / 4)?;
+        let latents = self.latent_copy(1, layer)?;
         let mut experts = self.experts(id, 1, layer)?;
         let gather = if self.kind.coded {
             experts.pop_front()

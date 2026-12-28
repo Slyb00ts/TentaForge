@@ -825,3 +825,148 @@ fn a_lone_row_is_one_packet() {
         }
     }
 }
+
+/// A picked up projection uses the same token tiles on all queues, including the zeros of a partial tile.
+#[test]
+fn picked_experts_share_the_tiles_in_step_order() {
+    use super::decode::SHARED_LATENT_ROWS;
+    use super::matrix::{CodeWidth, TILE_ROWS};
+    use crate::kernels::program::Program;
+
+    let routed = (0..NANO.layers)
+        .find(|&id| nemochonk_branches(id).unwrap().1 == 2)
+        .unwrap();
+    let spread = Spread {
+        coded: true,
+        code: 39,
+        ..HALVED
+    };
+    let world = World::of(&[routed], spread, NANO_CHOSEN_POSITIONS + 16);
+    for rows in [
+        1,
+        SHARED_LATENT_ROWS - 1,
+        SHARED_LATENT_ROWS,
+        SHARED_LATENT_ROWS + 1,
+        MOST_STEP_ROWS,
+    ] {
+        let kind = StepForm {
+            rows,
+            coded: true,
+            ..exact(false)
+        };
+        let written = world.scripts(1, kind).unwrap();
+        let scripts = written
+            .into_iter()
+            .flat_map(|step| step.scripts)
+            .collect::<Vec<_>>();
+        let local = &scripts[1].plan;
+        let codes = &local[1];
+        assert_eq!(local[0].program, Program::NanoStepRoute);
+        assert!(local[0].barrier);
+        if rows < SHARED_LATENT_ROWS {
+            assert_eq!(local[1].program, Program::NanoStepGather);
+            assert!(local[1].barrier);
+            let peer = &scripts[3].plan;
+            assert_eq!(peer[0].program, Program::CopyFlat);
+            assert_eq!(peer[0].arguments[2].1 * 4, (rows * LATENT_WORDS) as u64);
+            for packets in [local, peer] {
+                assert_eq!(packets[2].program, Program::NanoInt16Quantize);
+                assert!(packets[2].barrier);
+                assert_eq!(packets[3].program, Program::NanoInt16Mxfp4Picked);
+                assert_eq!(packets[3].arguments[1].1, packets[2].arguments[1].1);
+            }
+            continue;
+        }
+        assert!(!codes.barrier);
+        assert_eq!(codes.program, Program::NanoInt16Quantize);
+        // The peer must wait for both packets of the first stage.
+        let turns = &scripts[1].turns;
+        assert!(turns.iter().any(|&(at, post, _)| at == 1 && post != 0));
+        let source = codes.arguments[1].1;
+        let peer = &scripts[3].plan[0];
+        assert_eq!(peer.program, Program::CopyFlat);
+        assert_eq!(peer.arguments[1].1, source);
+        let bytes = rows.div_ceil(TILE_ROWS) * CodeWidth::Int16.tile_bytes(LATENT_WORDS);
+        assert_eq!(peer.arguments[2].1 * 16, bytes as u64);
+        for (rank, address) in [source, peer.arguments[0].1].into_iter().enumerate() {
+            let packets = &scripts[2 * rank + 1].plan;
+            let at = if rank == 0 { 2 } else { 1 };
+            let gather = &packets[at];
+            assert_eq!(gather.program, Program::NanoStepGather);
+            assert_eq!(gather.barrier, rank == 0);
+            let up = &packets[at + 1];
+            assert_eq!(up.program, Program::NanoInt16Mxfp4Picked);
+            assert!(up.barrier);
+            assert_eq!(up.arguments[1].1, address);
+        }
+        let mut scripts = scripts;
+        scripts[0].ask([vec![copied_quads(0, 0, 1).unwrap()]]);
+        for ahead in 0..scripts.len() {
+            walked(&scripts, ahead, None);
+        }
+    }
+}
+
+/// A single bank that needs the gather's slot order rules out copying token tiles in either direction.
+#[test]
+fn one_reordered_bank_keeps_both_quantizers_behind_their_gathers() {
+    use super::decode::SHARED_LATENT_ROWS;
+    use crate::kernels::program::Program;
+
+    let routed = (0..NANO.layers)
+        .find(|&id| nemochonk_branches(id).unwrap().1 == 2)
+        .unwrap();
+    let spread = Spread {
+        coded: true,
+        code: 39,
+        ..HALVED
+    };
+    let rows = SHARED_LATENT_ROWS + 1;
+    let kind = StepForm {
+        rows,
+        coded: true,
+        ..exact(false)
+    };
+    for ordered in 0..2 {
+        let mut world = World::of(&[routed], spread, NANO_CHOSEN_POSITIONS + 16);
+        let Forward::Routed(layer) = &mut world.layers[0].forward else {
+            unreachable!()
+        };
+        // Change just this bank's up product in the packet plan. No matrix is read.
+        let up = &mut layer.banks[ordered].base.up;
+        *up = stored_as(*up, 8);
+        let scripts = world
+            .scripts(1, kind)
+            .unwrap()
+            .into_iter()
+            .flat_map(|step| step.scripts)
+            .collect::<Vec<_>>();
+        let first = &scripts[1].plan;
+        let second = &scripts[3].plan;
+        assert_eq!(first[0].program, Program::NanoStepRoute);
+        let copy = &second[0];
+        assert_eq!(copy.program, Program::CopyFlat);
+        assert_eq!(copy.arguments[2].1 * 4, (rows * LATENT_WORDS) as u64);
+        assert_eq!(copy.arguments[1].1, first[2].arguments[0].1);
+        assert_eq!(copy.arguments[0].1, second[2].arguments[0].1);
+        for (rank, packets) in [first, second].into_iter().enumerate() {
+            assert_eq!(packets[1].program, Program::NanoStepGather);
+            assert_eq!(packets[1].barrier, rank == 0);
+            let codes = &packets[2];
+            assert_eq!(codes.program, Program::NanoInt16Quantize);
+            assert!(codes.barrier);
+            assert_eq!(codes.arguments[2].1 != 0, rank == ordered);
+            let up = &packets[3];
+            assert_eq!(
+                up.program,
+                if rank == ordered {
+                    Program::NanoInt16Q8Up
+                } else {
+                    Program::NanoInt16Mxfp4Picked
+                }
+            );
+            assert!(up.barrier);
+            assert_eq!(up.arguments[1].1, codes.arguments[1].1);
+        }
+    }
+}
