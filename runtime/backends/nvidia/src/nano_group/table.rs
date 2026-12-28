@@ -369,13 +369,12 @@ impl Builder<'_> {
         Ok(())
     }
 
-    /// The readouts of the rows for the prediction head, by the read behind the last layer.
+    /// The readouts of the rows for the prediction head, from the read behind the last layer.
     fn leaves(&mut self, ready: Stage) {
-        let last = self.share.layers.last().map_or(0, |layer| layer.turns[1]);
-        let reads = self.reads(last).reads;
-        let streams = self.at(self.work.streams);
+        let numbers = self.at(self.work.reads + ReadPlaces::ROWS);
+        let energies = self.energies(0);
         let jobs: Vec<_> = (0..self.rows)
-            .map(|row| Job::leave(streams, reads, row))
+            .map(|row| Job::leave(numbers, energies, row))
             .collect();
         self.stage(&[ready], jobs);
     }

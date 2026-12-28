@@ -1454,6 +1454,112 @@ fn a_group_agrees_with_the_text_of_a_span_and_is_timed() {
     assert!(agree * 100 >= 90 * of);
 }
 
+/// **Every row leaves the head what its definition reads** (`tenta_schedule::nemochonk::mtp_hidden`): the row that the output
+/// matrix reads, normed and under its gains. So the matrix gives the score of the row's own pick again behind a decode row and
+/// behind a guess of the head itself, and every card holds the same numbers. A prompt has a road of its own, where the middle row
+/// leaves nearly what a decode row does; a single row may pick other experts by rounding alone
+/// ([`another_order_of_equal_shares_moves_rows_by_rounding_alone`]) and lie far off.
+#[test]
+#[ignore = "opens the first four cards and reads the whole MXFP4 model"]
+fn every_row_leaves_the_head_what_the_output_matrix_reads() {
+    use tenta_pool_runtime::head_drafts::HeadSeat;
+    use tenta_serving::dflash::{CATALOGUE, SERVING_NEMOCHONK_MTP, drafter_by_id};
+    const ROWS: usize = 1024;
+    const STEPS: usize = 33;
+    let entry = drafter_by_id(CATALOGUE, SERVING_NEMOCHONK_MTP).unwrap();
+    let place = format!("drafters/{SERVING_NEMOCHONK_MTP}");
+    let place = std::path::Path::new(tenta_test_models::cached(&place));
+    let image = tenta_serving::mtp::NanoMtpImage::load_pinned(entry, place).unwrap();
+    let words: Vec<_> = text().0.into_iter().cycle().take(ROWS).collect();
+    let ids: Vec<_> = words.iter().map(|&token| RowToken::Id(token)).collect();
+    let mut output = Vec::new();
+    let mut group = loaded(
+        4,
+        Some(&mut output),
+        GroupLoad::open,
+        |load, manifest, _| {
+            let places = seats_of(2, places::ATTENDED);
+            let mut group = NanoGroup::new(load, manifest, places, true).unwrap();
+            for seat in 0..2 {
+                group.take(seat).unwrap();
+                group.place_seat(seat, &blocks_of(&places, seat)).unwrap();
+            }
+            group
+        },
+    );
+    let output = Embeddings::of_rows(output, 34 * WIDTH / 32);
+    group.attach_head(&image.head, &image.bytes).unwrap();
+    let dot = |a: &[f32], b: &[f32]| {
+        let products = a.iter().zip(b).map(|(a, b)| f64::from(*a) * f64::from(*b));
+        products.sum::<f64>()
+    };
+    let numbers = |group: &NanoGroup, at: &crate::nano_arena::Readout| {
+        let head = group.head.as_ref().unwrap();
+        let cards = (0..4).map(|rank| {
+            let mut bytes = vec![0; WIDTH * 4];
+            let place = head.places(rank, at.at(), 1).unwrap();
+            place.read(&mut bytes).unwrap();
+            bytes
+        });
+        let cards: Vec<_> = cards.collect();
+        assert!(cards.iter().all(|own| *own == cards[0]));
+        let own = cards[0].as_chunks::<4>().0.iter();
+        own.map(|own| f32::from_le_bytes(*own)).collect::<Vec<_>>()
+    };
+    let scored = |row: &[f32], pick: [u32; 4], of: &str| {
+        let mut own = vec![0_f32; WIDTH];
+        output.row(pick[0], &mut own).unwrap();
+        let (again, score) = (dot(row, &own), f64::from(f32::from_bits(pick[2])));
+        eprintln!("{of}: score {score:.3}, from its readout {again:.3}");
+        assert!((again / score - 1.).abs() < 0.03, "{of}");
+    };
+    let mut left = Vec::new();
+    for (seat, rows) in [(0, ROWS), (1, ROWS - STEPS)] {
+        let drafts = group.drafts_mut().unwrap();
+        assert!(drafts.joins(seat, &mut HeadSeat::default()));
+        let given = drafts.readouts(rows, 0);
+        assert_eq!(given.len(), rows);
+        drafts.leave(seat, given.clone());
+        let tokens = &ids[..rows];
+        let chunk = [SeatRows { seat, tokens }];
+        while group.prompt(&chunk, &[0], None).unwrap() {}
+        left.push(given);
+    }
+    let rows = (0..ROWS - STEPS).map(|row| {
+        let before = row.checked_sub(1).map(|own| &left[1][own]);
+        (words[row], before)
+    });
+    group.run_head(&[(1, 0, rows.collect())], false).unwrap();
+    let mut before = left[1][ROWS - STEPS - 1].clone();
+    let mut alike = Vec::new();
+    for row in ROWS - STEPS..ROWS - 1 {
+        let (mut token, mut reads) = (words[row], before);
+        for ahead in 0..3 {
+            let asked = (1, row + ahead, vec![(token, Some(&reads))]);
+            let (pick, own) = group.run_head(&[asked], true).unwrap().remove(0);
+            let of = format!("guess {ahead} behind row {row}");
+            scored(&numbers(&group, &own), pick.record, &of);
+            (token, reads) = (pick.record[0], own);
+        }
+        let drafts = group.drafts_mut().unwrap();
+        let place = drafts.readouts(1, 0);
+        drafts.leave(1, place.clone());
+        before = place[0].clone();
+        let pick = next(&mut group, 1, words[row]);
+        let step = numbers(&group, &before);
+        scored(&step, pick, &format!("row {row}"));
+        let prompt = numbers(&group, &left[0][row]);
+        let [own, other] = [&prompt, &step].map(|row| dot(row, row).sqrt());
+        let near = dot(&prompt, &step) / (own * other);
+        eprintln!("row {row}: lengths {own:.2} and {other:.2}, cosine {near:.5}");
+        alike.push(near);
+    }
+    alike.sort_by(f64::total_cmp);
+    let middle = alike[alike.len() / 2];
+    eprintln!("the middle row has a cosine of {middle:.5}");
+    assert!(middle > 0.99, "{alike:.3?}");
+}
+
 /// The prediction head guesses the next word of a text that the model wrote, and the one after it from its own readout. A guess
 /// says nothing of the words, so the bar is one that a head of wrong rows is far from.
 #[test]

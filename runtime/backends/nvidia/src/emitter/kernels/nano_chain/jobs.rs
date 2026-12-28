@@ -445,10 +445,10 @@ impl Job {
         Self::new(Op::Join, &[embeddings, gains, codes, scales], &[row, side])
     }
 
-    /// A row's readout for the head, by the constants of the last read.
+    /// A row's readout for the head, from the numbers of the last read and the energies that norm them.
     #[must_use]
-    pub fn leave(streams: u64, reads: u64, row: usize) -> Self {
-        Self::new(Op::Leave, &[streams, reads], &[row])
+    pub fn leave(numbers: u64, energies: u64, row: usize) -> Self {
+        Self::new(Op::Leave, &[numbers, energies], &[row])
     }
 
     #[must_use]
