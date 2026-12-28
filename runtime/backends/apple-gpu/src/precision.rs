@@ -33,7 +33,7 @@
 //!   dense engine runs it for every pass or none: one of the two asked alone runs the exact products, says so on stderr
 //!   and is answered `not-computed`;
 //!   **`q8` is NemoChonk Nano's prompt on the matrix units** (`crate::nano::on_device`, ADR-0050 amendment of 2026-12-27
-//!   for the Apple GPU): its `Q8_0` trunk over INT8 blocks of 32 columns, every other matrix on FP16 rows, where the
+//!   for the Apple GPU): its `Q8_0` trunk over INT8 rows of one scale each, every other matrix on FP16 rows, where the
 //!   units read every matrix of the file it names; a file they do not read, and every other model, answers a preferred
 //!   entry `not-computed` and refuses a required one;
 //! - `decode-activation`: native, or `int8` preferred on a Muse Glimmer load (the per-token road above); a required one
@@ -125,7 +125,7 @@ pub(crate) enum PromptProduct {
     Int8,
     /// The Stream program's prompt expert tiles on bf16 operands (its default; `--prompt-precision exact` is `Native`).
     Bf16,
-    /// NemoChonk Nano's prompt on the matrix units, its `Q8_0` trunk over INT8 blocks of 32 columns and the rest on FP16
+    /// NemoChonk Nano's prompt on the matrix units, its `Q8_0` trunk over INT8 rows of one scale each and the rest on FP16
     /// rows, and whether its decode rows are 16-bit codes.
     Q8 { codes: bool },
 }

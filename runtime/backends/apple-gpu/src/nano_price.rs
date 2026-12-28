@@ -350,10 +350,8 @@ pub(crate) const LISTED: usize = EXPERTS + PROMPT_ROWS * ROUTE_PICKS / TILE_JOBS
 /// **The rows a slot has INT8 codes and scales for**: a tile reads its whole height, past the last row of a pass.
 pub(crate) const BYTE_ROWS: usize = PROMPT_ROWS + 64;
 
-/// The bytes of those rows' scales, one for 32 columns.
-pub(crate) const fn byte_sizes(width: usize) -> usize {
-    BYTE_ROWS * width / 32 * 4
-}
+/// The bytes of those rows' scales, one a row.
+pub(crate) const BYTE_SIZES: usize = BYTE_ROWS * 4;
 
 /// **Where the INT8 codes of a slot's FP16 rows begin and their scales**, behind the rows, and the end of both: none for a slot
 /// no product reads so.
@@ -369,7 +367,7 @@ pub(crate) const fn bytes_at(slot: usize) -> Option<([usize; 2], usize)> {
     };
     let codes = BYTE_ROWS * width * 2;
     let sizes = codes + BYTE_ROWS * width;
-    Some(([codes, sizes], sizes + byte_sizes(width)))
+    Some(([codes, sizes], sizes + BYTE_SIZES))
 }
 
 /// The bytes of a prompt pass's `slot`.
@@ -766,10 +764,10 @@ mod tests {
         let exact = scratch(PromptUnits::Exact);
         assert!(exact < 136 << 20, "{exact}");
         let half = scratch(PromptUnits::Half);
-        // the INT8 codes of the rows the trunk's products read and a scale for 32 of them, behind the rows
+        // the INT8 codes of the rows the trunk's products read and a scale a row, behind the rows
         let codes = (0..wide::COUNT).map(|slot| wide_bytes(slot) - row_bytes(slot));
         let codes = codes.sum::<usize>();
-        assert_eq!(codes, 45_381_632);
+        assert_eq!(codes, 40_633_856);
         assert!((900 << 20..960 << 20).contains(&(half - codes)), "{half}");
         // 22 bytes for every 34 of the output matrix, a bound a row, and a room under 10 MB
         let short = scratch(PromptUnits::HalfAndShort) - half;

@@ -17,8 +17,8 @@ use crate::device::{
 };
 use crate::error::MetalError;
 use crate::nano_price::{
-    BANDED, BYTE_ROWS, COLUMNS, EXPERTS, LATENT_CHANNELS, LISTED, TILE_JOBS, TILED, WIDE,
-    byte_sizes, unit_types,
+    BANDED, BYTE_ROWS, BYTE_SIZES, COLUMNS, EXPERTS, LATENT_CHANNELS, LISTED, MODEL_WIDTH,
+    TILE_JOBS, TILED, WIDE, unit_types,
 };
 
 use super::plan::NanoPlace;
@@ -421,7 +421,7 @@ impl NanoUnits {
             || rows * width * 2 > codes
             || codes + rows * width > sizes
             || !sizes.is_multiple_of(4)
-            || room.byte_len() < sizes + byte_sizes(width)
+            || room.byte_len() < sizes + BYTE_SIZES
             || kernel.max_threads_per_threadgroup() < THREADS
         {
             return Err(refused(format!(
@@ -468,7 +468,7 @@ impl NanoUnits {
         if count == 0
             || read > BYTE_ROWS
             || codes + read * part.width > sizes
-            || x.byte_len() < sizes + byte_sizes(part.width)
+            || x.byte_len() < sizes + BYTE_SIZES
             || y.byte_len() < (first + count) * part.rows * answer.bytes()
         {
             return Err(refused(format!(
@@ -486,7 +486,7 @@ impl NanoUnits {
                 MetalBinding::ReadAt(MetalView::new(x, codes, sizes - codes)?),
                 MetalBinding::WriteAt(MetalViewMut::new(y, 0, whole)?),
                 MetalBinding::Inline(super::words(words)),
-                MetalBinding::ReadAt(MetalView::new(x, sizes, byte_sizes(part.width))?),
+                MetalBinding::ReadAt(MetalView::new(x, sizes, BYTE_SIZES)?),
             ],
             [part.rows / form.tall, tiles, 1],
             [threads, 1, 1],
@@ -656,11 +656,21 @@ impl NanoUnits {
                 stride: stride(form.code, width),
             };
             let weights = UnitWeights::of(form.code)?;
-            let stored = draw.weights(part);
             if form.bytes {
+                // as wide as the trunk: a row's greatest is then in any of the coder's SIMD groups, which 768 columns do not fill
+                let width = MODEL_WIDTH;
+                let stride = stride(form.code, width);
+                let part = NanoPlace {
+                    width,
+                    stride,
+                    ..part
+                };
+                let stored = draw.weights(part);
+                let rows = draw.halves(INPUTS.next_multiple_of(WIDE_ROWS) * width);
                 self.answers_over_bytes(device, (part, &stored), &rows, INPUTS)?;
                 continue;
             }
+            let stored = draw.weights(part);
             let matrix = held(device, &stored)?;
             let own = UnitMatrix {
                 part,
@@ -722,7 +732,7 @@ impl NanoUnits {
         inputs: usize,
     ) -> Result<(), MetalError> {
         let lie = [rows.len() * 2, rows.len() * 3];
-        let mut room = device.allocate(lie[1] + byte_sizes(part.width))?;
+        let mut room = device.allocate(lie[1] + BYTE_SIZES)?;
         let halves = half_bytes(rows);
         room.as_bytes_mut()[..halves.len()].copy_from_slice(&halves);
         device.run(&[self.codes(&mut room, part.width, (0, inputs), lie)?])?;
@@ -931,43 +941,41 @@ pub(super) fn run_sum(products: &[f32]) -> f32 {
     })
 }
 
-/// **Every row of `width` channels times every `Q8_0` row of `stored`, which lies in tiles, over INT8 codes**: of a block of 32 columns the greatest
-/// magnitude is 127, a code is the nearest, ties to even, and the block's whole sum joins the answer in one fused step with the
-/// matrix block's scale times the row's, blocks ascending. A block that holds no number has a scale that is none.
+/// **Every row of `width` channels times every `Q8_0` row of `stored`, which lies in tiles, over INT8 codes**: a row's greatest
+/// magnitude is 127, a code is the nearest, ties to even, and a block's whole sum joins the answer in one fused step with the
+/// matrix block's scale, blocks ascending. The row's own scale multiplies the answer once, behind the last block. A row that holds
+/// no number has a scale that is none.
 pub(super) fn byte_answers(stored: &[u8], rows: &[f32], width: usize) -> Vec<f32> {
     let coded = |row: &[f32]| {
-        let own = row.chunks(32).map(|own| {
-            let most = own
-                .iter()
-                .fold(0, |most, x| most.max(x.to_bits() & 0x7fff_ffff));
-            let most = f32::from_bits(most);
-            let (scale, back) = if !most.is_finite() {
-                (f32::NAN, 0.)
-            } else if most < f32::from_bits(0x0d80_0000) {
-                (0., 0.)
+        let most = row
+            .iter()
+            .fold(0, |most, x| most.max(x.to_bits() & 0x7fff_ffff));
+        let most = f32::from_bits(most);
+        let (scale, back) = if !most.is_finite() {
+            (f32::NAN, 0.)
+        } else if most < f32::from_bits(0x0d80_0000) {
+            (0., 0.)
+        } else {
+            (most / 127., 127. / most)
+        };
+        let code = |x: &f32| {
+            if back == 0. {
+                0
             } else {
-                (most / 127., 127. / most)
-            };
-            let code = |x: &f32| {
-                if back == 0. {
-                    0
-                } else {
-                    (x * back).round_ties_even() as i32
-                }
-            };
-            (scale, own.iter().map(code).collect::<Vec<_>>())
-        });
-        let (scales, codes): (Vec<_>, Vec<_>) = own.unzip();
-        (scales, codes.concat())
+                (x * back).round_ties_even() as i32
+            }
+        };
+        (scale, row.iter().map(code).collect::<Vec<_>>())
     };
-    let answer = |(scales, codes): &(Vec<f32>, Vec<i32>), own: &[u8]| {
-        let blocks = own.chunks(34).zip(codes.chunks(32)).enumerate();
-        blocks.fold(0f32, |sum, (at, (block, codes))| {
+    let answer = |(mine, codes): &(f32, Vec<i32>), own: &[u8]| {
+        let blocks = own.chunks(34).zip(codes.chunks(32));
+        let sum = blocks.fold(0f32, |sum, (block, codes)| {
             let scale = tenta_quant::fp16_to_f32(u16::from_le_bytes([block[0], block[1]]));
             let whole = block[2..].iter().zip(codes);
             let whole: i32 = whole.map(|(&w, code)| i32::from(w as i8) * code).sum();
-            (whole as f32).mul_add(scale * scales[at], sum)
-        })
+            (whole as f32).mul_add(scale, sum)
+        });
+        sum * mine
     };
     let rows = rows.chunks(width).map(coded).collect::<Vec<_>>();
     let stored = crate::nano_order::rows_of(TILED, width, stored);

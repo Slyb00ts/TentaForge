@@ -9,10 +9,9 @@ use crate::device::{MetalBuffer, MetalDevice, MetalDispatch, MetalView, MetalVie
 use crate::device_tests::open;
 use crate::error::MetalError;
 use crate::nano_price::{
-    BANDED, BYTE_ROWS, COLUMNS, DECODED, EXPERTS, EXTENT_BYTES, INDEX, INDEX_SIDES,
+    BANDED, BYTE_ROWS, BYTE_SIZES, COLUMNS, DECODED, EXPERTS, EXTENT_BYTES, INDEX, INDEX_SIDES,
     LATENT_CHANNELS, LIMIT, LISTED, MODEL_WIDTH, ROUTE_PICKS, SHARED_JOBS, SIDE_WIDTH, SIDES,
-    STEP_ROWS, STREAMS, TILE_JOBS, TILE_WORDS, TILED, WAVE, WIDE, byte_sizes, index_at, plane_at,
-    unit_types,
+    STEP_ROWS, STREAMS, TILE_JOBS, TILE_WORDS, TILED, WAVE, WIDE, index_at, plane_at, unit_types,
 };
 
 use super::coded::{CodedAnswer, CodedForm, CodedRows, NanoCoded};
@@ -555,7 +554,7 @@ fn an_activation_is_the_definitions_in_every_tile_and_beside_any_rows() {
     let lie = [BYTE_ROWS * width * 2, BYTE_ROWS * width * 3];
     for (first, count) in [(0, rows), (5, rows - 5), (17, 48), (rows - 1, 1)] {
         for wide in [true, false] {
-            let mut room = empty(device, lie[1] + byte_sizes(width));
+            let mut room = empty(device, lie[1] + BYTE_SIZES);
             let own = half_bytes(&inputs[..rows * width]);
             room.as_bytes_mut()[..own.len()].copy_from_slice(&own);
             run(device, units.codes(&mut room, width, (first, count), lie));
@@ -641,6 +640,100 @@ fn an_activation_is_the_definitions_in_every_tile_and_beside_any_rows() {
                 0,
                 "type {code} for {down}, tiles of {tall_jobs} jobs"
             );
+        }
+    }
+}
+
+/// The coder looks for a row's greatest in eight SIMD groups of 128 columns, then in the next 1024: each of them holds it alone in
+/// one row here, and a row without a number or without a value answers as defined beside them.
+#[test]
+#[ignore = "opens the Apple GPU"]
+fn a_prompt_rows_scale_is_its_greatest_wherever_it_stands() {
+    const GREATEST: f32 = 6.;
+    let Some(opened) = open() else { return };
+    let device = &opened.device;
+    let books = NanoTiles::compile(device, &[]).expect("the books");
+    let (width, tall) = (MODEL_WIDTH, 128);
+    let part = NanoPlace {
+        width,
+        stride: stride(TILED, width),
+        ..matrix_of(TILED, tall)
+    };
+    let units = NanoUnits::compile(device, [(part, false)], &UnitAnswer::TEXT, &books, &[part])
+        .expect("the units");
+    // the eight groups, one of the second 1024 columns and the last column; then no value, no number and no bound
+    let groups = (0..8).map(|group| 128 * group + (37 * group + 5) % 128);
+    let places = groups.chain([1024 + 3 * 128 + 77, width - 1]);
+    let mut kinds = places.map(|at| (at, GREATEST)).collect::<Vec<_>>();
+    for (row, own) in kinds.iter_mut().enumerate() {
+        own.1 *= [1., -1.][row % 2];
+    }
+    kinds.extend([(0, 0.), (1801, f32::NAN), (2994, f32::NEG_INFINITY)]);
+    let count = kinds.len();
+    let mut draw = Draw::new();
+    // every other value lies under 4
+    let mut rows = draw.halves(count * width);
+    rows.iter_mut().for_each(|value| *value /= 1024.);
+    assert!(rows.iter().all(|value| value.abs() < 4.));
+    for (row, &(at, value)) in rows.chunks_mut(width).zip(&kinds) {
+        if value == 0. {
+            row.fill(0.);
+        }
+        row[at] = value;
+    }
+    let lie = [BYTE_ROWS * width * 2, BYTE_ROWS * width * 3];
+    let mut room = empty(device, lie[1] + BYTE_SIZES);
+    let own = half_bytes(&rows);
+    room.as_bytes_mut()[..own.len()].copy_from_slice(&own);
+    run(device, units.codes(&mut room, width, (0, count), lie));
+    let scales = room.as_bytes()[lie[1]..].as_chunks::<4>().0.iter();
+    for (scale, (at, value)) in scales.zip(&kinds) {
+        let (scale, wanted) = (f32::from_le_bytes(*scale), value.abs() / 127.);
+        if value.is_finite() {
+            assert_eq!(scale.to_bits(), wanted.to_bits(), "column {at}");
+        } else {
+            assert!(scale.is_nan(), "column {at}: {scale}");
+        }
+    }
+
+    let stored = draw.weights(part);
+    let matrix = held(device, &stored).expect("a matrix");
+    let from = UnitMatrix {
+        part,
+        arena: &matrix,
+        book: None,
+    };
+    let sums = byte_answers(&stored, &rows, width);
+    let clip = sums.iter().map(|sum| clipped(*sum)).collect::<Vec<_>>();
+    // the device leaves open which NaN it answers
+    let number = |half: u16| (half & 0x7fff <= 0x7c00).then_some(half);
+    let numbers = |halves: Vec<u16>| halves.into_iter().map(number).collect::<Vec<_>>();
+    let holed = numbers(halves(&sums));
+    let holed = holed.chunks(tall).map(|row| row.iter().flatten().count());
+    let mut whole = vec![tall; count];
+    whole[count - 2..].fill(0);
+    assert_eq!(holed.collect::<Vec<_>>(), whole);
+    for wide in [true, false] {
+        let answer = |answer: UnitAnswer| {
+            let mut y = empty(device, count * tall * answer.bytes());
+            let tiles = (0, count, wide);
+            run(
+                device,
+                units.over(from, (&room, &mut y), lie, tiles, answer),
+            );
+            y
+        };
+        let own = words_of(&answer(UnitAnswer::Sums));
+        for (at, (&own, wanted)) in own.iter().zip(&sums).enumerate() {
+            let same = own == wanted.to_bits() || (wanted.is_nan() && f32::from_bits(own).is_nan());
+            assert!(same, "row {}, answer {}, {wide}", at / tall, at % tall);
+        }
+        for (kind, wanted) in [
+            (UnitAnswer::Queries, &sums),
+            (UnitAnswer::Activations, &clip),
+        ] {
+            let own = numbers(halves_of(&answer(kind)));
+            assert_eq!(apart(&own, &numbers(halves(wanted))), 0, "{kind:?}, {wide}");
         }
     }
 }
