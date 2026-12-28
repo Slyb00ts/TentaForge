@@ -528,6 +528,21 @@ impl AmdBackend {
             .collect()
     }
 
+    /// Every free place for the inputs of the prediction head of `seat`'s model, as its runs. They go back with the answer.
+    #[cfg(test)]
+    pub(crate) fn every_readout_for_a_test(
+        &mut self,
+        seat: &SeatContextRepr,
+    ) -> Vec<crate::kernels::nemochonk::Readouts> {
+        let model = self
+            .resident_model(seat.model.0.raw)
+            .expect("the seat's resident model");
+        match &model.engine {
+            crate::plugin::resident::ResidentEngine::Nano(pair) => pair.every_readout_for_a_test(),
+            _ => panic!("another engine's model"),
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn peer_context_count(&self) -> usize {
         self.peer_contexts.len()
@@ -4448,8 +4463,14 @@ impl AmdBackend {
 
     pub fn unpark_prefix(&mut self, prefix: &PrefixContextRepr) -> AmdPluginResult<u64> {
         let raw = self.admit_prefix(prefix, GroupFunction::UnparkPrefix)?;
-        self.resident_model(raw)?
-            .unpark_prefix(prefix.slot, prefix.handle)
+        let stands = self
+            .resident_model(raw)?
+            .unpark_prefix(prefix.slot, prefix.handle)?;
+        if stands == 0 {
+            let device = self.device_named(DeviceNamedBy::Model(raw));
+            self.note_refusal(device, &super::import_miss::parked(prefix.handle));
+        }
+        Ok(stands)
     }
 
     pub fn drop_parked_prefix(&mut self, prefix: &PrefixContextRepr) -> AmdPluginResult<u32> {

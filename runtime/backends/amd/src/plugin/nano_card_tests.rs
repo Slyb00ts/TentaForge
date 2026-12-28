@@ -16,9 +16,9 @@ use tenta_device::plugin::hosting::{BackendAdapter, TrustedModelTransport};
 use tenta_device::plugin::repr::{
     ArtifactRepr, BatchedStepRepr, CommitVerifiedRepr, ContentHashRepr, KvBlockBytesRepr,
     ModelHandle, ModelLoadContextRepr, ModelShapeRepr, MutSliceRepr, PrecisionRoleRepr as Role,
-    SeatContextRepr, SliceRepr, SnapshotStoreRepr, StreamingWindowRepr, TensorCompositionRepr,
-    TensorPlacementQueryRepr, TensorPlacementRepr, VerifyRunInput, WorkingSetRepr, WorkspaceHandle,
-    WorkspacePolicyRepr, admit_tensor_placement, precision_role,
+    PrefixContextRepr, SeatContextRepr, SliceRepr, SnapshotStoreRepr, StreamingWindowRepr,
+    TensorCompositionRepr, TensorPlacementQueryRepr, TensorPlacementRepr, VerifyRunInput,
+    WorkingSetRepr, WorkspaceHandle, WorkspacePolicyRepr, admit_tensor_placement, precision_role,
 };
 use tenta_device::plugin::status::Status;
 use tenta_execution_artifact::COMPONENT_WEIGHTS;
@@ -828,6 +828,72 @@ fn the_pair_drafts_through_the_plugins_words() {
         let drafts = drafted(&mut host, &pair, 2, first, DEPTH);
         assert!(!drafts.is_empty(), "let go before: {let_go}");
     }
+
+    // Nobody has a place for the head's inputs: every word answers as it does without a head, and a draft holds nothing.
+    // The seats' last requests hold some, which a new one gives back: they go first.
+    for slot in 0..SEATS as u32 {
+        host.fresh_seat(&pair, slot, PROMISED);
+    }
+    let places = executor::backend().every_readout_for_a_test(&target);
+    let count = places.iter().map(|run| run.rows()).sum::<usize>();
+    assert!(count > SEATS * 256, "{count} places");
+    assert_eq!(prompted(&mut host, 0), plain[0][0]);
+    assert!(drafted(&mut host, &pair, 0, plain[0][0], DEPTH).is_empty());
+    let end = prompts[0].len() as u64;
+    let row = host.step(&pair, 0, plain[0][0], end, vocabulary);
+    assert_eq!(argmax(&row.expect("a step")), plain[0][1]);
+    assert!(drafted(&mut host, &pair, 0, plain[0][1], DEPTH).is_empty());
+    let wrong = (plain[0][3] + 1) % vocabulary as u32;
+    let run = (end + 1, vec![plain[0][1], plain[0][2], wrong]);
+    let rows = verified(&mut host, &pair, &[run], vocabulary).expect("a verify");
+    assert_eq!([0, 1].map(|row| argmax(&rows[row])), plain[0][2..4]);
+    let kept = CommitVerifiedRepr {
+        struct_size: size_of::<CommitVerifiedRepr>(),
+        slot: 0,
+        reserved: 0,
+        kept: 2,
+    };
+    host.adapter
+        .commit_verified(&target, &[kept])
+        .expect("a commit");
+    assert!(drafted(&mut host, &pair, 0, plain[0][3], DEPTH).is_empty());
+    // The seat waits in host memory and comes back.
+    host.adapter
+        .set_prefix_store_budget(&target, 1 << 30)
+        .expect("room for a seat that waits");
+    let waiting = PrefixContextRepr {
+        struct_size: size_of::<PrefixContextRepr>(),
+        security: target.security,
+        device_incarnation: target.device_incarnation,
+        model: target.model,
+        workspace: target.workspace,
+        slot: 0,
+        reserved: 0,
+        handle: 15,
+        positions: end + 3,
+        was_at: 0,
+        at: 0,
+    };
+    assert_eq!(host.adapter.park_prefix(&waiting).expect("it leaves"), 1);
+    host.fresh_seat(&pair, 0, PROMISED);
+    let stands = host.adapter.unpark_prefix(&waiting).expect("it comes back");
+    assert_eq!(stands, end + 3);
+    let dropped = host.adapter.drop_parked_prefix(&waiting);
+    assert_eq!(dropped.expect("a drop"), 1);
+    assert!(drafted(&mut host, &pair, 0, plain[0][3], DEPTH).is_empty());
+    let row = host.step(&pair, 0, plain[0][3], end + 3, vocabulary);
+    assert_eq!(argmax(&row.expect("a step")), plain[0][4]);
+    // A seat behind the handle.
+    host.fresh_seat(&pair, 2, PROMISED);
+    assert_eq!(host.adapter.attach_prefix(&taken).expect("it"), inside);
+    let row = host.prefill(&pair, 2, inside, rest, true, vocabulary);
+    let first = argmax(&row.expect("the rest of the prompt").expect("its row"));
+    assert_eq!(first, plain[0][0]);
+    assert!(drafted(&mut host, &pair, 2, first, DEPTH).is_empty());
+    // The places are back, and the next request drafts.
+    drop(places);
+    assert_eq!(prompted(&mut host, 0), plain[0][0]);
+    assert!(!drafted(&mut host, &pair, 0, plain[0][0], DEPTH).is_empty());
     let dropped = tenta_device::plugin::repr::PrefixShareRepr {
         positions: 0,
         ..given

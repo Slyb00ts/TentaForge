@@ -359,6 +359,12 @@ impl NanoResidentPair {
         self.target.has_head()
     }
 
+    /// Every free place for the head's inputs, as its runs.
+    #[cfg(test)]
+    pub(crate) fn every_readout_for_a_test(&self) -> Vec<Readouts> {
+        std::iter::from_fn(|| self.target.readouts(1 << 20, 0)).collect()
+    }
+
     /// The host's gate let the seat's request go: its rows leave nothing for the head until the next request.
     pub(crate) fn let_go_drafting(&mut self, seat: usize) {
         self.drafting.forget(seat);

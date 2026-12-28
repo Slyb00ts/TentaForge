@@ -473,11 +473,9 @@ impl ScheduleEngine {
         }
         // a pool with a host tier makes the card's room first (the memory plan's section 3.6b)
         self.card_room_for(index, 0, positions, &[])?;
-        let mapped = self
-            .pool
-            .table
-            .map_and_row(index, positions)
-            .map_err(io::Error::other)?;
+        // a pool short of blocks now is the ordinary shortage, as a pass's own mapping answers it
+        let mapped = self.pool.table.map_and_row(index, positions);
+        let mapped = mapped.map_err(|refusal| self.mapping_refusal(index, positions, refusal))?;
         if mapped.region() != index {
             return Err(io::Error::other(format!(
                 "a restore into seat {index} was handed a row mapped for region {}",

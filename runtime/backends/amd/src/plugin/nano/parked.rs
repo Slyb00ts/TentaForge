@@ -15,6 +15,7 @@ use super::super::seat_cards::SeatCard;
 use super::NanoResidentPair;
 use crate::kernels::chunk::Seat;
 use crate::kernels::nemochonk::Readout;
+use crate::kernels::schedule::PoolRoomShort;
 use crate::memory::{MemoryBuffer, MemoryKind};
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -118,6 +119,16 @@ fn hold<P: Page>(pages: &[P], wanted: &[usize]) -> bool {
     pages.len() == wanted.len() && pages.all(|(page, &wanted)| page.bytes() >= wanted)
 }
 
+/// A return the pool has no blocks or no record for now is the ordinary shortage, never a lost card. Nothing was copied and no
+/// block taken. A record the seat has stays with it: the next try finds it, and `retire_seat` gives it back.
+fn short_of_room(error: io::Error) -> io::Error {
+    if error.kind() != io::ErrorKind::OutOfMemory || error.raw_os_error().is_some() {
+        return error;
+    }
+    let detail = error.to_string();
+    io::Error::new(io::ErrorKind::OutOfMemory, PoolRoomShort { detail })
+}
+
 fn places(pages: &[MemoryBuffer]) -> Vec<u64> {
     pages.iter().map(MemoryBuffer::va).collect()
 }
@@ -203,7 +214,8 @@ impl SeatCard for NanoResidentPair {
         let readout = parked.readout.clone();
         let blocks = self
             .target
-            .load_seat(seat.index(), stood, &places(&parked.pages))?;
+            .load_seat(seat.index(), stood, &places(&parked.pages))
+            .map_err(short_of_room)?;
         self.comes_back(seat.index(), stood.0, readout);
         Ok((stood.0, blocks))
     }
@@ -222,6 +234,30 @@ impl SeatCard for NanoResidentPair {
 mod tests {
     use super::*;
     use std::rc::Rc;
+
+    /// **A pool without room for a seat that comes back answers the ordinary `BUSY`**, the engine's sentence kept; what the
+    /// driver answers for want of memory, and every other refusal, is not one.
+    #[test]
+    fn a_return_without_room_is_no_lost_card() {
+        use crate::plugin::error::{AmdPluginRefusal, prefix_bytes_refusal};
+        let text = "NemoChonk: no room for 3 blocks of a seat, 1 are free";
+        let short = io::Error::new(io::ErrorKind::OutOfMemory, text);
+        let AmdPluginRefusal::PoolRoomShort(detail) = prefix_bytes_refusal(&short_of_room(short))
+        else {
+            panic!("a shortage");
+        };
+        assert_eq!(detail, text);
+        let driver = short_of_room(io::Error::from_raw_os_error(12));
+        assert!(matches!(
+            prefix_bytes_refusal(&driver),
+            AmdPluginRefusal::Device(_)
+        ));
+        let other = short_of_room(io::Error::other("a copy broke off"));
+        assert!(matches!(
+            prefix_bytes_refusal(&other),
+            AmdPluginRefusal::Device(_)
+        ));
+    }
 
     /// A page that says when it is gone.
     struct Counted(usize, Rc<Cell<usize>>);

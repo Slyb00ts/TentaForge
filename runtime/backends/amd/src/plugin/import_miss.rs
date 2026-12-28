@@ -52,6 +52,11 @@ pub(crate) fn card_refused(what: &str, error: &dyn std::fmt::Display) -> AmdPlug
     AmdPluginRefusal::ImportMissed(format!("a card refused {what}: {error}"))
 }
 
+/// A seat's copy that no card holds under `handle`.
+pub(crate) fn parked(handle: u64) -> AmdPluginRefusal {
+    AmdPluginRefusal::ImportMissed(format!("no seat waits under handle {handle}"))
+}
+
 /// A handle this request may not attach (an absent and a foreign handle answer alike).
 pub(crate) fn handle(handle: u64, positions: u64) -> AmdPluginRefusal {
     AmdPluginRefusal::ImportMissed(format!(
