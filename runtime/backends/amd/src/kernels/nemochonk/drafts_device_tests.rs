@@ -14,12 +14,12 @@ use super::round::{StepAnswer, StepAsk, StepToken};
 use super::step::{MOST_STEP_ROWS, MOST_STEP_SEATS};
 use super::target::{NemochonkTarget, StepAsked};
 use super::unsure::UNSURE_ROWS;
+use super::verify_device_tests::Spoiled;
 use crate::memory::{MemoryBuffer, MemoryKind};
 use std::time::{Duration, Instant};
 
 fn with_head(seats: usize, positions: usize) -> (NemochonkTarget, MemoryBuffer) {
     let mut target = coded(UNIT_FILE, seats, positions);
-    target.tries().unwrap();
     let (head, image, _) = published(&target.grid.cards_mut().last_mut().unwrap().runner);
     let clock = Instant::now();
     target.attach_head(&head, image.va()).unwrap();
@@ -237,19 +237,26 @@ fn drafted(
             );
             left.push(places.each());
         }
-        let mut answers = Vec::new();
+        let mut calls = Vec::new();
         let mut call = Vec::new();
         for (at, rows) in asked.iter().enumerate() {
             call.extend_from_slice(rows);
             let next = asked.get(at + 1).map_or(UNSURE_ROWS + 1, Vec::len);
             if call.len() + next > UNSURE_ROWS {
-                answers.extend(picks(target.verify(&call, &[]).unwrap()));
-                call.clear();
+                calls.push(std::mem::take(&mut call));
             }
         }
-        let mut answers = answers.into_iter();
+        let mut calls = calls.into_iter();
+        let mut answers = Vec::new().into_iter();
         let mut kept = Vec::new();
+        let mut stay = 0;
         for (((&seat, drafts), left), read) in going.iter().zip(&drafts).zip(left).zip(read) {
+            // The rows of one call at a time wait for what stays of them.
+            if answers.len() == 0 {
+                target.keep(&kept[stay..]).unwrap();
+                stay = kept.len();
+                answers = picks(target.verify(&calls.next().unwrap(), &[]).unwrap()).into_iter();
+            }
             let picks = answers.by_ref().take(left.len()).collect::<Vec<_>>();
             let held = drafts
                 .iter()
@@ -272,7 +279,7 @@ fn drafted(
             own.next = picks[held];
             own.text.extend(&picks[..=held]);
         }
-        target.keep(&kept).unwrap();
+        target.keep(&kept[stay..]).unwrap();
         pace.rounds += 1;
         if kept.len() == seats.len() {
             pace.full += 1;
@@ -349,6 +356,41 @@ fn drafted_texts_are_the_plain_ones() {
     });
     for (seat, (alone, together)) in alone.iter().zip(&together).enumerate() {
         assert_eq!(alone, together, "seat {seat}");
+    }
+}
+
+/// What the passes of the head share in turn with the scores of their choice is never alive beside them: a draft is the same with
+/// words that are no number laid between them (`planes_in_one_place_are_never_alive_together`), alone and beside others, also
+/// where the choice takes turns, and so are the texts of the rounds.
+#[test]
+#[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf and its prediction head"]
+fn a_draft_reads_nothing_of_a_choice() {
+    const COUNT: usize = 12;
+    let (mut target, _image) = with_head(MOST_STEP_SEATS, 4096);
+    let prompts = prompts(MOST_STEP_SEATS);
+    let depth = |seat: usize, round: usize| (seat + round) % (DRAFTS + 1);
+    let told = |target: &mut NemochonkTarget, beside: usize| {
+        let seats = drafting(target, &prompts);
+        let runs = seats.iter().enumerate();
+        let runs = runs.map(|(seat, own)| run_of(seat, own, DRAFTS, false));
+        let runs = runs.collect::<Vec<_>>();
+        let told = runs.chunks(beside).map(|runs| target.draft(runs).unwrap());
+        told.collect::<Vec<_>>().concat()
+    };
+    let alone = told(&mut target, 1);
+    let texts = plain(&mut target, &prompts, COUNT);
+    for turn in [usize::MAX, 5] {
+        let spoiled = Spoiled::over(&mut target, turn);
+        for beside in [1, MOST_STEP_SEATS] {
+            assert_eq!(
+                told(&mut target, beside),
+                alone,
+                "{beside} seats, turns of {turn}"
+            );
+        }
+        let (own, _) = drafted(&mut target, &prompts, COUNT, false, depth);
+        assert_eq!(own, texts, "turns of {turn}");
+        spoiled.end(&mut target);
     }
 }
 
@@ -536,9 +578,17 @@ fn a_seat_that_gives_blocks_or_leaves_drafts_on() {
 #[test]
 #[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf and its prediction head"]
 fn a_draft_behind_a_check_is_the_one_behind_its_answers() {
+    // The second time with words that are no number between the planes that share memory.
+    for spoiled in [false, true] {
+        drafts_behind_checks(spoiled);
+    }
+}
+
+fn drafts_behind_checks(spoiled: bool) {
     const ROUNDS: usize = 24;
     let lengths = [700, 2030, 5000, 41, 1311];
     let (mut target, _image) = with_head(lengths.len(), 8192);
+    let spoiled = spoiled.then(|| Spoiled::over(&mut target, 2));
     let prompts = { lengths.iter().enumerate() }.map(|(seat, &length)| own(seat, length));
     let mut seats = drafting(&mut target, &prompts.collect::<Vec<_>>());
     let every = (0..seats.len()).collect::<Vec<_>>();
@@ -631,6 +681,9 @@ fn a_draft_behind_a_check_is_the_one_behind_its_answers() {
     }
     println!("diagnostic: {kept_whole} proposals kept, {cut} refused");
     assert!(kept_whole > 0 && cut > 0);
+    if let Some(spoiled) = spoiled {
+        spoiled.end(&mut target);
+    }
 }
 
 /// How many scripts a run with uneven depths builds, and what one costs the host.

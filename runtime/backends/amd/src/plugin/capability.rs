@@ -559,8 +559,8 @@ pub fn nano_head_bytes(image_bytes: u64, seats: usize) -> std::io::Result<[u64; 
     Ok([card + image, host])
 }
 
-/// **The budget for seats that a card of the pair needs before NemoChonk Nano's head drafts** beside one seat of `positions`
-/// positions: the rows of a verify borrow their memory from that budget, and no call drafts without it.
+/// **The budget for seats that a card of the pair keeps beside NemoChonk Nano's head**, which a start leaves out where less would
+/// be left: the recurrent records of sixteen seats and the blocks of one request of `positions` positions.
 ///
 /// # Errors
 ///

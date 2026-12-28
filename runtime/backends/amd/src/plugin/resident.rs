@@ -598,8 +598,9 @@ impl ResidentEngine {
 /// 293.92 t/s over the wall, median 85.16, against 286.13 and 66.84 at 8 rows in one 64-row call,
 /// `evidence/TF-P02-141/amd-muse-glimmer-width-sweep-20261220.md`).
 pub const MUSE_GLIMMER_VERIFY_CALL_ROWS: u64 = 128;
-/// **The rows one verify call of NemoChonk Nano takes** (ABI 84): 128, one pass over 32 seats of three drafts each, which
-/// reads the experts once (`kernels::nemochonk::UNSURE_ROWS`).
+/// **The rows one verify call of NemoChonk Nano takes** (ABI 84): 96, one pass over 32 seats of two drafts each, which
+/// reads the experts once. They have room to wait for their commit whatever the seats hold
+/// (`kernels::nemochonk::UNSURE_ROWS`), so the host never offers a round that the pool has to refuse.
 pub const NANO_VERIFY_CALL_ROWS: u64 = crate::kernels::nemochonk::UNSURE_ROWS as u64;
 
 /// A model this backend holds on the card.

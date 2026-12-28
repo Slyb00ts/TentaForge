@@ -87,6 +87,47 @@ impl LedPlaces {
     }
 }
 
+/// What a card test lays over memory that planes share in turn, at the places of a script where nothing in it is alive.
+#[cfg(test)]
+pub(super) mod spoiled {
+    use super::super::plan::copied_quads;
+    use super::{Dispatch, Range, io};
+    use std::cell::RefCell;
+
+    thread_local! {
+        static SOURCES: RefCell<Vec<Range<u64>>> = const { RefCell::new(Vec::new()) };
+        static ROWS: RefCell<usize> = const { RefCell::new(usize::MAX) };
+    }
+
+    /// From here on scripts are built with copies of a card's own `sources`, and choose for no more than `rows` rows at once.
+    pub(in super::super) fn from(sources: Vec<Range<u64>>, rows: usize) {
+        SOURCES.set(sources);
+        ROWS.set(rows);
+    }
+
+    /// The rows a script may choose for at once.
+    pub(in super::super) fn rows() -> usize {
+        ROWS.with_borrow(|rows| *rows)
+    }
+
+    /// The copies over a range of a card, or none where no test asked for them.
+    pub(in super::super) fn over(rank: usize, range: Range<u64>) -> io::Result<Vec<Dispatch>> {
+        SOURCES.with_borrow(|sources| {
+            let Some(source) = sources.get(rank) else {
+                return Ok(Vec::new());
+            };
+            let bytes = (source.end - source.start) as usize;
+            let places = range.clone().step_by(bytes);
+            places
+                .map(|to| {
+                    let bytes = bytes.min((range.end - to) as usize);
+                    copied_quads(to, source.start, bytes / 16)
+                })
+                .collect()
+        })
+    }
+}
+
 /// The packets of one card, with the turns between them.
 #[derive(Default)]
 pub(super) struct Script {

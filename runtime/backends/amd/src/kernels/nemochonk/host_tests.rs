@@ -844,7 +844,7 @@ fn a_prompt_goes_to_the_units_where_they_take_the_file() {
         Price::admitted(&release, (&arena, None), &asked, &allowance, 2).unwrap()
     };
     let trying = start(&ample);
-    assert!(trying.tries() && trying.cards.iter().all(|card| card.unsure[1] > 0));
+    assert!(trying.tries() && trying.cards.iter().all(|card| card.tries));
     let unread = Price::of(&release, &arena, &asked, 2).unwrap();
     let unread = unread
         .with_units(&release)

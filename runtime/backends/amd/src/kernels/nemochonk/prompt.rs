@@ -251,9 +251,13 @@ impl NemochonkTarget {
         left: Option<Duration>,
         most: usize,
     ) -> io::Result<Option<VocabularyRows>> {
-        if self.under_way() > 0 {
-            return Err(refused("a prompt beside a step that is under way"));
+        if self.under_way() > 0 || self.tries_wait(|_| false) {
+            return Err(refused(
+                "a prompt beside a step that is under way or rows that wait for their commit",
+            ));
         }
+        // The rows that stay of a verify lie where a block writes, until the cards have taken them.
+        self.takes_rows()?;
         let end = left.map(|left| Instant::now() + left);
         let mut pass = match self.stopped.take() {
             Some(pass) if pass.is_of(runs) => pass,

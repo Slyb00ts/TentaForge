@@ -639,6 +639,12 @@ impl HeadRoom {
         self.readouts.buffer.write_f32(offset, rows)
     }
 
+    /// Has every pass built again when it is asked for.
+    #[cfg(test)]
+    pub(super) fn forget_scripts(&mut self) {
+        self.scripts.fill_with(|| None);
+    }
+
     /// The packets of a pass, which are built where no place has them.
     fn scripted(
         &mut self,
@@ -990,7 +996,7 @@ impl NemochonkTarget {
         self.head = None;
         self.seats.close_view();
         // Behind a refusal the memory stays lent, and the next seat that is short meets it.
-        let _ = self.take_back();
+        let _ = self.narrows();
     }
 
     /// Whether the target has its prediction head.

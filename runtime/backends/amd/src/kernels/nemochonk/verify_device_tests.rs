@@ -7,13 +7,15 @@
 use super::NANO;
 use super::block_device_tests::UNIT_FILE;
 use super::decode_device_tests::{coded, own};
-use super::device_tests::{digest, loaded_under};
+use super::device_tests::digest;
 use super::prompt::SeatPrompt;
 use super::round::{StepAnswer, StepAsk, StepToken};
+use super::script::spoiled;
 use super::step::MOST_STEP_SEATS;
 use super::target::{NemochonkTarget, StepAsked};
-use super::unsure::{FEW_ROWS, LENT_ROWS, UNSURE_ROWS};
+use super::unsure::UNSURE_ROWS;
 use crate::kernels::qwen::JudgedProposal;
+use crate::memory::MemoryBuffer;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 use tenta_device::plugin::repr::{
@@ -196,8 +198,6 @@ fn tried(target: &mut NemochonkTarget, known: &Known, (most, turn): (usize, usiz
 fn rows_that_stay_are_as_many_steps() {
     let clock = Instant::now();
     let mut target = coded(UNIT_FILE, MOST_STEP_SEATS, 3072);
-    assert!(target.verify(&[row_of(0, 1)], &[]).is_err(), "no room yet");
-    target.tries().unwrap();
     eprintln!("loaded: {:.1} s", clock.elapsed().as_secs_f64());
     let known = known(&mut target, MOST_STEP_SEATS, length);
     eprintln!("the steps: {:.1} s", clock.elapsed().as_secs_f64());
@@ -232,76 +232,304 @@ fn rows_that_stay_are_as_many_steps() {
 fn far_rows_that_stay_are_as_many_steps() {
     const SEATS: usize = 4;
     let mut target = coded(UNIT_FILE, SEATS, 8448);
-    target.tries().unwrap();
     let known = known(&mut target, SEATS, far_length);
     for way in [(4, 1), (4, 2), (8, 0)] {
         tried(&mut target, &known, way);
     }
 }
 
-/// Seats have the memory that rows of a verify wait in as soon as they are short of it, but not while rows wait there. The host
-/// counts on it before. What a verify answers does not tell whether its memory went and came back. While the seats have it all,
-/// also those that have ended, a few seats verify in room of their own, and a verify past that is refused with no seat moved.
-/// A budget with too little for the wide room lends the narrow one until there is enough.
-#[test]
-#[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"]
-fn seats_take_the_memory_of_waiting_rows() {
-    const DRAFTING: usize = 3;
-    // Too little for every seat, also with nothing lent.
-    const BUDGET: u64 = 560 << 20;
-    let shape = (MOST_STEP_SEATS, 3072);
-    let (mut target, _) = loaded_under(UNIT_FILE, usize::MAX, true, shape, Some(BUDGET));
-    target.tries().unwrap();
-    let known = known(&mut target, DRAFTING, length);
-    let supply = [target.record_supply().0, target.blocks()[1]];
-    for turn in 0..3 {
-        let clock = Instant::now();
-        assert!(target.lend().unwrap());
-        eprintln!("lent in {:.2} ms", clock.elapsed().as_secs_f64() * 1e3);
-        assert_eq!([target.record_supply().0, target.blocks()[1]], supply);
-        tried(&mut target, &known, (4, turn));
+/// Words that are no number in any width a card reads, over the memory that planes share in turn. They lie there in every step
+/// and in every pass of the head while this lives, wherever nothing in that memory is alive.
+pub(super) struct Spoiled(Vec<MemoryBuffer>);
 
-        // A row waits, so its memory stays, and the seats have what is left beside it.
-        target.verify(&[row_of(0, 1)], &[]).unwrap();
-        let mut rest = DRAFTING..MOST_STEP_SEATS;
-        let refused = rest.find(|&seat| !target.acquire(seat).unwrap());
-        let refused = refused.expect("a budget that is short of a seat");
-        assert!(target.steps.lent().is_some());
-        target.keep(&[(0, 0)]).unwrap();
-        let clock = Instant::now();
-        assert!(target.acquire(refused).unwrap());
-        eprintln!(
-            "seat {refused} has the memory back in {:.2} ms",
-            clock.elapsed().as_secs_f64() * 1e3
-        );
-        assert!(target.steps.lent().is_none());
-        let state = target.state_digests(0).unwrap();
-        while target
-            .acquire(rest.next().expect("a seat too many"))
-            .unwrap()
-        {}
-        assert!(!target.lend().unwrap());
-        // No request goes on with any of these seats, and a caller is told what they would have to give.
-        assert!(target.tries_owed() > 0);
-        let crowd = [row_of(0, 1); FEW_ROWS + 1];
-        assert!(target.verify(&crowd, &[]).is_err());
-        assert_eq!(target.state_digests(0).unwrap(), state);
-        tried(&mut target, &known, (4, turn));
-        assert!(target.steps.lent().is_none());
-        // Seat by seat the memory comes back: first enough for the narrow room, then for the wide one in its place.
-        let mut rooms = Vec::new();
-        for seat in (DRAFTING..MOST_STEP_SEATS).rev() {
-            target.retire(seat).unwrap();
-            if target.lend().unwrap() && rooms.last() != Some(&target.tries_rows()) {
-                rooms.push(target.tries_rows());
-                tried(&mut target, &known, (4, turn));
-            }
+impl Spoiled {
+    /// Chooses for no more than `rows` rows at once.
+    pub(super) fn over(target: &mut NemochonkTarget, rows: usize) -> Self {
+        const BYTES: usize = 32 << 20;
+        let words = [0xff, 0xff, 0xff, 0x7f].repeat(BYTES / 4);
+        let sources = target.grid.cards_mut().iter_mut().map(|card| {
+            let mut source = card.runner.allocate_device(BYTES as u64).unwrap();
+            source.write(0, &words).unwrap();
+            source
+        });
+        let own = Self(sources.collect());
+        let ranges = own.0.iter().map(|own| own.va()..own.va() + BYTES as u64);
+        spoiled::from(ranges.collect(), rows);
+        Self::rebuilt(target);
+        own
+    }
+
+    pub(super) fn end(self, target: &mut NemochonkTarget) {
+        spoiled::from(Vec::new(), usize::MAX);
+        Self::rebuilt(target);
+    }
+
+    fn rebuilt(target: &mut NemochonkTarget) {
+        target.settle();
+        target.steps.forget_scripts();
+        if let Some(head) = &mut target.head {
+            head.forget_scripts();
         }
-        assert_eq!(rooms, [LENT_ROWS[1], LENT_ROWS[0]]);
     }
 }
 
-/// Rows that wait and prompts keep apart. A seat takes no prompt until it is said what stays of its rows, and a verify of a
+/// The best token of a row.
+fn best(row: &[f32]) -> u32 {
+    let most = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    row.iter().position(|own| *own == most).unwrap() as u32
+}
+
+/// **Planes that share memory never live at the same time.** On the first card the vocabulary rows lie over what the layers
+/// use, on the second one the scores of a choice over what the attention and the heads write. Words that are no number are laid
+/// over that memory between the last reader of the one and the first writer of the other, both ways, in every layer: steps of
+/// one row and of a seat each, chained steps, and checks of 64 and 96 rows, have the bits of every seat alone without them, on both sides of
+/// the position from which the index chooses, also where the choice takes turns. Rounds of 128 seats:
+/// `a_seat_among_more_than_32_is_the_seat_alone`.
+///
+/// **Mutation caught:** a plane that is read past such a place and lies in the shared memory (the note names three).
+#[test]
+#[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"]
+fn planes_in_one_place_are_never_alive_together() {
+    const RUN: usize = UNSURE_ROWS / MOST_STEP_SEATS;
+    const CHAINED: usize = 5;
+    let mut target = coded(UNIT_FILE, MOST_STEP_SEATS, 3072);
+    let alone = |target: &mut NemochonkTarget| {
+        let seats = (0..MOST_STEP_SEATS).map(|seat| {
+            let rows = (0..RUN).map(|at| {
+                let row = target.decode(&[(seat, token(seat, at))]).unwrap().remove(0);
+                let row = row.expect("a row of numbers");
+                (digest(&row), best(&row))
+            });
+            rows.collect::<Vec<_>>()
+        });
+        seats.collect::<Vec<_>>()
+    };
+    filled(&mut target, MOST_STEP_SEATS);
+    let known = alone(&mut target);
+    let held = states(&mut target, MOST_STEP_SEATS);
+    // The seats' own texts, each alone, for steps that go on from picks no host has seen.
+    filled(&mut target, MOST_STEP_SEATS);
+    let told = (0..MOST_STEP_SEATS).map(|seat| {
+        let mut next = token(seat, 0);
+        let rows = (0..CHAINED).map(|_| {
+            let row = target.decode(&[(seat, next)]).unwrap().remove(0);
+            let row = row.expect("a row of numbers");
+            next = best(&row);
+            (digest(&row), next)
+        });
+        rows.collect::<Vec<_>>()
+    });
+    let told = told.collect::<Vec<_>>();
+    let left = states(&mut target, MOST_STEP_SEATS);
+    for turn in [usize::MAX, 5] {
+        let spoiled = Spoiled::over(&mut target, turn);
+        filled(&mut target, MOST_STEP_SEATS);
+        assert_eq!(alone(&mut target), known, "a row alone, turns of {turn}");
+        assert_eq!(states(&mut target, MOST_STEP_SEATS), held);
+
+        filled(&mut target, MOST_STEP_SEATS);
+        for at in 0..RUN {
+            let asked = (0..MOST_STEP_SEATS).map(|seat| (seat, token(seat, at)));
+            let rows = target.decode(&asked.collect::<Vec<_>>()).unwrap();
+            for (seat, (row, known)) in rows.into_iter().zip(&known).enumerate() {
+                let row = digest(&row.expect("a row of numbers"));
+                assert_eq!(row, known[at].0, "seat {seat}, step {at}, turns of {turn}");
+            }
+        }
+        assert_eq!(states(&mut target, MOST_STEP_SEATS), held);
+
+        // Two steps on the cards at once: the next one's planes lie where the vocabulary rows of the one before are picked from.
+        filled(&mut target, MOST_STEP_SEATS);
+        for at in 0..=CHAINED {
+            if at < CHAINED {
+                let rows = (0..MOST_STEP_SEATS).map(|seat| StepAsked {
+                    seat,
+                    token: match at {
+                        0 => StepToken::Given(token(seat, 0)),
+                        _ => StepToken::Picked(seat),
+                    },
+                    ask: match at + 1 {
+                        CHAINED => StepAsk::Row,
+                        _ => StepAsk::Greedy,
+                    },
+                    left: None,
+                });
+                target.start(&rows.collect::<Vec<_>>()).unwrap();
+            }
+            if at == 0 {
+                continue;
+            }
+            assert_eq!(target.under_way(), if at < CHAINED { 2 } else { 1 });
+            let (answers, _) = target.finish().unwrap();
+            assert_eq!(answers.len(), MOST_STEP_SEATS);
+            for (seat, answer) in answers.into_iter().enumerate() {
+                let (row, pick) = &told[seat][at - 1];
+                let same = match answer {
+                    StepAnswer::Greedy(own) => own.token == *pick,
+                    answer => digest(&answer.row().expect("a row of numbers")) == *row,
+                };
+                assert!(same, "seat {seat}, chained step {at}, turns of {turn}");
+            }
+        }
+        assert_eq!(states(&mut target, MOST_STEP_SEATS), left, "chained steps");
+
+        // Whole rows of the last of each run, for a check answers no more of them, and the picks of those in front.
+        for rows in [2, RUN] {
+            filled(&mut target, MOST_STEP_SEATS);
+            let asked = (0..MOST_STEP_SEATS).flat_map(|seat| {
+                (0..rows).map(move |at| StepAsked {
+                    ask: if at + 1 < rows {
+                        StepAsk::Greedy
+                    } else {
+                        StepAsk::Row
+                    },
+                    ..row_of(seat, token(seat, at))
+                })
+            });
+            let asked = asked.collect::<Vec<_>>();
+            assert_eq!(asked.len(), rows * MOST_STEP_SEATS);
+            let answers = target.verify(&asked, &[]).unwrap();
+            for (at, answer) in answers.into_iter().enumerate() {
+                let (seat, step) = (at / rows, at % rows);
+                let (row, pick) = &known[seat][step];
+                let same = match answer {
+                    StepAnswer::Greedy(own) => own.token == *pick,
+                    answer => digest(&answer.row().expect("a row of numbers")) == *row,
+                };
+                assert!(same, "seat {seat}, row {step} of {rows}, turns of {turn}");
+            }
+            let kept = (0..MOST_STEP_SEATS).map(|seat| (seat, rows));
+            target.keep(&kept.collect::<Vec<_>>()).unwrap();
+            for at in rows..RUN {
+                let asked = (0..MOST_STEP_SEATS).map(|seat| (seat, token(seat, at)));
+                target.decode(&asked.collect::<Vec<_>>()).unwrap();
+            }
+            assert_eq!(states(&mut target, MOST_STEP_SEATS), held, "{rows} rows");
+        }
+        spoiled.end(&mut target);
+    }
+}
+
+/// A check of all the rows that have room, in front of a prompt that stands behind a layer and of one that begins. They write
+/// where its rows wait as soon as it is said what stays. Every seat has what it has alone. A check of one row more is refused, and
+/// moves nothing.
+#[test]
+#[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"]
+fn a_full_check_and_prompts_keep_apart() {
+    const RUN: usize = 8;
+    const SEATS: usize = UNSURE_ROWS / RUN;
+    const HELD: usize = 300;
+    const WATCHED: [usize; 4] = [1, 5, 8, 11];
+    let mut target = coded(UNIT_FILE, SEATS + 3, 3072);
+    let prompts = [SEATS, SEATS + 1].map(|seat| (seat, own(seat, 1900)));
+    let run = |at: usize| SeatPrompt {
+        seat: prompts[at].0,
+        tokens: &prompts[at].1[HELD..],
+        last: true,
+        left: None,
+        before: None,
+        kept: None,
+    };
+    let last = |target: &mut NemochonkTarget, at: usize| {
+        let row = target.prompt(&[run(at)], None).unwrap().unwrap();
+        digest(&row.into_iter().next().unwrap().expect("a row of numbers"))
+    };
+    let fill = |target: &mut NemochonkTarget| {
+        filled(target, SEATS);
+        for (seat, ids) in &prompts {
+            target.reset(*seat).unwrap();
+            target.prompt_block(*seat, &ids[..HELD], false).unwrap();
+        }
+        target.reset(SEATS + 2).unwrap();
+        target
+            .prompt_block(SEATS + 2, &own(SEATS + 2, 40), false)
+            .unwrap();
+    };
+    let step = |target: &mut NemochonkTarget, seat: usize, at: usize| {
+        let row = target.decode(&[(seat, token(seat, at))]).unwrap().remove(0);
+        row.expect("a row of numbers")
+    };
+    // None of a run stays, all of it, and what lies between.
+    let stays = |seat: usize| (seat * 5) % (RUN + 1);
+    let left = |target: &mut NemochonkTarget| {
+        target.settle();
+        let states = WATCHED.map(|seat| target.state_digests(seat).unwrap());
+        let behind = (0..SEATS).map(|seat| digest(&step(target, seat, stays(seat))));
+        (states, behind.collect::<Vec<_>>())
+    };
+    fill(&mut target);
+    let picks = (0..SEATS).map(|seat| {
+        let rows = (0..stays(seat)).map(|at| best(&step(&mut target, seat, at)));
+        rows.collect::<Vec<_>>()
+    });
+    let picks = picks.collect::<Vec<_>>();
+    let known = left(&mut target);
+    let ends = [0, 1].map(|at| last(&mut target, at));
+
+    let asked = (0..SEATS).flat_map(|seat| {
+        (0..RUN).map(move |at| StepAsked {
+            ask: StepAsk::Greedy,
+            ..row_of(
+                seat,
+                if at < stays(seat) {
+                    token(seat, at)
+                } else {
+                    90_000 + at as u32
+                },
+            )
+        })
+    });
+    let asked = asked.collect::<Vec<_>>();
+    assert_eq!(asked.len(), UNSURE_ROWS);
+    let more = [&asked[..], &[row_of(SEATS + 2, 1)]].concat();
+    for resumed in [0, 1] {
+        fill(&mut target);
+        for _ in 0..3 {
+            let stopped = target.prompt(&[run(resumed)], Some(Duration::ZERO));
+            assert!(stopped.unwrap().is_none());
+        }
+        let before = WATCHED.map(|seat| target.state_digests(seat).unwrap());
+        let places = (0..SEATS + 3).map(|seat| target.position(seat));
+        let places = places.collect::<Vec<_>>();
+        assert!(target.verify(&more, &[]).is_err(), "a row too many");
+        assert!(!target.tries_wait(|_| false));
+        assert_eq!(
+            WATCHED.map(|seat| target.state_digests(seat).unwrap()),
+            before
+        );
+        assert!((0..SEATS + 3).all(|seat| target.position(seat) == places[seat]));
+
+        let answers = target.verify(&asked, &[]).unwrap();
+        for (at, answer) in answers.into_iter().enumerate() {
+            let (seat, row) = (at / RUN, at % RUN);
+            let StepAnswer::Greedy(pick) = answer else {
+                panic!("no pick");
+            };
+            assert!(
+                picks[seat]
+                    .get(row)
+                    .is_none_or(|known| pick.token == *known),
+                "seat {seat}, row {row}"
+            );
+        }
+        assert!(
+            target.verify(&[row_of(SEATS + 2, 1)], &[]).is_err(),
+            "no room beside them"
+        );
+        let kept = (0..SEATS).map(|seat| (seat, stays(seat)));
+        target.keep(&kept.collect::<Vec<_>>()).unwrap();
+        for at in [resumed, 1 - resumed] {
+            assert_eq!(
+                last(&mut target, at),
+                ends[at],
+                "prompt {at}, {resumed} stopped"
+            );
+        }
+        assert_eq!(left(&mut target), known, "{resumed} stopped");
+    }
+}
+
+/// Rows that wait and prompts keep apart. No seat takes a prompt until it is said what stays of all rows, and a verify of a
 /// seat whose prompt stopped behind a layer drops that prompt. What both leave is what the seat has alone.
 #[test]
 #[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"]
@@ -309,7 +537,6 @@ fn waiting_rows_and_prompts_keep_apart() {
     const SEATS: usize = 2;
     const HELD: usize = 300;
     let mut target = coded(UNIT_FILE, SEATS, 2048);
-    target.tries().unwrap();
     let ids = (0..SEATS).map(|seat| own(seat, 1200)).collect::<Vec<_>>();
     let run = |seat: usize| SeatPrompt {
         seat,
@@ -371,18 +598,30 @@ fn waiting_rows_and_prompts_keep_apart() {
         wrong.is_empty(),
         "(stopped prompts, a verify, the row): {wrong:?}"
     );
+    // Rows wait where a block writes, so no prompt runs beside them, whoever's it is.
     for left in [None, stops] {
-        for runs in [vec![run(0)], vec![run(1), run(0)]] {
-            assert!(target.prompt(&runs, left).is_err(), "its rows wait");
+        for runs in [vec![run(0)], vec![run(1)], vec![run(1), run(0)]] {
+            assert!(target.prompt(&runs, left).is_err(), "rows wait");
         }
     }
     assert_eq!([0, 1].map(|seat| target.position(seat)), [HELD; 2]);
-    assert_eq!(
-        last(&mut target, 1),
-        known[1],
-        "a prompt beside waiting rows"
-    );
+    // The rows that stay are still on their way into a record when the next block is asked for: one that starts, and one of a
+    // prompt that has stood behind a layer since before the verify.
     target.keep(&[(0, 2)]).unwrap();
+    assert_eq!(last(&mut target, 1), known[1], "a prompt behind a verify");
+    target.settle();
+    assert_eq!(state(&target, 0), stepped);
+    for _ in 0..4 {
+        fill(&mut target);
+        for _ in 0..3 {
+            assert!(target.prompt(&[run(1)], stops).unwrap().is_none());
+        }
+        target.verify(&asked, &[]).unwrap();
+        target.keep(&[(0, 2)]).unwrap();
+        assert_eq!(last(&mut target, 1), known[1], "over a verify");
+        target.settle();
+        assert_eq!(state(&target, 0), stepped, "rows a block wrote over");
+    }
     // The cards still take the rows into the record, which the host reads past their queues.
     target.settle();
     assert_eq!(state(&target, 0), stepped);
@@ -396,7 +635,6 @@ fn waiting_rows_and_prompts_keep_apart() {
 fn a_run_with_no_number_ends_alone() {
     const SEATS: usize = 4;
     let mut target = coded(UNIT_FILE, SEATS, 256);
-    target.tries().unwrap();
     let asked = (0..SEATS).flat_map(|seat| (0..3).map(move |at| row_of(seat, token(seat, at))));
     let asked = asked.collect::<Vec<_>>();
     let all = (0..SEATS).map(|seat| (seat, 3)).collect::<Vec<_>>();
@@ -449,7 +687,6 @@ fn proposals_are_judged_as_the_definition_judges_them() {
     const SEATS: usize = 5;
     const DEPTH: usize = 4;
     let mut target = coded(UNIT_FILE, SEATS, 256);
-    target.tries().unwrap();
     filled(&mut target, SEATS);
     let asked = (0..SEATS * DEPTH).map(|at| row_of(at / DEPTH, token(at / DEPTH, at % DEPTH)));
     let mut asked = asked.collect::<Vec<_>>();
@@ -513,7 +750,6 @@ fn proposals_are_judged_as_the_definition_judges_them() {
 #[ignore = "a rate: opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"]
 fn the_pace_of_verifies() {
     let mut target = coded(UNIT_FILE, MOST_STEP_SEATS, 4096);
-    target.tries().unwrap();
     for seat in 0..MOST_STEP_SEATS {
         let ids = own(seat, 1000 + seat);
         target.prompt_block(seat, &ids, false).unwrap();
@@ -530,7 +766,7 @@ fn the_pace_of_verifies() {
         (32, 1),
         (32, 2),
         (32, 3),
-        (32, 4),
+        (24, 4),
     ] {
         let mut times = BTreeMap::<&str, Vec<f64>>::new();
         assert!(depth * seats <= UNSURE_ROWS);
@@ -579,7 +815,6 @@ fn deep_rows_are_as_many_steps() {
     const TAIL: usize = 6;
     let row = |answer: StepAnswer| digest(&answer.row().expect("a row of numbers"));
     let mut target = coded(UNIT_FILE, 1, 32_768);
-    target.tries().unwrap();
     for length in [12_000, 29_000] {
         let mut state = 0x9e37_79b9_7f4a_7c15_u64;
         let ids = (0..length + TAIL + 1).map(|_| {

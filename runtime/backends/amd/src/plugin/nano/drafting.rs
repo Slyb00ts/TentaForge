@@ -18,9 +18,9 @@
 
 use super::{NanoChunk, NanoResidentPair, lost, put};
 use crate::kernels::nemochonk::{
-    BLOCK_POSITIONS, DRAFTS, FEW_ROWS, HEAD_ROWS, HEAD_SEATS, HeadRun, LeftRows, MOST_STEP_SEATS,
-    NANO, NemochonkTarget, ROWS_AHEAD, Readout, Readouts, StepAnswer, StepAsk, StepAsked,
-    StepToken, UNSURE_ROWS,
+    BLOCK_POSITIONS, DRAFTS, HEAD_ROWS, HEAD_SEATS, HeadRun, LeftRows, MOST_STEP_SEATS, NANO,
+    NemochonkTarget, ROWS_AHEAD, Readout, Readouts, StepAnswer, StepAsk, StepAsked, StepToken,
+    UNSURE_ROWS,
 };
 use crate::kernels::qwen::JudgedProposal;
 use crate::kernels::schedule::RowAnswer;
@@ -70,9 +70,6 @@ pub(super) struct Drafting {
     flights: VecDeque<Vec<Noted>>,
     /// The first position of each run that waits for its commit.
     unsure: BTreeMap<usize, usize>,
-    /// Whether the last verify had more rows than there is room for. Nobody drafts then before the seats have stepped, or the same
-    /// verify would come again.
-    full: bool,
     /// The drafts made behind the last verify, each with the tokens of the rows it read, until the host asks for the next ones.
     ahead: Vec<(RideBehind, Vec<u32>)>,
     /// Tests: how many of them answered.
@@ -92,11 +89,7 @@ pub(super) const fn depth_beside(rows: usize, seats: usize, depth: usize) -> usi
     if depth < most { depth } else { most }
 }
 
-const _: () = assert!(
-    depth_beside(FEW_ROWS, 2, DRAFTS) == DRAFTS
-        && depth_beside(FEW_ROWS, 4, DRAFTS) == 3
-        && depth_beside(UNSURE_ROWS, MOST_STEP_SEATS, DRAFTS) == 3
-);
+const _: () = assert!(depth_beside(UNSURE_ROWS, MOST_STEP_SEATS, DRAFTS) == 2);
 
 /// The token the target picked behind a row, where the row's answer says it.
 fn pick_of(answer: &StepAnswer) -> Option<u32> {
@@ -206,7 +199,6 @@ impl Drafting {
 
     /// The places of the rows of a step, each a seat's next one.
     pub(super) fn step(&mut self, target: &NemochonkTarget, rows: &mut [StepAsked]) -> PlacedStep {
-        self.full = false;
         let noted = rows.iter_mut().map(|row| {
             let at = (row.seat, target.position(row.seat));
             let noted = self.noted(target, at, vec![row.token], false);
@@ -429,25 +421,12 @@ impl NanoResidentPair {
         if !self.target.may_try() {
             return Err(super::nano_refused("room for the rows of a verify"));
         }
-        self.lend()?;
         let whole = answers
             .iter()
             .filter(|row| matches!(row, RowAnswer::Row(_)));
-        let several = counts.iter().filter(|rows| **rows > 1).count();
-        match self.target.tries_past(&counts, whole.count()) {
-            Some(0) => {}
-            _ if !self.drafting.unsure.is_empty() => {
-                let why = "NemoChonk Nano: the rows of other verifies wait for their commits";
-                return Err(AmdPluginRefusal::VerifyRoomHeld(why.to_owned()));
-            }
-            // Cut by that many runs it has room, and the caller offers it so. None fits where a draft had the memory and a seat
-            // took it since.
-            short => {
-                let runs = short.map_or(several, |runs| runs.min(several));
-                self.drafting.full = runs == several;
-                let bytes = self.target.tries_owed();
-                return Err(AmdPluginRefusal::VerifyRowsShort { runs, bytes });
-            }
+        if !self.target.takes_tries(&counts, whole.count()) {
+            let why = "NemoChonk Nano: the rows of other verifies wait for their commits";
+            return Err(AmdPluginRefusal::VerifyRoomHeld(why.to_owned()));
         }
         let began = Instant::now();
         let mut placed = Vec::with_capacity(runs.len());
@@ -571,27 +550,13 @@ impl NanoResidentPair {
         Ok(())
     }
 
-    /// Has the seats' budget lend the rows of a verify more memory than their own, where it is idle.
-    fn lend(&mut self) -> AmdPluginResult<()> {
-        let lent = self.target.lend();
-        lent.map(drop).map_err(|error| self.refusal(&error))
-    }
-
     /// How many of `depth` tokens a seat may draft, so that the rows of all seats that draft have room together.
-    fn depth(&mut self, depth: usize) -> AmdPluginResult<usize> {
-        if self.drafting.full {
-            return Ok(0);
-        }
-        self.lend()?;
+    fn depth(&self, depth: usize) -> usize {
         let seats = self.drafting.seats.iter().enumerate();
         let drafting = seats.filter(|(seat, own)| {
             own.can_draft(self.target.position(*seat)) || self.drafting.unsure.contains_key(seat)
         });
-        Ok(depth_beside(
-            self.target.tries_rows(),
-            drafting.count(),
-            depth,
-        ))
+        depth_beside(UNSURE_ROWS, drafting.count(), depth)
     }
 
     /// The position behind which the head can draft for a seat, or none.
@@ -644,8 +609,7 @@ impl NanoResidentPair {
         let Some(position) = self.drafts_behind(seat) else {
             return Ok(Vec::new());
         };
-        // Where the rows of a verify have no room, a round without drafts is the faster one.
-        let depth = self.depth(depth.min(DRAFTS))?;
+        let depth = self.depth(depth.min(DRAFTS));
         let depth = self.within_blocks(seat, position, depth);
         if depth == 0 {
             return Ok(Vec::new());

@@ -14,7 +14,6 @@
 //!
 //! [`every_variant`] holds one refusal of every [`AmdPluginRefusal`] variant through an exhaustive
 //! match, so a variant added without a row here does not compile.
-//! A refusal added since has its rows from the day it was added (`VerifyRowsShort`, 2026-12-26).
 
 use super::error::{
     AmdHandleKind, AmdPluginRefusal, IdentityInconsistency, IdentityUnavailable, SubmissionDefect,
@@ -93,7 +92,6 @@ fn label(refusal: &AmdPluginRefusal) -> &'static str {
         R::SeatInUse(_) => "SeatInUse",
         R::VerifyRoomHeld(_) => "VerifyRoomHeld",
         R::VerifyUndrafted { .. } => "VerifyUndrafted",
-        R::VerifyRowsShort { .. } => "VerifyRowsShort",
         R::CacheRefused(_) => "CacheRefused",
         R::VerifyRefused(_) => "VerifyRefused",
         R::DraftPassFailed(_) => "DraftPassFailed",
@@ -253,10 +251,6 @@ fn every_variant() -> Vec<AmdPluginRefusal> {
         R::SeatInUse(text("slot 5 still holds 3 blocks")),
         R::VerifyRoomHeld(text("another seat's verify holds the room")),
         R::VerifyUndrafted { seat: 3 },
-        R::VerifyRowsShort {
-            runs: 6,
-            bytes: 4096,
-        },
         R::CacheRefused(text("a write into frozen block 56 of region 0")),
         R::CacheRefused(text(
             "the pool has no free block: 2 wanted, 0 free; its memory",
@@ -1021,7 +1015,6 @@ variant:SeatIdsFull	busy	other	"seat-ids: every id of the range is acquired"	"se
 variant:SeatInUse	busy	-	-	"the seat is in use: slot 5 still holds 3 blocks"
 variant:VerifyRoomHeld	busy	memory	"the verify word waits: another seat's verify holds the room"	"the verify word waits: another seat's verify holds the room"
 variant:VerifyUndrafted	busy	other	"the verify word waits: seat 3 is promised undrafted and verifies no run"	"the verify word waits: seat 3 is promised undrafted and verifies no run"
-variant:VerifyRowsShort	busy	memory	"records-short bytes=4096 need=shadow shadows_short=6"	"records-short bytes=4096 need=shadow shadows_short=6"
 variant:CacheRefused	invalid	memory	"the block table refused: a write into frozen block 56 of region 0"	"the block table refused: a write into frozen block 56 of region 0"
 variant:CacheRefused	invalid	memory	"the block table refused: the pool has no free block: 2 wanted, 0 free; its memory"	"the block table refused: the pool has no free block: 2 wanted, 0 free; its memory"
 variant:VerifyRefused	invalid	unsupported-encoding	"the verify word refused: a DSpine drafter reads the target's head as BF16 or Q6_K rows and this target's head encoding is Q4"	"the verify word refused: a DSpine drafter reads the target's head as BF16 or Q6_K rows and this target's head encoding is Q4"
@@ -1418,8 +1411,6 @@ prefill_rows_failure:VerifyRoomHeld:false	busy	memory	"the verify word waits: an
 prefill_rows_failure:VerifyRoomHeld:true	partial	other	"a batched prefill failed after it began to run and its seats are abandoned: the verify word waits: another seat's verify holds the room"	"a batched prefill failed after it began to run and its seats are abandoned: the verify word waits: another seat's verify holds the room"
 prefill_rows_failure:VerifyUndrafted:false	busy	other	"the verify word waits: seat 3 is promised undrafted and verifies no run"	"the verify word waits: seat 3 is promised undrafted and verifies no run"
 prefill_rows_failure:VerifyUndrafted:true	partial	other	"a batched prefill failed after it began to run and its seats are abandoned: the verify word waits: seat 3 is promised undrafted and verifies no run"	"a batched prefill failed after it began to run and its seats are abandoned: the verify word waits: seat 3 is promised undrafted and verifies no run"
-prefill_rows_failure:VerifyRowsShort:false	busy	memory	"records-short bytes=4096 need=shadow shadows_short=6"	"records-short bytes=4096 need=shadow shadows_short=6"
-prefill_rows_failure:VerifyRowsShort:true	partial	other	"a batched prefill failed after it began to run and its seats are abandoned: records-short bytes=4096 need=shadow shadows_short=6"	"a batched prefill failed after it began to run and its seats are abandoned: records-short bytes=4096 need=shadow shadows_short=6"
 prefill_rows_failure:CacheRefused:false	partial	other	"a batched prefill failed after it began to run and its seats are abandoned: the block table refused: a write into frozen block 56 of region 0"	"a batched prefill failed after it began to run and its seats are abandoned: the block table refused: a write into frozen block 56 of region 0"
 prefill_rows_failure:CacheRefused:true	partial	other	"a batched prefill failed after it began to run and its seats are abandoned: the block table refused: a write into frozen block 56 of region 0"	"a batched prefill failed after it began to run and its seats are abandoned: the block table refused: a write into frozen block 56 of region 0"
 prefill_rows_failure:CacheRefused:false	partial	memory	"a batched prefill failed after it began to run and its seats are abandoned: the block table refused: the pool has no free block: 2 wanted, 0 free; its memory"	"a batched prefill failed after it began to run and its seats are abandoned: the block table refused: the pool has no free block: 2 wanted, 0 free; its memory"

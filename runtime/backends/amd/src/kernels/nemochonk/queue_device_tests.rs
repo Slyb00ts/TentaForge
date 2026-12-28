@@ -10,6 +10,7 @@ use super::decode_device_tests::{coded, own};
 use super::round::{StepAnswer, StepAsk, StepToken};
 use super::step::MOST_STEP_ROWS;
 use super::target::{NemochonkTarget, StepAsked};
+use super::verify_device_tests::Spoiled;
 use std::time::Instant;
 use tenta_device::plugin::repr::{GreedyPickRepr, SampledPickRepr, SamplingParamsRepr};
 
@@ -264,6 +265,14 @@ fn a_seat_among_more_than_32_is_the_seat_alone() {
         }
         assert_eq!(states, wide(&mut target, count, true).1, "{count} seats");
         eprintln!("{count} seats in one round: the bits of each alone");
+    }
+    // the widest rounds with words that are no number between the planes that share memory, also where the choice takes turns
+    let known = wide(&mut target, MOST_STEP_ROWS, false);
+    for turn in [usize::MAX, 5] {
+        let spoiled = Spoiled::over(&mut target, turn);
+        let own = wide(&mut target, MOST_STEP_ROWS, false);
+        assert!(own == known, "turns of {turn}");
+        spoiled.end(&mut target);
     }
     // more vocabulary rows than there is room for go round after round
     let rows = |step: u32| {

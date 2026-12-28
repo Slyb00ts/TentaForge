@@ -813,6 +813,13 @@ impl NanoResidentPair {
         for chunk in chunks {
             self.admit(chunk.seat, chunk.first, chunk.tokens)?;
         }
+        // Rows of a verify lie where a block writes. Those of a seat that starts over are dropped.
+        let restarts = |seat| { chunks.iter() }.any(|chunk| chunk.seat == seat && chunk.first == 0);
+        if self.target.tries_wait(restarts) {
+            return Err(AmdPluginRefusal::StepInFlight(
+                "a-verify-waits-for-its-commit",
+            ));
+        }
         let began = Instant::now();
         for chunk in chunks {
             self.start_at(chunk.seat, chunk.first)?;
@@ -1131,7 +1138,7 @@ impl NanoResidentPair {
         shares
             .map(|((mapped, card), held)| {
                 let resident = card.resident();
-                let seats = mapped.unwrap_or_else(|| held.seats.iter().sum::<u64>() + held.waiting);
+                let seats = mapped.unwrap_or_else(|| held.seats.iter().sum::<u64>());
                 let plan = Placement::reported(
                     card.opened_with(),
                     card.device_memory()?.available(),

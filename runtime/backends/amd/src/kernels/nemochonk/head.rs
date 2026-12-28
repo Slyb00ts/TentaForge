@@ -23,21 +23,26 @@
 
 use super::block::LONE_ROWS;
 use super::coarse::{CoarsePick, CoarsePlanes, Vocabulary};
+use super::decode::{CHOICE_BYTES, chosen_at_once};
 use super::matrix::{
     CodeWidth, Leaves, PART_WORDS, ProductParts, Records, SourceRows, TILE_ROWS, TokenTiles,
     quantized, recorded_products,
 };
-use super::plan::{Lines, ProductMatrix, ProductPair, Sheet, TILE_RECORD, TileStorage, over_rows};
+use super::plan::{
+    Lines, ProductMatrix, ProductPair, Sheet, TILE_RECORD, TileStorage, over_rows, past,
+};
 use super::rows::{
     Change, ExpertSums, POWERS, Read, ReadCopies, StepReduction, VISIT_WORDS, Visit, folded,
     stream_bytes,
 };
+#[cfg(test)]
+use super::script::spoiled;
 use super::script::{Room, Script, Shelf};
 use super::seats::{CacheBlock, ENTRY_BYTES, HeadHomes};
 use super::sparse::{
     Choice, DOT_BYTES, HEADS, INDEX_WORDS, LIST_BYTES, Listed, ListedAttention,
     NANO_CHOSEN_POSITIONS, NANO_INDEX_COLUMNS, NANO_INDEX_HEADS, SCORED_POSITIONS, SeatsSeen,
-    Sought, normed, scored_words, turned,
+    Sought, normed, turned,
 };
 use super::step::{
     GatheredRecords, MOST_STEP_SEATS, OWN_EXPERT_BYTES, RECORDS_BYTES, SLOTS_BYTES, StepGather,
@@ -392,12 +397,41 @@ impl HeadPlanes {
     pub(super) fn at(base: Room, window: usize) -> Self {
         let (mut kept, mut scratch) = (Shelf(base.kept), Shelf(base.scratch));
         let mut keep = |bytes: usize| kept.take(bytes);
-        let mut bytes = |count: usize| scratch.take(count);
         let read = |words: usize| MOST_READ * words * 4;
         let answered = |words: usize| MOST_ANSWERED * words * 4;
         let tiles =
             |rows: usize, columns: usize| rows.div_ceil(TILE_ROWS) * WIDTH.tile_bytes(columns);
         let (_, expert_tiles) = gathered(MOST_ANSWERED, NEMOCHONK_EXPERTS);
+        // In front lies what a pass is done with before its choice of positions, and what it writes first behind it. So the
+        // scores of the choice lie in the same place.
+        let mut bytes = |count: usize| scratch.take(count);
+        let embeddings = bytes(read(STREAM_WORDS));
+        let joined = bytes(read(JOINED_WORDS));
+        let joined_tiles = bytes(tiles(MOST_READ, JOINED_WORDS));
+        let gathered = bytes(expert_tiles * WIDTH.tile_bytes(LATENT_WORDS));
+        let hidden = bytes(expert_tiles * WIDTH.tile_bytes(PAIR_WORDS));
+        let picks = bytes(answered(GATES * LATENT_WORDS));
+        let dots = [(); PAIR_CARDS].map(|()| bytes(MOST_ANSWERED * DOT_BYTES));
+        let runs = [(); PAIR_CARDS].map(|()| {
+            let parts = ListedAttention::parts(NANO_CHOSEN_POSITIONS);
+            bytes(answered(parts * QUERY_WORDS))
+        });
+        let sums = [(); PAIR_CARDS].map(|()| ExpertSums {
+            values: bytes(MOST_ANSWERED * ExpertSums::ROW_BYTES),
+            marks: bytes(MOST_ANSWERED * ExpertSums::MARK_BYTES),
+        });
+        let attended = bytes(answered(QUERY_WORDS));
+        let small_tiles = bytes(tiles(MOST_ANSWERED, QUERY_WORDS));
+        let pair = bytes(tiles(MOST_ANSWERED, PAIR_WORDS).max(answered(PAIR_WORDS)));
+        let reduced = bytes(answered(LATENT_WORDS));
+        let wide = bytes(answered(STREAM_WORDS));
+        let coarse = CoarsePlanes::at(&mut scratch);
+        if window > NANO_CHOSEN_POSITIONS {
+            let mut again = Shelf(base.scratch);
+            again.take(CHOICE_BYTES);
+            scratch.0 = scratch.0.max(again.0);
+        }
+        let mut bytes = |count: usize| scratch.take(count);
         Self {
             turns: [(); PASSES].map(|()| HeadTurn {
                 entries: keep(MOST_READ * ENTRY_BYTES),
@@ -414,9 +448,9 @@ impl HeadPlanes {
             visits: [(); 3].map(|()| keep(align(VISIT_WORDS * 4))),
             offsets: keep(NEMOCHONK_EXPERTS * OWN_EXPERT_BYTES),
             scripts: keep(HEAD_SCRIPTS * SCRIPT_BYTES),
-            embeddings: bytes(read(STREAM_WORDS)),
-            joined: bytes(read(JOINED_WORDS)),
-            joined_tiles: bytes(tiles(MOST_READ, JOINED_WORDS)),
+            embeddings,
+            joined,
+            joined_tiles,
             update: bytes(read(STREAM_WORDS)),
             streams: bytes(stream_bytes(MOST_READ)),
             tiles: bytes(tiles(MOST_READ, STREAM_WORDS)),
@@ -437,7 +471,7 @@ impl HeadPlanes {
                         codes: bytes(rows * INDEX_WORDS),
                         factors: bytes(rows * NANO_INDEX_HEADS * 4),
                     },
-                    scores: bytes(answered(scored_words(stride))),
+                    scores: base.scratch,
                     stride,
                     counts: [(); PAIR_CARDS].map(|()| bytes(answered(1))),
                 }
@@ -452,25 +486,19 @@ impl HeadPlanes {
                 downs: bytes(RECORDS_BYTES),
                 slots: bytes(SLOTS_BYTES),
             },
-            gathered: bytes(expert_tiles * WIDTH.tile_bytes(LATENT_WORDS)),
-            hidden: bytes(expert_tiles * WIDTH.tile_bytes(PAIR_WORDS)),
-            picks: bytes(answered(GATES * LATENT_WORDS)),
+            gathered,
+            hidden,
+            picks,
             lists: [(); PAIR_CARDS].map(|()| bytes(MOST_ANSWERED * LIST_BYTES)),
-            dots: [(); PAIR_CARDS].map(|()| bytes(MOST_ANSWERED * DOT_BYTES)),
-            runs: [(); PAIR_CARDS].map(|()| {
-                let parts = ListedAttention::parts(NANO_CHOSEN_POSITIONS);
-                bytes(answered(parts * QUERY_WORDS))
-            }),
-            sums: [(); PAIR_CARDS].map(|()| ExpertSums {
-                values: bytes(MOST_ANSWERED * ExpertSums::ROW_BYTES),
-                marks: bytes(MOST_ANSWERED * ExpertSums::MARK_BYTES),
-            }),
-            attended: bytes(answered(QUERY_WORDS)),
-            small_tiles: bytes(tiles(MOST_ANSWERED, QUERY_WORDS)),
-            pair: bytes(tiles(MOST_ANSWERED, PAIR_WORDS).max(answered(PAIR_WORDS))),
-            reduced: bytes(answered(LATENT_WORDS)),
-            wide: bytes(answered(STREAM_WORDS)),
-            coarse: CoarsePlanes::at(&mut scratch),
+            dots,
+            runs,
+            sums,
+            attended,
+            small_tiles,
+            pair,
+            reduced,
+            wide,
+            coarse,
             bytes: Room {
                 kept: kept.0 - base.kept,
                 scratch: scratch.0 - base.scratch,
@@ -906,20 +934,29 @@ impl HeadBench<'_> {
                 stride: LIST_BYTES,
                 counts: own.counts[run],
             });
-            let choice = Choice {
-                index: self.homes.index,
-                entries,
-                seen: SeatsSeen::SeatEach,
-                sought: own.sought,
-                scores: own.scores,
-                stride: own.stride,
-                visible: self.planes.turns[pass].visible,
-                lists,
-                parts: [CacheBlock::HEAD; PAIR_CARDS],
-                fault: self.fault,
-                rows: answered,
-            };
-            desk.script.choose(&choice, 0)?;
+            #[cfg(test)]
+            let shared = own.scores..own.scores + CHOICE_BYTES as u64;
+            #[cfg(test)]
+            desk.script.stage(spoiled::over(1, shared.clone())?);
+            let at_once = chosen_at_once(own.stride, answered);
+            for first in (0..answered).step_by(at_once) {
+                let choice = Choice {
+                    index: self.homes.index,
+                    entries: entries + (first * ENTRY_BYTES) as u64,
+                    seen: SeatsSeen::SeatEach,
+                    sought: own.sought.behind(first),
+                    scores: own.scores,
+                    stride: own.stride,
+                    visible: past(self.planes.turns[pass].visible, first),
+                    lists: lists.map(|lists| lists.behind(first)),
+                    parts: [CacheBlock::HEAD; PAIR_CARDS],
+                    fault: past(self.fault, first),
+                    rows: at_once.min(answered - first),
+                };
+                desk.script.choose(&choice, first)?;
+            }
+            #[cfg(test)]
+            desk.script.stage(spoiled::over(1, shared)?);
         }
         for stage in self.attention()? {
             desk.script.stage(stage.into_iter().chain(experts.next()));

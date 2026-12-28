@@ -61,8 +61,8 @@ const LIST_WORDS: usize = NANO_CHOSEN_POSITIONS / GRID_BLOCK_POSITIONS;
 const SCORED_BLOCKS: usize = SCORED_POSITIONS / BLOCK_POSITIONS;
 /// The seats a prompt pass that may stop inside its layers walks at the most, each on a copy of its record.
 pub(crate) const SHADOWS: usize = 4;
-/// What a card's budget keeps free beside what it lends the rows of a verify. Seats that grow take of this first, so that
-/// memory taken back from the rows is not lent again before a seat has gone.
+/// What a card's budget keeps free beside what it lends the wide blocks of a prompt. Seats that grow take of this first, so that
+/// memory taken back from the blocks is not lent again before a seat has gone.
 pub(super) const LOAN_SPARE: u64 = 64 << 20;
 /// The records that are backed whoever holds a seat: the copies, and the one of zeros.
 pub(super) const STANDING_RECORDS: usize = SHADOWS + 1;
@@ -549,7 +549,7 @@ impl SeatRoom {
         budgets.any(|budget| budget.shared())
     }
 
-    /// Whether a budget lacks `bytes` a card for the rows of a verify and [`LOAN_SPARE`] beside them, `idle` bytes a card given
+    /// Whether a budget lacks `bytes` a card for the wide blocks and [`LOAN_SPARE`] beside them, `idle` bytes a card given
     /// back.
     fn lacks(&self, bytes: &[u64], idle: impl Fn(&SeatCard) -> u64) -> bool {
         self.cards.iter().zip(bytes).any(|(card, bytes)| {
@@ -568,16 +568,11 @@ impl SeatRoom {
         [extents as u64, heads.count() as u64]
     }
 
-    /// What lies idle on each card, what it lends the rows of a verify included.
+    /// What lies idle on each card, what it lends the wide blocks included.
     fn idle(&self) -> impl Fn(&SeatCard) -> u64 + use<> {
         let records = self.idle_pieces() as u64;
         let extents = self.count(self.idle_extents());
         move |card| card.lent + records * card.record_charge() + card.blocks_charge(extents)
-    }
-
-    /// Whether that much is free, with nothing given back.
-    pub(super) fn has(&self, bytes: &[u64]) -> bool {
-        !self.lacks(bytes, |_| 0)
     }
 
     /// Whether the seats leave that much, with all that lies idle given back.
@@ -585,36 +580,7 @@ impl SeatRoom {
         !self.lacks(bytes, self.idle())
     }
 
-    /// The bytes that are missing over all cards for `bytes` a card beside [`LOAN_SPARE`], where seats whose request is over and
-    /// prefix handles hold as much. None where the seats with a promise alone leave too little.
-    pub(super) fn owed(&self, bytes: &[u64]) -> Option<u64> {
-        let live = |seat: &usize| self.promised[*seat] > 0;
-        let over = (0..self.shape.seats)
-            .filter(|seat| !live(seat) && self.records.slot(RecordKind::State, *seat).is_some());
-        let over = over.count() as u64;
-        let mut kept = vec![false; self.backed.len()];
-        for seat in (0..self.shape.seats).filter(live) {
-            self.rows[seat]
-                .iter()
-                .for_each(|&block| kept[block as usize / EXTENT_BLOCKS] = true);
-        }
-        // What lies idle is among them.
-        let extents = self.count(self.backed_extents().filter(|extent| !kept[*extent]));
-        let records = self.idle_pieces() as u64 + over;
-        if self.lacks(bytes, |card| {
-            card.lent + records * card.record_charge() + card.blocks_charge(extents)
-        }) {
-            return None;
-        }
-        let idle = self.idle();
-        let missing = self.cards.iter().zip(bytes).filter_map(|(card, bytes)| {
-            let room = card.budget.as_ref()?.available() + idle(card);
-            Some((bytes + LOAN_SPARE).saturating_sub(room))
-        });
-        Some(missing.sum())
-    }
-
-    /// Gives idle memory back until every budget has `bytes` a card for the rows of a verify and [`LOAN_SPARE`] beside them.
+    /// Gives idle memory back until every budget has `bytes` a card for the wide blocks and [`LOAN_SPARE`] beside them.
     /// The answer is false, with nothing given, where all that lies idle is not enough.
     pub(super) fn make_way(&mut self, bytes: &[u64]) -> io::Result<bool> {
         if !self.leaves(bytes) {
@@ -628,7 +594,7 @@ impl SeatRoom {
         Ok(true)
     }
 
-    /// Notes what the budgets lend the rows of a verify, `bytes` a card. Seats count on it as on what lies idle.
+    /// Notes what the budgets lend the wide blocks, `bytes` a card. Seats count on it as on what lies idle.
     pub(super) fn lends(&mut self, bytes: &[u64]) {
         for (card, &bytes) in self.cards.iter_mut().zip(bytes) {
             card.lent = if card.budget.is_some() { bytes } else { 0 };

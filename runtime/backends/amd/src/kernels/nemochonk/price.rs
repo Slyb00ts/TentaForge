@@ -15,13 +15,12 @@ use super::plan::{
     ProductPair, QUAD_BYTES, RECURRENT_MATRICES, RESULT_WORDS, TILE_LIMIT, TILE_RECORD,
     TileStorage, channel_runs, head_runs,
 };
-use super::round::{PLAN_BYTES, round_bytes, unsure_bytes};
+use super::round::{PLAN_BYTES, round_bytes, unsure_bytes, waiting_behind};
 use super::script::LedPlaces;
-use super::seats::{CacheBlock, LOAN_SPARE, RecordShape, STANDING_RECORDS, SeatRoomShape};
+use super::seats::{CacheBlock, RecordShape, STANDING_RECORDS, SeatRoomShape};
 use super::sparse::{
     INDEX_WORDS, NANO_CHOSEN_POSITIONS, NANO_INDEX_COLUMNS, NANO_INDEX_HEADS, SCORED_POSITIONS,
 };
-use super::unsure::{FEW_ROWS, UNSURE_ROWS};
 use super::{
     BLOCK_ROWS, GATES, LATENT_WORDS, NANO, PAIR_CARDS, PAIR_WORDS, QUERY_WORDS, STREAM_WORDS,
     WINDOW, expert_shares, malformed, other, refused,
@@ -356,8 +355,6 @@ pub(crate) struct NemochonkHolding {
     pub(crate) seats: [u64; 3],
     /// What every block and every step writes over again.
     pub(crate) working: u64,
-    /// What the rows of a verify wait in. A byte budget lends it while no seat needs it.
-    pub(crate) waiting: u64,
     /// A bound on the page tables of all three.
     pub(crate) tables: u64,
 }
@@ -371,14 +368,14 @@ pub(crate) struct NemochonkWorking {
     /// The records that name a launch's tiles.
     pub(crate) table: u64,
     /// What blocks and steps share, each over what the other left there, and then what a block on the matrix units and what
-    /// a step have for themselves, and a few rows that wait for their commit. Among a step's lie the tables of both.
-    pub(crate) scratch: [u64; 4],
+    /// a step have for themselves. Among a step's lie the tables of both.
+    pub(crate) scratch: [u64; 3],
 }
 
 impl NemochonkHolding {
     /// All of it.
     pub(crate) fn total(&self) -> io::Result<u64> {
-        [self.weights, self.working, self.waiting, self.tables]
+        [self.weights, self.working, self.tables]
             .into_iter()
             .chain(self.seats)
             .try_fold(0u64, u64::checked_add)
@@ -414,8 +411,8 @@ pub(super) struct CardPrice {
     pub(super) units: u64,
     /// What the steps keep.
     pub(super) step: u64,
-    /// What the rows of a verify wait in for their commit, a few of them and as many as ever do, or zero.
-    pub(super) unsure: [u64; 2],
+    /// Whether its scratch has room for the rows of a verify.
+    pub(super) tries: bool,
 }
 
 /// The bytes of a card's part of what the seats keep: how many pieces of so many bytes those take that are priced whole.
@@ -439,16 +436,17 @@ pub(crate) fn mapped_bytes(bytes: u64) -> io::Result<u64> {
         .ok_or_else(|| refused("a buffer past the address space"))
 }
 
-/// What a card's budget holds when it lends the rows of a verify their large room beside one seat of `positions` positions: that
-/// memory, what has to stay idle beside it, and the seat with the head's rows.
+/// The seats a card's budget has room for before the head takes memory from it.
+const DRAFTING_CROWD: usize = 16;
+
+/// The least budget of a card that the head is worth its memory beside: the records of [`DRAFTING_CROWD`] seats and those that
+/// always stand, and the blocks and the head's rows of one request of `positions` positions. The rows of a verify wait in memory of
+/// the load.
 pub(crate) fn drafting_budget(positions: usize) -> io::Result<u64> {
-    let shares = seat_state(1, PAIR_CARDS).map_err(other)?;
     let records = NanoGdpLayout::for_ranks(PAIR_CARDS).map_err(other)?;
-    let heads = shares.into_iter().map(|share| share.heads);
-    let waiting = unsure_bytes(&heads.collect::<Vec<_>>(), UNSURE_ROWS)?;
     let extents = SeatRoomShape::whole(1, positions).extents() as u64;
     let mut most = 0;
-    for (rank, (waiting, record)) in waiting.into_iter().zip(&records).enumerate() {
+    for (rank, record) in records.iter().enumerate() {
         let extent = SeatRoomShape::extent_bytes(CacheBlock::of(rank, PAIR_CARDS));
         let head = if rank + 1 == PAIR_CARDS {
             let pieces = SeatRoomShape::head_pieces(extents as usize) as u64;
@@ -456,10 +454,9 @@ pub(crate) fn drafting_budget(positions: usize) -> io::Result<u64> {
         } else {
             0
         };
-        let seat = mapped_bytes(RecordShape::of(record).bytes as u64)?
-            + extents * mapped_bytes(extent)?
-            + head;
-        most = most.max(mapped_bytes(waiting)? + LOAN_SPARE + seat);
+        let records = (DRAFTING_CROWD + STANDING_RECORDS) as u64;
+        let records = records * mapped_bytes(RecordShape::of(record).bytes as u64)?;
+        most = most.max(records + extents * mapped_bytes(extent)? + head);
     }
     Ok(most)
 }
@@ -484,7 +481,6 @@ impl CardPrice {
                 mapped_bytes(self.scratch)?,
                 mapped_bytes(self.units)?,
                 mapped_bytes(self.step)?,
-                mapped_bytes(self.unsure[0])?,
             ],
         })
     }
@@ -504,7 +500,7 @@ impl CardPrice {
         let NemochonkWorking {
             exchange: [input, staged],
             table,
-            scratch: [scratch, units, step, few],
+            scratch: [scratch, units, step],
         } = self.working()?;
         let held = NemochonkHolding {
             weights: mapped(&[self.arena, self.copies])?
@@ -515,8 +511,7 @@ impl CardPrice {
                 pieces(self.seats.extents)?,
                 mapped_bytes(self.seats.lists)?,
             ],
-            working: mapped(&[input, staged, table, scratch, units, step, few])?,
-            waiting: mapped_bytes(self.unsure[1])?,
+            working: mapped(&[input, staged, table, scratch, units, step])?,
             tables: 0,
         };
         Ok(NemochonkHolding {
@@ -571,7 +566,7 @@ impl Price {
 
     /// Whether rows that may be taken back have room.
     pub(super) fn tries(&self) -> bool {
-        self.cards.iter().any(|card| card.unsure[0] > 0)
+        self.cards.iter().any(|card| card.tries)
     }
 
     /// The heads of both cards of a pair whose blocks and steps run on the matrix units.
@@ -622,10 +617,11 @@ impl Price {
     /// The price with room for the rows of a verify, behind [`Self::with_codes`].
     pub(super) fn with_tries(mut self) -> io::Result<Self> {
         let heads = self.paired()?;
-        for (room, rows) in [FEW_ROWS, UNSURE_ROWS].into_iter().enumerate() {
-            for (card, bytes) in self.cards.iter_mut().zip(unsure_bytes(&heads, rows)?) {
-                card.unsure[room] = bytes;
-            }
+        let fronts = waiting_behind(&heads, self.positions)?;
+        let rooms = fronts.into_iter().zip(unsure_bytes(&heads)?);
+        for (card, (front, waiting)) in self.cards.iter_mut().zip(rooms) {
+            card.scratch = card.scratch.max(front + waiting);
+            card.tries = true;
         }
         Ok(self)
     }
@@ -782,7 +778,7 @@ impl Price {
                 },
                 units: 0,
                 step: steps[rank].kept,
-                unsure: [0; 2],
+                tries: false,
             });
         }
         let results = single(LANDED_WORDS);

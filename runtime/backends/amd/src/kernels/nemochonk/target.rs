@@ -31,7 +31,7 @@ use super::sparse::{
 };
 use super::step::{MOST_STEP_ROWS, embeds};
 use super::tables::CardTables;
-use super::unsure::{RUN_ROWS, dealt};
+use super::unsure::{RUN_ROWS, UNSURE_ROWS, dealt};
 use super::{
     BLOCK_ROWS, LATENT_WORDS, NANO, PAIR_CARDS, QUERY_WORDS, STREAM_WORDS, expert_shares,
     malformed, other, refused,
@@ -51,7 +51,6 @@ use tenta_execution_artifact::{
     ResidentMetadataContext, chunk_hash, nemochonk_branches,
 };
 use tenta_schedule::nemochonk::{RowOperators, RowSpace, advance_rows, hand_out};
-use tenta_schedule::planner::{lane_cut, multi_token_runs};
 use tenta_tensor_parallel::nemochonk::{NanoGdpLayout, NanoRankLayout, NanoUpload};
 use tenta_tensor_parallel::partition::slice_positions;
 
@@ -166,6 +165,11 @@ impl PairCard {
     pub(super) fn write_scratch(&mut self, address: u64, words: &[f32]) -> io::Result<()> {
         let offset = self.scratch.offset(address)?;
         self.scratch.buffer.write_f32(offset, words)
+    }
+    /// [`Self::write_scratch`] for bytes.
+    pub(super) fn write_scratch_bytes(&mut self, address: u64, bytes: &[u8]) -> io::Result<()> {
+        let offset = self.scratch.offset(address)?;
+        self.scratch.buffer.write(offset, bytes)
     }
     /// The next `words` from such an address on in parts, for several threads to write.
     pub(super) fn scratch_parts(
@@ -599,7 +603,7 @@ impl NemochonkUpload {
         };
         let mut steps = Rounds::of(steps, &bound)?;
         if self.tries {
-            steps.tries(&grid.cards, seats.budgets())?;
+            steps.tries(&grid.cards, seats.shape().window)?;
         }
         Ok(NemochonkTarget {
             grid,
@@ -2004,8 +2008,8 @@ impl NemochonkTarget {
         }
     }
 
-    /// Has the wide blocks get their memory out of what the seats leave idle, and out of what a verify was lent. The answer is
-    /// false where that is not enough. They keep it until a seat or a verify is short.
+    /// Has the wide blocks get their memory out of what the seats leave idle. The answer is false where that is not enough. They
+    /// keep it until a seat is short.
     pub(super) fn widens(&mut self) -> io::Result<bool> {
         let Some(units) = &self.units else {
             return Ok(false);
@@ -2020,7 +2024,7 @@ impl NemochonkTarget {
             return Ok(false);
         }
         self.settle();
-        if !self.seats.make_way(&bytes)? && !(self.take_back()? && self.seats.make_way(&bytes)?) {
+        if !self.seats.make_way(&bytes)? {
             return Ok(false);
         }
         let units = { self.units.as_mut() }.ok_or_else(|| refused("no matrix units"))?;
@@ -2031,15 +2035,9 @@ impl NemochonkTarget {
 
     /// Notes what the budgets lend now.
     fn note_lent(&mut self) {
-        let loans = self.steps.loans();
-        let mut lent =
-            { self.steps.lent() }.map_or(vec![0; PAIR_CARDS], |room| loans[room].clone());
         let units = self.units.as_ref().filter(|units| units.has_lone());
-        let lone = units.and_then(Units::lone_bytes).unwrap_or_default();
-        for (all, bytes) in lent.iter_mut().zip(lone) {
-            *all += bytes;
-        }
-        self.seats.lends(&lent);
+        let lone = units.and_then(Units::lone_bytes);
+        self.seats.lends(&lone.unwrap_or(vec![0; PAIR_CARDS]));
     }
 
     /// Whether the wide blocks have their memory.
@@ -2048,8 +2046,9 @@ impl NemochonkTarget {
         self.units.as_ref().is_some_and(Units::has_lone)
     }
 
-    /// Takes the memory of the wide blocks back, which nothing reads between two prompts. The answer says whether they had any.
-    fn narrows(&mut self) -> io::Result<bool> {
+    /// Takes the memory of the wide blocks back, which nothing reads between two prompts. The answer says whether they had any, so
+    /// whether the seats have more room now.
+    pub(super) fn narrows(&mut self) -> io::Result<bool> {
         let given = match &mut self.units {
             Some(units) => units.give_lone()?,
             None => false,
@@ -2128,89 +2127,29 @@ impl NemochonkTarget {
         self.failed |= self.seats.end_landings().is_err();
     }
 
-    /// Reserves the room for rows that may be taken back.
-    ///
-    /// # Errors
-    ///
-    /// Steps without codes, or a card's refusal.
-    #[cfg(test)]
-    pub(crate) fn tries(&mut self) -> io::Result<()> {
-        self.steps.tries(&self.grid.cards, self.seats.budgets())
+    /// Whether rows of a verify wait for their commit, beside those of the seats that `drops` names. They lie in the scratch,
+    /// which a prompt's blocks write.
+    pub(crate) fn tries_wait(&self, drops: impl Fn(usize) -> bool) -> bool {
+        let mut waiting = self.tried.iter().enumerate();
+        waiting.any(|(seat, tried)| tried.is_some() && !drops(seat))
     }
 
-    /// Has the rows of a verify get the memory of the widest room that what the seats leave idle is enough for. The answer is
-    /// false where it is enough for none, or where rows wait in the small one, which they always have. It stays until a seat is
-    /// short, or until there is enough for a wider one.
-    ///
-    /// # Errors
-    ///
-    /// A card's refusal.
-    pub(crate) fn lend(&mut self) -> io::Result<bool> {
-        let held = self.steps.lent();
-        if held == Some(0) || self.tried.iter().any(Option::is_some) {
-            return Ok(held.is_some());
-        }
-        let loans = self.steps.loans();
-        let wider = &loans[..held.unwrap_or(loans.len())];
-        let Some(room) = { wider.iter() }.position(|bytes| self.seats.leaves(bytes)) else {
-            return Ok(held.is_some());
-        };
-        self.settle();
-        self.steps.take_back()?;
-        self.note_lent();
-        let bytes = &loans[room];
-        // The next prompt's wide blocks find other memory, or none.
-        if !self.seats.has(bytes) {
-            self.narrows()?;
-        }
-        let lent = self.seats.make_way(bytes)? && self.steps.lend(room)?;
-        self.note_lent();
-        Ok(lent)
-    }
-
-    /// Takes that memory back where no row waits in it, and that of the wide blocks. The answer says whether the seats have more
-    /// room now.
-    pub(super) fn take_back(&mut self) -> io::Result<bool> {
-        let given = self.narrows()?;
-        if self.steps.lent().is_none() || self.tried.iter().any(Option::is_some) {
-            return Ok(given);
-        }
-        self.settle();
-        self.steps.take_back()?;
-        self.note_lent();
-        Ok(true)
+    /// Waits until the cards have taken the rows that stay of the last verify into the seats' records.
+    pub(super) fn takes_rows(&mut self) -> io::Result<()> {
+        let taken = self.steps.taken(&mut self.grid.cards);
+        self.failed |= taken.is_err();
+        taken
     }
 
     /// Whether the rows of a verify have room to wait in.
     pub(crate) fn may_try(&self) -> bool {
-        self.tries_rows() > 0
+        self.steps.may_try()
     }
 
-    /// The bytes that are missing over all cards for the widest room which seats whose request is over and prefix handles could make
-    /// way for. Zero where there is none wider than the one there is.
-    pub(crate) fn tries_owed(&self) -> u64 {
-        let loans = self.steps.loans();
-        let held = self.steps.lent().unwrap_or(loans.len());
-        let owed = loans[..held]
-            .iter()
-            .find_map(|bytes| self.seats.owed(bytes));
-        owed.unwrap_or(0)
-    }
-
-    /// How many of them have room now, those that wait among them.
-    pub(crate) fn tries_rows(&self) -> usize {
-        self.steps.tries_rows()
-    }
-
-    /// How many runs of several rows have to be cut to their first one, the last ones first, for the rows of a verify to have room
-    /// beside those that wait. `whole` of the rows are asked for their vocabulary rows. None where cutting all is not enough.
-    pub(crate) fn tries_past(&self, rows: &[usize], whole: usize) -> Option<usize> {
-        let runs = multi_token_runs(rows.iter().copied());
-        (0..=runs).find(|cut| {
-            let rows = lane_cut(rows.iter().copied(), runs - cut);
-            self.places(&dealt(&rows, round_rows(whole)), &rows)
-                .is_some()
-        })
+    /// Whether the rows of a verify, `rows` for each of its runs, have room beside those that wait. `whole` of them are asked for
+    /// their vocabulary rows.
+    pub(crate) fn takes_tries(&self, rows: &[usize], whole: usize) -> bool {
+        self.places(&dealt(rows, round_rows(whole)), rows).is_some()
     }
 
     /// The first row of each round among all that wait, or none where the room is held.
@@ -2230,7 +2169,7 @@ impl NemochonkTarget {
                 at = at.max(range.end);
             }
             held.push(at..at + count);
-            (at + count <= self.tries_rows()).then_some(at)
+            (at + count <= UNSURE_ROWS).then_some(at)
         });
         places.collect()
     }
@@ -2258,7 +2197,6 @@ impl NemochonkTarget {
             .collect::<Vec<_>>();
         let counts = runs.iter().map(|run| run.len()).collect::<Vec<_>>();
         self.admit_tries(&runs)?;
-        self.lend()?;
         let whole = rows.iter().filter(|row| matches!(row.ask, StepAsk::Row));
         let rounds = dealt(&counts, round_rows(whole.count()));
         let places = self.places(&rounds, &counts);
@@ -2703,7 +2641,7 @@ impl NemochonkTarget {
     pub(crate) fn acquire(&mut self, seat: usize) -> io::Result<bool> {
         self.known(seat)?;
         self.settle();
-        Ok(self.seats.acquire(seat)? || self.take_back()? && self.seats.acquire(seat)?)
+        Ok(self.seats.acquire(seat)? || self.narrows()? && self.seats.acquire(seat)?)
     }
 
     /// Promises a seat the blocks of its first `positions` positions, or answers what is missing with nothing taken. The seat
@@ -2724,7 +2662,7 @@ impl NemochonkTarget {
         }
         let held = self.held[seat].position;
         match self.seats.promise(seat, positions, held)? {
-            Some(_) if self.take_back()? => self.seats.promise(seat, positions, held),
+            Some(_) if self.narrows()? => self.seats.promise(seat, positions, held),
             missing => Ok(missing),
         }
     }
@@ -2737,7 +2675,7 @@ impl NemochonkTarget {
     pub(crate) fn trim(&mut self) -> io::Result<()> {
         self.settle();
         if self.seats.shared() {
-            self.take_back()?;
+            self.narrows()?;
         }
         self.seats.trim()
     }
@@ -2992,7 +2930,7 @@ impl NemochonkTarget {
     /// Gives a seat its record and the blocks of its first `positions` positions, for a caller that did not promise them.
     pub(super) fn hold(&mut self, seat: usize, positions: usize) -> io::Result<()> {
         match self.place(seat, positions) {
-            Err(error) if error.kind() == io::ErrorKind::OutOfMemory && self.take_back()? => {
+            Err(error) if error.kind() == io::ErrorKind::OutOfMemory && self.narrows()? => {
                 self.place(seat, positions)
             }
             held => held,

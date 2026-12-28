@@ -378,17 +378,6 @@ pub enum AmdPluginRefusal {
     /// the fixed code `OTHER`, so no host road reads it as a pool that can never hold a claim. AMD's
     /// arenas never move, so AMD never answers it.
     PoolFault(String),
-    /// **The rows of a verify have room without the drafts of `runs` of its runs** (NemoChonk Nano's pair, whose verifies wait in
-    /// memory that the seats leave): `BUSY`, recorded in group 39 (code `MEMORY`) as `records-short bytes=<N> need=shadow
-    /// shadows_short=<runs>`. The host offers the round once more with so many runs cut to their first token, a plain round where
-    /// that is all of them. `bytes` is what a wider room lacks and seats whose request is over or prefix handles hold: the host
-    /// has them give it. Zero says that they do not hold as much, so that nothing they give would help.
-    VerifyRowsShort {
-        /// The runs of several tokens past the room.
-        runs: usize,
-        /// The bytes a wider room lacks, over all cards.
-        bytes: u64,
-    },
     /// **A record of `P` a seat needs could not be had** (the memory contract's C2, NVIDIA's
     /// `RecordsShort`'s format): the one byte budget held no record of `bytes` for it. `BUSY`,
     /// recorded in group 39 (code `MEMORY`) as `records-short bytes=<N> need=<need>`, so the host's
@@ -635,7 +624,6 @@ impl AmdPluginRefusal {
             | Self::ImportRoomShort(_)
             | Self::PoolRoomShort(_)
             | Self::RecordsShort { .. }
-            | Self::VerifyRowsShort { .. }
             | Self::DrafterSeatsHeld
             | Self::VerifyPending { .. }
             | Self::TransferPending(_)
@@ -710,7 +698,6 @@ impl AmdPluginRefusal {
             | Self::ImportRoomShort(_)
             | Self::PoolRoomShort(_)
             | Self::RecordsShort { .. }
-            | Self::VerifyRowsShort { .. }
             | Self::LoadDoesNotFit(_) => ReasonRule::Fixed(Reason::MEMORY),
             Self::WeightTiers(_) | Self::CacheRefused(_) => ReasonRule::Worded(Reason::MEMORY),
             // a directory's refusal is the system's sentence, never a shortage of the device
@@ -918,10 +905,6 @@ impl std::fmt::Display for AmdPluginRefusal {
             Self::TransferTicket(sentence) => formatter.write_str(sentence),
             Self::PoolRoomShort(reason) => write!(formatter, "the step waits: {reason}"),
             Self::PoolFault(reason) => write!(formatter, "the pool manager's fault: {reason}"),
-            Self::VerifyRowsShort { runs, bytes } => write!(
-                formatter,
-                "records-short bytes={bytes} need=shadow shadows_short={runs}"
-            ),
             Self::RecordsShort { bytes, need } => {
                 write!(formatter, "records-short bytes={bytes} need={need}")
             }

@@ -23792,6 +23792,20 @@ mod tests {
         assert!(
             room(470).is_ok() && super::room_to_draft(super::KvPoolSize::FitDevice, 470).is_ok()
         );
+        // NemoChonk Nano's head on two R9700s: the pool beside MXFP4 keeps it, that beside `UD-Q3_K_XL` and the tower does not
+        #[cfg(feature = "amd")]
+        {
+            let head = super::backend::DrafterSizing::NanoMtp {
+                image_bytes: 1 << 30,
+                window: 32_768,
+            };
+            let amd = super::backend::Backend::Amd;
+            let least = super::backend::pool_a_drafter_drafts_in(amd, &head, 33_024).unwrap();
+            let kept =
+                |bytes| super::room_to_draft(super::KvPoolSize::FitBudget(bytes), least).is_ok();
+            assert!(!kept(270_722_662) && !kept(least - 1));
+            assert!(kept(least) && kept(750_000_000));
+        }
 
         let source = include_str!("main.rs");
         let code = source.split_once("\n#[cfg(test)]").expect("the tests").0;

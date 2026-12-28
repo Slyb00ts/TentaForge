@@ -20,7 +20,7 @@ use super::decode::{
     BANKS, QUEUES, SCRIPTS, SIGNALS, StepBench, StepForm, StepHost, StepPlanes, WrittenStep,
     constants,
 };
-use super::loan::{Loan, loan_bytes};
+use super::drafts::head_bytes;
 use super::plan::{ProductMatrix, copied_quads, past};
 use super::price::mapped_bytes;
 use super::script::{Joint, Room, Script, Shelf, Signals, finished, ran, signal_at, submitted};
@@ -29,8 +29,8 @@ use super::sparse::NANO_CHOSEN_POSITIONS;
 use super::step::{MOST_STEP_ROWS, MOST_STEP_SEATS};
 use super::tables::{CardTables, align};
 use super::target::{EmbeddingRows, PairCard, TargetLayer, recurrent_layers};
-use super::unsure::{FEW_ROWS, LENT_ROWS, Run, UnsurePlanes};
-use super::{NANO, PAIR_CARDS, STREAM_WORDS, refused};
+use super::unsure::{Run, UNSURE_ROWS, UnsurePlanes};
+use super::{NANO, PAIR_CARDS, STREAM_WORDS, WINDOW, refused};
 use crate::kernels::program::{Dispatch, Program};
 use crate::kernels::qwen::{
     JudgedProposal, PICK_SHARE_BYTES, SubmittedPlan, argmax_pick_spread, sampled_pick_arguments,
@@ -38,7 +38,6 @@ use crate::kernels::qwen::{
 };
 use crate::kernels::schedule::{CHAIN_ROWS, CHAIN_SOURCE_NONE, SAMPLED_PICK_MOST_ELEMENTS};
 use crate::kernels::selection::{SELECTION_PAGE_BYTES, SELECTION_PAGES, SelectionBuffer};
-use crate::memory::PoolLedger;
 use std::collections::VecDeque;
 use std::io;
 use std::ops::Range;
@@ -136,45 +135,12 @@ pub(super) struct SeatRun {
     pub(super) rows: usize,
 }
 
-/// A room for rows that may be taken back: its memory on each card, and the planes in it.
-struct UnsureRoom {
-    loans: Vec<Loan>,
-    planes: Vec<UnsurePlanes>,
-}
-
-impl UnsureRoom {
-    /// Whether it has its memory.
-    fn has_memory(&self) -> bool {
-        self.loans.iter().all(Loan::taken)
-    }
-}
-
-/// The rooms: one for a few rows, which has memory for as long as the target lives, and one for each of [`LENT_ROWS`], of which
-/// one at the most has memory, lent by the cards' budgets. All rows that wait are in one room, the lent one while there is one.
-struct UnsureRooms {
-    few: UnsureRoom,
-    lent: Vec<UnsureRoom>,
-}
-
-impl UnsureRooms {
-    /// Which of the lent rooms has its memory.
-    fn lent(&self) -> Option<usize> {
-        self.lent.iter().position(UnsureRoom::has_memory)
-    }
-
-    /// The room that rows wait in now.
-    fn now(&mut self) -> &mut UnsureRoom {
-        match self.lent() {
-            Some(room) => &mut self.lent[room],
-            None => &mut self.few,
-        }
-    }
-
-    /// The planes of one of the lent rooms, or of the one for a few rows.
-    fn planes(&self, lent: Option<usize>) -> &[UnsurePlanes] {
-        let room = lent.and_then(|room| self.lent.get(room));
-        &room.unwrap_or(&self.few).planes
-    }
+/// The bytes of each card's scratch that a step of seats of `window` positions and the prediction head write: the rows that wait
+/// there lie behind them. The head may be on any of the cards.
+pub(super) fn waiting_behind(heads: &[Range<usize>], window: usize) -> io::Result<Vec<u64>> {
+    let (steps, _) = round_bytes(heads, window, true)?;
+    let (_, head) = head_bytes((1, window), 0)?;
+    Ok(steps.iter().map(|step| step.scratch.max(head)).collect())
 }
 
 /// The rows that stay on their way into the records.
@@ -407,7 +373,8 @@ pub(super) struct Rounds {
     flights: VecDeque<Flight>,
     /// The bank of the last round.
     last: usize,
-    unsure: Option<UnsureRooms>,
+    /// Where the rows that may be taken back wait on each card, or nothing where no verify runs.
+    unsure: Vec<UnsurePlanes>,
     taking: Option<Taking>,
     /// How many scripts were built, and how long that took the host.
     #[cfg(test)]
@@ -424,10 +391,13 @@ fn runs_on(seats: &SeatRoom, rank: usize, runs: &[SeatRun], at: usize) -> Vec<Ru
     runs.collect()
 }
 
-/// The bytes of each card that `rows` rows which may be taken back need.
-pub(super) fn unsure_bytes(heads: &[Range<usize>], rows: usize) -> io::Result<Vec<u64>> {
+/// The bytes of each card that the rows which may be taken back wait in.
+pub(super) fn unsure_bytes(heads: &[Range<usize>]) -> io::Result<Vec<u64>> {
     let layers = recurrent_layers()?;
-    let bytes = |heads: &Range<usize>| loan_bytes(UnsurePlanes::at(0, heads, layers, rows).bytes);
+    let bytes = |heads: &Range<usize>| {
+        let planes = UnsurePlanes::at(0, heads, layers, UNSURE_ROWS);
+        planes.bytes.next_multiple_of(4096)
+    };
     Ok(heads.iter().map(bytes).collect())
 }
 
@@ -436,29 +406,28 @@ impl Rounds {
     ///
     /// A matrix off its card or no program can read, or packets past [`PLAN_BYTES`].
     pub(super) fn of(room: StepRoom, bound: &StepSources<'_>) -> io::Result<Self> {
-        let chooses = room.planes.iter().any(|planes| planes.choice.is_some());
+        let choice = room.planes.iter().find_map(|planes| planes.choice);
         let mut rounds = Self {
             room,
             kept: (0..SCRIPTS).map(|_| None).collect(),
             clock: 0,
             flights: VecDeque::with_capacity(BANKS),
             last: 0,
-            unsure: None,
+            unsure: Vec::new(),
             taking: None,
             #[cfg(test)]
             built: Default::default(),
         };
         // A file the steps cannot take is refused here and not inside an answer.
         for (rows, coded) in [(1, false), (1, true), (MOST_STEP_ROWS, true)] {
-            for chosen in [false, true] {
-                if coded == rounds.room.coded && (!chosen || chooses) {
+            for chosen in [None, choice.map(|choice| choice.seen_by(WINDOW))] {
+                if coded == rounds.room.coded {
                     let kind = StepForm {
                         bank: 0,
                         rows,
                         chosen,
                         coded,
                         unsure: None,
-                        lent: None,
                     };
                     let slot = rounds.scripted(kind, bound)?;
                     let kept = rounds.kept[slot].iter().flat_map(|kept| &kept.scripts);
@@ -502,7 +471,7 @@ impl Rounds {
             readout: bound.readout,
             planes: &self.room.planes,
             heads: &self.room.heads,
-            unsure: { self.unsure.as_ref() }.map_or(&[], |rooms| rooms.planes(kind.lent)),
+            unsure: &self.unsure,
             host: self.room.host(kind.bank),
             signals: self.room.signals[kind.bank].va(),
             slot,
@@ -533,90 +502,40 @@ impl Rounds {
         Ok(slot)
     }
 
-    /// Reserves the rooms for rows that may be taken back. The small one has its memory at once. The others' comes from each
-    /// card's account in `budgets`, where it has one, by [`Self::lend`].
-    pub(super) fn tries(
-        &mut self,
-        cards: &[PairCard],
-        budgets: Vec<Option<PoolLedger>>,
-    ) -> io::Result<()> {
+    /// Finds the room for rows that may be taken back in the cards' scratch, for seats of up to `window` positions.
+    pub(super) fn tries(&mut self, cards: &[PairCard], window: usize) -> io::Result<()> {
         if !self.room.coded {
             return Err(refused("rows that may be taken back in exact steps"));
         }
         let heads = &self.room.heads;
         let layers = recurrent_layers()?;
-        let open = |rows, budgets: Vec<Option<PoolLedger>>| {
-            let mut room = UnsureRoom {
-                loans: Vec::with_capacity(cards.len()),
-                planes: Vec::with_capacity(cards.len()),
-            };
-            let bytes = unsure_bytes(heads, rows)?.into_iter().zip(budgets);
-            for ((rank, heads), (bytes, budget)) in heads.iter().enumerate().zip(bytes) {
-                // The first card writes the rates of both, the second one its normed heads into the first one's planes.
-                let peer = (cards.len() > 1).then(|| cards[1 - rank].runner.context());
-                let own = Loan::open(cards[rank].runner.context(), peer, bytes, budget)?;
-                let planes = UnsurePlanes::at(own.va(), heads, layers, rows);
-                room.planes.push(planes);
-                room.loans.push(own);
-            }
-            Ok::<_, io::Error>(room)
-        };
-        let mut few = open(FEW_ROWS, vec![None; cards.len()])?;
-        for loan in &mut few.loans {
-            if !loan.take()? {
-                return Err(io::Error::new(
-                    io::ErrorKind::OutOfMemory,
-                    "NemoChonk Nano: a card has no memory for a few rows that may be taken back",
-                ));
-            }
-        }
-        let lent = LENT_ROWS.map(|rows| open(rows, budgets.clone()));
-        let lent = lent.into_iter().collect::<io::Result<_>>()?;
-        self.unsure = Some(UnsureRooms { few, lent });
+        let fronts = waiting_behind(heads, window)?;
+        let rooms = fronts.into_iter().zip(unsure_bytes(heads)?);
+        let planes = { cards.iter().zip(heads).zip(rooms) }.map(|((card, own), (front, bytes))| {
+            let first = card.scratch_bytes().checked_sub(bytes);
+            let first = first.filter(|&first| first >= front).ok_or_else(|| {
+                refused("a scratch without room for the rows of a verify behind a step's")
+            })?;
+            Ok(UnsurePlanes::at(
+                card.scratch() + first,
+                own,
+                layers,
+                UNSURE_ROWS,
+            ))
+        });
+        self.unsure = planes.collect::<io::Result<_>>()?;
         Ok(())
     }
 
-    /// What each of the rooms of [`LENT_ROWS`] takes of each card's budget while it has memory. None without rooms.
-    pub(super) fn loans(&self) -> Vec<Vec<u64>> {
-        let rooms = self.unsure.iter().flat_map(|rooms| &rooms.lent);
-        let charges = rooms.map(|room| room.loans.iter().map(Loan::charge).collect());
-        charges.collect()
+    /// Has every script built again when it is asked for.
+    #[cfg(test)]
+    pub(super) fn forget_scripts(&mut self) {
+        self.kept.fill_with(|| None);
     }
 
-    /// Which of the rooms of [`LENT_ROWS`] has its memory.
-    pub(super) fn lent(&self) -> Option<usize> {
-        self.unsure.as_ref().and_then(UnsureRooms::lent)
-    }
-
-    /// Gives one of those rooms its memory on every card, or on none, which the answer false says, where a budget is short. No
-    /// other one has any, and no row waits.
-    pub(super) fn lend(&mut self, room: usize) -> io::Result<bool> {
-        let rooms = self.unsure.as_mut();
-        let Some(own) = rooms.and_then(|rooms| rooms.lent.get_mut(room)) else {
-            return Ok(false);
-        };
-        for loan in &mut own.loans {
-            if !loan.take()? {
-                self.take_back()?;
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-
-    /// Takes the memory of the lent room back. Nothing is on the cards, and no row waits.
-    pub(super) fn take_back(&mut self) -> io::Result<()> {
-        let rooms = self.unsure.iter_mut().flat_map(|rooms| &mut rooms.lent);
-        let mut loans = rooms.flat_map(|room| &mut room.loans);
-        loans.try_for_each(Loan::give_back)
-    }
-
-    /// How many rows that may be taken back have room now, those that wait among them.
-    pub(super) fn tries_rows(&self) -> usize {
-        let rooms = self.unsure.as_ref();
-        rooms.map_or(0, |rooms| {
-            rooms.lent().map_or(FEW_ROWS, |room| LENT_ROWS[room])
-        })
+    /// Whether rows that may be taken back have room to wait in.
+    pub(super) fn may_try(&self) -> bool {
+        !self.unsure.is_empty()
     }
 
     /// Whether another round may start behind those under way.
@@ -671,14 +590,16 @@ impl Rounds {
         {
             self.taken(cards)?;
         }
-        let sees = |row: &NextToken| row.position + 1;
+        let longest = rows.iter().map(|row| row.position + 1).max().unwrap_or(0);
+        let choice = self.room.planes.iter().find_map(|planes| planes.choice);
         let kind = StepForm {
             bank,
             rows: rows.len(),
-            chosen: rows.iter().any(|row| sees(row) > NANO_CHOSEN_POSITIONS),
+            chosen: choice
+                .filter(|_| longest > NANO_CHOSEN_POSITIONS)
+                .map(|choice| choice.seen_by(longest)),
             coded,
             unsure: unsure.map(|(at, _)| at),
-            lent: unsure.and_then(|_| self.lent()),
         };
         let slot = self.scripted(kind, bound)?;
         self.room.picks.set_page(bank)?;
@@ -689,13 +610,14 @@ impl Rounds {
         }
         self.ready(seats, rows, kind)?;
         if let Some((at, runs)) = unsure {
-            self.try_runs(seats, (at, bank), runs)?;
+            self.try_runs(cards, seats, (at, bank), runs)?;
         }
         let kept = self.kept[slot].as_mut();
         let scripts = &mut kept
             .ok_or_else(|| refused("a step without its packets"))?
             .scripts;
-        let set = |script: &mut Script| script.set(|row| rows.get(row).map_or(0, sees));
+        let set =
+            |script: &mut Script| script.set(|row| rows.get(row).map_or(0, |row| row.position + 1));
         scripts.iter_mut().try_for_each(set)?;
         if let Some(first) = scripts.first_mut() {
             first.ask([asked]);
@@ -766,13 +688,15 @@ impl Rounds {
     /// Writes what the cards read of the runs of a round whose rows wait from `at` on.
     fn try_runs(
         &mut self,
+        cards: &mut [PairCard],
         seats: &SeatRoom,
         (at, bank): (usize, usize),
         runs: &[SeatRun],
     ) -> io::Result<()> {
-        let room = self.unsure.as_mut().map(UnsureRooms::now);
-        let room = room.ok_or_else(|| refused("rows that may be taken back, and no room"))?;
-        for (rank, (loan, planes)) in room.loans.iter_mut().zip(&room.planes).enumerate() {
+        if !self.may_try() {
+            return Err(refused("rows that may be taken back, and no room"));
+        }
+        for (rank, (card, planes)) in cards.iter_mut().zip(&self.unsure).enumerate() {
             let runs = runs_on(seats, rank, runs, at);
             let rows = runs.iter().map(|run| run.rows).sum();
             let [mixed, walked] = planes.runs[bank];
@@ -780,7 +704,7 @@ impl Rounds {
                 (mixed, Run::mixed(&runs)),
                 (walked, Run::walked(&runs, rows)),
             ] {
-                loan.write(address, &bytes)?;
+                card.write_scratch_bytes(address, &bytes)?;
             }
         }
         Ok(())
@@ -807,14 +731,16 @@ impl Rounds {
             return Err(refused("rows that stay beside a round under way"));
         }
         let bank = another(self.last);
-        let room = self.unsure.as_mut().map(UnsureRooms::now);
-        let room = room.ok_or_else(|| refused("rows that stay, and no room they wait in"))?;
+        if !self.may_try() {
+            return Err(refused("rows that stay, and no room they wait in"));
+        }
         let mut scripts = Vec::with_capacity(cards.len());
-        for (rank, (loan, planes)) in room.loans.iter_mut().zip(&room.planes).enumerate() {
-            for (address, bytes) in planes.stays(&runs_on(seats, rank, runs, 0), bank) {
-                loan.write(address, &bytes)?;
-            }
+        for (rank, (card, planes)) in cards.iter_mut().zip(&self.unsure).enumerate() {
+            let stays = planes.stays(&runs_on(seats, rank, runs, 0), bank);
             scripts.push(planes.taken(layers, rank, (runs.len(), bank))?);
+            for (address, bytes) in stays {
+                card.write_scratch_bytes(address, &bytes)?;
+            }
         }
         let mut tickets = Vec::with_capacity(cards.len());
         let outcome = { cards.iter_mut().zip(&scripts) }.try_for_each(|(card, script)| {
@@ -851,7 +777,7 @@ impl Rounds {
     }
 
     /// Waits for the rows the cards take into the records, and answers how that ended.
-    fn taken(&mut self, cards: &mut [PairCard]) -> io::Result<()> {
+    pub(super) fn taken(&mut self, cards: &mut [PairCard]) -> io::Result<()> {
         let mut outcome = Ok(());
         if let Some(Taking {
             bank,
@@ -987,7 +913,7 @@ impl Rounds {
             self.room.write(rank, round.entries, &entries)?;
             let seen = rows.iter().map(|row| row.position + 1);
             // A choice writes the counts itself, and all it needs to know is how many positions there are.
-            if !kind.chosen {
+            if kind.chosen.is_none() {
                 let counts = seen.map(|visible| slice_positions(visible, rank, count) as u32);
                 self.room.write_words(rank, round.counts, counts)?;
             } else if choice.is_some() {

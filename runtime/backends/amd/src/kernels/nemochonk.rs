@@ -129,7 +129,7 @@ pub(crate) use round::{StepAnswer, StepAsk, StepToken};
 pub(crate) use seats::{BLOCK_POSITIONS, SHADOWS as CUT_RUNS, Shortage};
 pub(crate) use step::MOST_STEP_SEATS;
 pub(crate) use target::{NemochonkTarget, NemochonkUpload, StepAsked};
-pub(crate) use unsure::{FEW_ROWS, UNSURE_ROWS};
+pub(crate) use unsure::UNSURE_ROWS;
 
 pub(crate) const NANO: ModelShape = ModelShape::nemochonk_nano();
 

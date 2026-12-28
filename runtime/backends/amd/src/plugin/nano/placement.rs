@@ -147,10 +147,10 @@ fn card_parts(
 ) -> AmdPluginResult<WorkingParts> {
     let cards = quote.cards().map_err(|error| load_refusal(&error))?;
     let working = quote.working().map_err(|error| load_refusal(&error))?;
-    // One byte budget holds the seats, and lends the rows of a verify what they leave idle.
+    // One byte budget holds the seats.
     let states = cards.iter().map(|held| match mode {
-        PoolMode::OneBudget => [0; 3],
-        PoolMode::Seats => [held.seats[0], held.seats[2], held.waiting],
+        PoolMode::OneBudget => [0; 2],
+        PoolMode::Seats => [held.seats[0], held.seats[2]],
     });
     let (working, state) = working
         .iter()

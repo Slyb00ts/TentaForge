@@ -6106,9 +6106,9 @@ pub(crate) fn drafter_attach_bytes(
 }
 
 /// **The least pool a card of a model keeps beside an unwritten `drafter`** where one request is `positions` positions long,
-/// zero where a backend states none. NemoChonk Nano's head on two R9700s borrows the memory of a crowd's verify rows, as much
-/// as sixteen seats have, from the pool. A pool that never lends it seats no crowd either: beside the `UD-Q3_K_XL` file and
-/// the vision tower the head leaves 271 MB, and 2.6 GB without it (`evidence/TF-P02-142/amd-mtp-20261225.md`).
+/// zero where a backend states none. NemoChonk Nano's head on two R9700s stays only where the pool beside it has the records
+/// of sixteen seats and the blocks of that request: beside the `UD-Q3_K_XL` file and the vision tower the head leaves 271 MB,
+/// and 2.6 GB without it (`evidence/TF-P02-142/amd-mtp-20261225.md`).
 pub(crate) fn pool_a_drafter_drafts_in(
     backend: Backend,
     drafter: &DrafterSizing<'_>,

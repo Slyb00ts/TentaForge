@@ -69,7 +69,7 @@ fn a_working_set_names_every_part() {
     // With the seats' state another card may be the busier one.
     let states = cards
         .iter()
-        .map(|held| held.working + held.seats[0] + held.seats[2] + held.waiting);
+        .map(|held| held.working + held.seats[0] + held.seats[2]);
     assert_eq!(whole.bytes, states.max().unwrap() + code);
 }
 

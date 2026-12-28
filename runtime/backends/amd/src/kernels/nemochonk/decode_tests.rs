@@ -16,7 +16,7 @@ use super::plan_tests::{
     Kept, Memory, Noise, Recurrence, expert_pair, homes, made, made_pair, matrix, recurrent_words,
     run_of, same, shared_pair,
 };
-use super::price::{DENSE_PAIR, ROUTED_MATRICES, SPARSE_MATRICES, residual_vectors};
+use super::price::{DENSE_PAIR, ROUTED_MATRICES, SPARSE_MATRICES, index_room, residual_vectors};
 use super::script::{Room, Script};
 use super::sparse::{INDEX_WORDS, NANO_CHOSEN_POSITIONS, NANO_INDEX_COLUMNS, NANO_INDEX_HEADS};
 use super::sparse_tests::{self, COLUMNS};
@@ -135,15 +135,19 @@ struct Spread {
     coded: bool,
 }
 
+/// The room of a row's scores where its positions are chosen.
+fn scored(chosen: bool) -> Option<usize> {
+    chosen.then(|| index_room(NANO_CHOSEN_POSITIONS + 1))
+}
+
 /// One row whose products read FP32.
-const fn exact(chosen: bool) -> StepForm {
+fn exact(chosen: bool) -> StepForm {
     StepForm {
         bank: 0,
         rows: 1,
-        chosen,
+        chosen: scored(chosen),
         coded: false,
         unsure: None,
-        lent: None,
     }
 }
 
@@ -741,10 +745,9 @@ fn the_queues_of_a_step_never_wait_for_ever() {
             let kind = StepForm {
                 bank,
                 rows,
-                chosen,
+                chosen: scored(chosen),
                 coded,
                 unsure: None,
-                lent: None,
             };
             let written = world.scripts(1, kind).unwrap().into_iter();
             let mut scripts = written.flat_map(|step| step.scripts).collect::<Vec<_>>();

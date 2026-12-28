@@ -260,30 +260,32 @@ fn lanes_are_taken_where_a_verify_has_room() {
     }
 }
 
-/// **A crowd ends, and a lone seat drafts again**, whatever the seats that have ended still hold: the room for the rows of a few
-/// seats is a part of the load, and no loan of the seats' budget.
+/// **A crowd drafts whatever its seats hold**: the rows of two tokens beside each of 32 seats have room in the scratch of the
+/// load, and a verify of the host is no wider than that room. Seats of 5K positions left no budget for a loan, and not one round
+/// of theirs drafted.
 ///
-/// **Mutation caught:** all of that memory lent, or a draft that does not count the seats beside it.
+/// **Mutation caught:** a room out of the seats' budget, a host told of a wider verify, or a draft that does not count the seats
+/// beside it.
 #[test]
-fn a_lone_seat_drafts_behind_a_crowd() {
+fn a_crowd_drafts_whatever_its_seats_hold() {
     use super::drafting::depth_beside;
-    use crate::kernels::nemochonk::{DRAFTS, FEW_ROWS, UNSURE_ROWS};
+    use crate::kernels::nemochonk::{DRAFTS, UNSURE_ROWS};
     let quote = made_quote(4096);
-    let (exact, cards) = (made_exact_quote(4096), quote.cards().unwrap());
-    for (working, held) in quote.working().unwrap().iter().zip(&cards) {
-        let [.., few] = working.scratch;
-        assert!(few * UNSURE_ROWS as u64 >= held.waiting * FEW_ROWS as u64);
-        assert!(few * 4 < held.waiting, "{few} bytes of {}", held.waiting);
-        assert!(held.working > few);
-    }
-    let mut exact = exact.working().unwrap().into_iter();
-    assert!(exact.all(|working| working.scratch[3] == 0));
-    // What each of so many seats drafts while the crowd's seats hold the rest, and while their budget lends it.
-    let depths = |rows| [1, 4, 5, 8, 9, 32].map(|seats| depth_beside(rows, seats, DRAFTS));
-    assert_eq!(depths(FEW_ROWS), [5, 3, 2, 1, 0, 0]);
-    assert_eq!(depths(UNSURE_ROWS), [5, 5, 5, 5, 5, 3]);
+    assert!(quote.tries());
     assert_eq!(
-        [depth_beside(FEW_ROWS, 1, 2), depth_beside(FEW_ROWS, 0, 3)],
+        crate::plugin::resident::NANO_VERIFY_CALL_ROWS,
+        UNSURE_ROWS as u64
+    );
+    let depths = [1, 4, 5, 8, 9, 16, 32].map(|seats| depth_beside(UNSURE_ROWS, seats, DRAFTS));
+    assert_eq!(depths, [5, 5, 5, 5, 5, 5, 2]);
+    assert!(
+        [1, 4, 5, 8, 9, 16, 32]
+            .iter()
+            .zip(depths)
+            .all(|(seats, depth)| seats * (depth + 1) <= UNSURE_ROWS)
+    );
+    assert_eq!(
+        [(1, 2), (0, 3)].map(|(seats, depth)| depth_beside(UNSURE_ROWS, seats, depth)),
         [2, 0]
     );
 }
@@ -357,10 +359,8 @@ fn a_seat_and_a_cards_room_are_counted_in_full() {
         weights: 5,
         seats: [granule, 1, granule + 1],
         working: 7,
-        waiting: 8 * granule,
         tables: 9,
     };
-    // The rows of a verify take nothing from a seat.
     assert_eq!(seat_charge(&held), 4 * granule);
     let free = DRIVER_HEADROOM_BYTES + 100;
     assert_eq!(card_room(free, 0, 0), 100);

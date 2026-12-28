@@ -22,16 +22,12 @@ use crate::kernels::program::{Dispatch, Program};
 use std::io;
 use std::ops::Range;
 
-/// The rows of a layer that wait for what stays of them at the most: those of one full pass.
-pub(crate) const UNSURE_ROWS: usize = MOST_STEP_ROWS;
+/// The rows of a verify that wait for what stays of them at the most: two tokens beside each of 32 seats. They wait at the end of
+/// the scratch of the prompt's blocks, which holds nothing between two of their layers, behind all that a step and the prediction
+/// head write there. So a verify has room whatever the seats hold, and takes none of theirs.
+pub(crate) const UNSURE_ROWS: usize = 96;
 /// The most rows of one run.
 pub(super) const RUN_ROWS: usize = 32;
-/// The rows that a card has room for whatever its seats hold: a whole draft of one seat, or the three
-/// tokens that each of four seats drafts at the most, as many as gain by them.
-pub(crate) const FEW_ROWS: usize = 16;
-/// The rows of the rooms a budget may lend, the wide one first. A row keeps 2.4 MB a card, so a crowd whose seats leave no room
-/// for a full pass still has some for half of one: each of 32 seats and as many tokens beside them.
-pub(crate) const LENT_ROWS: [usize; 2] = [UNSURE_ROWS, UNSURE_ROWS / 2];
 
 /// Bytes of a run as the programs read it: the address of the seat's record, and two words.
 pub(super) const RUN_BYTES: usize = 16;
@@ -322,11 +318,7 @@ fn a_calls_runs_go_into_as_few_rounds_as_hold_them() {
 /// Every layer has its own inputs, the planes of a pass lie behind all of them, and no two passes share a row.
 #[test]
 fn the_inputs_of_waiting_rows_lie_apart() {
-    for (heads, rows) in [
-        (0..12, UNSURE_ROWS),
-        (12..24, UNSURE_ROWS),
-        (0..12, FEW_ROWS),
-    ] {
+    for (heads, rows) in [(0..12, UNSURE_ROWS), (12..24, UNSURE_ROWS)] {
         let own = UnsurePlanes::at(0x1000, &heads, 32, rows);
         let pass = own.pass();
         let mut kept = Vec::new();
