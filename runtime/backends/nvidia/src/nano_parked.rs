@@ -16,17 +16,7 @@ use crate::engine::EngineError;
 use crate::nano_arena::every_layer;
 use crate::nano_seats::block_bytes;
 use std::sync::Arc;
-use tenta_pool_runtime::transfer::CopyDirection;
-
-/// The blocks that follow one another on a card, as the first of each run, its place among all and its length.
-fn runs(blocks: &[u32]) -> impl Iterator<Item = (usize, usize, usize)> {
-    let next = |a: &u32, b: &u32| a.checked_add(1) == Some(*b);
-    blocks.chunk_by(next).scan(0, |at, run| {
-        let first = *at;
-        *at += run.len();
-        Some((run[0] as usize, first, run.len()))
-    })
-}
+use tenta_pool_runtime::transfer::{CopyDirection, block_runs};
 
 impl StageCard {
     /// Copy this card's part of a seat, and wait for it.
@@ -49,13 +39,14 @@ impl StageCard {
             }
         }
         if let Some(cache) = self.session.seats().cache() {
-            for (id, first, count) in runs(blocks) {
-                let own = cache.view(id * block, count * block)?;
-                let at = at + record.len() + first * block;
+            let mut at = at + record.len();
+            for (first, count) in block_runs(blocks) {
+                let own = cache.view(first as usize * block, count * block)?;
                 match way {
                     CopyDirection::Out => own.read_async(store, at, link)?,
                     CopyDirection::In => own.write_async(store, at, link)?,
                 }
+                at += own.len();
             }
         }
         Ok(link.synchronize()?)
@@ -94,22 +85,5 @@ impl NanoSpan {
             stage.card.move_seat(stands, &blocks, (&store, at), way)
         })?;
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Neighbours go in one copy, wherever they lie among the seat's blocks.
-    #[test]
-    fn neighbours_go_together() {
-        let found: Vec<_> = runs(&[7, 8, 9, 3, 5, 4, u32::MAX]).collect();
-        let last = u32::MAX as usize;
-        assert_eq!(
-            found,
-            [(7, 0, 3), (3, 3, 1), (5, 4, 1), (4, 5, 1), (last, 6, 1)]
-        );
-        assert_eq!(runs(&[]).count(), 0);
     }
 }

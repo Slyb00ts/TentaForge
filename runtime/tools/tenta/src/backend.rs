@@ -4968,30 +4968,39 @@ pub(crate) const GROUP_SPAN_ROWS: &[GroupSpanRow] = &[GroupSpanRow {
     bulk: tenta_serving::QuantizationType::Mxfp4,
 }];
 
-/// Whether a row of `rows` names a load of `class` over cards of these targets.
+/// Whether a row of `rows` names a load of `class` over cards of these targets. A group reads no picture and masks no token, so
+/// a start with a vision `tower` and a file that names suppressed tokens keep the span by layers, which has both.
 fn a_group_is_the_default(
     rows: &[GroupSpanRow],
     backend: &str,
     targets: &[String],
     class: &tenta_serving::ModelClass,
+    tower: bool,
 ) -> bool {
-    rows.iter().any(|row| {
-        row.backend == backend
-            && (row.family, row.bulk) == (class.family, class.bulk)
-            && row.cards == targets.len()
-            && targets.iter().all(|target| target == row.target)
-    })
+    !tower
+        && !class.suppresses
+        && rows.iter().any(|row| {
+            row.backend == backend
+                && (row.family, row.bulk) == (class.family, class.bulk)
+                && row.cards == targets.len()
+                && targets.iter().all(|target| target == row.target)
+        })
 }
 
-/// **Whether the model at `path` runs as a tensor group over `cards` where no `--span` was written** ([`GROUP_SPAN_ROWS`]). The
-/// file's header and the cards' targets are read only for a backend and a number of cards that a row names; a file or a card
-/// that does not answer keeps the span, whose load refuses it by name.
-pub(crate) fn spans_as_a_group(backend: Backend, cards: &[usize], path: &std::path::Path) -> bool {
+/// **Whether the model at `path`, beside a vision `tower` or alone, runs as a tensor group over `cards` where no `--span` was
+/// written** ([`GROUP_SPAN_ROWS`]). The file's header and the cards' targets are read only for a backend and a number of cards that
+/// a row names; a file or a card that does not answer keeps the span, whose load refuses it by name.
+pub(crate) fn spans_as_a_group(
+    backend: Backend,
+    cards: &[usize],
+    path: &std::path::Path,
+    tower: bool,
+) -> bool {
     let named = |row: &GroupSpanRow| row.backend == backend.as_str() && row.cards == cards.len();
     GROUP_SPAN_ROWS.iter().any(named)
         && tenta_serving::ModelClass::read(path).is_ok_and(|class| {
             device_targets(backend, cards).is_ok_and(|targets| {
-                a_group_is_the_default(GROUP_SPAN_ROWS, backend.as_str(), &targets, &class)
+                a_group_is_the_default(GROUP_SPAN_ROWS, backend.as_str(), &targets, &class, tower)
             })
         })
 }
@@ -12457,6 +12466,7 @@ pub(crate) mod release_classes {
     ) -> ModelClass {
         ModelClass {
             release_cache_fp8: false,
+            suppresses: false,
             family,
             kind,
             bulk,
@@ -12472,7 +12482,8 @@ pub(crate) mod release_classes {
         }
     }
 
-    /// Four RTX 3090s run Nano's MXFP4 release as a tensor group where nothing is written, and nothing else does.
+    /// Four RTX 3090s run Nano's MXFP4 release as a tensor group where nothing is written, and nothing else does: neither other
+    /// cards or files, nor the release beside a vision tower or a fine-tune of it that names suppressed tokens.
     #[test]
     fn a_group_is_the_default_where_its_row_says_so() {
         let nano = class(
@@ -12484,9 +12495,22 @@ pub(crate) mod release_classes {
         );
         let cards = |target: &str, count| vec![target.to_owned(); count];
         let asked = |backend, targets: Vec<String>, class: &ModelClass| {
-            a_group_is_the_default(GROUP_SPAN_ROWS, backend, &targets, class)
+            a_group_is_the_default(GROUP_SPAN_ROWS, backend, &targets, class, false)
         };
         assert!(asked("nvidia", cards("sm_86", 4), &nano));
+        let four = cards("sm_86", 4);
+        assert!(!a_group_is_the_default(
+            GROUP_SPAN_ROWS,
+            "nvidia",
+            &four,
+            &nano,
+            true
+        ));
+        let masked = ModelClass {
+            suppresses: true,
+            ..nano
+        };
+        assert!(!asked("nvidia", four, &masked));
         assert!(!asked("nvidia", cards("sm_86", 3), &nano));
         assert!(!asked("nvidia", cards("sm_86", 2), &nano));
         assert!(!asked("nvidia", cards("sm_89", 4), &nano));
@@ -12506,6 +12530,7 @@ pub(crate) mod release_classes {
             super::Backend::Nvidia,
             &[0, 1, 2, 3],
             std::path::Path::new("no-such-file.gguf"),
+            false,
         ));
     }
 

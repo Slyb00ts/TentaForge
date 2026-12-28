@@ -814,6 +814,14 @@ pub(crate) trait StepEngine {
     fn stands_in_a_prompt(&self, _slot: usize) -> bool {
         true
     }
+    /// The state of the seat, which came back from host memory, is not the one that a longer prompt has there
+    /// ([`Self::stands_in_a_prompt`]). Only an engine that says no there has anything to do.
+    ///
+    /// # Errors
+    /// A seat that the engine does not have.
+    fn ends_decoded(&mut self, _slot: usize) -> Result<(), EngineError> {
+        Ok(())
+    }
     /// Reads the page of the boundary `rows` into the last prompt pass of seat `slot` ([`Self::interior_rows`]).
     ///
     /// # Errors
@@ -7413,6 +7421,8 @@ mod tests {
         own_store: Option<Vec<u8>>,
         /// Its next copy fails.
         own_copy_fails: bool,
+        /// The seats whose last row ended a prompt as a decode row ([`StepEngine::stands_in_a_prompt`]).
+        ended_decoded: std::collections::BTreeSet<usize>,
         /// The grid its prompt may be cut on (`StepEngine::prompt_cut_grid`; zero: none).
         cut_grid: u64,
         /// Picks greedily on its card the way a card engine does (`GreedyPickRepr::of_row` of the last rows), else
@@ -8623,6 +8633,21 @@ mod tests {
 
         fn seat_copies(&mut self) -> Option<&mut dyn park::SeatCopies> {
             self.own_store.is_some().then_some(self as _)
+        }
+
+        fn stands_in_a_prompt(&self, slot: usize) -> bool {
+            !self.ended_decoded.contains(&slot)
+        }
+
+        fn ends_decoded(&mut self, slot: usize) -> Result<(), EngineError> {
+            self.ended_decoded.insert(slot);
+            Ok(())
+        }
+
+        /// Whatever the seat was is over, its mark too.
+        fn stands_on_page(&mut self, slot: usize, _positions: usize) -> Result<(), EngineError> {
+            self.ended_decoded.remove(&slot);
+            Ok(())
         }
 
         fn image_stream(
@@ -14279,10 +14304,11 @@ mod tests {
     }
 
     /// **A road a program refuses by name crosses whole** (`engine_failed` over `dense::refused_road`): Gemma 4's and Muse
-    /// Glimmer's road refusals and Muse Glimmer's staged pass answer `NotComputed` with the engine's sentence, class
-    /// `Invalid`, where they crossed as a lost card (`Driver`, code -1); any other engine sentence still does.
+    /// Glimmer's road refusals, Muse Glimmer's staged pass and what Nano has no part for answer `NotComputed` with the
+    /// engine's sentence, class `Invalid`, where they crossed as a lost card (`Driver`, code -1); any other engine sentence
+    /// still does.
     ///
-    /// **Mutation.** Drop the `refused_road` branch: the three answer `Driver`.
+    /// **Mutation.** Drop the `refused_road` branch: the four answer `Driver`.
     #[test]
     fn a_road_refused_by_name_crosses_as_its_sentence() {
         let failed = engine_failed("engine-step");
@@ -14293,6 +14319,7 @@ mod tests {
                 crate::dense::muse_glimmer::MUSE_GLIMMER_ROAD_REFUSED
             ),
             crate::dense::muse_glimmer::MUSE_GLIMMER_STAGED_PASS_REFUSED.to_owned(),
+            format!("{} key/value spill", crate::nano_cards::NANO_ROAD_REFUSED),
         ] {
             let refused = failed(EngineError(sentence.clone()));
             assert!(
@@ -17398,6 +17425,37 @@ mod tests {
         assert_eq!(served.drop_parked_prefix(2, 11), Ok(true));
         assert_eq!(served.park_prefix(2, 251, 14), Ok(true));
         assert!(!served.parked.is_full(), "the next time is told again");
+    }
+
+    /// **A state that nobody could publish is not published after a return from host memory, and one inside a prompt still
+    /// is**: a seat whose prompt ended as a decode row misses at its end before and after the round trip; a seat that stands
+    /// inside its prompt publishes behind it, also where the seat it comes back into had such an end. An engine that copies its
+    /// seats by itself and one whose page goes over the card's banks, alike.
+    ///
+    /// **Mutation.** Leave the mark out of the parked copy: the first seat publishes.
+    #[test]
+    fn a_seat_that_came_back_publishes_what_it_could_before() {
+        for own in [true, false] {
+            for in_a_prompt in [false, true] {
+                let case = format!("own copies {own}, in a prompt {in_a_prompt}");
+                let mut served = served_with_prompt(256);
+                served.engine.own_store = own.then(Vec::new);
+                served.set_prefix_store_budget(0, 1 << 20).expect("budget");
+                if !in_a_prompt {
+                    served.engine.ends_decoded(0).expect("a seat");
+                    let share = share_of(0, 7, 256, 5);
+                    assert_eq!(served.publish_prefix(&share), Ok(0), "{case}");
+                }
+                assert_eq!(served.park_prefix(0, 256, 11), Ok(true), "{case}");
+                served.release_seat(0).expect("release");
+                // what somebody else left behind in the other seat is over
+                served.engine.ends_decoded(2).expect("a seat");
+                assert_eq!(served.unpark_prefix(2, 11), Ok(256), "{case}");
+                let share = share_of(2, 8, 256, 5);
+                let published = u32::from(in_a_prompt);
+                assert_eq!(served.publish_prefix(&share), Ok(published), "{case}");
+            }
+        }
     }
 
     /// **A parked-seat store whose pages are refused never fails the start** (`hold_park_store`): a budget of 256 MiB on a

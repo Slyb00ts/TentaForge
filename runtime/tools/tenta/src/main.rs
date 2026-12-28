@@ -5444,14 +5444,13 @@ where
         }
     }
     let nvme_seal = nvme_seal_of(parser.nvme_seal.take().as_deref(), parser.nvme.is_some())?;
-    // a span of one text model that says nothing of its road takes the one its row names; a split, a topology, a tower and a
-    // member are words of a road of their own
+    // a span of one text model that says nothing of its road takes the one its row names; a split, a topology and a member are
+    // words of a road of their own
     let group_by_default = parser.span.is_none()
         && parser.split.is_none()
         && parser.topology.is_none()
-        && parser.mmproj.is_none()
         && parser.member.is_none()
-        && matches!(&*parser.models, [one] if backend::spans_as_a_group(backend, &devices, &one.path));
+        && matches!(&*parser.models, [one] if backend::spans_as_a_group(backend, &devices, &one.path, parser.mmproj.is_some()));
     let arguments = Arguments {
         agreement_ram: std::sync::OnceLock::new(),
         models_keep_no_image: std::sync::OnceLock::new(),

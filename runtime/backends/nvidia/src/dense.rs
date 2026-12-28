@@ -956,12 +956,14 @@ pub(crate) const GEMMA4_ROAD_REFUSED: &str = "Gemma 4's program on this engine t
 
 /// **Whether an engine's sentence refuses a road by name**: a road a layered program does not take
 /// ([`DenseProgram::refuse_for_layered`]: Gemma 4's [`GEMMA4_ROAD_REFUSED`], Muse Glimmer's
-/// [`muse_glimmer::MUSE_GLIMMER_ROAD_REFUSED`], whose staged pass's sentence begins with the same words). Such a refusal
+/// [`muse_glimmer::MUSE_GLIMMER_ROAD_REFUSED`], whose staged pass's sentence begins with the same words), or one that
+/// NemoChonk Nano has no part for ([`crate::nano_cards::NANO_ROAD_REFUSED`]). Such a refusal
 /// is raised before the call has any effect, so it crosses as a refusal of what the backend does not compute, its whole
 /// sentence the group 39 record (`plugin::serving::engine_failed`), never as a lost card.
 pub(crate) fn refused_road(sentence: &str) -> bool {
     sentence.starts_with(GEMMA4_ROAD_REFUSED)
         || sentence.starts_with(muse_glimmer::MUSE_GLIMMER_ROAD_REFUSED)
+        || sentence.starts_with(crate::nano_cards::NANO_ROAD_REFUSED)
 }
 
 impl DenseProgram {

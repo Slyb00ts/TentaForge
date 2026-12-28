@@ -6,7 +6,8 @@
 
 //! The seats of [`crate::nano_arena::NanoSpan`], whole on one card (ADR-0016 amendment of 2026-12-23 on Nano over CUDA) or cut by layers over
 //! several (ADR-0049 amendment of 2026-12-23 on Nano's span). The key/value cache is FP8 E4M3 alone and the plan has to
-//! require it. A seat is not rewound or parked, and every such word is refused by name.
+//! require it. A seat is not rewound, and every such word is refused by name. A seat that the pool has no blocks for waits in
+//! host memory, on one card, a span and a tensor group alike ([`SeatCopies`]).
 //!
 //! **Snapshots.** A seat's recurrent state is a page that is copied out behind its prompt and into another seat, which goes
 //! on from there on the same cache blocks. The copies run on the cards' own threads ([`crate::nano_arena::PageCopy`]).
@@ -159,7 +160,7 @@ fn refused(error: impl std::fmt::Display) -> NvidiaRefusal {
 
 /// The refusal of a word the engine has no part for.
 fn no_road(what: &str) -> EngineError {
-    EngineError(format!("NemoChonk Nano has no {what}"))
+    EngineError(format!("{} {what}", crate::nano_cards::NANO_ROAD_REFUSED))
 }
 
 /// The shape the serving model and the reports read: a sparse layer after every four recurrent ones, whose cache holds one
@@ -1591,7 +1592,7 @@ impl StepEngine for CudaNanoEngine {
     }
 
     fn supports_images(&self) -> bool {
-        true
+        self.span.takes_pictures()
     }
 
     /// The rows are read with the tokens' embeddings, by the kernel of those.
@@ -1646,8 +1647,9 @@ impl StepEngine for CudaNanoEngine {
 
     fn logits(&self, row: usize) -> Result<Vec<f32>, EngineError> {
         let kept = self.answered.kept(row);
+        // the pass ran already, so this is no refusal of a road
         self.span
-            .scores(kept.ok_or_else(|| no_road("scores of a row that no pass was asked for"))?)
+            .scores(kept.ok_or("scores of a Nano row that no pass was asked for")?)
     }
 
     fn greedy_picks(&mut self, rows: usize) -> Result<Option<Vec<[u32; 4]>>, EngineError> {
@@ -1827,6 +1829,10 @@ impl StepEngine for CudaNanoEngine {
 
     fn stands_in_a_prompt(&self, slot: usize) -> bool {
         self.span.stands_in_a_prompt(slot)
+    }
+
+    fn ends_decoded(&mut self, slot: usize) -> Result<(), EngineError> {
+        self.span.ends_decoded(slot)
     }
 
     fn snapshot_interior(&self, slot: usize, rows: u32) -> Result<Vec<u8>, EngineError> {

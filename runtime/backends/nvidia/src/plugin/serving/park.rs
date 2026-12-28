@@ -83,6 +83,8 @@ struct ParkedSeat {
     kv: ParkRange,
     /// The seat's whole snapshot page, empty where the range holds the state.
     page: Vec<u8>,
+    /// Whether its state is the one that a longer prompt has there ([`StepEngine::stands_in_a_prompt`]).
+    in_a_prompt: bool,
     /// What the seat has read of its pictures.
     images: SeatImages,
 }
@@ -398,6 +400,7 @@ impl<E: StepEngine> ServedModel<E> {
             positions: held,
             kv,
             page,
+            in_a_prompt: self.engine.stands_in_a_prompt(seat),
             images,
         };
         self.parked.full = false;
@@ -516,11 +519,18 @@ impl<E: StepEngine> ServedModel<E> {
             }
             super::put_page(&mut self.engine, seat, &parked.page, positions)
         });
-        if written.is_err() {
+        // a state that nobody could publish before is not published after its return either
+        let written = written.and_then(|()| match parked.in_a_prompt {
+            true => Ok(()),
+            false => self.engine.ends_decoded(seat),
+        });
+        if let Err(error) = written {
             // the store's copy was waited (or its queue is lost and the model fences): nothing writes the blocks given back
             let _ = self.seats.release(seat);
             self.engine.dflash_admitted(self.seats.admitted());
             self.engine.dflash_release(seat);
+            // the refusal that crosses names only the call
+            eprintln!("tenta-backend-nvidia engine-unpark refused: {}", error.0);
             return Err(NvidiaRefusal::Driver {
                 call: "engine-unpark",
                 code: -1,

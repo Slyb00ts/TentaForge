@@ -17,6 +17,7 @@ mod draws;
 mod head;
 mod load;
 mod pages;
+mod parked;
 mod places;
 mod price;
 mod rounds;

@@ -51,7 +51,7 @@ impl NanoGroup {
     }
 
     /// The slot of a seat's state for a page of so many bytes.
-    fn admit_page(&self, seat: usize, bytes: usize) -> Result<usize, EngineError> {
+    pub(super) fn admit_page(&self, seat: usize, bytes: usize) -> Result<usize, EngineError> {
         self.stands()?;
         if bytes != self.page_bytes() {
             return Err("a Nano page of another size".into());
@@ -138,6 +138,15 @@ impl NanoGroup {
     pub(crate) fn stands_in_a_prompt(&self, seat: usize) -> bool {
         self.seats()
             .is_ok_and(|seats| seats.stands_in_a_prompt(seat))
+    }
+
+    /// The state that the seat came back on is not the one that a longer prompt has there ([`Self::stands_in_a_prompt`]).
+    ///
+    /// # Errors
+    /// A group that ended, or no such seat.
+    pub(crate) fn ends_decoded(&mut self, seat: usize) -> Result<(), EngineError> {
+        self.stands()?;
+        self.seats_mut().ends_decoded(seat)
     }
 
     /// End what the seat was and let it stand at `position`, on the state that the next page brings.

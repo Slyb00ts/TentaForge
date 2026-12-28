@@ -1357,6 +1357,8 @@ pub struct ModelClass {
     /// into the header as [`tenta_model_formats::RELEASE_KV_CACHE_KEY`]; a GGUF file declares none): the served cache's
     /// default where the backend takes a release's declaration (ADR-0050 amendment of 2026-12-15).
     pub release_cache_fp8: bool,
+    /// Whether the file names tokens that no pick answers (ABI 85, `tokenizer.ggml.suppress_tokens`).
+    pub suppresses: bool,
 }
 
 impl ModelClass {
@@ -1422,6 +1424,7 @@ impl ModelClass {
             vocabulary: tenta_model_formats::vocabulary_digest(document),
             class_prompt_computed: false,
             release_cache_fp8: release_declares_its_cache(document),
+            suppresses: !model.suppressed.is_empty(),
         }
     }
 
@@ -4352,6 +4355,7 @@ pub(crate) mod tests {
     fn gemma4_31b_declares_the_fp8_prompt_by_its_shape_where_computed() {
         let class = |layers: usize, hidden: usize, bulk: QuantizationType| ModelClass {
             release_cache_fp8: false,
+            suppresses: false,
             family: tenta_core_types::ModelFamily::Gemma4Text,
             kind: ResidentProfileKind::Gemma4Text,
             bulk,

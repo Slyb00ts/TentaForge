@@ -29,9 +29,13 @@ pub(crate) enum NanoCards {
 
 use NanoCards::{Layers, Tensors};
 
+/// The first words of what NemoChonk Nano has no part for. It is said before any effect, so it crosses as a refusal
+/// ([`crate::dense::refused_road`]) and no card is lost.
+pub(crate) const NANO_ROAD_REFUSED: &str = "NemoChonk Nano has no";
+
 /// What a group has no part for.
 fn none(what: &str) -> EngineError {
-    EngineError(format!("a Nano tensor group has no {what} yet"))
+    EngineError(format!("{NANO_ROAD_REFUSED} {what} over a tensor group"))
 }
 
 /// A word that both kinds have, with the same arguments and the same answer.
@@ -56,6 +60,11 @@ impl NanoCards {
             Tensors(_) if tokens.is_empty() => Ok(()),
             Tensors(_) => Err(none("mask of suppressed tokens")),
         }
+    }
+
+    /// Whether a prompt may have a picture's rows, which lie on the card of the first layer. A group reads words alone.
+    pub(crate) const fn takes_pictures(&self) -> bool {
+        matches!(self, Layers(_))
     }
 
     pub(crate) fn memory(&self) -> MutexGuard<'_, SeatMemory> {
@@ -314,6 +323,14 @@ impl NanoCards {
         }
     }
 
+    /// The state of a seat that came back is not the one that a longer prompt has there. Over a span it always is.
+    pub(crate) fn ends_decoded(&mut self, seat: usize) -> Result<(), EngineError> {
+        match self {
+            Layers(_) => Ok(()),
+            Tensors(cards) => cards.ends_decoded(seat),
+        }
+    }
+
     pub(crate) fn has_kept(&self, seat: usize, at: usize) -> bool {
         both!(self.has_kept(seat, at))
     }
@@ -361,9 +378,6 @@ impl NanoCards {
         store: (&Arc<PinnedBuffer>, usize),
         way: CopyDirection,
     ) -> Result<(), EngineError> {
-        match self {
-            Layers(cards) => cards.move_seat(seat, blocks, store, way),
-            Tensors(_) => Err(none("copy of a seat in host memory")),
-        }
+        both!(self.move_seat(seat, blocks, store, way))
     }
 }

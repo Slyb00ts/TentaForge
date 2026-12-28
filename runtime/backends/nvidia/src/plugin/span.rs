@@ -3523,6 +3523,13 @@ impl StepEngine for NvidiaResidentEngine {
         }
     }
 
+    fn ends_decoded(&mut self, slot: usize) -> Result<(), EngineError> {
+        match self {
+            Self::Nano(engine) => StepEngine::ends_decoded(&mut **engine, slot),
+            _ => Ok(()),
+        }
+    }
+
     fn snapshot_interior(&self, slot: usize, rows: u32) -> Result<Vec<u8>, EngineError> {
         match self {
             Self::Card(engine) => StepEngine::snapshot_interior(&**engine, slot, rows),

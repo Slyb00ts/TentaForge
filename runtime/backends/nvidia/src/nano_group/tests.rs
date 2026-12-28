@@ -16,6 +16,7 @@ use std::time::Instant;
 use tenta_device::plugin::repr::{SampledPickRepr, SamplingParamsRepr};
 use tenta_execution_artifact as artifact;
 use tenta_execution_artifact::nemochonk_branches;
+use tenta_pool_runtime::transfer::CopyDirection;
 use tenta_serving::producer::{ManifestProducer, OriginalModelProduction, WeightBridges};
 
 /// A load that takes the model's bytes.
@@ -430,6 +431,117 @@ fn a_seat_goes_on_from_a_state_that_a_prompt_kept() {
             "{rows} rows: {:.2?} ms with nothing kept, {:.2?} ms with a state",
             took[0], took[1]
         );
+    }
+}
+
+/// **A seat that waited in host memory is the seat that never moved**: behind a prompt and decode rows, on other blocks and in
+/// another seat's place, after somebody else wrote its own. Every card has the same bytes of its blocks, those of the store. A
+/// place past the store has no effect, and the group goes on.
+#[test]
+#[ignore = "opens the first four cards and reads the whole MXFP4 model"]
+fn a_seat_comes_back_from_host_memory_as_it_left() {
+    let (words, _) = text();
+    let window = 32_768;
+    let mut group = group(4, 4, window);
+    let places = seats_of(4, window);
+    let ids: Vec<_> = words.iter().map(|&token| RowToken::Id(token)).collect();
+    let ids: Vec<_> = ids.iter().copied().cycle().take(17_000).collect();
+    let card = Arc::clone(group.card(0).unwrap());
+    for (case, (rows, steps)) in [(5, 0), (1_100, 3), (17_000, 9)].into_iter().enumerate() {
+        for seat in [0, 1] {
+            read(&mut group, seat, &[&ids[..rows]], None);
+            for &token in &words[..steps] {
+                next(&mut group, seat, token);
+            }
+        }
+        let blocks = (rows + steps).div_ceil(BLOCK_POSITIONS);
+        let (own, mut other) = (blocks_of(&places, 1), blocks_of(&places, 3));
+        other.reverse();
+        let state = group.page_bytes();
+        let bytes = state + blocks * BLOCK;
+        let store = Arc::new(card.alloc_pinned(4096 + bytes).unwrap());
+        let out = CopyDirection::Out;
+        let before = store.as_slice().to_vec();
+        let past = group.move_seat(1, &own[..blocks], (&store, 4097), out);
+        assert!(past.is_err() && store.as_slice() == before);
+        let began = Instant::now();
+        group
+            .move_seat(1, &own[..blocks], (&store, 4096), out)
+            .unwrap();
+        let left = began.elapsed();
+        assert!(store.as_slice()[4096..4096 + state] == group.page(1).unwrap());
+        for rank in &group.ranks {
+            for (&id, image) in own
+                .iter()
+                .zip(store.as_slice()[4096 + state..].chunks(BLOCK))
+            {
+                let mut held = vec![0; BLOCK];
+                let own = rank.cache.view(id as usize * BLOCK, BLOCK).unwrap();
+                own.read(&mut held).unwrap();
+                assert!(held == image, "block {id} behind {rows} rows");
+            }
+        }
+        // somebody else has the seat's blocks before it comes back
+        read(&mut group, 1, &[&ids[7..][..rows.min(9_000)]], None);
+        group.place_seat(3, &other).unwrap();
+        group.start_at(3, rows + steps).unwrap();
+        let began = Instant::now();
+        group
+            .move_seat(3, &other[..blocks], (&store, 4096), CopyDirection::In)
+            .unwrap();
+        let back = began.elapsed();
+        eprintln!("{rows} rows, {bytes} bytes: out {left:.2?}, back {back:.2?}");
+        for (step, &token) in words[steps..].iter().enumerate().take(16) {
+            let own = [0, 3].map(|seat| next(&mut group, seat, token));
+            assert_eq!(own[0], own[1], "row {step} of case {case}");
+        }
+    }
+    // two seats wait at once beside a prompt call that stands, and each comes back in the other's place
+    let texts = [&ids[..1_100], &ids[500..3_700]];
+    let goes_on = |group: &mut NanoGroup, seat: usize| {
+        let rows = words[..8].iter().map(|&token| next(group, seat, token));
+        rows.collect::<Vec<_>>()
+    };
+    let alone = [0, 1].map(|n| {
+        read(&mut group, n + 1, &[texts[n]], None);
+        goes_on(&mut group, n + 1)
+    });
+    let whole = read(&mut group, 3, &[&ids[9..6_009]], None);
+    for (n, text) in texts.iter().enumerate() {
+        read(&mut group, n + 1, &[text], None);
+    }
+    group.reset(3).unwrap();
+    let call = [SeatRows {
+        seat: 3,
+        tokens: &ids[9..6_009],
+    }];
+    let budget = Some(std::time::Duration::ZERO);
+    assert!(group.prompt(&call, &[0], budget).unwrap());
+    let room = group.page_bytes() + 200 * BLOCK;
+    let store = Arc::new(card.alloc_pinned(2 * room).unwrap());
+    let blocks = texts.map(|text| text.len().div_ceil(BLOCK_POSITIONS));
+    for n in [0, 1] {
+        let own = &blocks_of(&places, n + 1)[..blocks[n]];
+        let out = CopyDirection::Out;
+        group
+            .move_seat(n + 1, own, (&store, n * room), out)
+            .unwrap();
+        group.give_back(n + 1).unwrap();
+    }
+    for n in [1, 0] {
+        let (seat, own) = (2 - n, blocks_of(&places, 2 - n));
+        group.place_seat(seat, &own).unwrap();
+        group.start_at(seat, texts[n].len()).unwrap();
+        let back = CopyDirection::In;
+        group
+            .move_seat(seat, &own[..blocks[n]], (&store, n * room), back)
+            .unwrap();
+    }
+    assert!(group.goes_on(&call, &[0]), "the call was given up");
+    while group.prompt(&call, &[0], budget).unwrap() {}
+    assert_eq!(group.prompt_picks().unwrap(), whole);
+    for n in [0, 1] {
+        assert_eq!(goes_on(&mut group, 2 - n), alone[n], "text {n}");
     }
 }
 
@@ -2013,6 +2125,16 @@ fn a_pass_that_fails_ends_the_group() {
         assert!(group.place_seat(1, &other).is_err() && group.step(&first).is_err());
         again(&mut group);
         group.place_seat(1, &own).unwrap();
+        // a seat that only some cards brought back is no seat
+        let bytes = group.page_bytes() + own.len() * BLOCK;
+        let store = Arc::new(group.card(0).unwrap().alloc_pinned(bytes).unwrap());
+        for way in [CopyDirection::Out, CopyDirection::In] {
+            group.ranks[card].refused.set(true);
+            assert!(group.move_seat(1, &own, (&store, 0), way).is_err());
+            assert!(group.move_seat(1, &own, (&store, 0), way).is_err());
+            assert!(group.step(&first).is_err());
+            again(&mut group);
+        }
     }
     // the cards themselves are whole
     let picks = read(&mut group, 0, &[&tokens], None);
