@@ -447,6 +447,18 @@ pub(super) fn loaded_under(
     (seats, positions): (usize, usize),
     budget: Option<u64>,
 ) -> (NemochonkTarget, usize) {
+    let (upload, count) = uploaded(file, most, units, (seats, positions), budget);
+    (upload.finish().expect("a bound target"), count)
+}
+
+/// The whole file of [`loaded_under`] on its cards, with nothing bound yet, and the cards.
+fn uploaded(
+    file: &str,
+    most: usize,
+    units: bool,
+    (seats, positions): (usize, usize),
+    budget: Option<u64>,
+) -> (NemochonkUpload, usize) {
     use tenta_serving::ManifestProducer;
     use tenta_serving::producer::{OriginalModelProduction, WeightBridges};
     let path = std::path::Path::new(tenta_test_models::path(file));
@@ -549,7 +561,7 @@ pub(super) fn loaded_under(
             Ok(())
         })
         .expect("the whole file");
-    (upload.finish().expect("a bound target"), count)
+    (upload, count)
 }
 
 /// The 39 tokens of the story prompt the engine was measured with.
@@ -722,6 +734,50 @@ fn a_prompts_answer_does_not_depend_on_its_cut() {
     assert_eq!(target.position(0), 20);
     let row = target.prompt_block(0, &ids[20..], true).unwrap().unwrap();
     assert_eq!(digest(&row), ANSWERS[0].1);
+}
+
+/// Every row that a card's heads read lies in that card's own arena, and all cards together hold no more of them than the file has.
+/// A card asked to step another card's heads is refused by the matrix's name and reads nothing.
+#[test]
+#[ignore = "opens /dev/kfd on both RDNA4 cards and needs the Q3_K_XL and the MXFP4 file of NemoChonk-Nano-95B-A7B-Preview"]
+fn a_card_holds_the_rows_of_its_own_heads() {
+    let file = "whole/NemoChonk-Nano-95B-A7B-Preview-UD-Q3_K_XL.gguf";
+    let release = "whole/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf";
+    let mut arenas = Vec::new();
+    for (file, most) in [(release, 2), (file, 1), (file, 2)] {
+        let (target, _) = loaded_over(file, most, false, (1, SEAT));
+        assert_eq!(target.stepping(), most);
+        let reads = target.head_reads();
+        for (rank, bytes, arena) in &reads {
+            assert!(
+                arena.start <= bytes.start && bytes.end <= arena.end,
+                "card {rank} of {file}"
+            );
+        }
+        // eight runs of q, k, v and the gate, and one of the convolution; a card with every head has each matrix in one
+        assert_eq!(reads.len(), 32 * [5, 2 * 9][most - 1]);
+        let taps = reads
+            .iter()
+            .skip([4, 8][most - 1])
+            .step_by([5, 9][most - 1]);
+        let taps = taps.map(|(_, bytes, _)| bytes.end - bytes.start);
+        assert_eq!(taps.sum::<u64>(), 32 * 24 * 704 * 16);
+        arenas.push(target.arena_bytes());
+    }
+    let [_, alone, shared] = arenas.as_slice() else {
+        unreachable!("three loads")
+    };
+    // what the first card no longer holds the second one does, but for the ends of matrices on a multiple of 256
+    let gone = alone[0] - shared[0];
+    eprintln!("the first card holds {gone} bytes less with half of the heads");
+    assert!(gone > 100 << 20 && gone.abs_diff(shared[1] - alone[1]) < 1 << 20);
+    let (upload, _) = uploaded(file, 2, false, (1, SEAT), None);
+    let foreign = upload.finish_over(|cards| cards[0].heads = cards[1].heads.clone());
+    let refusal = foreign.map(|_| ()).unwrap_err().to_string();
+    assert!(
+        refusal.contains("blk.0.attn_q.weight") && refusal.contains("on card 1 alone"),
+        "{refusal}"
+    );
 }
 
 /// With all recurrent heads on the first card, as where the others have no room, the answers are the same.

@@ -60,7 +60,7 @@ const SENT_WORDS: usize = TILE_TOKENS * STREAM_WORDS;
 /// One card of the target. Each buffer has the size of its price.
 pub(super) struct PairCard {
     /// The heads of the recurrent layers it steps.
-    heads: Range<usize>,
+    pub(super) heads: Range<usize>,
     /// The rows of the readout among its weights.
     readout: Range<usize>,
     /// The last card reads the first one's rows of the output matrix for the picks of its drafts.
@@ -498,11 +498,8 @@ impl NemochonkUpload {
         };
         let shares = expert_shares(arena.len())?;
         let cut = |manifest: &ExecutionManifest| {
-            if price.is_halved() {
-                NanoRankLayout::with_shared_readout(manifest, &arena, &shares)
-            } else {
-                NanoRankLayout::with_shares(manifest, &arena, &shares)
-            }
+            let (stepping, halves) = (price.stepping(), price.is_halved());
+            NanoRankLayout::with_shares(manifest, &arena, &shares, stepping, halves)
         };
         let open = |layout: &NanoRankLayout| {
             allocate(layout).map_err(|error| {
@@ -555,9 +552,17 @@ impl NemochonkUpload {
     ///
     /// Missing chunks, a malformed vector, or a card's refusal.
     pub(crate) fn finish(self) -> io::Result<NemochonkTarget> {
+        self.finish_over(|_| ())
+    }
+
+    /// [`Self::finish`] behind `change` of the cards, with which a test asks for rows that a card does not have.
+    pub(super) fn finish_over(
+        self,
+        change: impl FnOnce(&mut [PairCard]),
+    ) -> io::Result<NemochonkTarget> {
         let (layout, arenas) = self.receiver.finish().map_err(malformed)?;
         let Arenas {
-            cards,
+            mut cards,
             tokens,
             twins,
             room,
@@ -565,6 +570,7 @@ impl NemochonkUpload {
             seats,
             ..
         } = arenas;
+        change(&mut cards);
         let mut grid = PairCards { cards };
         // The price has the copies for either.
         let copied = room.is_some() || steps.coded();
@@ -814,7 +820,31 @@ impl Binder<'_> {
             _ => Err(refused("a card without its copy of a tensor")),
         }
     }
-    /// The `run` of a matrix of the first card where the card `rank` reads it: in the arena, or in its own copy.
+    /// The address of the `run` of a tensor where the card `rank` reads it: in its arena, or in its own copy of the first card's
+    /// rows. Rows that lie on another card alone, or on two, are refused.
+    fn lies(
+        &self,
+        rank: usize,
+        name: &str,
+        stored: &PlacedTensor,
+        run: Range<usize>,
+    ) -> io::Result<u64> {
+        let (owner, local, bytes) = located(self.layout, stored, run.clone())?;
+        if owner == rank {
+            let arena = &self.card(rank)?.arena.buffer;
+            let inside = local + bytes <= arena.size() as u64;
+            return inside
+                .then(|| arena.va() + local)
+                .ok_or_else(|| refused("a tensor past its arena"));
+        }
+        if owner != 0 {
+            return Err(refused(&format!(
+                "{name}: rows {run:?} lie on card {owner} alone, and card {rank} asks for them"
+            )));
+        }
+        self.copy(rank, stored, run)
+    }
+    /// The `run` of a matrix where the card `rank` reads it ([`Self::lies`]).
     fn matrix_on(
         &self,
         rank: usize,
@@ -832,18 +862,11 @@ impl Binder<'_> {
             storage,
             skipped: 0,
         };
-        if rank == 0 {
-            let part = self.placed(stored, run.start, part)?;
-            if part.rank != 0 {
-                return Err(refused(&format!("{name} is off the first card")));
-            }
-            return Ok(part);
-        }
         if part.stride() as u64 != stored.geometry.stride {
-            return Err(refused("a copied matrix of another row size"));
+            return Err(refused("a matrix of another row size"));
         }
         ProductMatrix {
-            weights: self.copy(rank, stored, run)?,
+            weights: self.lies(rank, name, stored, run)?,
             map: self.map(rank, part)?,
             ..part
         }
@@ -903,8 +926,8 @@ impl Binder<'_> {
             })
             .collect()
     }
-    /// The address of a tensor of the first card that a card reads in binary32: where it lies, or in the reader's own
-    /// copy of the `runs`, which have to follow each other there.
+    /// The address of the `runs` of a binary32 tensor where a card reads them ([`Self::lies`]). They have to follow each other
+    /// there.
     fn single(
         &self,
         rank: usize,
@@ -914,23 +937,16 @@ impl Binder<'_> {
     ) -> io::Result<u64> {
         let name = named(id, &format!("{key}.weight"));
         let stored = self.directory.shaped(&name, rows, columns)?;
-        let (owner, local, bytes) = located(self.layout, stored, 0..rows)?;
-        if stored.geometry.ggml_type != 0 || owner != 0 || bytes != (rows * columns * 4) as u64 {
-            return Err(refused(&format!(
-                "{name} is not binary32 on the first card"
-            )));
-        }
-        let taken = runs.iter().map(Range::len).sum::<usize>();
-        if rank == 0 && taken == rows {
-            return Ok(self.card(0)?.arena.buffer.va() + local);
+        if stored.geometry.ggml_type != 0 || stored.geometry.stride != columns as u64 * 4 {
+            return Err(refused(&format!("{name} is not binary32")));
         }
         let mut place = None;
         for run in runs {
             let bytes = (run.len() * columns * 4) as u64;
-            let from = self.copy(rank, stored, run)?;
+            let from = self.lies(rank, &name, stored, run)?;
             let (first, end) = place.unwrap_or((from, from));
             if from != end {
-                return Err(refused(&format!("the copied rows of {name} lie apart")));
+                return Err(refused(&format!("a card's rows of {name} lie apart")));
             }
             place = Some((first, end + bytes));
         }
@@ -3006,6 +3022,37 @@ impl NemochonkTarget {
     pub(super) fn stepping(&self) -> usize {
         let cards = self.grid.cards.iter();
         cards.filter(|card| !card.heads.is_empty()).count()
+    }
+
+    /// The bytes of each card's arena.
+    #[cfg(test)]
+    pub(super) fn arena_bytes(&self) -> Vec<u64> {
+        let cards = self.grid.cards.iter();
+        cards.map(|card| card.arena.buffer.size() as u64).collect()
+    }
+
+    /// What every card's heads read of the matrices and the convolution: the card, the bytes, and the bytes of its arena.
+    #[cfg(test)]
+    pub(super) fn head_reads(&self) -> Vec<(usize, Range<u64>, Range<u64>)> {
+        let recurrent = self
+            .layers
+            .iter()
+            .filter_map(|layer| match &layer.attention {
+                TokenMixer::Recurrent(layer) => Some(layer),
+                TokenMixer::Sparse(_) => None,
+            });
+        let homes = recurrent.flat_map(|layer| layer.homes.iter().enumerate());
+        let all = homes.flat_map(|(rank, home)| {
+            let arena = &self.grid.cards[rank].arena.buffer;
+            let arena = arena.va()..arena.va() + arena.size() as u64;
+            // q, k, v and the gate; the strengths of a card behind the first lie among its copies
+            let own = [0, 1, 2, 4].into_iter().flat_map(|kind| &home.inputs[kind]);
+            let own = own.map(|matrix| (matrix.weights, matrix.rows * matrix.stride()));
+            let taps = home.heads.len() * plan::HEAD_LANES * plan::NANO_TAPS * 4;
+            let own = own.chain([(home.conv, taps)]);
+            own.map(move |(at, bytes)| (rank, at..at + bytes as u64, arena.clone()))
+        });
+        all.collect()
     }
 
     /// Every card's two queues.

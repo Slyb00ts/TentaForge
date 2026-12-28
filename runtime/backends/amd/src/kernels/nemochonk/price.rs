@@ -13,7 +13,7 @@ use super::matrix::{CodeWidth, lane_table};
 use super::plan::{
     DECAYS, DELTA_WORDS, HEAD_BANDS, HEAD_UNIT, INPUT_BYTES, LANDED_WORDS, MIXED_WORDS, NANO_TAPS,
     ProductPair, QUAD_BYTES, RECURRENT_MATRICES, RESULT_WORDS, TILE_LIMIT, TILE_RECORD,
-    TileStorage, channel_runs, head_runs,
+    TileStorage, head_runs,
 };
 use super::round::{PLAN_BYTES, round_bytes, unsure_bytes, waiting_behind};
 use super::script::LedPlaces;
@@ -34,7 +34,6 @@ use tenta_device::plugin::repr::PrecisionRoleRepr;
 use tenta_execution_artifact::{
     ExecutionManifest, NEMOCHONK_EXPERTS, NanoRowGeometry, nemochonk_branches,
 };
-use tenta_tensor_parallel::TensorParallelResult;
 use tenta_tensor_parallel::nemochonk::{NanoGdpLayout, NanoRankLayout, seat_state, sparse_backing};
 
 /// Where one tensor lies in the manifest, and its stored rows.
@@ -260,9 +259,10 @@ pub(super) struct Piece {
 }
 
 /// The copies of the card `rank`, which steps `heads` of every recurrent layer, in the order they lie there. The
-/// first card reads its matrices in its arena, and packs the taps where it has some of the heads. Another card has
-/// the shared pairs too, and all that its heads read. Where it takes its part of the first card's products (`rows`), it has
-/// every matrix of the layers but the other card's experts and heads.
+/// first card has none: it reads its arena. Another card has the shared pairs, and of the first card's what its heads read:
+/// their strengths and gain. The rows of q, k, v, the gate and the taps that belong to its heads lie in its own arena, and
+/// nowhere else. Where it takes its part of the first card's products (`rows`), it has every matrix of the layers but the
+/// other card's experts and heads.
 pub(super) fn pieces(rank: usize, heads: &Range<usize>, rows: bool) -> io::Result<Vec<Piece>> {
     let whole = |(_, rows, _): MatrixShape| std::iter::once(0..rows).collect::<Vec<_>>();
     let mut all = Vec::new();
@@ -299,20 +299,12 @@ pub(super) fn pieces(rank: usize, heads: &Range<usize>, rows: bool) -> io::Resul
         if sparse || heads.is_empty() {
             continue;
         }
-        if heads.len() < DECAYS {
-            keep(TAPS, channel_runs(heads));
-        }
         if rank > 0 {
-            for (shape, (bands, width)) in RECURRENT_MATRICES.into_iter().zip(HEAD_BANDS) {
-                keep(shape, head_runs(bands, width, heads));
-            }
+            let (strengths, (bands, width)) = (RECURRENT_MATRICES[3], HEAD_BANDS[3]);
+            keep(strengths, head_runs(bands, width, heads));
             if rows {
                 // The strengths of the other card's heads.
-                let (bands, width) = HEAD_BANDS[3];
-                keep(
-                    RECURRENT_MATRICES[3],
-                    head_runs(bands, width, &(0..heads.start)),
-                );
+                keep(strengths, head_runs(bands, width, &(0..heads.start)));
             }
             keep(GAIN, whole(GAIN));
         }
@@ -627,8 +619,9 @@ impl Price {
     }
 
     /// The price with the recurrent heads on as many cards as have room for their part, `most` at the most. A start
-    /// that fits with all heads on the first card is never refused for the others. `halves` are the weights with the readout
-    /// on two cards, which a start takes where it fits so: the heads are placed first, and no start is refused for the readout.
+    /// that fits with all heads on the first card is never refused for the others. `ways` are the weights with the heads on one
+    /// card, on two and so on. The readout lies on two cards where a start fits so: the heads are placed first, and no start is
+    /// refused for the readout.
     /// Blocks on the matrix units and steps that read codes are priced where the seats ask for them, the file has the types
     /// and they fit, and a verify's rows where they fit beside those.
     ///
@@ -637,22 +630,28 @@ impl Price {
     /// As [`Self::of`], or the refusal of [`Self::admit`] with all heads on the first card.
     pub(super) fn admitted(
         directory: &Directory,
-        (arena, halves): (&[u64], Option<&[u64]>),
+        ways: &[LaidWeights],
         seat: &NemochonkSeats<'_>,
         allowance: &NemochonkAllowance,
         most: usize,
     ) -> io::Result<Self> {
+        let laid = |stepping: usize| {
+            let way = stepping.checked_sub(1).and_then(|index| ways.get(index));
+            way.ok_or_else(|| refused("recurrent heads on no or too many cards"))
+        };
+        let of = |stepping: usize| Self::of(directory, &laid(stepping)?.whole, seat, stepping);
         let fitting = |price: &Self| {
+            let halves = laid(price.stepping())?.halves.as_deref();
             let halved = halves.map(|arena| price.clone().halved(arena));
             let mut ways = halved.into_iter().chain([price.clone()]);
-            ways.find(|price| price.admit(allowance).is_ok())
+            Ok::<_, io::Error>(ways.find(|price| price.admit(allowance).is_ok()))
         };
-        let most = most.min(arena.len()).min(DECAYS / HEAD_UNIT);
+        let most = most.min(ways.len()).min(DECAYS / HEAD_UNIT);
         if (seat.units || seat.coded)
-            && (most, arena.len()) == (PAIR_CARDS, PAIR_CARDS)
+            && (most, allowance.cards.len()) == (PAIR_CARDS, PAIR_CARDS)
             && directory.takes_units()?
         {
-            let mut price = Self::of(directory, arena, seat, PAIR_CARDS)?;
+            let mut price = of(PAIR_CARDS)?;
             if seat.units {
                 price = price.with_units(directory)?;
             }
@@ -661,21 +660,21 @@ impl Price {
             }
             if seat.coded
                 && seat.tries
-                && let Some(trying) = fitting(&price.clone().with_tries()?)
+                && let Some(trying) = fitting(&price.clone().with_tries()?)?
             {
                 return Ok(trying);
             }
-            if let Some(price) = fitting(&price) {
+            if let Some(price) = fitting(&price)? {
                 return Ok(price);
             }
         }
         for stepping in (2..=most).rev() {
-            if let Some(price) = fitting(&Self::of(directory, arena, seat, stepping)?) {
+            if let Some(price) = fitting(&of(stepping)?)? {
                 return Ok(price);
             }
         }
-        let price = Self::of(directory, arena, seat, 1)?;
-        fitting(&price).map_or_else(|| price.admit(allowance).map(|()| price), Ok)
+        let price = of(1)?;
+        fitting(&price)?.map_or_else(|| price.admit(allowance).map(|()| price), Ok)
     }
 
     /// The price with `arena` as the weights, which have the first half of the readout's rows on the first card and the second
@@ -688,6 +687,12 @@ impl Price {
             card.readout = rows;
         }
         self
+    }
+
+    /// The cards that step heads of the recurrent layers.
+    pub(super) fn stepping(&self) -> usize {
+        let cards = self.cards.iter();
+        cards.filter(|card| !card.heads.is_empty()).count()
     }
 
     /// Whether the readout lies on two cards.
@@ -851,6 +856,14 @@ impl Price {
     }
 }
 
+/// The weights the rank layout gives each card for one number of cards that share the recurrent heads: with the readout whole
+/// on the first card, and in halves on a pair.
+#[derive(Clone, Debug)]
+pub(super) struct LaidWeights {
+    pub(super) whole: Vec<u64>,
+    pub(super) halves: Option<Vec<u64>>,
+}
+
 /// The price of one load, read from its manifest before a card is asked for a byte. The load allocates what it names.
 #[derive(Clone, Debug)]
 pub(crate) struct NemochonkQuote {
@@ -886,22 +899,25 @@ impl NemochonkQuote {
         // The price names the short card, so the layout is asked without a limit.
         let limits = vec![u64::MAX; allowance.cards.len()];
         let shares = expert_shares(limits.len())?;
-        let arena = |layout: TensorParallelResult<NanoRankLayout>| {
+        let arena = |stepping: usize, halves: bool| {
+            let layout = NanoRankLayout::with_shares(manifest, &limits, &shares, stepping, halves);
             Ok::<_, io::Error>(layout.map_err(malformed)?.arena_bytes().to_vec())
         };
-        let mut arenas = vec![arena(NanoRankLayout::with_shares(
-            manifest, &limits, &shares,
-        ))?];
-        if limits.len() == PAIR_CARDS {
-            arenas.push(arena(NanoRankLayout::with_shared_readout(
-                manifest, &limits, &shares,
-            ))?);
-        }
+        let way = |stepping: usize| {
+            let halves = (limits.len() == PAIR_CARDS).then(|| arena(stepping, true));
+            Ok(LaidWeights {
+                whole: arena(stepping, false)?,
+                halves: halves.transpose()?,
+            })
+        };
+        let mut ways = (1..=limits.len())
+            .map(way)
+            .collect::<io::Result<Vec<_>>>()?;
         let directory = Directory::of(manifest)?;
         directory.readable()?;
-        let ways = (arenas[0].as_slice(), arenas.get(1).map(Vec::as_slice));
-        let price = Price::admitted(&directory, ways, seat, allowance, most)?;
-        let arena = arenas.swap_remove(usize::from(price.is_halved()));
+        let price = Price::admitted(&directory, &ways, seat, allowance, most)?;
+        let LaidWeights { whole, halves } = ways.swap_remove(price.stepping() - 1);
+        let arena = halves.filter(|_| price.is_halved()).unwrap_or(whole);
         Ok(Self {
             directory,
             arena,

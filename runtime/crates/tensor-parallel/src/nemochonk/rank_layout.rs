@@ -3,11 +3,13 @@
 // Description: Translate authenticated Nano target intervals to rank-local arenas.
 // Example: let layout = NanoRankLayout::new(target.manifest(), &[limit; 4])?;
 // =============================================================================
-use super::group::{NanoSplit, group_parts, nano_head_split, nano_split, part_columns};
-use super::pass::{NanoPassShare, NanoPassShares, PASS_UNITS, UNIT_SPAN};
+use super::group::{
+    NanoSplit, group_parts, nano_head_planes, nano_head_split, nano_split, part_columns,
+};
+use super::pass::{NanoPassShare, NanoPassShares, PASS_HEADS, PASS_UNITS, UNIT_SPAN};
 use super::{ExpertShares, refuse};
 use crate::TensorParallelResult;
-use crate::partition::MAX_TENSOR_RANKS;
+use crate::partition::{MAX_TENSOR_RANKS, floor_partition};
 use std::collections::BTreeMap;
 use std::ops::Range;
 use tenta_execution_artifact::{
@@ -88,6 +90,11 @@ enum Holder {
     Shares,
     /// The first two ranks half of the rows each, the first half on the first.
     Halves,
+    /// The first `ranks` ranks the rows of their heads of the recurrence, in every band of the planes.
+    Heads {
+        planes: &'static [(u64, u64)],
+        ranks: usize,
+    },
     Nobody,
     /// Every rank of a group its share by [`nano_split`].
     Group,
@@ -146,40 +153,33 @@ impl NanoRankLayout {
         })
     }
 
-    /// [`Self::new`] with the experts in `shares` and the token embeddings in an arena beside the ranks', for a backend that keeps
-    /// them in host memory: a step reads one row of theirs a token. That arena goes by the number behind the last rank's
-    /// and has [`Self::aside_bytes`].
+    /// [`Self::new`] with the experts in `shares`, the heads of the recurrence on the first `stepping` ranks, and the token
+    /// embeddings in an arena beside the ranks', for a backend that keeps them in host memory: a step reads one row of
+    /// theirs a token. That arena goes by the number behind the last rank's and has [`Self::aside_bytes`].
+    ///
+    /// A rank has the rows of q, k, v, the gate and the convolution that its heads read ([`super::seat_state`] says which heads), and no rank
+    /// those of another's. With `halves` the rows of the output matrix lie in halves on the first two ranks, each of which picks
+    /// among its own.
     ///
     /// # Errors
-    /// Shares of other ranks, or as [`Self::new`].
+    /// Shares of other ranks, heads on no rank or on more than there are, halves on one rank, or as [`Self::new`].
     pub fn with_shares(
         manifest: &ExecutionManifest,
         limits: &[u64],
         shares: &ExpertShares,
+        stepping: usize,
+        halves: bool,
     ) -> TensorParallelResult<Self> {
+        shared_by(limits.len(), stepping, halves)?;
         Self::place(manifest, limits, shares, Some(0), |name| {
-            Ok(match name {
-                TOKEN_ROWS => Holder::One(limits.len()),
-                name if name.ends_with("_exps.weight") => Holder::Shares,
-                _ => Holder::One(0),
-            })
-        })
-    }
-
-    /// [`Self::with_shares`] with the rows of the output matrix in halves on the first two ranks, each of which picks among its own.
-    ///
-    /// # Errors
-    /// One rank, or as [`Self::with_shares`].
-    pub fn with_shared_readout(
-        manifest: &ExecutionManifest,
-        limits: &[u64],
-        shares: &ExpertShares,
-    ) -> TensorParallelResult<Self> {
-        Self::place(manifest, limits, shares, Some(0), |name| {
-            Ok(match name {
-                TOKEN_ROWS => Holder::One(limits.len()),
-                "output.weight" => Holder::Halves,
-                name if name.ends_with("_exps.weight") => Holder::Shares,
+            Ok(match (name, nano_head_planes(name)?) {
+                (TOKEN_ROWS, _) => Holder::One(limits.len()),
+                ("output.weight", _) if halves => Holder::Halves,
+                (_, Some(planes)) => Holder::Heads {
+                    planes,
+                    ranks: stepping,
+                },
+                _ if name.ends_with("_exps.weight") => Holder::Shares,
                 _ => Holder::One(0),
             })
         })
@@ -542,7 +542,7 @@ impl NanoRankLayout {
                 }
             } else {
                 let mut start = tensor.offset;
-                for (length, rank) in runs(holder, &geometry) {
+                for (length, rank) in runs(holder, &geometry)? {
                     layout.add(tensor.span, start, length, rank)?;
                     start += length;
                 }
@@ -769,15 +769,38 @@ impl NanoRankLayout {
 }
 
 /// The bytes of a tensor that lie together, in their order, and the rank that holds them. The experts are divided elsewhere.
-fn runs(holder: Holder, tensor: &NanoRowGeometry) -> Vec<(u64, Option<usize>)> {
+fn runs(
+    holder: Holder,
+    tensor: &NanoRowGeometry,
+) -> TensorParallelResult<Vec<(u64, Option<usize>)>> {
     let half = tensor.rows / 2 * tensor.stride;
-    match holder {
+    Ok(match holder {
+        Holder::Heads { planes, ranks } => {
+            let rows = planes.iter().map(|(bands, width)| bands * width);
+            if tensor.rows != rows.sum::<u64>() * PASS_HEADS as u64 {
+                return Err(refuse("a Nano tensor without a row of every head"));
+            }
+            let heads = floor_partition(PASS_HEADS, ranks)?;
+            // all of a tensor lies in one run where one rank has every head
+            if ranks == 1 {
+                return Ok(vec![(tensor.bytes(), Some(0))]);
+            }
+            let bands = planes.iter();
+            let bands = bands.flat_map(|&(bands, width)| (0..bands).map(move |_| width));
+            let own = |width: u64| {
+                let ranks = heads.iter().enumerate();
+                ranks.map(move |(rank, heads)| {
+                    (heads.len() as u64 * width * tensor.stride, Some(rank))
+                })
+            };
+            bands.flat_map(own).collect()
+        }
         Holder::Halves => vec![(half, Some(0)), (tensor.bytes() - half, Some(1))],
         Holder::One(rank) => vec![(tensor.bytes(), Some(rank))],
         Holder::Shares | Holder::Group | Holder::Units | Holder::Numbers | Holder::Nobody => {
             vec![(tensor.bytes(), None)]
         }
-    }
+    })
 }
 
 /// The rank of a span whose stages end at `ends` that holds the tensor `name` of a model of `layers` layers.
@@ -797,6 +820,18 @@ fn stage_of(name: &str, ends: &[usize], layers: usize) -> TensorParallelResult<H
         .filter(|&layer| layer < layers)
         .ok_or_else(|| refuse("invalid Nano layer name"))?;
     Ok(place(ends.iter().position(|&end| layer < end)))
+}
+
+/// Refuses heads of the recurrence on no rank or on more than there are, and halves of the output matrix on one rank: the second
+/// half would lie in the arena beside the ranks'.
+fn shared_by(ranks: usize, stepping: usize, halves: bool) -> TensorParallelResult<()> {
+    if !(1..=ranks).contains(&stepping) {
+        return Err(refuse("Nano heads on no or too many ranks"));
+    }
+    if halves && ranks < 2 {
+        return Err(refuse("halves of the Nano output matrix on one rank"));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -894,12 +929,85 @@ mod tests {
             rows,
             stride: 210,
         };
-        assert_eq!(
-            runs(Holder::Halves, &tensor(5)),
-            [(420, Some(0)), (630, Some(1))]
-        );
-        assert_eq!(runs(Holder::One(1), &tensor(5)), [(1050, Some(1))]);
-        assert_eq!(runs(Holder::Nobody, &tensor(5)), [(1050, None)]);
+        let runs = |holder, rows| runs(holder, &tensor(rows)).unwrap();
+        assert_eq!(runs(Holder::Halves, 5), [(420, Some(0)), (630, Some(1))]);
+        assert_eq!(runs(Holder::One(1), 5), [(1050, Some(1))]);
+        assert_eq!(runs(Holder::Nobody, 5), [(1050, None)]);
+        // the second half needs a rank of its own, and the heads ranks that exist
+        for (ranks, stepping, halves) in [(1, 1, false), (2, 1, true), (2, 2, true), (4, 4, true)] {
+            shared_by(ranks, stepping, halves).unwrap();
+        }
+        for (ranks, stepping, halves) in [(1, 1, true), (2, 0, false), (2, 3, false)] {
+            assert!(shared_by(ranks, stepping, halves).is_err());
+        }
+    }
+
+    /// Over one to five ranks every row of a tensor of the heads lies once, on the rank whose head reads it in the seat's
+    /// layout, and that rank has it in every band, one of its bands behind another where rows are whole times 256 bytes. Rows
+    /// that two ranks have between them are no launch's.
+    #[test]
+    fn a_heads_rows_lie_on_its_rank_alone() {
+        let kinds: [(&str, u64, &[u64]); 5] = [
+            ("attn_q", 68, &[128]),
+            ("attn_k", 68, &[128; 3]),
+            ("attn_v", 68, &[64; 3]),
+            ("attn_gate", 68, &[64]),
+            ("ssm_conv1d", 16, &[128, 128, 128, 128, 64, 64, 64]),
+        ];
+        for (matrix, stride, widths) in kinds {
+            let name = format!("blk.0.{matrix}.weight");
+            let planes = nano_head_planes(&name).unwrap().unwrap();
+            let tensor = NanoRowGeometry {
+                ggml_type: 0,
+                columns: stride / 4,
+                rows: widths.iter().sum::<u64>() * 24,
+                stride,
+            };
+            for ranks in 1..=5 {
+                let mut layout = NanoRankLayout::empty(ranks);
+                layout.tensors.insert((0, 0), tensor);
+                let mut start = 0;
+                for (length, rank) in runs(Holder::Heads { planes, ranks }, &tensor).unwrap() {
+                    layout.add(0, start, length, rank).unwrap();
+                    start += length;
+                }
+                assert_eq!(start, tensor.bytes());
+                let seats = super::super::seat_state(1, ranks).unwrap();
+                for (rank, seat) in seats.iter().enumerate() {
+                    let (mut band, mut behind) = (0, None);
+                    for width in widths {
+                        let [first, end] = [seat.heads.start, seat.heads.end]
+                            .map(|head| band + head as u64 * width);
+                        let rows = end - first;
+                        let (owner, at, bytes) = layout.locate_rows(0, 0, first, rows).unwrap();
+                        assert_eq!((owner, bytes), (rank, rows * stride), "{name} over {ranks}");
+                        if ranks > 1 && end < tensor.rows {
+                            assert!(layout.locate_rows(0, 0, first, rows + 1).is_err());
+                        }
+                        if ranks > 1 && stride == 16 {
+                            assert_eq!(at, behind.unwrap_or(at), "{name} over {ranks}");
+                        }
+                        behind = Some(at + bytes);
+                        band += 24 * width;
+                    }
+                }
+                let held = layout.arena_bytes().iter().sum::<u64>();
+                assert!(held < tensor.bytes() + 256 * (widths.len() * ranks) as u64);
+            }
+            let bad = NanoRowGeometry {
+                rows: tensor.rows - 1,
+                ..tensor
+            };
+            assert!(runs(Holder::Heads { planes, ranks: 2 }, &bad).is_err());
+        }
+        // the strengths are read for all heads on every rank, and a sparse layer has no heads of the recurrence
+        for name in [
+            "blk.0.ssm_beta.weight",
+            "blk.3.attn_q.weight",
+            "output.weight",
+        ] {
+            assert_eq!(nano_head_planes(name).unwrap(), None);
+        }
     }
 
     #[test]

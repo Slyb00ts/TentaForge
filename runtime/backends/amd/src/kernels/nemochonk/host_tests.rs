@@ -12,8 +12,8 @@ use super::matrix::{CodeWidth, lane_table};
 use super::plan::{DECAYS, HEAD_BANDS, Picks, STORAGES, TILE_TOKENS, TileStorage, head_runs};
 use super::plan_tests::{Noise, same};
 use super::price::{
-    Directory, GAIN, NemochonkAllowance, NemochonkQuote, NemochonkSeats, PlacedTensor, Price,
-    READOUT, SHARED_PAIR, TAPS, TOKEN_ROWS, copy_end, mapped_bytes, matrices, named, pieces,
+    Directory, GAIN, LaidWeights, NemochonkAllowance, NemochonkQuote, NemochonkSeats, PlacedTensor,
+    Price, READOUT, SHARED_PAIR, TAPS, TOKEN_ROWS, copy_end, mapped_bytes, matrices, named, pieces,
     residual_vectors,
 };
 use super::script::clear_waves;
@@ -550,6 +550,14 @@ pub(crate) fn made_quote(positions: usize) -> NemochonkQuote {
     quote_of(positions, true)
 }
 
+/// Weights of a pair that do not depend on how many cards step the heads.
+fn laid(whole: &[u64], halves: Option<&[u64]>) -> [LaidWeights; 2] {
+    std::array::from_fn(|_| LaidWeights {
+        whole: whole.to_vec(),
+        halves: halves.map(<[u64]>::to_vec),
+    })
+}
+
 /// [`made_quote`] with the exact products.
 pub(crate) fn made_exact_quote(positions: usize) -> NemochonkQuote {
     quote_of(positions, false)
@@ -573,7 +581,7 @@ fn quote_of(positions: usize, units: bool) -> NemochonkQuote {
         weights: None,
         host: u64::MAX,
     };
-    let price = Price::admitted(&directory, (&arena, None), &seat, &room, 2).unwrap();
+    let price = Price::admitted(&directory, &laid(&arena, None), &seat, &room, 2).unwrap();
     NemochonkQuote {
         directory,
         arena,
@@ -736,9 +744,9 @@ fn the_recurrent_heads_go_where_there_is_room() {
     let record = |price: &Price, rank: usize| price.cards[rank].seats.records[1];
     let whole = record(&one, 0);
     assert_eq!([0, 1].map(|rank| record(&two, rank)), [whole / 2; 2]);
-    // The first card packs the taps of its 12 heads in 32 layers: 704 channels a head, four words each.
-    assert_eq!(two.cards[0].copies, 32 * 12 * 704 * 16);
-    assert!(two.cards[1].copies > one.cards[1].copies + two.cards[0].copies);
+    // The first card reads its own arena alone. The second copies the strengths and the gain of its heads.
+    assert_eq!(two.cards[0].copies, 0);
+    assert!(two.cards[1].copies > one.cards[1].copies);
     assert_eq!(two.host, one.host);
     let room = |price: &Price| {
         price
@@ -751,7 +759,7 @@ fn the_recurrent_heads_go_where_there_is_room() {
         let (cards, host) = (cards.to_vec(), one.host);
         Price::admitted(
             &directory,
-            (&arena, Some(&halves)),
+            &laid(&arena, Some(&halves)),
             &seat,
             &NemochonkAllowance {
                 cards,
@@ -813,7 +821,14 @@ fn a_prompt_goes_to_the_units_where_they_take_the_file() {
             weights: None,
             host: u64::MAX,
         };
-        Price::admitted(directory, (&arena, None), &seat(asked), &allowance, most).unwrap()
+        Price::admitted(
+            directory,
+            &laid(&arena, None),
+            &seat(asked),
+            &allowance,
+            most,
+        )
+        .unwrap()
     };
     assert!(release.takes_units().unwrap());
     let (exact, coded) = (
@@ -841,7 +856,7 @@ fn a_prompt_goes_to_the_units_where_they_take_the_file() {
             weights: None,
             host: u64::MAX,
         };
-        Price::admitted(&release, (&arena, None), &asked, &allowance, 2).unwrap()
+        Price::admitted(&release, &laid(&arena, None), &asked, &allowance, 2).unwrap()
     };
     let trying = start(&ample);
     assert!(trying.tries() && trying.cards.iter().all(|card| card.tries));
@@ -975,15 +990,15 @@ fn the_tables_hold_every_literal() {
     }
 }
 
-/// A card copies what its heads read and nothing else, and the taps follow each other in its copies.
+/// A card copies what its heads read of the first card's and nothing else.
 #[test]
 fn a_card_copies_what_its_heads_read() {
     let count = |rank: usize, heads: Range<usize>| pieces(rank, &heads, false).unwrap().len();
-    // 28 routed layers have a shared pair. A recurrent one has seven runs of taps, eleven of matrices and a gain.
-    assert_eq!((count(0, 0..24), count(0, 0..12)), (0, 32 * 7));
+    // 28 routed layers have a shared pair. A recurrent one has three runs of strengths and a gain.
+    assert_eq!((count(0, 0..24), count(0, 0..12)), (0, 0));
     assert_eq!(
         (count(1, 0..0), count(1, 12..24)),
-        (28 * 2, 28 * 2 + 32 * 19)
+        (28 * 2, 28 * 2 + 32 * 4)
     );
     // With rows of its own a card also has the other matrices of each layer and the strengths of the other card's heads.
     let whole = |rank: usize, heads: Range<usize>| pieces(rank, &heads, true).unwrap().len();
@@ -995,26 +1010,20 @@ fn a_card_copies_what_its_heads_read() {
     );
     let directory = made_directory();
     for (rank, heads, rows) in [
-        (0, 0..12, false),
         (1, 12..24, false),
         (1, 12..24, true),
         (1, 8..16, false),
         (5, 20..24, false),
     ] {
-        let (mut end, mut taps) = (0, 0);
+        let mut end = 0;
         for piece in pieces(rank, &heads, rows).unwrap() {
             let (rows, columns) = piece.shape;
             let stored = directory.shaped(&piece.name, rows, columns).unwrap();
             assert!(!piece.rows.is_empty() && piece.rows.end <= rows);
             let next = copy_end(end, stored, piece.rows.len()).unwrap();
-            let start = next - piece.rows.len() as u64 * stored.geometry.stride;
-            if piece.name.ends_with("ssm_conv1d.weight") {
-                assert!(taps % 7 == 0 || start == end, "{}", piece.name);
-                taps += 1;
-            }
+            assert!(next >= end + piece.rows.len() as u64 * stored.geometry.stride);
             end = next;
         }
-        assert_eq!(taps, 32 * 7);
     }
 }
 
@@ -1091,15 +1100,15 @@ fn cold_host_refusal_does_not_start_workers() {
         weights: None,
         host: cold.host - 1,
     };
-    assert!(Price::admitted(&directory, (&arena, None), &seat, &limit, 2).is_err());
+    assert!(Price::admitted(&directory, &laid(&arena, None), &seat, &limit, 2).is_err());
     assert!(!WorkerPool::global_started());
     limit.host += 1;
-    let admitted = Price::admitted(&directory, (&arena, None), &seat, &limit, 2).unwrap();
+    let admitted = Price::admitted(&directory, &laid(&arena, None), &seat, &limit, 2).unwrap();
     assert_eq!(cold.host, admitted.host);
     assert!(!WorkerPool::global_started());
     let reservation = WorkerPool::global_reservation_bytes() as u64;
     let actual = WorkerPool::global().held_bytes() as u64;
-    let warm = Price::admitted(&directory, (&arena, None), &seat, &limit, 2).unwrap();
+    let warm = Price::admitted(&directory, &laid(&arena, None), &seat, &limit, 2).unwrap();
     assert_eq!(cold.host - warm.host, reservation - actual);
 }
 

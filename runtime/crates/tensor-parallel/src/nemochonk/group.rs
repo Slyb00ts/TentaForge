@@ -14,6 +14,7 @@
 //! the parts it holds and sends one row, so groups of one, two and four ranks have equal bits on one architecture. The idea
 //! of dividing every expert by its hidden units, instead of dividing the experts, is QEngine's.
 
+use super::pass::PASS_HEADS;
 use super::refuse;
 use crate::TensorParallelResult;
 use crate::partition::{
@@ -100,12 +101,18 @@ pub enum NanoSplit {
 /// A tensor of a layer that the model does not have.
 pub fn nano_split(name: &str, shape: &NanoRowGeometry) -> TensorParallelResult<NanoSplit> {
     let all = NanoSplit::Rows { of: shape.rows };
+    Ok(match layer_of(name)? {
+        Some((sparse, matrix)) => layer_split(matrix, sparse, shape),
+        None if name == "output.weight" => all,
+        None if name == "token_embd.weight" => NanoSplit::Every,
+        None => NanoSplit::Load,
+    })
+}
+
+/// Whether the layer of the tensor `name` is a sparse one, and what the tensor is called in it. None outside the layers.
+fn layer_of(name: &str) -> TensorParallelResult<Option<(bool, &str)>> {
     let Some(rest) = name.strip_prefix("blk.") else {
-        return Ok(match name {
-            "output.weight" => all,
-            "token_embd.weight" => NanoSplit::Every,
-            _ => NanoSplit::Load,
-        });
+        return Ok(None);
     };
     let (layer, matrix) = rest
         .split_once('.')
@@ -113,7 +120,7 @@ pub fn nano_split(name: &str, shape: &NanoRowGeometry) -> TensorParallelResult<N
         .ok_or_else(|| refuse("invalid Nano layer name"))?;
     let (sparse, _) =
         nemochonk_branches(layer).ok_or_else(|| refuse("a layer past the Nano model"))?;
-    Ok(layer_split(matrix, sparse, shape))
+    Ok(Some((sparse, matrix)))
 }
 
 /// How a group holds the tensor `name` of the model's prediction head, which is one more sparse and routed layer.
@@ -122,16 +129,41 @@ pub fn nano_head_split(name: &str, shape: &NanoRowGeometry) -> NanoSplit {
     layer_split(name, true, shape)
 }
 
+/// The planes of a tensor whose rows belong to the heads of the recurrence and are read for them alone: how many bands of all
+/// heads follow each other, and a head's rows in one of them. The convolution has the lanes of q, k and v behind one another.
+/// None for any other tensor of a layer, the strengths too, which every rank reads for all heads.
+fn head_planes(matrix: &str, sparse: bool) -> Option<&'static [(u64, u64)]> {
+    match matrix {
+        _ if sparse => None,
+        "attn_q.weight" => Some(&[(1, 128)]),
+        "attn_k.weight" => Some(&[(3, 128)]),
+        "attn_v.weight" => Some(&[(3, 64)]),
+        "attn_gate.weight" => Some(&[(1, 64)]),
+        "ssm_conv1d.weight" => Some(&[(1, 128), (3, 128), (3, 64)]),
+        _ => None,
+    }
+}
+
+/// [`head_planes`] of the tensor `name`, which may lie outside the layers.
+///
+/// # Errors
+/// A tensor of a layer that the model does not have.
+pub(super) fn nano_head_planes(name: &str) -> TensorParallelResult<Option<&'static [(u64, u64)]>> {
+    Ok(layer_of(name)?.and_then(|(sparse, matrix)| head_planes(matrix, sparse)))
+}
+
 fn layer_split(matrix: &str, sparse: bool, shape: &NanoRowGeometry) -> NanoSplit {
     let all = NanoSplit::Rows { of: shape.rows };
-    let heads = |width: u64| NanoSplit::Rows { of: 24 * width };
+    if let Some(&[(_, width)]) = head_planes(matrix, sparse) {
+        return NanoSplit::Rows {
+            of: PASS_HEADS as u64 * width,
+        };
+    }
     match matrix {
         "ffn_up_exps.weight" => NanoSplit::Rows { of: 4096 },
         "ffn_up.weight" | "ffn_up_shexp.weight" => all,
         "ffn_down_exps.weight" | "ffn_down.weight" | "ffn_down_shexp.weight" => NanoSplit::Columns,
         "attn_output.weight" => NanoSplit::Columns,
-        "attn_q.weight" | "attn_k.weight" if !sparse => heads(128),
-        "attn_v.weight" | "attn_gate.weight" if !sparse => heads(64),
         "attn_q.weight" => NanoSplit::Rows {
             of: 256 * QUERY_HEADS as u64,
         },
