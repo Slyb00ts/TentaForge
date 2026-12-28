@@ -770,3 +770,43 @@ fn a_row_sees_no_refused_guess() {
     assert_eq!(first_seen(READ_ROWS - AHEAD_ROWS - 1), 0);
     assert_eq!(first_seen(READ_ROWS), 1 + AHEAD_ROWS);
 }
+
+/// Where a row finds no place, a seat that nobody drafts for gives its oldest rows and keeps its last; a seat that is asked and
+/// one whose prompt runs give none. The head then goes on from the first row that stayed.
+///
+/// **Mutation caught:** a rule that takes the most rows of any seat (seat 0 loses what the head is about to read), one that
+/// forgets a request that is over (its rows stay until the seat's next request), and one that keeps the oldest rows.
+#[test]
+fn a_seat_nobody_drafts_for_gives_its_oldest_rows() {
+    let mut script = Script::new(4);
+    let rows = [READ_ROWS, KEPT_ROWS + 9, KEPT_ROWS + 700, READ_ROWS];
+    for (seat, rows) in rows.into_iter().enumerate() {
+        script.step(seat, rows);
+    }
+    let owed = |script: &Script| -> Vec<usize> {
+        let seats = script.seats.iter();
+        seats.map(|own| own.owed.len()).collect()
+    };
+    for round in 0..UNASKED_ROUNDS {
+        assert!(!make_room(&mut script.seats), "round {round}");
+        script.seats[0].asks(0, 0, DEPTH);
+        script.seats[3].runs_prompt();
+        script.seats.iter_mut().for_each(HeadSeat::round_ended);
+    }
+    assert!(make_room(&mut script.seats));
+    assert_eq!(owed(&script), [rows[0], rows[1], KEPT_ROWS, rows[3]]);
+    assert!(make_room(&mut script.seats));
+    assert_eq!(owed(&script), [rows[0], KEPT_ROWS, KEPT_ROWS, rows[3]]);
+    assert!(!make_room(&mut script.seats));
+
+    let own = &mut script.seats[2];
+    assert!(own.can_draft(rows[2]));
+    let next = own.owes(DEPTH, 1).expect("rows the head has not read");
+    let first = rows[2] - KEPT_ROWS;
+    let row = HeadRow {
+        position: first,
+        token: told(2, first),
+        before: Some(first - 1),
+    };
+    assert_eq!(next, [row]);
+}

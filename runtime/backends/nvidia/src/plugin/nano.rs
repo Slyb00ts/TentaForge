@@ -1836,6 +1836,7 @@ impl StepEngine for CudaNanoEngine {
     fn prompt_ends_at(&mut self, slot: usize, end: u64) {
         let at = kept_snapshot(end).and_then(|at| usize::try_from(at).ok());
         self.span.keeps_at(slot, at);
+        self.notes_prompt_end(slot, usize::try_from(end).ok());
     }
 
     fn interior_rows(&self, slot: usize, position: u64) -> Option<u32> {

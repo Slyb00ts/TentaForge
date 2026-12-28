@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use tenta_device::plugin::repr::{GreedyPickRepr, SampledPickRepr, SamplingParamsRepr};
 use tenta_pool_runtime::head_drafts::{
     CatchingUp, HeadAsk, HeadDraft, HeadPart, HeadRow, HeadSeat, HeadToken, READ_ROWS,
-    drafted_beside,
+    drafted_beside, make_room,
 };
 
 /// **The most tokens of a draft on a card of `target`**. A verify's rows are the row a round begins with and these. A lone
@@ -97,6 +97,11 @@ impl NanoDrafting {
         }
     }
 
+    /// A round of the model has ended, or went to the cards.
+    fn counts_round(&mut self) {
+        self.seats.iter_mut().for_each(HeadSeat::round_ended);
+    }
+
     /// The rows of a round, where the head reads their seats.
     fn round(&mut self, rows: &[SpanRow]) -> Vec<Noted> {
         let noted = |(index, row): (usize, &SpanRow)| {
@@ -137,6 +142,7 @@ impl NanoDrafting {
 
     /// A verify of these runs has ended with these records.
     fn saw_runs(&mut self, runs: &[SpanRun<'_>], records: &[[u32; 4]]) {
+        self.counts_round();
         self.kept.clear();
         let mut row = 0;
         for run in runs {
@@ -198,8 +204,13 @@ impl CudaNanoEngine {
         }
         let own = self.drafting.get_mut();
         own.catching_up = CatchingUp::default();
+        if prompt {
+            own.seats[seat].runs_prompt();
+        }
         let wanted = own.seats[seat].reads(prompt, &(first..first + rows), READ_ROWS);
-        let mut places = self.span.readouts(wanted, if prompt { SPARE } else { 0 });
+        let spare = if prompt { SPARE } else { 0 };
+        while self.span.free_readouts() < wanted + spare && make_room(&mut own.seats) {}
+        let mut places = self.span.readouts(wanted, spare);
         if places.is_empty() && prompt {
             // the head can go on from one readout
             places = self.span.readouts(1, 0);
@@ -214,6 +225,7 @@ impl CudaNanoEngine {
     /// A round of these rows has ended.
     pub(super) fn sees_round(&mut self, rows: &[SpanRow]) {
         let own = self.drafting.get_mut();
+        own.counts_round();
         own.kept.clear();
         for rows in own.round(rows) {
             own.saw(rows, &self.picks);
@@ -223,6 +235,7 @@ impl CudaNanoEngine {
     /// The round went to the cards from `slot`.
     pub(super) fn sees_flight(&mut self, rows: &[SpanRow], slot: usize) {
         let own = self.drafting.get_mut();
+        own.counts_round();
         own.flights[slot] = own.round(rows);
         own.last = slot;
     }
@@ -312,6 +325,13 @@ impl CudaNanoEngine {
             if let Some(first) = own.unsure.remove(&seat) {
                 own.seats[seat].commit(first, kept);
             }
+        }
+    }
+
+    /// The seat's prompt ends at `end`, so the rows before its last [`READ_ROWS`] leave no readout.
+    pub(super) fn notes_prompt_end(&mut self, seat: usize, end: Option<usize>) {
+        if let Some(seat) = self.drafting.get_mut().seats.get_mut(seat) {
+            seat.note_prompt_end(end);
         }
     }
 

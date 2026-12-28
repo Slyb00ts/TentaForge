@@ -53,6 +53,11 @@ pub const fn first_seen(place: usize) -> usize {
 /// The readout places a backend sets aside for each seat, which all seats share: few of them wait for the head at once, and a
 /// prompt that finds fewer free leaves the readouts of its last rows alone.
 pub const SEAT_READOUTS: usize = 256 + 8;
+/// The rows that a seat nobody drafts for keeps where another seat's rows find no place ([`make_room`]): the head keeps 1.88
+/// tokens a round behind so many, 2.01 behind [`READ_ROWS`].
+pub const KEPT_ROWS: usize = 256;
+/// The rounds without an ask after which nobody drafts for a seat.
+const UNASKED_ROUNDS: u32 = 8;
 /// **What the head still reads of new prompts before the target's next pass**: one ring's worth, whoever asks. Fifteen seats of
 /// NemoChonk Nano on two R9700s that drafted for the first time in one round had it wait 108 ms for the head, and all 32 took
 /// 194 ms from the clients (`evidence/TF-P02-142/amd-many-clients-20261226.md`). A seat that is left behind drafts nothing and is
@@ -179,6 +184,8 @@ pub struct HeadSeat<R> {
     wants: usize,
     answered: Option<usize>,
     quiet: u32,
+    /// The rounds that ended since the seat last asked or ran a row of its prompt.
+    unasked: u32,
     let_go: bool,
     /// Where the prompt its next prompt rows belong to ends.
     prompt_end: Option<usize>,
@@ -200,6 +207,7 @@ impl<R> Default for HeadSeat<R> {
             wants: 0,
             answered: None,
             quiet: 0,
+            unasked: 0,
             let_go: false,
             prompt_end: None,
         }
@@ -247,6 +255,17 @@ impl<R: Clone> HeadSeat<R> {
     /// Where the prompt of the seat's next prompt rows ends.
     pub const fn note_prompt_end(&mut self, prompt_end: Option<usize>) {
         self.prompt_end = prompt_end;
+    }
+
+    /// A round of the model has ended, whether the seat was in it or not: a request that is over runs no more rows, and what it
+    /// left for the head is still there.
+    pub const fn round_ended(&mut self) {
+        self.unasked = self.unasked.saturating_add(1);
+    }
+
+    /// Rows of the seat's prompt run: its first ask is still to come.
+    pub const fn runs_prompt(&mut self) {
+        self.unasked = 0;
     }
 
     /// The head's rows of the seat, those of a draft that runs among them: where its next row is written.
@@ -373,6 +392,7 @@ impl<R: Clone> HeadSeat<R> {
     /// where a draft has to run. A kept draft may be empty: the head was unsure of its first token.
     pub fn asks(&mut self, position: usize, token: u32, depth: usize) -> Option<Vec<u32>> {
         (self.asked, self.quiet, self.wants) = (true, 0, depth);
+        self.unasked = 0;
         self.answered = Some(position);
         let mut kept = self.kept.take()?;
         if (kept.position, kept.token) != (position, token) {
@@ -409,6 +429,20 @@ pub struct HeadAsk {
     pub position: usize,
     pub token: u32,
     pub depth: usize,
+}
+
+/// **Takes readouts back from a seat that nobody drafts for**, the one that owes the head the most rows: its last
+/// [`KEPT_ROWS`] stay, and the head goes on from there once the seat is asked again. `false` where no seat has more. A backend
+/// calls it only where rows of a pass find no place, whose seat would lose everything the head knows of it.
+pub fn make_room<R: Clone>(seats: &mut [impl DraftsWithHead<R>]) -> bool {
+    let owing = seats.iter_mut().map(DraftsWithHead::head_seat);
+    let owing = owing.filter(|own| own.unasked >= UNASKED_ROUNDS && own.owed.len() > KEPT_ROWS);
+    let Some(most) = owing.max_by_key(|own| own.owed.len()) else {
+        return false;
+    };
+    let gone = most.owed.len() - KEPT_ROWS;
+    most.owed.drain(..gone);
+    true
 }
 
 /// **The other seats drafted for beside `seat`**, as many as a pass of `pass_rows` holds the rows of: those that have been
