@@ -4263,12 +4263,12 @@ pub(crate) const fn decode_gap(backend: Backend) -> Option<std::time::Duration> 
 /// **The gap of NemoChonk Nano, by backend**, where it is shorter than the backend's own. On two R9700s a prompt that stops at a
 /// layer's end loses next to nothing, so a shorter gap costs it the decode rounds it lets through and no more. Beside 31 writers
 /// a prompt of 29,217 tokens was read in 3.68 s at 125 ms, 4.04 at 90 and 4.15 at 85, and the writers got 299, 388 and 422 tok/s
-/// meanwhile (`evidence/TF-P02-142/amd-nano-wide-chunk-20261225.md`). **On the Apple GPU a client is to wait 250 ms at most, and the
-/// row is what leaves it that**: beside a round and a prompt's pass 1 to 1.5 ms lie between the server's steps, and a text reached
-/// its client up to 3 ms behind its round (`evidence/TF-P02-142/apple-client-wait-20261227.md`).
+/// meanwhile (`evidence/TF-P02-142/amd-nano-wide-chunk-20261225.md`). On the Apple GPU the 250 ms limit includes the end of
+/// the round and delivery to the client. A 246 ms budget exceeded that limit at both 16 and 32 clients. The shorter budget
+/// leaves room for both costs (`evidence/TF-P02-142/apple-stream-pauses-20261229.md`).
 const NANO_GAPS: &[(&str, std::time::Duration)] = &[
     ("amd", std::time::Duration::from_millis(90)),
-    ("apple-gpu", std::time::Duration::from_millis(246)),
+    ("apple-gpu", std::time::Duration::from_millis(222)),
 ];
 
 /// The gap a model of `shape` is served with: its row of [`NANO_GAPS`], or its backend's ([`decode_gap`]).
@@ -10797,7 +10797,7 @@ mod pass_rules_tests {
     use super::*;
     use tenta_serving::concurrent::BackendRules;
 
-    /// **NemoChonk Nano has a gap of its own on AMD, shorter than the backend's, and the backend's elsewhere.**
+    /// **NemoChonk Nano has a shorter gap on AMD and the Apple GPU. Other shapes keep the backend's gap.**
     ///
     /// **Mutation.** Drop the shape from the filter: every AMD model stops its prompts after 90 ms.
     #[test]
@@ -10813,8 +10813,9 @@ mod pass_rules_tests {
         assert_eq!(served_gap(Backend::Amd, &other), decode_gap(Backend::Amd));
         #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
         {
-            let own = served_gap(Backend::AppleGpu, &nano).expect("a row");
-            assert!(decode_gap(Backend::AppleGpu).is_some_and(|whole| own < whole));
+            let gap = |shape| served_gap(Backend::AppleGpu, shape);
+            assert_eq!(gap(&nano), Some(std::time::Duration::from_millis(222)));
+            assert_eq!(gap(&other), Some(std::time::Duration::from_millis(250)));
         }
     }
 
