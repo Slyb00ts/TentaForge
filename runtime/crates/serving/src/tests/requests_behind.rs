@@ -231,3 +231,26 @@ fn a_growing_request_is_never_refused_for_those_who_wait() {
         assert_eq!((slot, positions), (again, same));
     }
 }
+
+/// The watermark asks for all handles and then a shorter prefix. A
+/// stable tree takes a single walk even across many rounds. Only chain
+/// weights may be reused, never the counts reported by the backend.
+#[test]
+fn the_watermark_reads_the_card_but_walks_the_same_chain_once() {
+    let (world, published) = first_turns_beside_a_live_request(3);
+    let room = |gap| world.runtime.cached_room_for_test(gap);
+    let full = room(usize::MAX);
+    assert_eq!(full.iter().map(|&(h, _)| h).collect::<Vec<_>>(), published);
+    let walks = world.runtime.chain_walks_for_test();
+    assert!(walks > 0);
+    let asks = world.steps.borrow().holding_asks.get();
+    for _ in 0..5 {
+        assert_eq!(room(1), &full[..1]);
+        assert_eq!(room(usize::MAX), full);
+    }
+    assert_eq!(world.runtime.chain_walks_for_test(), walks);
+    assert!(world.steps.borrow().holding_asks.get() >= asks + 20);
+    world.runtime.drop_prefix_for_test(published[0]);
+    assert_eq!(room(usize::MAX), &full[1..]);
+    assert!(world.runtime.chain_walks_for_test() > walks);
+}

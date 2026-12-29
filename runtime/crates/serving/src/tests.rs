@@ -26024,6 +26024,16 @@ fn first_turns_beside_a_live_request(prompts: usize) -> (ConcurrentWorld, Vec<u6
     copied_first_turns(prompts, false)
 }
 
+/// A runtime and its owner for the chain weighing tests, before the first publication.
+pub(crate) fn chain_runtime() -> (
+    crate::execute::ExecutorFlowRuntime,
+    crate::execute::RequestIdentity,
+) {
+    let world = open_ended_world(None);
+    let owner = world.waiting_prompt(&generation()).0;
+    (world.runtime, owner)
+}
+
 fn copied_first_turns(prompts: usize, small_promise: bool) -> (ConcurrentWorld, Vec<u64>) {
     let mut steps = ScriptedSteps::new(Vec::new())
         .holding(vec![vec![0; 64]; 2])

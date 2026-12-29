@@ -20730,6 +20730,8 @@ struct Awaited {
     looked_up: usize,
 }
 
+mod chain;
+
 type AwaitedKey = (
     usize,
     (
@@ -23854,6 +23856,11 @@ pub struct ExecutorFlowRuntime {
     prompts_behind: RefCell<Vec<WaitingPrompt>>,
     /// What each queued prompt would attach, as last looked up ([`Self::prefixes_awaited`]).
     awaited: RefCell<Awaited>,
+    /// Weights of the last ordered chain of cached handles. The backend's
+    /// freeable counts and reservations are never saved here.
+    chain_history: Cell<chain::History>,
+    #[cfg(test)]
+    chain_walks: Cell<usize>,
     /// Whether a prompt is put off for its model's side table ([`Self::put_prompts_off_for_the_side_table`]).
     puts_off_for_the_table: std::cell::Cell<bool>,
     /// **The ring rule's asks** ([`Self::reserve_for_request`]): how many requests asked room for a drafter ring
@@ -24706,6 +24713,9 @@ impl ExecutorFlowRuntime {
             requests_behind: std::cell::Cell::new(0),
             prompts_behind: RefCell::new(Vec::new()),
             awaited: RefCell::new(Awaited::default()),
+            chain_history: Cell::default(),
+            #[cfg(test)]
+            chain_walks: Cell::new(0),
             puts_off_for_the_table: std::cell::Cell::new(false),
             ring_asks: std::cell::Cell::new((0, 0)),
             room_given_now: std::cell::Cell::new(false),
@@ -26721,23 +26731,7 @@ impl ExecutorFlowRuntime {
             warm.iter()
                 .all(|seat| !self.is_active(RequestSlotId::new(*seat)))
         });
-        let paths = if chains {
-            self.idle_seat_paths()
-        } else {
-            Vec::new()
-        };
-        let mapped: Vec<_> = paths
-            .iter()
-            .map(|(key, tokens)| (*key, tokens.as_slice()))
-            .collect();
-        // (the chain is weighed one handle at a time: each handle's path walked once, the seats' paths once)
-        let mut weighing = self
-            .shared
-            .try_borrow()
-            .ok()
-            .filter(|_| chains)
-            .map(|shared| shared.weigh_chain(&mapped));
-        let mut weighed_any = false;
+        let mut chain = None;
         let mut held_before = 0_usize;
         let mut chosen = Vec::new();
         let mut closed = 0_usize;
@@ -26804,11 +26798,10 @@ impl ExecutorFlowRuntime {
             }
             let mut freed = freed;
             if chains && !written_live {
-                weighed_any = true;
-                let held = match (weighing.as_mut(), self.shared.try_borrow()) {
-                    (Some(weighing), Ok(shared)) => shared.weigh_into(weighing, handle),
-                    _ => 0,
-                };
+                let held = self.shared.try_borrow().map_or(0, |shared| {
+                    let walk = chain.get_or_insert_with(|| self.start_chain(&shared));
+                    walk.weigh(self, &shared, handle)
+                });
                 // (in the card's blocks, the whole held positions against those before, so a block cut twice is not)
                 let added = executor
                     .prefix_spill_room(handle, held)
@@ -26823,40 +26816,10 @@ impl ExecutorFlowRuntime {
         }
         // **the earlier turns a chain's room needs go with it**, weighed at nothing: their blocks are counted once, on the
         // handle whose weighing found them
-        if weighed_any && let Some(weighing) = weighing {
-            for &handle in weighing.holders() {
-                if !chosen.iter().any(|(chosen, _)| *chosen == handle) {
-                    chosen.push((handle, 0));
-                }
-            }
+        if let Some(walk) = chain {
+            walk.finish(self, &mut chosen);
         }
         chosen
-    }
-
-    /// **What each idle seat still maps, in its tree's key**: the tokens its residency names, which a cached handle on the
-    /// same path shares its blocks with ([`Self::cached_room`]'s chain weighing).
-    fn idle_seat_paths(
-        &self,
-    ) -> Vec<(
-        (
-            crate::prefix_cache::PrefixScope,
-            crate::prefix_cache::BlockKey,
-        ),
-        Vec<u32>,
-    )> {
-        let (Ok(residency), Ok(active)) = (self.residency.try_borrow(), self.active.try_borrow())
-        else {
-            return Vec::new();
-        };
-        residency
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| !active.get(*index).copied().unwrap_or(false))
-            .filter_map(|(_, held)| {
-                let held = held.as_ref()?;
-                Some((self.prefix_key(held.wrote)?, held.tokens.clone()))
-            })
-            .collect()
     }
 
     /// **Moves the tiers without the loop waiting** (H1 of AMD's tier-move note of 2026-11-17, ABI 54): collects every
@@ -32642,6 +32605,9 @@ impl ExecutorFlowRuntime {
 
     /// The next use stamp: strictly larger than every one handed out before (on a shared device, by any of its models).
     fn next_use(&self) -> u64 {
+        // A new idle path can inherit a stamp from before this device's
+        // clock was joined. No weights cross a change of residency.
+        self.chain_history.set(chain::History::default());
         if let Some(room) = &self.device_room {
             return room.tick();
         }
