@@ -759,7 +759,10 @@ pub(crate) fn mapped_host_cost(backend: Backend, card: u64) -> u64 {
 ///
 /// A row is written once its target's starts have held it by `--vram` with a full pool, long answers, a 200K prompt, the
 /// drafter, a client that leaves and a second start, at least 256 MiB free on every card at the worst moment.
-const DEVICE_DEFAULT_PERCENT_BY_TARGET: &[(&str, &str, u64)] = &[("amd", "gfx1201", 98)];
+/// Four RTX 3090s, Nano with MTP, at least 318 MiB free per card at the highest share.
+/// See `evidence/TF-P02-142/nano-rtx-headless-budget-20261229.md`.
+const DEVICE_DEFAULT_PERCENT_BY_TARGET: &[(&str, &str, u64)] =
+    &[("amd", "gfx1201", 98), ("nvidia", "sm86", 99)];
 
 /// The row of `table` for `backend` on `target`.
 pub(crate) fn default_percent_in(
@@ -7335,6 +7338,10 @@ mod tests {
         ] {
             assert_eq!(default_percent_in(&table, backend, target), None);
         }
+        assert_eq!(
+            default_percent_in(super::DEVICE_DEFAULT_PERCENT_BY_TARGET, "nvidia", "sm86"),
+            Some(99)
+        );
         for (backend, target, percent) in super::DEVICE_DEFAULT_PERCENT_BY_TARGET {
             assert!(matches!(
                 (*backend, *target),
