@@ -27932,6 +27932,17 @@ impl ExecutorFlowRuntime {
         self.prefix_spill_planned(handle)
     }
 
+    /// Hold a seat for a known request between the first and last windows of its import.
+    #[cfg(test)]
+    pub(crate) fn hold_import_for_test(&self, slot: u32, prompt: Option<WaitingPrompt>) {
+        let mut pending = self.pending_imports.borrow_mut();
+        if let Some((asking, tokens)) = prompt {
+            pending.insert(slot, (asking, tokens.to_vec(), 0));
+        } else {
+            pending.remove(&slot);
+        }
+    }
+
     /// An import landed in `slot` now, for a test of what waits for its request.
     #[cfg(test)]
     pub(crate) fn import_landed_for_test(&self, slot: u32) {

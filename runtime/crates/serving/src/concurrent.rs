@@ -226,9 +226,48 @@ struct Seat<R: FlowRuntime> {
     /// prompt): no further hold is made in that phase (the review of 686098155, its M1: a hold renewed by every give had
     /// no bound), and the live give is made as before. A top-up that succeeds clears it.
     room_wait_spent: Option<bool>,
+    /// An extension that takes priority over a new admission until the
+    /// reservation is made, the seat goes out or the writer ends.
+    waiting_for_release: Option<Release>,
     /// **Its pictures wait for room that other requests' hold in the vision tower's pool** ([`FlowRuntime::images_wait`],
     /// asked at every boundary): its prompt is not one in progress, so no draft, chunk run or chained round rests for it.
     tower_wait: bool,
+}
+
+/// A pending copy can still own the blocks it will return. Unlike a pool
+/// shortage it gives no count of steps the writer may safely take.
+#[derive(Clone, Copy)]
+enum Release {
+    Pool(crate::ports::CapacityShort),
+    Copy {
+        wanted_blocks: usize,
+        coming_blocks: usize,
+    },
+}
+
+impl Release {
+    fn holds_writer(self) -> bool {
+        match self {
+            Self::Pool(short) => short.tokens_left == 0,
+            Self::Copy { .. } => true,
+        }
+    }
+
+    fn refusal(self) -> ServingRefusal {
+        match self {
+            Self::Pool(short) => ServingRefusal::KvPoolExhausted {
+                wanted_blocks: short.wanted_blocks,
+                room_blocks: short.room_blocks,
+            },
+            Self::Copy {
+                wanted_blocks,
+                coming_blocks,
+            } => ServingRefusal::TierRoomComing {
+                wanted_blocks,
+                coming_blocks,
+            },
+        }
+    }
 }
 
 /// **The least and the most a decoding seat whose step the backend refused with no effect waits before it is asked
@@ -390,6 +429,7 @@ impl<R: FlowRuntime> Seat<R> {
             && self.swapped_at.is_none()
             && !self.waits_busy()
             && self.room_wait.is_none()
+            && !self.waiting_for_release.is_some_and(Release::holds_writer)
     }
 
     /// **Whether this seat waits after a step or chunk its backend refused with no effect** ([`StepBusy`]), its retry
@@ -418,6 +458,7 @@ impl<R: FlowRuntime> Seat<R> {
             && self.swapped_at.is_none()
             && !self.waits_busy()
             && self.room_wait.is_none()
+            && !self.waiting_for_release.is_some_and(Release::holds_writer)
             && !self.tower_wait
             && self.flight.committed_tokens() < FIRST_TEXT_TOKENS
             && self
@@ -1313,6 +1354,9 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
                 // model's give the same
                 (_, Some(_)) => Some(now + STEP_BUSY_RETRY_LEAST),
                 (Some(busy), None) => Some(busy.retry_at),
+                (None, None) if matches!(seat.waiting_for_release, Some(Release::Copy { .. })) => {
+                    Some(now + STEP_BUSY_RETRY_LEAST)
+                }
                 (None, None) => seat.room_wait.map(|_| now + STEP_BUSY_RETRY_LEAST),
             }
         });
@@ -1902,6 +1946,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
                     step_busy: None,
                     room_wait: None,
                     room_wait_spent: None,
+                    waiting_for_release: None,
                     tower_wait: false,
                     progressed: Instant::now(),
                 });
@@ -1931,7 +1976,13 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
         // from.
         // ... unless a tier move holds a seat: the request may be the one waiting for that import, which has its seat
         // already (AMD's combined cell of 2026-11-17), so it is prepared and asked below before the refusal stands
-        let seat_ready = self.ensure_idle_seat(runtime);
+        // A close and the next extension are separate turns. Keep this refusal
+        // through preparation when a move holds a seat. Only the matching
+        // request can then wait on its import instead of this reservation.
+        let seat_ready = match self.seated.iter().find_map(|seat| seat.waiting_for_release) {
+            Some(wait) => Err(wait.refusal()),
+            None => self.ensure_idle_seat(runtime),
+        };
         let moving = self
             .candidate_seats()
             .into_iter()
@@ -2588,13 +2639,18 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
     /// there is none the most recently admitted that is decoding — itself, when it is the youngest — and
     /// asking again ([`Self::swap_out_youngest`]); a request admitted earlier is never swapped out
     /// for a later one. Between the rows of a pass nothing is swapped: those seats hold rows or a
-    /// verify waiting for its commit. A request the pool cannot cover and nothing can be swapped
-    /// for, or one larger than the whole pool, is held to the capacity stop as before.
+    /// verify waiting for its commit. When no swap can cover a temporary shortage, end one
+    /// exhausted writer and let the others retry after its close. A request larger than
+    /// the entire pool still ends at its own capacity limit.
     fn keep_promises(&mut self, runtime: &R, boundary: bool) -> ServingResult<()> {
         let mut index = 0;
+        let mut exhausted = None;
         // Each swap takes one seat out of the candidates, so this many retries is a bound.
         let mut swaps_left = self.seated.len();
         while index < self.seated.len() {
+            if boundary && let Some(seat) = self.seated.get_mut(index) {
+                seat.waiting_for_release = None;
+            }
             let asked = self.seated.get(index).and_then(|seat| {
                 if seat.swapped_at.is_some() {
                     return None;
@@ -2620,8 +2676,28 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
                 index += 1;
                 continue;
             }
-            let Some(short) = runtime.keep_promise(slot, position).unwrap_or(None) else {
+            let result = runtime.keep_promise(slot, position);
+            if let Err(ServingRefusal::TierRoomComing {
+                wanted_blocks,
+                coming_blocks,
+            }) = result
+            {
+                // This copy has not returned the blocks yet. Wait for the
+                // next boundary, where the normal tier poll runs first.
+                // Between rows the pass already owns the step it was
+                // offered. Keep its earlier claim and let it commit.
+                if boundary && let Some(seat) = self.seated.get_mut(index) {
+                    seat.waiting_for_release = Some(Release::Copy {
+                        wanted_blocks,
+                        coming_blocks,
+                    });
+                }
+                index += 1;
+                continue;
+            }
+            let Some(short) = result.unwrap_or(None) else {
                 if let Some(seat) = self.seated.get_mut(index) {
+                    seat.waiting_for_release = None;
                     seat.flight.lift_capacity_cap();
                     // the room landed: a hold for another model's give is over, and a spent one forgotten
                     seat.room_wait = None;
@@ -2641,6 +2717,9 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             // inside a step (no host word is asked there); a prompt chunk that runs the budget dry with no top-up
             // before it, or a give slower than the margin, still meets the live spill or the swap.
             if short.within_margin && short.idle_offered {
+                if let Some(seat) = self.seated.get_mut(index) {
+                    seat.waiting_for_release = Some(Release::Pool(short));
+                }
                 index += 1;
                 continue;
             }
@@ -2659,6 +2738,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             if let Some(seat) = self.seated.get_mut(index)
                 && note_room_answer(seat, asked, &mut self.room_waits) == ChunkRoom::Hold
             {
+                seat.waiting_for_release = Some(Release::Pool(short));
                 index += 1;
                 continue;
             }
@@ -2681,14 +2761,41 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
                     Preempted::Nobody => {}
                 }
             }
-            // **Short but still within its margin**: nothing stops yet; the next boundary asks
-            // again, when a request may have finished or one can be swapped out.
-            if !short.within_margin
-                && let Some(seat) = self.seated.get_mut(index)
-            {
-                cap_the_seat(seat, short);
+            // Even a writer still inside its margin has first claim on a release.
+            // It can take steps while it waits. A promise that can never fit
+            // alone has no such claim, whatever room its neighbours might return.
+            if let Some(seat) = self.seated.get_mut(index) {
+                if short.never_fits {
+                    if !short.within_margin {
+                        cap_the_seat(seat, short);
+                    }
+                } else if !boundary && short.tokens_left == 0 {
+                    cap_the_seat(seat, short);
+                } else {
+                    // A positive remainder already excludes the widest verify.
+                    // The next step fits. Recheck after its commit. A token
+                    // budget here could end many writers in the same round.
+                    if short.tokens_left == 0 {
+                        exhausted = Some(slot);
+                    }
+                    seat.waiting_for_release = Some(Release::Pool(short));
+                }
             }
             index += 1;
+        }
+        // A single closed writer can fund many top-ups. End the youngest
+        // exhausted writer first, then retry after its blocks have returned.
+        // A mixed offer may check twice before the same close.
+        if boundary
+            && let Some(slot) = exhausted
+            && self.seated.iter().all(|seat| seat.flight.is_generating())
+            && let Some(seat) = self
+                .seated
+                .iter_mut()
+                .find(|seat| seat.flight.slot() == slot)
+            && let Some(Release::Pool(short)) = seat.waiting_for_release.take()
+        {
+            cap_the_seat(seat, short);
         }
         Ok(())
     }
@@ -2990,6 +3097,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             .note(TurnCopy::Out, positions_of(position), took);
         if let Some(seat) = self.seated.get_mut(index) {
             seat.swapped_at = Some(now);
+            seat.waiting_for_release = None;
             seat.writing.stops(began);
         }
         self.preemption.preempted = self.preemption.preempted.saturating_add(1);

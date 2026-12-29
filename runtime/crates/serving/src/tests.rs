@@ -16508,6 +16508,163 @@ fn the_request_that_went_out_first_comes_back_first() {
     );
 }
 
+/// No spare blocks and no store. Any one seat can fund all the remaining
+/// answers. A new request would take all those blocks between two driver turns.
+fn simultaneous_top_ups(verify: bool) {
+    let count = 4;
+    let request = ServingRequest::generation(
+        credential(),
+        MODEL,
+        vec![PromptTurn::of("user", &"new evidence ".repeat(7))],
+    );
+    let world_with = |budget| {
+        let mut world = swapping_world(
+            count,
+            |mut steps| {
+                steps.parks = false;
+                steps = if verify {
+                    steps.not_rewinding().verifying().drafting(2)
+                } else {
+                    steps.forming_rounds()
+                };
+                steps.budgeted(budget)
+            },
+            true,
+        );
+        world.runtime = world.runtime.speculating(verify);
+        world.serving = swapping_driver(&world.runtime);
+        let mut clients = Vec::new();
+        for _ in 0..count {
+            clients.push(world.seat(&request).expect("an opening fits"));
+        }
+        (world, clients)
+    };
+    let (mut roomy, _) = world_with(10_000);
+    let first = roomy.steps.borrow().promised.clone();
+    let reference = run_all(&mut roomy, 2_000);
+    assert_eq!(reference.len(), count);
+    assert_eq!(first.len(), count);
+    assert!(first.iter().all(|&n| n > (count - 1) * 24));
+    let (mut world, clients) = world_with(first.iter().sum());
+    for _ in 0..1_000 {
+        if let Turn::Finished { request, .. } = world.advance().expect("a turn") {
+            assert_eq!(Some(&request), clients.last(), "the youngest closes first");
+            break;
+        }
+    }
+    assert_eq!(world.serving.in_flight(), count - 1);
+    assert!(
+        matches!(
+            world.seat(&request),
+            Err(ServingRefusal::KvPoolExhausted { .. })
+        ),
+        "a new opening took the other writers' top-ups"
+    );
+    let answers = run_all(&mut world, 2_000);
+    assert_eq!(answers.len(), count);
+    assert!(world.serving.take_failures().is_empty());
+    assert_eq!(world.runtime.swap_counts().swapped_out, 0);
+    let full = answers
+        .iter()
+        .filter(|a| a.capacity_stop().is_none())
+        .count();
+    let lengths: Vec<_> = answers
+        .iter()
+        .map(ServingAnswer::generated_tokens)
+        .collect();
+    assert_eq!(full, count - 1, "generated {lengths:?}");
+    let late = run_one(&mut world, &request).expect("the newcomer after the top-ups");
+    assert_eq!(late.generated_tokens(), 24);
+    for answer in answers.iter().filter(|a| a.capacity_stop().is_none()) {
+        assert_eq!(answer.text(), reference[0].text());
+        assert_eq!(answer.generated_tokens(), 24);
+    }
+}
+
+#[test]
+fn one_capacity_stop_frees_the_other_writers_on_the_same_boundary() {
+    simultaneous_top_ups(false);
+}
+
+#[test]
+fn one_capacity_stop_frees_verifying_writers_on_the_same_boundary() {
+    simultaneous_top_ups(true);
+}
+
+/// One writer has just reached the end of its safe allowance. The other can still write
+/// several tokens but has asked for more room already. An unrelated import cannot turn
+/// another request into the owner of the release.
+fn top_up_before_opening(lead: usize, importing: bool) {
+    let make = |budget| {
+        let mut world = swapping_world(
+            3,
+            |mut steps| {
+                steps.parks = false;
+                steps.forming_rounds().budgeted(budget)
+            },
+            true,
+        );
+        world.runtime = world.runtime.with_top_up(16, 6).speculating(false);
+        world.serving = swapping_driver(&world.runtime);
+        world
+    };
+    let mut probe = make(10_000);
+    probe.seat(&generation()).unwrap();
+    let first = probe.steps.borrow().promised[0];
+    let mut world = make(2 * first);
+    let ahead = world.seat(&generation()).unwrap();
+    for _ in 0..lead {
+        assert!(matches!(world.advance().unwrap(), Turn::Stepped { .. }));
+    }
+    let beside = world.seat(&generation()).unwrap();
+    for _ in 0..200 {
+        if let Turn::Finished { request, .. } = world.advance().unwrap() {
+            assert_eq!(request, if lead == 0 { beside } else { ahead });
+            break;
+        }
+    }
+    assert_eq!(world.serving.in_flight(), 1);
+    if importing {
+        let pending = world.waiting_prompt(&long_generation());
+        world.runtime.hold_import_for_test(2, Some(pending));
+        assert!(matches!(
+            world.seat(&long_generation()),
+            Err(ServingRefusal::PrefixPrefetching { .. })
+        ));
+    }
+    let opening = world.seat(&generation());
+    assert!(
+        matches!(opening, Err(ServingRefusal::KvPoolExhausted { .. })),
+        "the newcomer took the release: {opening:?}"
+    );
+    if importing {
+        world.runtime.hold_import_for_test(2, None);
+    }
+    let all = run_all(&mut world, 200);
+    assert_eq!(all.len(), 2);
+    assert_eq!(
+        all.iter().filter(|a| a.capacity_stop().is_some()).count(),
+        1
+    );
+    assert!(all.iter().any(|a| a.generated_tokens() == 24));
+    assert_eq!(
+        run_one(&mut world, &generation())
+            .unwrap()
+            .generated_tokens(),
+        24
+    );
+}
+
+#[test]
+fn an_extension_still_inside_its_margin_gets_the_release_first() {
+    top_up_before_opening(5, false);
+}
+
+#[test]
+fn a_moving_seat_names_only_its_own_request_at_a_release() {
+    top_up_before_opening(0, true);
+}
+
 /// **With no store nothing is swapped and the capacity stop stands** (ADR-0055 decision 5): every
 /// park is refused, so the short request is held to the capacity stop as before this change. (The
 /// victim floor itself is `the_victims_are_the_younger_decoding_seats_youngest_first`.)
@@ -25864,12 +26021,19 @@ fn a_full_tier_gives_its_oldest_image_for_the_next_pages_copy() {
 /// A world of two seats on an asynchronous device with a tier of one chunk below: `prompts` prompts seen once, published
 /// and no longer held by a seat, beside a live request, on a card with no block free past what they hold.
 fn first_turns_beside_a_live_request(prompts: usize) -> (ConcurrentWorld, Vec<u64>) {
+    copied_first_turns(prompts, false)
+}
+
+fn copied_first_turns(prompts: usize, small_promise: bool) -> (ConcurrentWorld, Vec<u64>) {
     let mut steps = ScriptedSteps::new(Vec::new())
         .holding(vec![vec![0; 64]; 2])
         .sharing_blocks()
         .budgeted(100_000);
     steps.reports_pool = true;
     steps.moves_async = true;
+    if small_promise {
+        steps = steps.declaring_minimum_chunk(1).strictly();
+    }
     let tiers = crate::prefix_tiers::TierBudgets::memory(crate::tier_moves::MOVE_CHUNK_BYTES);
     let mut world = ConcurrentWorld::over(steps.transferring()).expect("a world of two seats");
     (world.runtime.open_cache_tiers(tiers)).expect("the tiers open");
@@ -25886,6 +26050,10 @@ fn first_turns_beside_a_live_request(prompts: usize) -> (ConcurrentWorld, Vec<u6
         .expect("a prompt of its own is answered");
     }
     let published = share_words(&world, "publish");
+    if small_promise {
+        world.runtime = world.runtime.with_top_up(4, 2).speculating(false);
+        world.serving = swapping_driver(&world.runtime);
+    }
     world.seat(&generation()).expect("a live request");
     let live = world.serving.in_flight_slots()[0].1;
     let idle = tenta_executor::slot::RequestSlotId::new(1 - live.get());
@@ -26246,6 +26414,57 @@ fn copy_asked_to_yield() -> (ConcurrentWorld, u64, ServingRequest) {
     assert_eq!(share_words(&world, "give-up"), [(published[0], 0, 0)]);
     assert!(share_words(&world, "drop").is_empty());
     (world, published[0], asking)
+}
+
+/// A pending transfer can release the blocks of the next promise. That promise
+/// has not been granted until the last window has actually retired.
+#[test]
+fn a_writer_waits_for_the_blocks_of_a_cancelled_copy() {
+    let (mut world, published) = copied_first_turns(1, true);
+    let slot = world.serving.in_flight_slots()[0].1.get() as usize;
+    let promised = world.steps.borrow().promised[slot];
+    crate::ports::FlowRuntime::move_tiers(&world.runtime).unwrap();
+    assert_eq!(share_words(&world, "enqueue-export").len(), 1);
+    {
+        let mut steps = world.steps.borrow_mut();
+        let left = promised.saturating_sub(steps.held[slot]);
+        steps.budget = Some(steps.pool_used() + left);
+        steps.async_moves[0].3 = 80;
+    }
+    let mut waiting = false;
+    for _ in 0..15 {
+        let turn = world.advance().expect("a turn behind the copy");
+        let held = world.steps.borrow().held[slot];
+        assert!(
+            held <= promised,
+            "a writer spent {held} of {promised} positions"
+        );
+        if turn == Turn::Idle {
+            assert!(matches!(
+                world.serving.idle_business(),
+                crate::concurrent::IdleBusiness::Until(_)
+            ));
+            waiting = true;
+            break;
+        }
+    }
+    assert_eq!(share_words(&world, "give-up"), [(published[0], 0, 0)]);
+    assert!(waiting, "the next promise still depends on the busy copy");
+    world.steps.borrow_mut().async_moves[0].3 = 0;
+    crate::ports::FlowRuntime::move_tiers(&world.runtime).unwrap();
+    assert_eq!(share_words(&world, "drop").len(), 1);
+    let opening = world.seat(&generation());
+    assert!(
+        matches!(
+            opening,
+            Err(ServingRefusal::TierRoomComing { .. } | ServingRefusal::KvPoolExhausted { .. })
+        ),
+        "the newcomer took the blocks of the transfer: {opening:?}"
+    );
+    let all = run_all(&mut world, 100);
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].generated_tokens(), 24);
+    assert!(all[0].capacity_stop().is_none());
 }
 
 /// A request that needs a first turn's blocks can take them as soon as the
