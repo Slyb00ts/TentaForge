@@ -134,6 +134,7 @@ fn attention(places: &NanoSeatPlaces, prompt: PromptShape) -> AttentionShape {
         rows: prompt.rows.max(PromptShape::ROWS.rows),
         slices: prompt.slices,
         lanes: prompt.lanes,
+        most: usize::MAX,
         ring: false,
         units: prompt.codes.is_some(),
     }

@@ -13,7 +13,6 @@
 //! at that row is no snapshot ([`NanoGroup::stands_in_a_prompt`]), and the one that the next question goes on from is a state
 //! that the wide pass keeps on its way ([`NanoGroup::keeps_at`]).
 
-use super::places::{HEADS, record_bytes};
 use super::{NanoGroup, Rank};
 use crate::driver::{DeviceView, Event, PinnedBuffer};
 use crate::engine::EngineError;
@@ -38,11 +37,9 @@ impl NanoGroup {
         slot: usize,
         copy: impl Fn(&Rank, DeviceView<'_>, usize) -> Result<(), EngineError>,
     ) -> Result<PageCopy, EngineError> {
-        let bytes = record_bytes(HEADS / self.ranks.len());
         let mut ends: Vec<Event> = Vec::with_capacity(self.ranks.len());
         for (index, rank) in self.ranks.iter().enumerate() {
-            let state = rank.records.view(slot * bytes, bytes)?;
-            copy(rank, state, index * bytes)?;
+            copy(rank, rank.state(slot)?, index * rank.state)?;
             let end = rank.work.card().create_event()?;
             end.record(Some(&rank.stream))?;
             ends.push(end);
@@ -79,11 +76,11 @@ impl NanoGroup {
 
     /// The page that a slot's state makes, waited for.
     fn slot_page(&self, slot: usize) -> Result<Vec<u8>, EngineError> {
-        let bytes = record_bytes(HEADS / self.ranks.len());
         let mut page = vec![0; self.page_bytes()];
+        let bytes = page.len() / self.ranks.len();
         for (rank, part) in self.ranks.iter().zip(page.chunks_exact_mut(bytes)) {
             rank.stream.synchronize()?;
-            rank.records.view(slot * bytes, bytes)?.read(part)?;
+            rank.state(slot)?.read(part)?;
         }
         Ok(page)
     }
@@ -123,7 +120,10 @@ impl NanoGroup {
         page: &Arc<PinnedBuffer>,
     ) -> Result<PageCopy, EngineError> {
         self.admit_page(seat, page.len())?;
-        self.read_slot(self.kept_slot(seat, at)?, page)
+        let copy = self.read_slot(self.kept_slot(seat, at)?, page)?;
+        // the copy is queued, and whoever takes the slot's memory waits for the cards
+        self.seats()?.read(seat);
+        Ok(copy)
     }
 
     /// The page that [`Self::read_kept_page`] copies, waited for.
@@ -131,7 +131,9 @@ impl NanoGroup {
     /// # Errors
     /// As [`Self::read_kept_page`].
     pub(crate) fn kept_page(&self, seat: usize, at: usize) -> Result<Vec<u8>, EngineError> {
-        self.slot_page(self.kept_slot(seat, at)?)
+        let page = self.slot_page(self.kept_slot(seat, at)?)?;
+        self.seats()?.read(seat);
+        Ok(page)
     }
 
     /// Whether the state behind the seat's last row is the one that a longer prompt has there.
@@ -192,21 +194,18 @@ impl NanoGroup {
     /// As [`Self::read_page`].
     pub(crate) fn put_page(&self, seat: usize, page: &[u8]) -> Result<(), EngineError> {
         let slot = self.admit_page(seat, page.len())?;
-        let bytes = record_bytes(HEADS / self.ranks.len());
-        for (rank, part) in self.ranks.iter().zip(page.chunks_exact(bytes)) {
-            rank.records
-                .view(slot * bytes, bytes)?
-                .write_on(part, &rank.stream)?;
+        let parts = page.chunks_exact(page.len() / self.ranks.len());
+        for (rank, part) in self.ranks.iter().zip(parts) {
+            rank.state(slot)?.write_on(part, &rank.stream)?;
         }
         Ok(())
     }
 
     /// Copy the state of one slot to another on every card, behind what the cards were told.
     pub(super) fn copy_slot(&self, from: usize, to: usize) -> Result<(), EngineError> {
-        let bytes = record_bytes(HEADS / self.ranks.len());
         for rank in &self.ranks {
-            let [from, to] = [from, to].map(|slot| rank.records.view(slot * bytes, bytes));
-            from?.copy_to_async(&to?, &rank.stream)?;
+            let to = rank.state(to)?;
+            rank.state(from)?.copy_to_async(&to, &rank.stream)?;
         }
         Ok(())
     }

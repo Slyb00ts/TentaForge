@@ -64,7 +64,7 @@ pub(super) fn groups(weights: Int8Weights, row: &[u8], grid: &[u8]) -> Vec<Group
                 let codes = unit[2..].iter().map(|&c| i32::from(c.cast_signed()));
                 vec![(codes.collect(), half(unit, 0), 0.)]
             }
-            Int8Weights::Mxfp4Columns | Int8Weights::Mxfp4Tiles => {
+            Int8Weights::Mxfp4Columns | Int8Weights::Mxfp4Tiles | Int8Weights::Threads => {
                 unreachable!("a matrix laid anew has no rows")
             }
             Int8Weights::Spans => {
@@ -207,6 +207,33 @@ pub(super) fn blocks(row: &[f32]) -> Vec<([i32; 32], f32)> {
     let (spans, rest) = row.as_chunks::<128>();
     assert!(rest.is_empty(), "a row is whole spans");
     spans.iter().flat_map(span).collect()
+}
+
+/// A `Q8_0` matrix of `columns` in the order that the lanes of a warp take it.
+pub(super) fn threaded(bank: &[u8], columns: usize) -> Vec<u8> {
+    let stride = columns / 32 * 34;
+    let mut bytes = Vec::with_capacity(bank.len());
+    for rows in bank.chunks_exact(16 * stride) {
+        for stage in 0..columns / 128 {
+            let block = |row: usize, b: usize| &rows[row * stride + (4 * stage + b) * 34..][..34];
+            for (b, lane) in (0..4).flat_map(|b| (0..32).map(move |lane| (b, lane))) {
+                let (g, t) = (lane / 4, lane % 4);
+                for (at, row) in [4 * t, 4 * t + 2]
+                    .into_iter()
+                    .flat_map(|at| [(at, g), (at, g + 8)])
+                {
+                    let codes = &block(row, b)[2..];
+                    bytes.extend([codes[at], codes[at + 16], codes[at + 1], codes[at + 17]]);
+                }
+            }
+            for (g, b) in (0..8).flat_map(|g| (0..4).map(move |b| (g, b))) {
+                for row in [g, g + 8] {
+                    bytes.extend(&block(row, b)[..2]);
+                }
+            }
+        }
+    }
+    bytes
 }
 
 /// The copy of a `Q8_0` matrix of `columns` with one scale for 128 of them.

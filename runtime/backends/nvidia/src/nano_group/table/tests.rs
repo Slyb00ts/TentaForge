@@ -17,12 +17,7 @@ fn share(ranks: usize, rank: usize) -> Share {
     let next = std::cell::Cell::new(1_u64 << 44);
     let place = |bytes: usize| next.replace(next.get() + bytes as u64);
     let matrix = |rows: usize, columns: usize, fp4: bool| {
-        let mut matrix = Matrix {
-            at: 0,
-            rows,
-            tiles: columns / TILE,
-            fp4,
-        };
+        let mut matrix = Matrix::new(0, [rows, columns / TILE], fp4);
         matrix.at = place(matrix.bytes());
         matrix
     };
@@ -40,8 +35,7 @@ fn share(ranks: usize, rank: usize) -> Share {
         let heads = HEADS / ranks;
         let mixer = if sparse {
             Mixer::Sparse {
-                inputs: [256, 256, 128, QUERY_HEADS / ranks * CHANNELS]
-                    .map(|n| matrix(n, WIDTH, false)),
+                inputs: [256, 256, 128, QUERY_HEADS * CHANNELS].map(|n| matrix(n, WIDTH, false)),
                 output: parts(WIDTH, QUERY_HEADS * CHANNELS, false),
                 norm: place(1024),
                 queries: matrix(ASKED, WIDTH, false),
@@ -92,7 +86,7 @@ fn share(ranks: usize, rank: usize) -> Share {
 }
 
 fn tables(ranks: usize, rows: usize) -> Vec<Table> {
-    let work = Work::new(ranks, 1 << 14).unwrap();
+    let work = Work::new(ranks, 1 << 14, [0; 2]).unwrap();
     (0..ranks)
         .map(|rank| Table::new(&share(ranks, rank), &work, BASE, rows).unwrap())
         .collect()
@@ -102,14 +96,27 @@ fn op(job: &Job) -> u32 {
     job.word(field::OP) & 255
 }
 
-/// The flag that a job helps to raise, with the counter of the jobs that do and how many they are, and the flags that it waits for.
-fn raised(job: &Job) -> Option<[u32; 3]> {
+/// The flags that a job helps to raise, each with the card that sees it, and the counter of the jobs that do with how many they are,
+/// where it is not the job alone.
+type Raised = (Vec<(usize, u32)>, Option<[u32; 2]>);
+
+fn raised(job: &Job, ranks: usize) -> Option<Raised> {
+    let everywhere = |flag: u32| (0..ranks).map(|card| (card, flag)).collect();
+    if op(job) == Op::Tell as u32 {
+        // a card's lines lie in a region of its own, and the flag goes with them
+        let (part, regions) = (job.word(field::A[1]), job.word(field::N[0]));
+        let flags = (0..ranks).map(|card| (card, part + card as u32 * regions));
+        return Some((flags.collect(), None));
+    }
     if op(job) == Op::Weigh as u32 {
-        return Some([field::A[3], field::N[2], field::N[3]].map(|at| job.word(at)));
+        let [flag, counter, jobs] = [field::A[3], field::N[2], field::N[3]].map(|at| job.word(at));
+        return Some((everywhere(flag), Some([counter, jobs])));
     }
     let product = [Op::ProductQ8 as u32, Op::ProductFp4 as u32].contains(&op(job));
-    (product && job.word(field::N[4]) == leave::SENT)
-        .then(|| [field::A[5], field::N[8], field::N[9]].map(|at| job.word(at)))
+    (product && job.word(field::N[4]) == leave::SENT).then(|| {
+        let [flag, counter, jobs] = [field::A[5], field::N[8], field::N[9]].map(|at| job.word(at));
+        (everywhere(flag), Some([counter, jobs]))
+    })
 }
 
 fn awaited(job: &Job) -> Vec<u32> {
@@ -131,7 +138,7 @@ fn no_job_waits_for_a_later_one_of_its_card_and_all_cards_come_to_the_end() {
             assert!(tables.iter().all(|t| t.exchanges == tables[0].exchanges));
             let mut flags = BTreeSet::new();
             let mut next = vec![0; ranks];
-            let mut counters: Vec<_> = tables.iter().map(|t| vec![0_u32; t.counters]).collect();
+            let mut counters: Vec<_> = tables.iter().map(|t| t.counters.clone()).collect();
             loop {
                 let before = next.clone();
                 for (rank, table) in tables.iter().enumerate() {
@@ -143,16 +150,20 @@ fn no_job_waits_for_a_later_one_of_its_card_and_all_cards_come_to_the_end() {
                         let exchange = job.word(field::EXCHANGE);
                         if !awaited(job)
                             .into_iter()
-                            .all(|flag| flags.contains(&(exchange, flag)))
+                            .all(|flag| flags.contains(&(rank, exchange, flag)))
                         {
                             break;
                         }
-                        if let Some([flag, counter, jobs]) = raised(job) {
-                            let count = &mut counters[rank][counter as usize];
-                            *count += 1;
-                            assert!(*count <= jobs, "a job of another part");
-                            if *count == jobs {
-                                assert!(flags.insert((exchange, flag)), "a flag raised twice");
+                        if let Some((raises, counts)) = raised(job, ranks) {
+                            let last = counts.is_none_or(|[counter, jobs]| {
+                                let count = &mut counters[rank][counter as usize];
+                                *count += 1;
+                                assert!(*count <= jobs, "a job of another part");
+                                *count == jobs
+                            });
+                            for (card, flag) in raises.into_iter().filter(|_| last) {
+                                let new = flags.insert((card, exchange, flag));
+                                assert!(new, "a flag raised twice");
                             }
                         }
                         counters[rank][job.word(field::DONE) as usize] += 1;
@@ -170,8 +181,8 @@ fn no_job_waits_for_a_later_one_of_its_card_and_all_cards_come_to_the_end() {
     }
 }
 
-/// The prediction head's passes are chains of their own: one that answers has a layer's exchanges and no jobs of a choice, and one
-/// whose rows only go into their rings tells nobody.
+/// The prediction head's passes are chains of their own: one that answers has a layer's exchanges, that of a choice's scores among
+/// them and none of slices, for its cache lies whole on every card, and one whose rows only go into their rings tells nobody.
 #[test]
 fn a_head_has_a_layer_and_waits_for_nobody_where_it_only_reads() {
     for ranks in GROUPS {
@@ -180,22 +191,22 @@ fn a_head_has_a_layer_and_waits_for_nobody_where_it_only_reads() {
             let routed = layer.feed.as_ref().and_then(|feed| feed.routed.as_ref());
             matches!(layer.mixer, Mixer::Sparse { .. }) && routed.is_some()
         };
+        let mut layer = model.layers.iter().find(sparse).unwrap().clone();
+        if let Mixer::Sparse { inputs, .. } = &mut layer.mixer {
+            // a card of the head attends with its own heads
+            inputs[3].rows /= ranks;
+        }
         let own = Share {
-            layers: vec![model.layers.iter().find(sparse).unwrap().clone()],
+            layers: vec![layer],
             ..model
         };
-        let matrix = Matrix {
-            at: 1 << 50,
-            rows: WIDTH,
-            tiles: 2 * WIDTH / TILE,
-            fp4: false,
-        };
+        let matrix = Matrix::new(1 << 50, [WIDTH, 2 * WIDTH / TILE], false);
         let join = Join {
             gains: [1 << 51, 1 << 52],
             matrix,
         };
-        let work = Work::new(ranks, 1 << 14).unwrap();
-        for (answers, exchanges) in [(true, 3), (false, 0)] {
+        let work = Work::new(ranks, 1 << 14, [0; 2]).unwrap();
+        for (answers, exchanges) in [(true, 4), (false, 0)] {
             let table = Table::head(&own, &join, &work, BASE, 5, answers).unwrap();
             assert_eq!(table.exchanges, exchanges);
             assert_eq!(table.cut > 0, answers);
@@ -261,13 +272,74 @@ fn a_pass_multiplies_every_matrix_once() {
 /// What a pass costs in jobs: it is what the launch pays for whether a row is there or not.
 #[test]
 fn a_row_of_experts_is_most_of_a_pass() {
-    for (ranks, rows, most) in [(4, 1, 70_000), (4, 32, 700_000), (2, 1, 120_000)] {
+    for (ranks, rows, most) in [(4, 1, 75_000), (4, 32, 750_000), (2, 1, 125_000)] {
         let jobs = tables(ranks, rows)[0].jobs.len();
         assert!(
             jobs < most,
             "{jobs} jobs on one of {ranks} cards for {rows} rows"
         );
     }
+}
+
+/// The passes of a card share their jobs: together they have hardly more than the widest one, and each has its own in their order.
+#[test]
+fn the_passes_of_a_card_have_their_jobs_once() {
+    let work = Work::new(4, 1 << 20, [0; 2]).unwrap();
+    let share = share(4, 1);
+    let tables: Vec<_> = crate::nano_group::PASSES
+        .iter()
+        .map(|&rows| Table::new(&share, &work, BASE, rows).unwrap())
+        .collect();
+    let mut book = JobBook::default();
+    let lists: Vec<_> = tables.iter().map(|table| book.take(table)).collect();
+    for (table, list) in tables.iter().zip(&lists) {
+        let own = list.iter().map(|&number| &book.jobs[number as usize]);
+        assert!(own.eq(&table.jobs), "{} jobs", table.jobs.len());
+    }
+    let widest = tables.last().unwrap().jobs.len();
+    let apart = tables.iter().map(|table| table.jobs.len() * JOB);
+    let lists = tables.iter().map(JobBook::list_bytes).sum::<usize>();
+    eprintln!(
+        "{} jobs, {widest} in the widest pass: {} MB and lists of {} MB, each pass for itself {} MB",
+        book.jobs.len(),
+        book.bytes() / 1_000_000,
+        lists / 1_000_000,
+        apart.sum::<usize>() / 1_000_000
+    );
+    assert!(book.jobs.len() < widest * 11 / 10);
+    assert!(book.bytes() + lists < 110_000_000);
+}
+
+/// Rows whose scores do not fit together go to passes of their own, in their order, and one row has room at any depth.
+#[test]
+fn the_scores_of_every_pass_have_room() {
+    for (window, prompt) in [(1 << 20, 0), (1 << 20, 60 << 20), (200_000, 0), (4096, 0)] {
+        let work = Work::new(4, window, [512, prompt]).unwrap();
+        let seen = work.seen;
+        let lines = |rows: &[usize]| rows.iter().map(|&n| score_lines(n)).sum::<usize>();
+        assert!(seen.lines >= score_lines(window) && seen.rows > 0);
+        assert!(seen.slice(0)[0] >= work.prompt + 512);
+        assert!(seen.slice(SLICES - 1)[0] + seen.apart() <= work.bytes);
+        assert!(SLICES * seen.apart() <= SCORE_ROOM.max(prompt));
+        let deep = |row: usize| match row % 3 {
+            0 => window,
+            1 => 2048,
+            _ => window / 2 + row,
+        };
+        for sees in [vec![window; 64], (0..64).map(deep).collect::<Vec<_>>()] {
+            let passes = work.passes(sees.iter().copied());
+            assert!(passes.len() <= work.most_passes(64), "{passes:?}");
+            assert_eq!(passes.iter().map(Range::len).sum::<usize>(), 64);
+            assert!(passes.is_sorted_by(|a, b| a.end == b.start));
+            for pass in passes {
+                assert!(pass.len() <= MOST_ROWS && lines(&sees[pass]) <= seen.lines);
+            }
+        }
+        // a round of clients that all have short texts is cut by its rows alone
+        assert_eq!(work.passes([2000; 40]), [0..32, 32..40]);
+    }
+    let served = Work::new(4, 1 << 20, [0; 2]).unwrap().seen;
+    assert_eq!((served.rows, SLICES * served.apart()), (16, SCORE_ROOM));
 }
 
 /// A job of one row divides by that row's root mean square: two rows never read the same energies.
@@ -303,9 +375,17 @@ fn a_pass_without_a_choice_has_all_that_its_jobs_wait_for() {
             cuts.any(|&first| (first..first + table.cut).contains(&index))
         };
         assert!(table.cut > 0 && table.cuts.is_sorted());
-        let mut counters = vec![0_u32; table.counters];
+        let mut counters = table.counters.clone();
         for (index, job) in table.jobs.iter().enumerate() {
-            let choice = [Op::Ask, Op::Scan, Op::Mark, Op::Settle, Op::List];
+            let choice = [
+                Op::Ask,
+                Op::Scan,
+                Op::Count,
+                Op::Mark,
+                Op::Settle,
+                Op::List,
+                Op::Deal,
+            ];
             let kind = choice.iter().any(|&kind| op(job) == kind as u32);
             assert!(!kind || chosen(index));
             if chosen(index) {

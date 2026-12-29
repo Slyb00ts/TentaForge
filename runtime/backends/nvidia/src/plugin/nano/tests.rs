@@ -29,6 +29,26 @@ fn plan_with(more: &[Role]) -> Vec<Role> {
     [&cache_pair(), more].concat()
 }
 
+/// A follower has 30 bytes less than the first card. A loan must leave
+/// 40 bytes of promised work on each of them, including the follower.
+#[test]
+fn a_follower_keeps_the_same_room_for_promises() {
+    let own: Vec<_> = (0..4)
+        .map(|_| {
+            Arc::new(
+                tenta_cache::device_ledger::DeviceLedger::new()
+                    .account(100, 1)
+                    .unwrap(),
+            )
+        })
+        .collect();
+    own[2].mapped(own[2].request(30).unwrap());
+    assert_eq!(group_loan(&own, 60), 30);
+    assert_eq!(group_loan(&own, 30), 0);
+    assert_eq!(group_loan(&own[..1], 60), 60);
+    assert_eq!(group_loan(&[], 60), 60);
+}
+
 /// Up to 128 seats of 1 to 1,048,576 positions, their pool whole or under the byte budget.
 #[test]
 fn a_workspace_the_engine_does_not_serve_is_refused_by_name() {
@@ -113,7 +133,68 @@ fn a_small_pool_binds_the_window_that_was_priced() {
     let window = usize::try_from(WINDOW).unwrap() / BLOCK;
     for (cards, shared) in [(1, false), (4, false), (4, true)] {
         let places = bound_places(&limits, cards, shared, false);
+        // a block of a group holds the positions of as many as it has cards
+        let window = if shared { window / cards } else { window };
         assert_eq!((places.window, places.blocks), (window, limits.pool_blocks));
+    }
+}
+
+/// A whole pool over the cards of a group holds the window of every seat, also a window that is no multiple of the group's
+/// block, and a smaller one no more than the host has priced.
+#[test]
+fn a_whole_pool_over_n_cards_holds_the_window_of_every_seat() {
+    // 129 blocks of the host a seat, 33 of a group of four and 65 of a pair
+    let of = |pool_kind, pool_value| {
+        let policy = Policy {
+            seats: 4,
+            selected_context: 2_064,
+            ..policy(pool_kind, pool_value)
+        };
+        (limits(&policy).unwrap(), policy)
+    };
+    let pool =
+        |(limits, policy): &(EngineLimits, Policy), cards| group_pool_blocks(limits, policy, cards);
+    let whole = of(Policy::POOL_WHOLE, 0);
+    assert_eq!((whole.0.max_blocks, whole.0.pool_blocks), (129, 516));
+    // the host cuts a fitted pool to whole blocks of the group a seat
+    let fitted = of(Policy::POOL_POSITIONS, 512 * BLOCK as u64);
+    for (cards, window) in [(2, 65), (4, 33)] {
+        assert_eq!(pool(&whole, cards), 4 * window);
+        assert_eq!(pool(&fitted, cards), 4 * window);
+    }
+    let short = of(Policy::POOL_POSITIONS, 480 * BLOCK as u64);
+    assert_eq!(pool(&short, 4), 120);
+    // never less than one window
+    let least = of(Policy::POOL_POSITIONS, 16 * BLOCK as u64);
+    assert_eq!(pool(&least, 4), 33);
+    // a card's byte budget: a block of the group costs a card what one of sixteen positions costs a card alone
+    for (cards, budget, blocks) in [(2, 60_000_000, 66), (4, 40_000_000, 129)] {
+        assert_eq!(pool(&of(Policy::POOL_ONE_BUDGET, budget), cards), blocks);
+    }
+    for (cards, window) in [(2, 65), (4, 33)] {
+        let wide = of(Policy::POOL_ONE_BUDGET, 1 << 32);
+        assert_eq!(pool(&wide, cards), 4 * window);
+    }
+}
+
+/// Compaction sends changed rows at byte offsets in the shared table, including its slack entry.
+#[test]
+fn a_relocated_row_reaches_the_same_seat_on_one_card_and_a_group() {
+    use crate::engine::pool_device::engine_row_of;
+    for (positions, ranks, stride) in [
+        (262_144, None, 65_540),
+        (262_144, Some(4), 16_388),
+        (2_064, Some(4), 136),
+    ] {
+        let limits = limits(&Policy {
+            seats: 2,
+            selected_context: positions,
+            ..policy(Policy::POOL_WHOLE, 0)
+        })
+        .unwrap();
+        let width = row_blocks(&limits, ranks);
+        let (seat, row) = engine_row_of(stride, &7_u32.to_le_bytes(), width).unwrap();
+        assert_eq!((seat, row.len(), row[0]), (1, width, 7));
     }
 }
 
@@ -199,6 +280,32 @@ fn a_plan_has_to_require_the_fp8_cache() {
     }
 }
 
+/// A group starts with a quote per card. The same role must survive both quotes,
+/// while a lone load and an integrated card still refuse it.
+#[test]
+fn the_first_quote_prices_the_groups_move_pool_without_granting_a_load() {
+    let pool = Role::request(
+        role::MOVE_POOL,
+        Role::REQUIRED,
+        Role::NATIVE,
+        [4 << 30, 0, 0, 0],
+    );
+    let plan = plan_with(&[pool]);
+    let quoted = resolve_working_set(&plan, RTX_3090, false).unwrap();
+    let group = group::resolve_group_plan(&plan).unwrap();
+    assert_eq!(quoted[2].parameters, pool.parameters);
+    assert_eq!(quoted[2].reason, Role::REASON_HONOURED);
+    assert_eq!(group[2].parameters, quoted[2].parameters);
+    assert_eq!(group[2].reason, quoted[2].reason);
+    assert!(resolve_plan(&plan, RTX_3090).is_err());
+    assert!(resolve_working_set(&plan, Some((12, 1)), true).is_err());
+    for parameters in [[0; 4], [4 << 30, 1, 0, 0]] {
+        let invalid = plan_with(&[Role { parameters, ..pool }]);
+        assert!(resolve_working_set(&invalid, RTX_3090, false).is_err());
+        assert!(group::resolve_group_plan(&invalid).is_err());
+    }
+}
+
 /// A required role the engine does not compute refuses the plan, and a preferred one falls back and says so.
 #[test]
 fn a_role_the_engine_does_not_compute_is_never_taken_silently() {
@@ -223,6 +330,18 @@ fn a_role_the_engine_does_not_compute_is_never_taken_silently() {
         assert_eq!(answer.parameters, [0; 4], "role {id}");
         assert_ne!(answer.reason, Role::REASON_HONOURED, "role {id}");
     }
+    // the prefixes of a tensor group move, over the host's registered memory
+    let pool = |bytes| {
+        Role::request(
+            role::MOVE_POOL,
+            Role::REQUIRED,
+            Role::NATIVE,
+            [bytes, 0, 0, 0],
+        )
+    };
+    let answer = group::resolve_group_plan(&plan_with(&[pool(1 << 30)])).unwrap()[2];
+    assert_eq!(answer.reason, Role::REASON_HONOURED);
+    assert_eq!(answer.parameters, [1 << 30, 0, 0, 0]);
     let computed = [
         (role::POOL_ACCOUNTING, [1, 0, 0, 0]),
         (role::PROMPT_PASS, [512, 0, 0, 0]),

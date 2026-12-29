@@ -7,19 +7,21 @@
 //! [`NanoSpan`] runs some layers on every card and [`NanoGroup`] every layer over a card's share of the matrices. The words
 //! are the same. A group says no to those that it has no part for.
 
-use crate::driver::{Card, DeviceBuffer, PinnedBuffer};
+use crate::driver::{Card, DeviceBuffer, GrowableBuffer, PinnedBuffer, Stream};
 use crate::engine::pages::PageTake;
 use crate::engine::{EngineError, PromptReturn};
 use crate::nano_arena::{
     HeadInput, HeadPick, NanoSpan, PageCopy, Readout, SeatRows, SpanRow, SpanRun,
 };
 use crate::nano_group::NanoGroup;
-use crate::nano_seats::{SeatMemory, block_bytes};
-use std::sync::{Arc, MutexGuard};
+use crate::nano_seats::block_bytes;
+use std::sync::Arc;
 use std::time::Duration;
+use tenta_cache::device_ledger::Account;
 use tenta_device::plugin::repr::SamplingParamsRepr;
 use tenta_execution_artifact::NanoMtpHead;
 use tenta_pool_runtime::head_drafts::HeadSeat;
+use tenta_pool_runtime::state_slots::StateSlots;
 use tenta_pool_runtime::transfer::CopyDirection;
 
 pub(crate) enum NanoCards {
@@ -36,6 +38,11 @@ pub(crate) const NANO_ROAD_REFUSED: &str = "NemoChonk Nano has no";
 /// What a group has no part for.
 fn none(what: &str) -> EngineError {
     EngineError(format!("{NANO_ROAD_REFUSED} {what} over a tensor group"))
+}
+
+/// A count of a group's slots, none where the group ended.
+fn slots(cards: &NanoGroup, count: impl FnOnce(&StateSlots) -> usize) -> usize {
+    cards.slots(count).unwrap_or(0)
 }
 
 /// A word that both kinds have, with the same arguments and the same answer.
@@ -72,12 +79,146 @@ impl NanoCards {
         matches!(self, Layers(_))
     }
 
-    pub(crate) fn memory(&self) -> MutexGuard<'_, SeatMemory> {
-        both!(self.memory())
+    /// The memory behind the cache of each card, for the pool that gives it. None where the cache is whole.
+    pub(crate) fn take_caches(&mut self) -> Vec<GrowableBuffer> {
+        match self {
+            Layers(cards) => cards.memory_mut().take_cache(),
+            Tensors(cards) => cards.take_caches(),
+        }
     }
 
-    pub(crate) fn memory_mut(&mut self) -> &mut SeatMemory {
-        both!(self.memory_mut())
+    /// Charge the records of each card to its account, those that it has among them.
+    pub(crate) fn attach(&mut self, accounts: &[Arc<Account>]) -> Result<(), EngineError> {
+        match self {
+            Layers(cards) => {
+                let own = accounts.first().ok_or("no account of a Nano card")?;
+                Ok(cards.memory_mut().attach(own)?)
+            }
+            Tensors(cards) => cards.attach(accounts),
+        }
+    }
+
+    /// How many of these seats have no record.
+    pub(crate) fn records_missing(&self, seats: &[usize]) -> usize {
+        let has = |seat: usize| match self {
+            Layers(cards) => cards.memory().records().page(seat).is_some(),
+            Tensors(cards) => cards.holds(seat),
+        };
+        seats.iter().filter(|&&seat| !has(seat)).count()
+    }
+
+    /// How many of so many seats may still take a record, by the count alone.
+    pub(crate) fn records_free(&self, seats: usize) -> usize {
+        match self {
+            Layers(cards) => cards.memory().records().free_pages(),
+            Tensors(cards) => seats.saturating_sub(slots(cards, StateSlots::seats)),
+        }
+    }
+
+    /// The records with memory that no seat has. A group counts its own in [`Self::takes_map_bytes`] alone.
+    pub(crate) fn records_spare(&self) -> usize {
+        match self {
+            Layers(cards) => cards.memory().records().spare_pages(),
+            Tensors(_) => 0,
+        }
+    }
+
+    /// The bytes that a seat which comes first takes for its record: over every stage, or on each card of a group, with the
+    /// slots that its work needs beside it.
+    pub(crate) fn record_bytes(&self) -> u64 {
+        match self {
+            Layers(cards) => cards.memory().records().page_bytes(),
+            Tensors(cards) => StateSlots::most(1, 0) as u64 * cards.slot_bytes(),
+        }
+    }
+
+    /// The bytes that go back with the record of the seat.
+    pub(crate) fn bytes_of(&self, seat: usize) -> u64 {
+        match self {
+            Layers(cards) => {
+                let memory = cards.memory();
+                let held = memory.records().page(seat);
+                held.map_or(0, |_| memory.records().page_bytes())
+            }
+            Tensors(cards) if cards.holds(seat) => {
+                slots(cards, StateSlots::of_one_seat) as u64 * cards.slot_bytes()
+            }
+            Tensors(_) => 0,
+        }
+    }
+
+    /// The bytes that the records of the seats of `promised` still map.
+    pub(crate) fn records_wanted(&self, promised: &[usize]) -> u64 {
+        match self {
+            Layers(cards) => {
+                let memory = cards.memory();
+                let records = memory.records();
+                records.records_still_wanted(|seat| promised.contains(&seat))
+            }
+            Tensors(_) => self.takes_map_bytes(self.records_missing(promised)),
+        }
+    }
+
+    /// The bytes that the records have mapped on each card, none where they are whole, and those of a group's room for prompts.
+    pub(crate) fn records_mapped(&self) -> u64 {
+        match self {
+            Layers(cards) => cards.memory().mapped_bytes(),
+            Tensors(cards) => {
+                let records = slots(cards, StateSlots::mapped) as u64 * cards.slot_bytes();
+                records + cards.prompt_room()[0]
+            }
+        }
+    }
+
+    /// What a group's room for the prompts of seats that were promised so many positions takes of a card.
+    pub(crate) fn prompt_room_bytes(&self, promised: &[usize]) -> u64 {
+        match self {
+            Layers(_) => 0,
+            Tensors(cards) => cards.prompt_room_bytes(promised),
+        }
+    }
+
+    /// The bytes of a card that this room has, and those of them that a prompt which stands may not lose.
+    pub(crate) fn prompt_room(&self) -> [u64; 2] {
+        match self {
+            Layers(_) => [0; 2],
+            Tensors(cards) => cards.prompt_room(),
+        }
+    }
+
+    /// Give this room so many bytes, or take what is past them back. `false`: a card has no place for them.
+    pub(crate) fn size_prompt_room(&mut self, bytes: u64) -> Result<bool, EngineError> {
+        match self {
+            Layers(_) => Ok(true),
+            Tensors(cards) => cards.size_prompt_room(bytes),
+        }
+    }
+
+    /// The bytes that `takes` more records map.
+    pub(crate) fn takes_map_bytes(&self, takes: usize) -> u64 {
+        match self {
+            Layers(cards) => cards.memory().takes_map_bytes(takes),
+            Tensors(cards) => {
+                slots(cards, |table| table.missing(takes)) as u64 * cards.slot_bytes()
+            }
+        }
+    }
+
+    /// The bytes that the next record maps.
+    pub(crate) fn next_map_bytes(&self) -> u64 {
+        match self {
+            Layers(cards) => cards.memory().next_map_bytes(),
+            Tensors(cards) => {
+                slots(cards, StateSlots::missing_for_acquire) as u64 * cards.slot_bytes()
+            }
+        }
+    }
+
+    /// The next rows of a group may keep states in so many bytes of each card, which nobody was promised.
+    pub(crate) fn lends(&mut self, bytes: u64) {
+        if let Tensors(cards) = self {
+            cards.lends(bytes);
+        }
     }
 
     pub(crate) fn cache(&self) -> Option<&DeviceBuffer> {
@@ -89,10 +230,7 @@ impl NanoCards {
     }
 
     pub(crate) fn trim(&self) -> Result<usize, EngineError> {
-        match self {
-            Layers(cards) => cards.trim(),
-            Tensors(_) => Ok(0),
-        }
+        both!(self.trim())
     }
 
     pub(crate) fn idle(&self) -> Result<(), EngineError> {
@@ -196,7 +334,7 @@ impl NanoCards {
         both!(self.leave_prompt(seat))
     }
 
-    /// Make the room for rows that may be taken back, or give it back. A group has it from the load on.
+    /// Make the room for rows that may be taken back, or give it back. A group promises it to every seat with its record.
     pub(crate) fn tries(&mut self, on: bool) -> Result<(), EngineError> {
         match self {
             Layers(cards) => cards.tries(on),
@@ -379,8 +517,30 @@ impl NanoCards {
         both!(self.write_page(seat, from))
     }
 
+    /// The cards of a tensor group as the copies of its prefixes find them ([`NanoGroup::image_cards`]). The prefixes of a
+    /// span by layers stay on its cards.
+    pub(crate) fn image_cards(&self) -> impl Iterator<Item = (&Arc<Card>, &Stream, u64)> {
+        let group = match self {
+            Layers(_) => None,
+            Tensors(cards) => Some(cards),
+        };
+        group.into_iter().flat_map(|cards| cards.image_cards())
+    }
+
+    /// Where each card of a tensor group has its part of the seat's record.
+    pub(crate) fn record_spots(&self, seat: usize) -> Result<Vec<(u64, u64)>, EngineError> {
+        match self {
+            Layers(_) => Err("a prefix image over a span of Nano's layers".into()),
+            Tensors(cards) => cards.record_spots(seat),
+        }
+    }
+
     pub(crate) fn seat_bytes(&self, blocks: usize) -> usize {
-        self.page_bytes() + blocks * block_bytes(&crate::nano_arena::every_layer())
+        let cards = match self {
+            Layers(_) => 1,
+            Tensors(cards) => cards.ranks(),
+        };
+        self.page_bytes() + blocks * block_bytes(&crate::nano_arena::every_layer()) * cards
     }
 
     pub(crate) fn move_seat(

@@ -230,6 +230,16 @@ pub(crate) trait StepEngine {
     fn table_block_positions(&self) -> usize {
         crate::engine::CUDA_POOL_BLOCK_POSITIONS as usize
     }
+    /// **The blocks of the host's count in one of the table's**: one, but on a group whose wider blocks the host does not
+    /// know from the model's shape. Every count of blocks that leaves [`ServedModel`] is times this.
+    fn host_blocks(&self) -> usize {
+        1
+    }
+    /// Equal device accounts behind this pool. Only the placement report adds
+    /// their holdings. A seat is priced against a single account.
+    fn pool_account_count(&self) -> usize {
+        1
+    }
     /// **The most rows one verify call takes on this engine** (ABI 84, `verify_call_rows`), before the served model's
     /// pass bounds it: the ABI's default, [`crate::engine::VERIFY_PASS_ROWS`], unless an engine runs a wider verify pass
     /// whose rows are each its plain step's bits.
@@ -1237,6 +1247,34 @@ pub(crate) trait StepEngine {
     fn card_transfer(&mut self) -> Option<crate::engine::transfer::CardLender<'_>> {
         None
     }
+    /// **The transfers of every card that this model's images move over, lent for one word**: [`Self::card_transfer`]'s, or
+    /// every rank's of a tensor group whose cards hold the same cache; `None` for an engine that moves none.
+    fn card_transfers(&mut self) -> Option<crate::engine::transfer_ranks::CardLenders<'_>> {
+        let card = self.card_transfer()?;
+        crate::engine::transfer_ranks::CardLenders::of(vec![card])
+    }
+    /// **Whether cached prefixes move between the cards and host memory where no seat has an image** (group 44's prefix words
+    /// alone: a NemoChonk Nano tensor group).
+    fn moves_prefixes_alone(&self) -> bool {
+        false
+    }
+    /// Discard state a failed import wrote directly into a seat's live record.
+    /// Engines that always clear the record at the next cold start need no
+    /// extra work. The caller has already drained every window of the chain.
+    ///
+    /// # Errors
+    /// The group can no longer guarantee a clean record.
+    fn discard_imported_state(&mut self, _seat: usize) -> Result<(), EngineError> {
+        Ok(())
+    }
+    /// The engine that the header of an image names.
+    fn image_engine(&self) -> u32 {
+        if self.snapshot_page_bytes() == 0 {
+            tenta_pool_runtime::transfer::ENGINE_DENSE
+        } else {
+            tenta_pool_runtime::transfer::ENGINE_MIXED
+        }
+    }
     /// **Which served models on the engine's card hold a step in flight** (the card's [`crate::driver::CardSteps`]),
     /// `None` for an engine whose word-end feed reaches no card's copy queue. Required, with no default: an engine that
     /// wraps others (`NvidiaResidentEngine`) left at a default would answer `None` for a card's engine, and the word-end
@@ -1274,7 +1312,8 @@ pub(crate) trait StepEngine {
     fn state_page_spots(&self, _slot: usize) -> Option<Vec<(u64, u64)>> {
         None
     }
-    /// **The ranges of the page seat `slot` takes for an image written into it** (taken where it holds none).
+    /// **The ranges of the page seat `slot` takes for an image written into it** (taken where it holds none), in the page's
+    /// order. Over several cards ([`Self::card_transfers`]) the ranges are one a card, in the order of the ranks.
     ///
     /// # Errors
     /// An engine with no recurrence, a slot outside the limits, or no page to take.
@@ -1317,6 +1356,30 @@ pub(crate) trait StepEngine {
     /// The granule slack the one-budget mode's arenas may hold past their blocks and pages; zero outside it.
     fn one_budget_fixed_slack(&self) -> u64 {
         0
+    }
+    /// **The next pass may keep what only saves work later in so many bytes of the one budget**, which no promise asks for:
+    /// states behind rows that may be taken back, and those a prompt keeps on its way. An engine that never does takes
+    /// nothing from it.
+    fn lend_spare_room(&mut self, bytes: u64) {
+        let _ = bytes;
+    }
+    /// **What of the one budget the room takes where the cards gather the caches of a prompt pass**, for seats that were promised
+    /// so many positions (`promised`, one a seat): zero for an engine whose passes read each cache where it lies.
+    fn prompt_room_bytes(&self, _promised: &[usize]) -> u64 {
+        0
+    }
+    /// The bytes that this room has, which [`Self::one_budget_state_mapped`] counts too, and those of them that a prompt pass
+    /// which stands may not lose.
+    fn prompt_room(&self) -> [u64; 2] {
+        [0; 2]
+    }
+    /// Gives this room so many bytes, or takes what is past them back, no less than a pass that stands has. `false`: the budget
+    /// has no place for them.
+    ///
+    /// # Errors
+    /// A driver refusal.
+    fn size_prompt_room(&mut self, _bytes: u64) -> Result<bool, EngineError> {
+        Ok(true)
     }
     /// **Why the engine's devices are lost** (a tensor group or a span fenced by a card that stopped), `None` while they run: every
     /// later word fails on the device, so a read of the seat's figures answers the loss too.
@@ -1437,8 +1500,8 @@ pub(crate) trait StepEngine {
     /// Bytes of the key and value blocks of `blocks` pool blocks.
     fn kv_image_bytes(&self, blocks: usize) -> u64;
     /// **One pool block's key bytes and value bytes in one cached layer**, in the cache's encoding (E4M3 rows with
-    /// their scales, or half precision): the figures a transfer image's header names, so an image of one encoding never
-    /// meets a seat of the other. Zero for an engine that exports no blocks.
+    /// their scales, or half precision). A divided block contributes one such
+    /// piece per rank to the header. Zero for an engine that exports no blocks.
     fn kv_block_bytes(&self) -> (u64, u64) {
         (0, 0)
     }
@@ -1581,7 +1644,8 @@ pub(crate) trait StepEngine {
     fn enable_verify(&mut self, lanes: usize) -> Result<(), EngineError>;
     /// **Seat `slot`'s promise stands (`drafting`) or ends, for its verify lane** (see [`Engine::verify_note_promise`]:
     /// ruling 3's lanes riding their seats' promises, switched off by `engine::VERIFY_LANES_ARE_RECORDS`); `true` and
-    /// nothing done for an engine whose passes take their lanes.
+    /// nothing done for an engine whose passes take their lanes. Nano protects the
+    /// idle slots credited to a seat that has yet to take its first state.
     fn verify_note_promise(&mut self, _slot: usize, _drafting: bool) -> bool {
         true
     }
@@ -3455,7 +3519,7 @@ impl<E: StepEngine> ServedModel<E> {
     /// starts a seat's drafter context (a prefix attached, an image or a parked seat brought back). The asynchronous and
     /// chained steps take no ring: an engine with a drafter never defers or chains a step. A tensor group's and a span's ranks
     /// hold no ring records of `P` (their rings are counted at attach) and answer no room. Where nothing is wanted nothing
-    /// moves.
+    /// moves. The room nobody was promised is named here too ([`Self::lend_spare_room`]), so that every pass hears of it.
     ///
     /// # Errors
     /// As [`make_ring_room_in`]: the give-back's refusal is the word's.
@@ -3463,6 +3527,7 @@ impl<E: StepEngine> ServedModel<E> {
         &mut self,
         slots: impl IntoIterator<Item = usize>,
     ) -> NvidiaResult<()> {
+        self.lend_spare_room();
         let in_flight = self.pool_in_flight();
         make_ring_room_in(&mut self.engine, &mut self.seats, in_flight, slots)
     }
@@ -3662,11 +3727,14 @@ impl<E: StepEngine> ServedModel<E> {
         // holds a record, so the context, never the request, gives way, as a ring does. The warm-up's seat keeps the short
         // (`warm_up_seat`): it halves its promise and measures its draft and verify passes beside a context (left out, it
         // measured no transient memory where those passes take 172 MB)
-        let mut lacking = if short.is_none() {
-            self.drafter_room_short()?
-        } else {
-            None
+        let beside = |served: &mut Self| {
+            let result = served.beside_room_short(seat);
+            if result.is_err() {
+                served.seats.reserve(seat, before)?;
+            }
+            result
         };
+        let mut lacking = if short.is_none() { beside(self)? } else { None };
         if lacking.is_some()
             && positions > 0
             && self.warm_up_seat != Some(seat)
@@ -3679,11 +3747,13 @@ impl<E: StepEngine> ServedModel<E> {
             && self.seats.cached_only() == 0
             && self.idle_record_bytes(seat) == 0
         {
-            self.engine.drafter_leave_out(seat, true);
-            eprintln!(
-                "tenta-backend-nvidia drafter_left_out seat={seat} positions={positions} reason=its-context-lacks-room"
-            );
-            lacking = self.drafter_room_short()?;
+            // (an engine whose prompts lack their room, and no drafter's context, has nothing to leave out)
+            if self.engine.drafter_leave_out(seat, true) {
+                eprintln!(
+                    "tenta-backend-nvidia drafter_left_out seat={seat} positions={positions} reason=its-context-lacks-room"
+                );
+                lacking = beside(self)?;
+            }
         }
         if let Some(lacking) = lacking {
             self.seats.reserve(seat, before)?;
@@ -3749,15 +3819,16 @@ impl<E: StepEngine> ServedModel<E> {
         Ok(short)
     }
 
-    /// **Whether the budget holds Gemma 4's drafter's contexts of the promised seats** (AMD's `drafter_room_short`): their
+    /// **Whether the budget holds what the promised seats need beside their blocks and records**: Gemma 4's drafter's contexts
+    /// (AMD's `drafter_room_short`) and the room that a tensor group gathers their prompts in ([`Self::prompt_room_wanted`]). The
     /// bytes still wanted are mapped now where the budget has them (no pass maps them); where it does not, the free top
     /// key/value extents are given back for them (the records' own road, `give_back_kv_for`), and what is still short is
     /// answered as `(wanted, room)` blocks of the pool, for the host's room road. `None` where they fit, outside the one
-    /// budget, and without such a drafter.
+    /// budget, and where the engine needs neither.
     ///
     /// # Errors
     /// The device's refusal of an unmap of the give.
-    fn drafter_room_short(&mut self) -> NvidiaResult<BlocksShort> {
+    fn beside_room_short(&mut self, seat: usize) -> NvidiaResult<BlocksShort> {
         let Some(account) = self
             .budget
             .as_ref()
@@ -3766,7 +3837,7 @@ impl<E: StepEngine> ServedModel<E> {
             return Ok(None);
         };
         let promised = self.seats.promised_positions();
-        let wanted = self.engine.drafter_contexts_wanted(&promised);
+        let wanted = self.engine.drafter_contexts_wanted(&promised) + self.prompt_room_wanted();
         if wanted == 0 || !self.seats.in_extents() {
             return Ok(None);
         }
@@ -3776,22 +3847,30 @@ impl<E: StepEngine> ServedModel<E> {
             let mut device = self.engine.pool_device(in_flight);
             self.seats
                 .shared_mut()
-                .give_back_kv_for(&mut device, wanted - free, 0, true)?;
+                .give_back_kv_for(&mut device, wanted, 0, true)?;
             free = tenta_pool_runtime::budget_free(Some(&account));
         }
-        if wanted <= free && self.engine.back_drafter_contexts(&promised) {
+        if wanted <= free
+            && self.engine.back_drafter_contexts(&promised)
+            && self.back_prompt_room()?
+        {
             return Ok(None);
         }
-        let wanted = self.engine.drafter_contexts_wanted(&promised);
+        let wanted = self.engine.drafter_contexts_wanted(&promised) + self.prompt_room_wanted();
         let free = tenta_pool_runtime::budget_free(Some(&account));
-        if wanted <= free {
-            return Ok(None);
-        }
-        let room = self.seats.free_blocks();
+        // The ledger sees the first card. A follower can still refuse, even with enough
+        // bytes here. Report a positive gap against this seat's growth, never the pool's
+        // entire free tail (the host treats a want past lone capacity as permanent).
         let block = self.seats.block_bytes().max(1);
-        Ok(Some((
-            room + usize::try_from((wanted - free).div_ceil(block)).unwrap_or(usize::MAX),
-            room,
+        let gap =
+            usize::try_from(wanted.saturating_sub(free).div_ceil(block)).unwrap_or(usize::MAX);
+        let held = self.seats.held_blocks(seat);
+        let asked = self.seats.promised_blocks(seat).saturating_sub(held);
+        Ok(Some(tenta_pool_runtime::SeatPool::short_of_records(
+            asked,
+            held,
+            gap,
+            self.seats.block_limit(),
         )))
     }
 
@@ -4269,7 +4348,7 @@ impl<E: StepEngine> ServedModel<E> {
                 && self.warm_up_seat != Some(seat)
                 && self.engine.drafter_leave_out(seat, true)
             {
-                let _ = self.give_back_spare_drafter_records();
+                let _ = self.give_back_spares_beside();
                 let _ = self.hold_promises();
                 self.take_staging_windows(false, &writes, (0, self.seats.held(seat)))?;
                 if self.engine.staging_windows_mapped() > 0 {
@@ -4401,8 +4480,8 @@ impl<E: StepEngine> ServedModel<E> {
             struct_size: std::mem::size_of::<SeatReservationRepr>(),
             granted,
             prompt_word,
-            blocks_wanted: wanted,
-            blocks_available: available,
+            blocks_wanted: self.host_count(wanted),
+            blocks_available: self.host_count(available),
         })
     }
 
@@ -4483,7 +4562,7 @@ impl<E: StepEngine> ServedModel<E> {
         // **the drafter's spare records give their room back before a promise is short** (ruling 2's hysteresis: a ring
         // released stays mapped for the next take, never at a promise's cost; so do Gemma 4's drafter's context extents
         // and prompt slots a finished request left mapped)
-        if shortfall.is_some() && self.give_back_spare_drafter_records() {
+        if shortfall.is_some() && self.give_back_spares_beside() {
             shortfall = self.reserve_backed(seat, position(positions)?)?;
         }
         // **and so does the pass scratch** (the coordinator's design of 2026-12-08): its spare first, then, between
@@ -4625,6 +4704,17 @@ impl<E: StepEngine> ServedModel<E> {
             |served| served.not_verifying(index(slot)?),
             |served| served.truncate_held_seat(slot, positions),
         )
+        .map(|returned| self.host_count(returned))
+    }
+
+    /// A count of the table's blocks as the host counts them ([`StepEngine::host_blocks`]).
+    fn host_count(&self, blocks: u64) -> u64 {
+        blocks.saturating_mul(self.engine.host_blocks() as u64)
+    }
+
+    /// The table's blocks in the count that the host asks for: whole ones alone, because an answer past what it asked fences.
+    fn table_count(&self, blocks: u64) -> usize {
+        usize::try_from(blocks / self.engine.host_blocks() as u64).unwrap_or(usize::MAX)
     }
 
     /// [`Self::truncate_seat`]'s cut, once no group 44 chain holds the seat.
@@ -4682,6 +4772,7 @@ impl<E: StepEngine> ServedModel<E> {
     /// The drafter's spare rings count as such room (ruling 2's hysteresis: records no seat holds, given back on demand).
     fn idle_room_beside(&self, asking: usize) -> bool {
         self.engine.dflash_spare_ring_bytes() > 0
+            || self.prompt_room_spare() > 0
             || self.pass_scratch_spare_bytes() > 0
             || (0..self.taken.len()).any(|seat| {
                 seat != asking
@@ -4690,11 +4781,11 @@ impl<E: StepEngine> ServedModel<E> {
             })
     }
 
-    /// **Gives the drafter's spare records back to `P`** (ruling 2's hysteresis, ADR-0069 step 4b's serving part): its
-    /// spare rings, and Gemma 4's drafter's context extents no block holds and prompt slots no cut pass holds (its waiting
-    /// appends queued first). A ring a road releases for its bytes, or a promise about to be refused while spares hold
+    /// **Gives the spare records beside the seats back to `P`** (ruling 2's hysteresis, ADR-0069 step 4b's serving part): the
+    /// drafter's spare rings, Gemma 4's drafter's context extents no block holds and prompt slots no cut pass holds (its waiting
+    /// appends queued first), and what the room for prompts has past the promised ones ([`Self::prompt_room_spare`]). A ring a road releases for its bytes, or a promise about to be refused while spares hold
     /// the room, must see those bytes at its refit. Answers whether any came back; nothing outside the one budget.
-    fn give_back_spare_drafter_records(&mut self) -> bool {
+    fn give_back_spares_beside(&mut self) -> bool {
         if self.budget.is_none() {
             return false;
         }
@@ -4708,13 +4799,17 @@ impl<E: StepEngine> ServedModel<E> {
                 );
                 0
             });
-        rings + contexts > 0
+        let room = self.give_back_prompt_room().unwrap_or_else(|refused| {
+            eprintln!("tenta-backend-nvidia prompt_room_give_back=refused refusal={refused:?}");
+            false
+        });
+        rings + contexts > 0 || room
     }
 
-    /// **Every spare record goes back**: the drafter's spare records and the pass scratch a chunk run left mapped as the
+    /// **Every spare record goes back**: those beside the seats and the pass scratch a chunk run left mapped as the
     /// spare (`give_run_scratch`). A refused unmap of the scratch is said on stderr and counts nothing.
     fn give_back_spares(&mut self) -> bool {
-        let rings = self.give_back_spare_drafter_records();
+        let rings = self.give_back_spares_beside();
         let scratch = self
             .give_back_pass_scratch(false)
             .unwrap_or_else(|refused| {
@@ -4751,6 +4846,7 @@ impl<E: StepEngine> ServedModel<E> {
             .map(|seat| self.engine.seat_record_bytes(seat))
             .sum::<u64>()
             .saturating_add(self.engine.dflash_spare_ring_bytes())
+            .saturating_add(self.prompt_room_spare())
             .saturating_add(self.pass_scratch_spare_bytes())
     }
 
@@ -5045,10 +5141,10 @@ impl<E: StepEngine> ServedModel<E> {
         if !self.seats.card_spills() {
             return Ok(0);
         }
-        let blocks = usize::try_from(blocks).unwrap_or(usize::MAX);
+        let blocks = self.table_count(blocks);
         let moved = tenta_pool_runtime::SeatPool::spill_seat_on_word(self, seat, blocks);
         self.rename_spilled_blocks();
-        moved.map(|moved| moved as u64)
+        moved.map(|moved| self.host_count(moved as u64))
     }
 
     /// **ABI 59 group 28 `spill_prefix`**: up to `blocks` of the handle's card blocks that only prefix handles hold,
@@ -5073,7 +5169,7 @@ impl<E: StepEngine> ServedModel<E> {
         let Some(list) = self.shares.spillable(share) else {
             return Ok(0);
         };
-        let count = usize::try_from(blocks).unwrap_or(usize::MAX);
+        let count = self.table_count(blocks);
         let planned = {
             let (pool, mut device) = tenta_pool_runtime::SpillHost::spill_parts(self);
             pool.start_prefix_spill(&mut device, &list, count)?
@@ -5086,7 +5182,7 @@ impl<E: StepEngine> ServedModel<E> {
                 list.len()
             );
         }
-        Ok(planned.min(count) as u64)
+        Ok(self.host_count(planned.min(count) as u64))
     }
 
     /// **The prefix handles and the seat image being received renamed after the spills' commits** (the table's
@@ -5266,17 +5362,19 @@ impl<E: StepEngine> ServedModel<E> {
             // a drafting request maps its own ring at its first follow and keeps it, so the blocks it can ever hold are
             // one ring record short of the rest; the records of the seats with no promise (idle, the host's to retire)
             // are not counted against it
+            // nor is the room that its prompt is gathered in: the longer the request, the more of it is wanted
             let idle = self.idle_record_bytes(index(slot)?);
+            let room = self.engine.prompt_room()[0].saturating_sub(self.prompt_room_spare());
             let limit = budget
                 .block_limit(
                     self.engine
                         .one_budget_state_mapped()
-                        .saturating_sub(idle)
+                        .saturating_sub(idle.saturating_add(room))
                         .saturating_add(self.engine.one_budget_ring_record()),
                     self.engine.one_budget_fixed_slack(),
                 )
-                .max(self.seats.block_limit())
-                .min(pool_blocks);
+                .max(self.seats.block_limit());
+            let limit = self.blocks_beside_prompt_room(limit).min(pool_blocks);
             // a card whose `P` holds no streaming ring beside a step's write tail cannot stream: a request past its blocks
             // never fits (a 400 named by the host, not a 429 that waits for room that never comes)
             let tile = crate::emitter::kernels::paged_flash::PAGED_FLASH_ROWS;
@@ -5327,11 +5425,11 @@ impl<E: StepEngine> ServedModel<E> {
         // its backend half): `card_free` the card's free memory ([`Self::card_free_reported`]), `cache_bytes` the pool's mapped bytes (its
         // granules, the scratch blocks included) and the recurrent pages and drafter ring records mapped, which the host's
         // warm-up reads before and after
-        if self.budget.is_some()
-            && let Some(free) = self.card_free_reported()
-        {
-            report.card_free_present = 1;
-            report.card_free = free;
+        if self.budget.is_some() {
+            if let Some(free) = self.card_free_reported() {
+                report.card_free_present = 1;
+                report.card_free = free;
+            }
             // the card's free blocks as the shared room road counts them: the backed free blocks and what the budget can
             // still back past the promised seats' records
             let wanted = tenta_pool_runtime::RecordDemand::records_still_wanted(self, None, false);
@@ -5343,11 +5441,14 @@ impl<E: StepEngine> ServedModel<E> {
             ) as u64;
             // the stored blocks' lanes mapped on the card past the card's own granules, counted here once (the state's
             // records leave them out, `lanes_mapped_bytes`)
+            // The host apportions this sum back to the ranks. Even if the
+            // free-memory query fails, the mappings are known to the pool.
             report.cache_bytes = self
                 .engine
                 .pool_mapped_bytes(self.seats.block_bytes())
                 .saturating_add(self.engine.one_budget_state_mapped())
-                .saturating_add(self.seats.shared().stored_hold().backed);
+                .saturating_add(self.seats.shared().stored_hold().backed)
+                .saturating_mul(self.engine.pool_account_count() as u64);
         } else if self.engine.maps_its_own_pool() {
             // **a pool its engine maps on demand is what it has mapped** (the review of the GB10 VoxCPM2 series, finding
             // 4): the table's reach is no holding, and the host's `vram_parts` line takes this figure off the card's
@@ -5355,6 +5456,17 @@ impl<E: StepEngine> ServedModel<E> {
                 .engine
                 .pool_mapped_bytes(self.seats.block_bytes())
                 .saturating_add(self.engine.one_budget_state_mapped());
+        }
+        for blocks in [
+            &mut capacity.held_blocks,
+            &mut capacity.pool_blocks,
+            &mut report.blocks,
+            &mut report.free,
+            &mut report.store_blocks,
+            &mut report.store_free,
+            &mut report.leaving,
+        ] {
+            *blocks = self.host_count(*blocks);
         }
         Ok((capacity, report))
     }
@@ -6517,7 +6629,12 @@ impl<E: StepEngine> ServedModel<E> {
         &self,
         share: &PrefixShareRepr,
     ) -> NvidiaResult<PrefixHoldingRepr> {
-        self.shares.holding(&self.seats, share)
+        let held = self.shares.holding(&self.seats, share)?;
+        Ok(PrefixHoldingRepr {
+            handle_freeable: self.host_count(held.handle_freeable),
+            seat_freeable: self.host_count(held.seat_freeable),
+            ..held
+        })
     }
 
     /// **`set_snapshot_budget`** (group 29): a workspace word, the seat is admitted only.
@@ -7233,6 +7350,8 @@ mod tests {
 
     #[derive(Default)]
     struct FakeEngine {
+        pool_followers: usize,
+        unreadable_free: bool,
         /// How often the card was asked for its free memory (each answer one byte less than the one before).
         free_asked: std::cell::Cell<u64>,
         /// The card's record of the models with a step in flight, shared by the fake engines of one "card".
@@ -7269,6 +7388,15 @@ mod tests {
         drafter_cuts: Vec<(usize, usize)>,
         /// Seats whose request drafts nothing (`drafter_leave_out`): the fake drafter starts no context for them.
         left_out: std::collections::BTreeSet<usize>,
+        /// The room that nobody was promised, as each pass heard of it (`lend_spare_room`).
+        lent: Vec<u64>,
+        /// The room that prompts are gathered in: its bytes a position of the longest promise (zero: none), those it has, and
+        /// whether a pass stands in it.
+        room_a_position: u64,
+        room_mapped: u64,
+        room_stands: bool,
+        /// A later card may fail a prompt map even with bytes free on the first.
+        room_refusal: Option<Result<bool, EngineError>>,
         /// Seats promised undrafted (`state_draft`).
         undrafted: RefCell<std::collections::BTreeSet<usize>>,
         /// Whether the card answers a verify word no room for its shadows, and the seats that took one.
@@ -7939,8 +8067,53 @@ mod tests {
     }
 
     impl StepEngine for FakeEngine {
+        fn pool_account_count(&self) -> usize {
+            1 + self.pool_followers
+        }
+
+        fn lend_spare_room(&mut self, bytes: u64) {
+            self.lent.push(bytes);
+        }
+
+        fn prompt_room_bytes(&self, promised: &[usize]) -> u64 {
+            let longest = promised.iter().max();
+            longest.map_or(0, |&own| own as u64 * self.room_a_position)
+        }
+
+        fn prompt_room(&self) -> [u64; 2] {
+            let stands = if self.room_stands {
+                self.room_mapped
+            } else {
+                0
+            };
+            [self.room_mapped, stands]
+        }
+
+        fn size_prompt_room(&mut self, bytes: u64) -> Result<bool, EngineError> {
+            assert!(bytes >= self.prompt_room()[1], "a pass stands there");
+            if bytes > self.room_mapped
+                && let Some(result) = &self.room_refusal
+            {
+                return result.clone();
+            }
+            let account = self.account.as_ref().expect("the pool's account");
+            if bytes < self.room_mapped {
+                account.unmapped(self.room_mapped - bytes);
+            } else {
+                let Ok(grant) = account.request(bytes - self.room_mapped) else {
+                    return Ok(false);
+                };
+                account.mapped(grant);
+            }
+            self.room_mapped = bytes;
+            Ok(true)
+        }
+
         fn card_free_now(&self) -> Option<u64> {
             self.free_asked.set(self.free_asked.get() + 1);
+            if self.unreadable_free {
+                return None;
+            }
             Some(1_000_000 - self.free_asked.get())
         }
 
@@ -8209,6 +8382,7 @@ mod tests {
 
         fn one_budget_state_mapped(&self) -> u64 {
             self.rings_made
+                + self.room_mapped
                 + StepEngine::pass_scratch_mapped(self)
                 + self.seat_records.iter().sum::<u64>()
                 + self.drafter_ring_bytes
@@ -9790,17 +9964,226 @@ mod tests {
         );
     }
 
-    /// **A server that serves does not ask the driver for the card's free memory**: a report reads it before and after the
-    /// first request a workspace takes in (the host's warm-up), and states the last reading while a seat is promised and
-    /// from the second request on, between two requests too. **Mutations caught:** the driver asked in every report (a round
-    /// then waits for the driver's lock, seconds while another process's registered memory is given back), or whenever
-    /// nothing runs (the next request then waits for it).
+    /// **Every pass hears what of the budget nobody was promised** ([`StepEngine::lend_spare_room`]): `P` less what the pool has
+    /// mapped and what is held ahead for the promised seats' records, before the pass takes any of it, and it shrinks by the
+    /// next promise. A model without a byte budget hears nothing. **Mutation caught:** the call left out of
+    /// `make_ring_room`, or the promised records lent.
     #[test]
-    fn a_report_beside_a_promised_seat_asks_the_driver_nothing() {
+    fn a_pass_hears_of_the_room_that_nobody_was_promised() {
+        let ledger = tenta_cache::device_ledger::DeviceLedger::new();
+        let block = served_with_blocks(2, 10, 16, 8).seats().block_bytes();
+        let page = FakeEngine::default().state_page_bytes();
+        let mut served = served_on_one_budget(&ledger, (10, 8), 64 * block, page);
+        let account = served.engine.account.clone().expect("the pool's account");
+        let row = served.row_bytes();
+        let mut lent = Vec::new();
+        for (seat, blocks) in [(0, 6), (1, 2)] {
+            let answer = served.reserve_seat(seat, blocks * 16).expect("asked");
+            assert_eq!(answer.granted, 1);
+            assert!(account.held_ahead() > 0, "a record of the seat is to come");
+            let free = 64 * block - account.own_mapped() - account.held_ahead();
+            served
+                .execute_payload(true, &payload(seat, 0, &tokens(16)), row)
+                .expect("a chunk");
+            assert_eq!(served.engine.lent.pop(), Some(free), "seat {seat}");
+            lent.push(free);
+        }
+        assert!(lent[1] < lent[0], "{lent:?}");
+        let mut plain = served_with_blocks(2, 10, 16, 8);
+        plain
+            .execute_payload(true, &payload(0, 0, &tokens(16)), row)
+            .expect("a chunk");
+        assert!(plain.engine.lent.is_empty());
+    }
+
+    /// A loan's grant draws on the account's own hold first. On the next pass
+    /// that must not make the promised record look like spare money again.
+    #[test]
+    fn a_previous_loan_cannot_hide_a_promised_record() {
+        let ledger = tenta_cache::device_ledger::DeviceLedger::new();
+        let block = served_with_blocks(2, 12, 16, 8).seats().block_bytes();
+        let page = FakeEngine::default().state_page_bytes();
+        let mut served = served_on_one_budget(&ledger, (12, 8), 4 * block + 2 * page, page);
+        assert_eq!(served.reserve_seat(0, 16).unwrap().granted, 1);
+        let account = served.engine.account.clone().unwrap();
+        served.lend_spare_room();
+        assert_eq!(served.engine.lent.pop(), Some(page));
+        account.mapped(account.request(page).unwrap());
+        assert_eq!(account.held_ahead(), 0);
+        served.lend_spare_room();
+        assert_eq!(served.engine.lent.pop(), Some(0));
+        served.engine.acquire_state(0).unwrap();
+        assert_eq!(account.own_mapped(), 4 * block + 2 * page);
+    }
+
+    /// **A promise has the room that its prompt is gathered in** ([`StepEngine::prompt_room_bytes`]), out of the same bytes as its
+    /// blocks: `P` of 15 blocks, extents of four, half a block of room per block of the longest promise. A promise of 8 has 4 with it; what it
+    /// leaves goes back where two promises of 5 need it, and not while a pass stands in it; and a third request waits.
+    /// **Mutation caught:** the room left out of the promise, never given back, or taken from a pass that stands.
+    #[test]
+    fn a_promise_has_the_room_that_its_prompt_is_gathered_in() {
+        let ledger = tenta_cache::device_ledger::DeviceLedger::new();
+        let block = served_with_blocks(2, 10, 16, 8).seats().block_bytes();
+        let mut served = served_on_one_budget(&ledger, (12, 8), 15 * block, 0);
+        // Both seats already have records. Ten promised blocks take three extents.
+        assert_eq!(served.acquire_seat().unwrap().seat, 0);
+        assert_eq!(served.acquire_seat().unwrap().seat, 1);
+        served.engine.room_a_position = block / 32;
+        let granted = |served: &mut ServedModel<FakeEngine>, seat, blocks: u64| {
+            served
+                .reserve_seat(seat, blocks * 16)
+                .expect("asked")
+                .granted
+                == 1
+        };
+        assert!(granted(&mut served, 0, 8));
+        assert_eq!(served.engine.room_mapped, 4 * block);
+        assert_eq!(
+            (served.prompt_room_wanted(), served.prompt_room_spare()),
+            (0, 0)
+        );
+        served.release_seat(0).expect("released");
+        assert_eq!(served.prompt_room_spare(), 4 * block, "nobody's");
+        assert!(granted(&mut served, 0, 5));
+        served.engine.room_stands = true;
+        assert_eq!(served.prompt_room_spare(), 0, "a pass stands");
+        assert!(!granted(&mut served, 1, 5));
+        assert_eq!(served.engine.room_mapped, 4 * block);
+        served.engine.room_stands = false;
+        assert!(granted(&mut served, 1, 5));
+        assert_eq!(served.engine.room_mapped, 5 * block / 2);
+        assert!(!granted(&mut served, 1, 8), "past the pool");
+        assert_eq!(served.engine.room_mapped, 5 * block / 2);
+    }
+
+    /// The follower refuses a larger promise while the leader has plenty of room.
+    /// Both a temporary refusal and a hard error leave the old promise intact.
+    #[test]
+    fn a_follower_can_refuse_a_prompts_room() {
         let ledger = tenta_cache::device_ledger::DeviceLedger::new();
         let block = served_with_blocks(2, 10, 16, 8).seats().block_bytes();
         let mut served = served_on_one_budget(&ledger, (10, 8), 64 * block, 0);
+        served.engine.room_a_position = block / 32;
+        assert_eq!(served.reserve_seat(0, 32).unwrap().granted, 1);
+        let before = served.seats.promised_positions();
+        served.engine.room_refusal = Some(Ok(false));
+        let answer = served.reserve_seat(0, 64).unwrap();
+        assert_eq!(
+            (
+                answer.granted,
+                answer.blocks_wanted,
+                answer.blocks_available
+            ),
+            (0, 4, 3)
+        );
+        assert_eq!(served.seats.promised_positions(), before);
+        assert_eq!(served.engine.room_mapped, block);
+        assert!(served.account().unwrap().free() > block);
+        served.engine.room_refusal = Some(Err("follower map failed".into()));
+        assert!(matches!(
+            served.reserve_seat(0, 64),
+            Err(NvidiaRefusal::Driver { .. })
+        ));
+        assert_eq!(served.seats.promised_positions(), before);
+        assert_eq!(served.engine.room_mapped, block);
+        served.engine.room_refusal = None;
+        assert_eq!(served.reserve_seat(0, 64).unwrap().granted, 1);
+        assert_eq!(served.engine.room_mapped, 2 * block);
+    }
+
+    /// The second request fits by itself. A full extent and its neighbour's
+    /// promise may delay it, but the reply must not say it can never fit.
+    #[test]
+    fn prompt_pressure_reports_the_seats_growth_and_only_the_gap() {
+        let ledger = tenta_cache::device_ledger::DeviceLedger::new();
+        let block = served_with_blocks(2, 12, 16, 8).seats().block_bytes();
+        let mut served = served_on_one_budget(&ledger, (12, 8), 14 * block, 0);
+        served.engine.room_a_position = block / 32;
+        served.engine.acquire_state(0).unwrap();
+        served.engine.acquire_state(1).unwrap();
+        assert_eq!(served.reserve_seat(0, 4 * 16).unwrap().granted, 1);
+        let answer = served.reserve_seat(1, 5 * 16).unwrap();
+        assert_eq!(
+            (
+                answer.granted,
+                answer.blocks_wanted,
+                answer.blocks_available
+            ),
+            (0, 5, 4)
+        );
+        assert_eq!(served.seats.promised_positions(), [4 * 16, 0]);
+        served.release_seat(0).unwrap();
+        assert_eq!(served.reserve_seat(1, 5 * 16).unwrap().granted, 1);
+    }
+
+    /// Eight blocks of prompt room with two free must unmap two four-block
+    /// extents. Subtracting the free bytes twice would return only one.
+    #[test]
+    fn prompt_room_reclaims_the_full_requirement_beside_free_bytes() {
+        let ledger = tenta_cache::device_ledger::DeviceLedger::new();
+        let block = served_with_blocks(2, 12, 16, 8).seats().block_bytes();
+        let mut served = served_on_one_budget(&ledger, (12, 8), 14 * block, 0);
+        served.engine.acquire_state(0).unwrap();
+        assert_eq!(
+            tenta_pool_runtime::back_kv(&mut served, 12),
+            Ok(tenta_pool_runtime::Backing::Backed)
+        );
+        assert_eq!(served.account().unwrap().free(), 2 * block);
+        served.engine.room_a_position = block / 8;
+        assert_eq!(served.reserve_seat(0, 4 * 16).unwrap().granted, 1);
+        assert_eq!(served.engine.room_mapped, 8 * block);
+        assert_eq!(served.seats.block_limit(), 4);
+        assert_eq!(served.account().unwrap().own_mapped(), 12 * block);
+    }
+
+    /// A lone request has a record, whole extents and half a block of room per block.
+    /// Six blocks cost eight plus three, idle, beside a live seat and after its release.
+    /// **Mutation caught:** the room left out of the figure, or what stands of it counted twice.
+    #[test]
+    fn the_longest_request_counts_the_room_of_its_prompt() {
         let policy = WorkspacePolicyRepr {
+            struct_size: std::mem::size_of::<WorkspacePolicyRepr>(),
+            pool_kind: WorkspacePolicyRepr::POOL_POSITIONS,
+            pool_reserved: 0,
+            pool_value: 192,
+            weights_on_card_kind: 0,
+            weights_on_card_value: 0,
+            kv_in_host: 0,
+            seats: 2,
+            seats_reserved: 0,
+            selected_context: 128,
+            prefill_chunk_tokens: 16,
+        };
+        let longest = |served: &ServedModel<FakeEngine>| {
+            let (capacity, _) = served.seat_capacity(0, &policy).expect("figures");
+            capacity.pool_blocks
+        };
+        let ledger = tenta_cache::device_ledger::DeviceLedger::new();
+        let block = served_with_blocks(2, 10, 16, 8).seats().block_bytes();
+        let record = FakeEngine::default().state_page_bytes();
+        let mut small = served_on_one_budget(&ledger, (12, 8), 9 * block + record, record);
+        assert_eq!(longest(&small), 9);
+        small.engine.room_a_position = block / 32;
+        assert_eq!(longest(&small), 4, "a fifth block needs another extent");
+        assert_eq!(small.reserve_seat(0, 5 * 16).unwrap().granted, 0);
+        let ledger = tenta_cache::device_ledger::DeviceLedger::new();
+        let mut served = served_on_one_budget(&ledger, (12, 8), 11 * block + record, record);
+        served.engine.room_a_position = block / 32;
+        assert_eq!(longest(&served), 6);
+        for blocks in [4, 6, 2] {
+            assert_eq!(
+                served.reserve_seat(0, blocks * 16).expect("asked").granted,
+                1
+            );
+            assert_eq!(longest(&served), 6, "beside a promise of {blocks}");
+            served.release_seat(0).expect("released");
+            assert_eq!(longest(&served), 6, "behind a promise of {blocks}");
+        }
+        assert_eq!(served.reserve_seat(0, 7 * 16).expect("asked").granted, 0);
+    }
+
+    fn report_policy() -> WorkspacePolicyRepr {
+        WorkspacePolicyRepr {
             struct_size: std::mem::size_of::<WorkspacePolicyRepr>(),
             pool_kind: WorkspacePolicyRepr::POOL_POSITIONS,
             pool_reserved: 0,
@@ -9812,7 +10195,49 @@ mod tests {
             seats_reserved: 0,
             selected_context: 128,
             prefill_chunk_tokens: 16,
-        };
+        }
+    }
+
+    /// Dropping the physical counters must leave the group's actual holdings intact.
+    /// The host divides the report among ranks, including the state and prompt room.
+    #[test]
+    fn a_group_reports_the_maps_of_all_its_cards_even_without_a_free_reading() {
+        let block = served_with_blocks(2, 10, 16, 8).seats().block_bytes();
+        for accounts in [1, 2, 4] {
+            for unreadable in [false, true] {
+                let ledger = tenta_cache::device_ledger::DeviceLedger::new();
+                let mut served = served_on_one_budget(&ledger, (10, 8), 64 * block, 0);
+                served.engine.pool_followers = accounts - 1;
+                served.engine.unreadable_free = unreadable;
+                served.engine.card_maps = Some(0);
+                let read = |s: &ServedModel<FakeEngine>| {
+                    s.seat_capacity(0, &report_policy()).expect("figures").1
+                };
+                let empty = read(&served);
+                assert_eq!(empty.cache_bytes, 0);
+                assert_eq!(empty.card_free_present, u32::from(!unreadable));
+                served.engine.card_maps = Some(4);
+                served.engine.room_mapped = 512;
+                served.engine.rings_made = 128;
+                let held = read(&served);
+                assert_eq!(held.cache_bytes, (4 * block + 640) * accounts as u64);
+                assert_eq!(held.blocks, empty.blocks);
+                assert_eq!(held.card_free_present, u32::from(!unreadable));
+            }
+        }
+    }
+
+    /// **A server that serves does not ask the driver for the card's free memory**: a report reads it before and after the
+    /// first request a workspace takes in (the host's warm-up), and states the last reading while a seat is promised and
+    /// from the second request on, between two requests too. **Mutations caught:** the driver asked in every report (a round
+    /// then waits for the driver's lock, seconds while another process's registered memory is given back), or whenever
+    /// nothing runs (the next request then waits for it).
+    #[test]
+    fn a_report_beside_a_promised_seat_asks_the_driver_nothing() {
+        let ledger = tenta_cache::device_ledger::DeviceLedger::new();
+        let block = served_with_blocks(2, 10, 16, 8).seats().block_bytes();
+        let mut served = served_on_one_budget(&ledger, (10, 8), 64 * block, 0);
+        let policy = report_policy();
         let free = |served: &ServedModel<FakeEngine>| {
             let (_, report) = served.seat_capacity(0, &policy).expect("figures");
             assert_eq!(report.card_free_present, 1);

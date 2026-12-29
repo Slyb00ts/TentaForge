@@ -784,16 +784,23 @@ pub fn span_model(
     let nano = decoded.schedule_class == 7;
     if nano || shape.gdp != [0; 4] {
         use tenta_tensor_parallel::partition::AttentionLayout;
-        let pair = matches!(
-            groups,
-            [GroupFigures {
-                weights: 1..,
-                layout: AttentionLayout::Grid {
-                    key_groups: 1,
-                    slices: 2
-                }
-            }]
-        );
+        // A Nano grid has one key head. Each supported degree names that many
+        // sequence slices. Degree three keeps its index but has no placement.
+        let grid_at = |group: &GroupFigures, ranks| {
+            group.weights > 0
+                && group.layout
+                    == AttentionLayout::Grid {
+                        key_groups: 1,
+                        slices: ranks,
+                    }
+        };
+        let grid = match groups {
+            [two] => grid_at(two, 2),
+            [two, GroupFigures::UNSPLIT_DEGREE, four] => {
+                (*two == GroupFigures::UNSPLIT_DEGREE || grid_at(two, 2)) && grid_at(four, 4)
+            }
+            _ => false,
+        };
         // no group is a span by layers, and a size that the backend does not cut keeps its place without weights
         let whole = groups
             .iter()
@@ -801,10 +808,10 @@ pub fn span_model(
             && groups.last().is_none_or(|group| group.weights > 0);
         if !nano
             || *shape != tenta_device::plugin::repr::ModelShapeRepr::nemochonk_nano()
-            || !(pair || whole)
+            || !(grid || whole)
         {
             return Err(io::Error::other(
-                "GDP requires the Nano tensor pair and its grid, a group whose cards hold the whole cache, or a span by layers",
+                "GDP requires Nano with a two- or four-card sequence grid, a whole cache per card, or a span by layers",
             ));
         }
     }
@@ -1439,6 +1446,55 @@ mod tests {
         assert_eq!(plan(&shape, &[]).unwrap().served_degree, 1);
         assert!(plan(&shape, &[GroupFigures::UNSPLIT_DEGREE]).is_err());
         assert!(plan(&shape, &[pair, pair]).is_err());
+        let quarter = GroupFigures {
+            layout: AttentionLayout::Grid {
+                key_groups: 1,
+                slices: 4,
+            },
+            ..pair
+        };
+        let absent = GroupFigures::UNSPLIT_DEGREE;
+        for bad in [
+            [pair, pair, quarter],
+            [pair, absent, pair],
+            [quarter, absent, quarter],
+            [
+                pair,
+                absent,
+                GroupFigures {
+                    weights: 0,
+                    ..quarter
+                },
+            ],
+            [
+                pair,
+                absent,
+                GroupFigures {
+                    layout: AttentionLayout::Grid {
+                        key_groups: 2,
+                        slices: 2,
+                    },
+                    ..quarter
+                },
+            ],
+        ] {
+            assert!(plan(&shape, &bad).is_err(), "{bad:?}");
+        }
+        for two in [pair, absent] {
+            let model = plan(&shape, &[two, absent, quarter]).unwrap();
+            assert_eq!(model.served_degree, 4);
+            let declared = span_parallel_plan(
+                span_topology(&cards(&[32 << 30; 4]), None).unwrap(),
+                model,
+                ContextTarget {
+                    positions: 2048,
+                    seats: 1,
+                },
+                &Declared::TensorGroup(vec![0, 1, 2, 3]),
+            )
+            .unwrap();
+            assert_eq!(declared.replicas[0].stages[0].degree(), 4);
+        }
         // a group whose cards hold the whole cache, of the sizes that its backend cuts
         let whole = GroupFigures {
             layout: AttentionLayout::Whole,

@@ -10,11 +10,11 @@
 
 use super::load::{HeldHead, head_of, share_of_head};
 use super::places::{Join, Matrix, Share, VOCABULARY, WIDTH, Work};
-use super::table::Table;
+use super::table::{JobBook, Table};
 use super::{GroupRow, Kind, NanoGroup, PASSES, Pass, error};
 use crate::driver::DeviceBuffer;
 use crate::emitter::kernels::nano_chain::{
-    BLOCK_POSITIONS, JOB, LAYER_BLOCK, MOST_ROWS, ROW, RUN, row,
+    BLOCK_POSITIONS, LAYER_BLOCK, MOST_ROWS, ROW, RUN, TILE, row,
 };
 use crate::engine::EngineError;
 use crate::nano_arena::{Drafts, HeadInput, HeadPick, READOUT, Readout};
@@ -108,17 +108,18 @@ impl NanoGroup {
         let mut ranks = Vec::with_capacity(cards.len());
         for (held, rank) in head_of(head, image, &cards)?.into_iter().zip(&self.ranks) {
             let card = rank.work.card();
-            let lay = |answers: bool| {
-                let made = PASSES.into_iter().map(|rows| {
-                    let table = {
-                        let own = (&held.held.share, &held.join);
-                        head_table(own, &self.places, rank.work.address(), rows, answers)
-                    };
-                    Ok((rows, Pass::lay(&table?, card)?))
-                });
-                made.collect::<Result<BTreeMap<_, _>, EngineError>>()
+            let own = (&held.held.share, &held.join);
+            let table = |rows: usize, answers: bool| {
+                head_table(own, &self.places, rank.work.address(), rows, answers)
             };
-            let (asks, reads) = (lay(true)?, lay(false)?);
+            let table = &table;
+            let tables = [true, false].into_iter();
+            let tables =
+                tables.flat_map(|answers| PASSES.into_iter().map(move |rows| table(rows, answers)));
+            let passes = Pass::lay(card, tables)?;
+            let mut passes = PASSES.into_iter().cycle().zip(passes);
+            let asks = passes.by_ref().take(PASSES.len()).collect();
+            let reads = passes.collect();
             let rings = card.alloc(RINGS * RING * LAYER_BLOCK)?;
             rings.fill(0)?;
             let blocks = card.alloc(RINGS * 2 * RING * 4)?;
@@ -282,21 +283,19 @@ pub fn nano_group_head_bytes(head: &NanoMtpHead, ranks: usize) -> Result<u64, En
     let layout = NanoRankLayout::of_head_group(head, ranks).map_err(error)?;
     let own = layout.arena_bytes().iter().copied().max();
     // the output matrix is the model's, and no job's size asks where it lies
-    let output = Matrix {
-        at: 0,
-        rows: VOCABULARY / ranks,
-        tiles: WIDTH / 32,
-        fp4: false,
-    };
+    let output = Matrix::new(0, [VOCABULARY / ranks, WIDTH / TILE], false);
     let ((share, join), constants) = share_of_head(head, &layout, output)?;
-    let work = Work::new(ranks, READ_ROWS)?;
+    let work = Work::new(ranks, READ_ROWS, [0; 2])?;
     let mut bytes = vec![own.ok_or("a Nano head over no card")? as usize, constants];
     bytes.extend(BESIDE);
-    for rows in PASSES {
-        for answers in [true, false] {
+    let mut book = JobBook::default();
+    for answers in [true, false] {
+        for rows in PASSES {
             let table = head_table((&share, &join), &work, 0, rows, answers)?;
-            bytes.push(table.jobs.len() * JOB);
+            book.take(&table);
+            bytes.push(JobBook::list_bytes(&table));
         }
     }
+    bytes.push(book.bytes());
     Ok(bytes.into_iter().map(granules).sum())
 }

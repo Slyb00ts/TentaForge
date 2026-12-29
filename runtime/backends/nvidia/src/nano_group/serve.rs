@@ -4,20 +4,22 @@
 // Example: let picks = group.verify(&[SpanRun { seat, position, tokens: &[last, first, second] }])?; group.keep(&[(seat, 2)])?;
 // =============================================================================
 
-use super::places::{HEADS, KEPT_ROWS, VOCABULARY, record_bytes};
-use super::seats::Seats;
+use super::gather;
+use super::places::{HEADS, KEPT_ROWS, VOCABULARY, record_bytes, score_lines};
+use super::seats::{RunSlots, Seats};
 use super::wide::{Wide, WideRun};
 use super::{Best, GroupRow, NanoGroup, Rank};
-use crate::driver::{Card, DeviceBuffer};
+use crate::driver::{CLASS_GRANULE, Card, DeviceBuffer, GrowableBuffer};
 use crate::emitter::kernels::nano_chain::MOST_ROWS;
 use crate::emitter::kernels::nemochonk::block::MOST_RUNS;
-use crate::engine::EngineError;
 use crate::engine::pages::PageTake;
+use crate::engine::{EngineError, NO_STATE_PAGE_ROOM};
 use crate::nano_arena::{Readout, RowToken, SeatRows, SpanRow, SpanRun};
-use crate::nano_seats::SeatMemory;
 use std::ops::Range;
 use std::sync::{Arc, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
+use tenta_cache::device_ledger::Account;
+use tenta_pool_runtime::state_slots::StateSlots;
 
 /// A row whose sums the host may ask for: where they lie in a card's work, and what makes scores of them.
 #[derive(Clone, Copy)]
@@ -75,23 +77,55 @@ fn place_of(left: &[(usize, Readout)], index: usize) -> u64 {
     own.map_or(0, |(_, place)| place.at())
 }
 
-/// The passes of runs of so many rows: each run whole in one pass, in their order.
-fn passes_of(runs: &[usize]) -> Vec<Range<usize>> {
+/// The passes of runs of so many rows: each run whole in one pass, in their order. A pass has a slot for `most` of the runs
+/// that go over one.
+fn passes_of(runs: &[(usize, bool)], most: usize) -> Vec<Range<usize>> {
     let mut passes: Vec<Range<usize>> = Vec::new();
-    let mut held = MOST_ROWS;
-    for (index, &rows) in runs.iter().enumerate() {
+    let mut held = (MOST_ROWS, 0);
+    for (index, &(rows, over)) in runs.iter().enumerate() {
+        let over = usize::from(over);
         match passes.last_mut() {
-            Some(last) if held + rows <= MOST_ROWS => {
+            Some(last) if held.0 + rows <= MOST_ROWS && held.1 + over <= most => {
                 last.end += 1;
-                held += rows;
+                held = (held.0 + rows, held.1 + over);
             }
             _ => {
                 passes.push(index..index + 1);
-                held = rows;
+                held = (rows, over);
             }
         }
     }
     passes
+}
+
+/// The rows that ran a second time, because no slot was left for the state behind each of them.
+#[derive(Default)]
+pub(super) struct Again {
+    keeps: u64,
+    pub(super) rows: u64,
+    /// How many of the rows somebody has read of.
+    told: u64,
+}
+
+impl Again {
+    fn count(&mut self, rows: usize) {
+        self.keeps += 1;
+        self.rows += rows as u64;
+        if self.rows >= 2 * self.told.max(1) {
+            self.tell();
+        }
+    }
+
+    /// Say how many there were where that is news.
+    fn tell(&mut self) {
+        if self.rows > self.told {
+            self.told = self.rows;
+            eprintln!(
+                "tenta-backend-nvidia nano_rows_again keeps={} rows={}: the states behind them found no free memory",
+                self.keeps, self.rows
+            );
+        }
+    }
 }
 
 /// Where row `index` of a first pass stands in a window of so many positions: in one that a seat has, for the pass writes there.
@@ -138,15 +172,116 @@ impl NanoGroup {
         Ok(self.seats()?.pool())
     }
 
-    /// The host's account of the records.
-    pub(crate) fn memory(&self) -> MutexGuard<'_, SeatMemory> {
-        self.memory.lock().unwrap_or_else(PoisonError::into_inner)
+    /// The memory behind the cache of each card, for the pool that gives it. None where the cache is whole.
+    pub(crate) fn take_caches(&mut self) -> Vec<GrowableBuffer> {
+        std::mem::take(&mut self.caches)
     }
 
-    pub(crate) fn memory_mut(&mut self) -> &mut SeatMemory {
-        self.memory
-            .get_mut()
-            .unwrap_or_else(PoisonError::into_inner)
+    /// The bytes of a slot of the recurrent states on one card.
+    pub(crate) fn slot_bytes(&self) -> u64 {
+        self.ranks.first().map_or(0, |rank| rank.slot as u64)
+    }
+
+    /// What `read` says of the slots of the recurrent states.
+    pub(crate) fn slots<T>(&self, read: impl FnOnce(&StateSlots) -> T) -> Result<T, EngineError> {
+        Ok(read(self.seats()?.table()))
+    }
+
+    pub(crate) fn holds(&self, seat: usize) -> bool {
+        self.seats().is_ok_and(|seats| seats.holds(seat))
+    }
+
+    /// Keep the slots credited to a promised seat until its first step or cancellation.
+    pub(crate) fn promise(&mut self, seat: usize, promised: bool) {
+        self.seats_mut().promise(seat, promised);
+    }
+
+    /// Charge the slots and the room of each card to its account.
+    pub(crate) fn attach(&mut self, accounts: &[Arc<Account>]) -> Result<(), EngineError> {
+        self.seats_mut().memory_mut().attach(accounts)?;
+        if let Some(wide) = &mut self.wide {
+            wide.rooms_mut().attach(accounts)?;
+        }
+        Ok(())
+    }
+
+    /// What the room for the prompts of seats that were promised so many positions takes of a card.
+    pub(crate) fn prompt_room_bytes(&self, promised: &[usize]) -> u64 {
+        let (Some(wide), Ok(seats)) = (&self.wide, self.seats()) else {
+            return 0;
+        };
+        let blocks = gather::wanted(promised, wide.most(), seats.block());
+        if blocks == 0 {
+            return 0;
+        }
+        wide.rooms().bytes(blocks) as u64
+    }
+
+    /// The bytes of a card that the room has, and those that a call which stands may not lose.
+    pub(crate) fn prompt_room(&self) -> [u64; 2] {
+        let mapped = self.wide.as_ref().map_or(0, |wide| wide.rooms().mapped());
+        let stands = self
+            .call
+            .as_ref()
+            .is_some_and(|call| !call.stands.is_empty());
+        [mapped as u64, if stands { mapped as u64 } else { 0 }]
+    }
+
+    /// Give the room so many bytes of every card, or take what is past them back. `false`: a card has no place for them.
+    ///
+    /// # Errors
+    /// Fewer than a call that stands has, before any work, or a card's refusal.
+    pub(crate) fn size_prompt_room(&mut self, bytes: u64) -> Result<bool, EngineError> {
+        if bytes < self.prompt_room()[1] {
+            return Err("a Nano room that a prompt stands in".into());
+        }
+        let result = match &mut self.wide {
+            Some(wide) => wide.size_room(bytes as usize),
+            None => Ok(bytes == 0),
+        };
+        self.or_lost(result)
+    }
+
+    /// Let the room hold so many blocks, or as many of them as memory has that nobody was promised, but `least` in any case, which
+    /// the seats were promised.
+    ///
+    /// # Errors
+    /// No place for `least`, or a card's refusal.
+    fn lend_room(
+        &mut self,
+        wide: &mut Wide,
+        (blocks, least): (usize, usize),
+    ) -> Result<(), EngineError> {
+        let mapped = wide.rooms().mapped();
+        let more = wide.rooms().bytes(blocks).saturating_sub(mapped);
+        let slot = self.slot_bytes().max(1) as usize;
+        let lent = self.seats()?.lent();
+        let whole = CLASS_GRANULE as usize;
+        let more = more.min(lent.saturating_mul(slot) / whole * whole);
+        if more > 0 && self.or_lost(wide.size_room(mapped + more))? {
+            self.seats_mut().lends(lent - more.div_ceil(slot));
+        }
+        let least = wide.rooms().bytes(least);
+        if wide.rooms().mapped() < least && !self.or_lost(wide.size_room(least))? {
+            return Err(NO_STATE_PAGE_ROOM.into());
+        }
+        Ok(())
+    }
+
+    /// The next rows may keep states in so many bytes of each card, which nobody was promised.
+    pub(crate) fn lends(&mut self, bytes: u64) {
+        let slots = bytes / self.slot_bytes().max(1);
+        self.seats_mut().lends(slots as usize);
+    }
+
+    /// Give the cards the memory of the slots that no seat has or was promised. The answer is a card's bytes.
+    pub(crate) fn trim(&self) -> Result<usize, EngineError> {
+        let mut seats = self.seats()?;
+        if !seats.trims() {
+            return Ok(0);
+        }
+        self.idle()?;
+        Ok(self.or_lost(seats.trim())? * self.slot_bytes() as usize)
     }
 
     pub(crate) fn position(&self, seat: usize) -> usize {
@@ -155,30 +290,40 @@ impl NanoGroup {
 
     /// Zero the slot on every card.
     fn clear(&self, slot: usize) -> Result<(), EngineError> {
-        let bytes = record_bytes(HEADS / self.ranks.len());
         for rank in &self.ranks {
-            let own = rank.records.view(slot * bytes, bytes)?;
-            own.fill_async(0, &rank.stream)?;
+            rank.state(slot)?.fill_async(0, &rank.stream)?;
         }
         Ok(())
     }
 
-    /// The seat's record, zeroed where it is taken now.
+    /// The seat's record, zeroed where it is taken now, or no room for one.
     pub(crate) fn take(&self, seat: usize) -> Result<PageTake, EngineError> {
         let mut seats = self.seats()?;
-        let taken = self.memory().take(seat)?.0;
-        if matches!(taken, PageTake::Taken(_)) && !seats.holds(seat) {
-            let slot = seats.hold(seat)?;
-            self.clear(slot)?;
+        if seats.holds(seat) {
+            return Ok(PageTake::Taken(seats.slot(seat)?));
         }
-        Ok(taken)
+        let Some(slot) = self.or_lost(seats.hold(seat))? else {
+            return Ok(PageTake::NoRoom);
+        };
+        self.or_lost(self.clear(slot))?;
+        Ok(PageTake::Taken(slot))
     }
 
     pub(crate) fn give_back(&mut self, seat: usize) -> Result<(), EngineError> {
         self.leave_prompt(seat)?;
         self.seats_mut().leave(seat)?;
-        self.memory_mut().give_back(seat);
+        if self.slots(StateSlots::seats)? == 0 {
+            self.again.tell();
+        }
         Ok(())
+    }
+
+    /// A cancelled import may have written part of the record without
+    /// advancing the seat. No later cold start can tell that from a clean
+    /// record at zero. Clear it now, behind the drained transfer.
+    pub(crate) fn discard_imported_state(&mut self, seat: usize) -> Result<(), EngineError> {
+        let reset = self.reset(seat);
+        self.or_lost(reset)
     }
 
     /// Start the seat again at position zero.
@@ -196,7 +341,12 @@ impl NanoGroup {
     /// Blocks that no seat has, before any work. A later failure ends the group: a card may have the names of before.
     pub(crate) fn place_seat(&mut self, seat: usize, blocks: &[u32]) -> Result<(), EngineError> {
         self.stands()?;
+        let before = self.seats()?.blocks(seat).len();
         let same = self.seats_mut().place(seat, blocks)?;
+        if same < before {
+            // a pass that stopped has gathered what lay in the blocks of before: its call begins anew
+            self.leave_prompt(seat)?;
+        }
         let window = self.seats()?.window_blocks();
         let words: Vec<u8> = blocks[same..]
             .iter()
@@ -205,26 +355,17 @@ impl NanoGroup {
         if words.is_empty() {
             return Ok(());
         }
-        let queued = self.queue_names(seat, seat * window + same, &words, blocks);
+        let queued = self.queue_names(seat * window + same, &words);
         self.or_lost(queued)
     }
 
     /// Queue the names that changed to every card, the first of them to entry `first`.
-    fn queue_names(
-        &mut self,
-        seat: usize,
-        first: usize,
-        words: &[u8],
-        blocks: &[u32],
-    ) -> Result<(), EngineError> {
+    fn queue_names(&mut self, first: usize, words: &[u8]) -> Result<(), EngineError> {
         for rank in &mut self.ranks {
             #[cfg(test)]
             rank.refuses()?;
             let own = rank.blocks.view(4 * first, words.len())?;
             rank.names.put(&own, words, &rank.stream)?;
-        }
-        if let Some(wide) = &mut self.wide {
-            wide.place_seat(seat, blocks)?;
         }
         Ok(())
     }
@@ -242,9 +383,12 @@ impl NanoGroup {
 
     /// Let the driver build what it wants for a pass of every table before a seat is taken.
     pub(crate) fn first_passes(&mut self) -> Result<(), EngineError> {
-        let slot = self.seats_mut().free()?;
+        let slot = self.seats_mut().borrow()?;
         let window = self.seats()?.window();
         for rows in super::PASSES {
+            // Each trial starts at position zero, even when it reuses the slot
+            // that the previous table's last row just wrote.
+            self.clear(slot)?;
             let row = |index| GroupRow {
                 seat: 0,
                 token: 0,
@@ -276,6 +420,19 @@ impl NanoGroup {
             from.copy_to_async(&rank.work.view(to, line)?, &rank.stream)?;
         }
         Ok(to)
+    }
+
+    /// The passes of these rows, whose scores have room in each. A run that is cut goes on behind the state of its last row.
+    fn passes(&self, mut rows: Vec<GroupRow>) -> Vec<Vec<GroupRow>> {
+        let passes = self.places.passes(rows.iter().map(|row| row.position + 1));
+        for pass in passes.iter().skip(1) {
+            let (before, behind) = rows.split_at_mut(pass.start);
+            let Some(last) = before.last() else { continue };
+            for row in behind.iter_mut().take_while(|row| row.seat == last.seat) {
+                row.from = last.to;
+            }
+        }
+        passes.into_iter().map(|pass| rows[pass].to_vec()).collect()
     }
 
     /// Run passes of these rows, and answer the best word of every one. The sums of all of them stay.
@@ -321,8 +478,7 @@ impl NanoGroup {
         self.count_anew()?;
         let unread = |_| Err("a Nano group reads no pick that the host has not seen".into());
         let own = self.round_rows(rows, unread)?;
-        let passes: Vec<_> = own.chunks(MOST_ROWS).map(<[_]>::to_vec).collect();
-        let best = self.rows(&passes)?;
+        let best = self.rows(&self.passes(own.clone()))?;
         for row in own {
             self.seats_mut()
                 .stands(row.seat, row.position + 1, row.to)?;
@@ -347,7 +503,8 @@ impl NanoGroup {
         Ok(())
     }
 
-    /// The next rows of some seats, which may be taken back: each has the bits of a decode row.
+    /// The next rows of some seats, which may be taken back: each has the bits of a decode row. A run of one row is a step, and
+    /// its seat keeps it at once.
     pub(crate) fn verify(&mut self, runs: &[SpanRun<'_>]) -> Result<Vec<[u32; 4]>, EngineError> {
         self.count_anew()?;
         for (index, run) in runs.iter().enumerate() {
@@ -357,45 +514,121 @@ impl NanoGroup {
                 return Err("a Nano verify that no pass takes".into());
             }
         }
-        let mut own = Vec::with_capacity(runs.len());
+        let mut slots = Vec::with_capacity(runs.len());
+        self.seats_mut().opens();
         for run in runs {
-            let left = self.left(run.seat, run.tokens.len());
-            let seats = self.seats_mut();
-            seats.forget(run.seat)?;
-            let from = seats.slot(run.seat)?;
-            let slots: Vec<_> = run
-                .tokens
-                .iter()
-                .map(|_| seats.free())
-                .collect::<Result<_, _>>()?;
-            seats.tries(run.seat, slots.clone())?;
-            let rows = run.tokens.iter().zip(slots).enumerate();
-            own.push(
-                rows.map(|(index, (&token, to))| GroupRow {
+            let tried = self.seats_mut().tries(run.seat, run.tokens);
+            slots.push(self.or_lost(tried)?);
+        }
+        let over = |slots: &RunSlots| *slots == RunSlots::Over;
+        let lengths = runs.iter().zip(&slots);
+        let lengths: Vec<_> = lengths
+            .map(|(run, slots)| (run.tokens.len(), over(slots)))
+            .collect();
+        let cut = passes_of(&lengths, self.seats()?.left_beside());
+        // nobody reads one of these slots behind its pass, so every pass has the same ones
+        let most = cut
+            .iter()
+            .map(|pass| slots[pass.clone()].iter().filter(|own| over(own)).count());
+        let mut beside = Vec::new();
+        for _ in 0..most.max().unwrap_or(0) {
+            beside.push(self.seats_mut().beside()?);
+        }
+        let mut passes = Vec::with_capacity(cut.len());
+        for pass in cut {
+            let mut beside = beside.iter();
+            let mut rows = Vec::with_capacity(MOST_ROWS);
+            for (run, slots) in runs[pass.clone()].iter().zip(&slots[pass]) {
+                let to = match slots {
+                    RunSlots::Behind(slots) => slots.clone(),
+                    RunSlots::Over => {
+                        let slot = *beside.next().ok_or("a Nano run without a slot")?;
+                        vec![slot; run.tokens.len()]
+                    }
+                };
+                let left = self.left(run.seat, run.tokens.len());
+                let from = self.seats()?.slot(run.seat)?;
+                let own = run.tokens.iter().zip(to).enumerate();
+                rows.extend(own.map(|(index, (&token, to))| GroupRow {
                     seat: run.seat,
                     token,
                     position: run.position + index,
                     from,
                     to,
                     leaves: place_of(&left, index),
-                })
-                .collect::<Vec<_>>(),
-            );
+                }));
+            }
+            // The state slots last through any further cuts for attention scores.
+            passes.extend(self.passes(rows));
         }
-        let lengths: Vec<_> = own.iter().map(Vec::len).collect();
-        let passes: Vec<_> = passes_of(&lengths)
-            .into_iter()
-            .map(|pass| own[pass].concat())
-            .collect();
-        let best = self.rows(&passes)?;
+        let best = self.rows(&passes);
+        for slot in beside {
+            self.seats_mut().give(slot);
+        }
+        let best = best?;
+        for run in runs.iter().filter(|run| run.tokens.len() == 1) {
+            let slot = self.seats()?.slot(run.seat)?;
+            self.seats_mut().stands(run.seat, run.position + 1, slot)?;
+        }
         Ok(best.iter().map(record).collect())
     }
 
-    /// The seats keep the first rows of their runs, as many as each names.
+    /// The seats keep the first rows of their runs, as many as each names. Those of a run whose states went nowhere run once
+    /// more from the seat's own state, over it: they write the same cache rows again, and their picks and readouts are those
+    /// that the seat has.
+    ///
+    /// # Errors
+    /// More rows than a seat tried, before any work, or a lost card.
     pub(crate) fn keep(&mut self, keeps: &[(usize, usize)]) -> Result<(), EngineError> {
-        keeps
+        let mut again = Vec::new();
+        for &(seat, rows) in keeps {
+            let words = self.seats_mut().keep(seat, rows)?;
+            if !words.is_empty() {
+                again.push((seat, words));
+            }
+        }
+        if again.is_empty() {
+            return Ok(());
+        }
+        self.count_anew()?;
+        // the sums of a last pass lie where these rows have theirs, and those of a prompt call do not
+        if self.kept.iter().any(|kept| kept.at < self.places.kept) {
+            self.kept.clear();
+        }
+        let lengths: Vec<_> = again
             .iter()
-            .try_for_each(|&(seat, rows)| self.seats_mut().keep(seat, rows))
+            .map(|(_, words)| (words.len(), false))
+            .collect();
+        for pass in passes_of(&lengths, 0) {
+            let mut rows = Vec::with_capacity(MOST_ROWS);
+            for (seat, words) in &again[pass] {
+                let seats = self.seats()?;
+                let (first, slot) = (seats.position(*seat), seats.slot(*seat)?);
+                rows.extend(
+                    words
+                        .iter()
+                        .zip(first..)
+                        .map(|(&token, position)| GroupRow {
+                            seat: *seat,
+                            token,
+                            position,
+                            from: slot,
+                            to: slot,
+                            leaves: 0,
+                        }),
+                );
+            }
+            for cut in self.passes(rows) {
+                self.pass(&cut)?;
+                self.again.count(cut.len());
+            }
+        }
+        for (seat, words) in again {
+            let seats = self.seats_mut();
+            let (first, slot) = (seats.position(seat), seats.slot(seat)?);
+            seats.stands(seat, first + words.len(), slot)?;
+        }
+        Ok(())
     }
 
     /// The seat stands where it stood before its last verify.
@@ -473,6 +706,9 @@ impl NanoGroup {
             if !scored.is_sorted_by(|a, b| a < b) || scored.iter().any(|&own| own >= chunks.len()) {
                 return Err("scores of no chunk of a Nano call".into());
             }
+            if chunks.len() > self.seats()?.left_beside() {
+                return Err("more chunks than a Nano call walks at once".into());
+            }
             if scored.len() > KEPT_ROWS / 2 {
                 return Err("more scored chunks than a Nano call keeps the sums of".into());
             }
@@ -485,7 +721,8 @@ impl NanoGroup {
                 keeps: None,
             });
             let mut chunks: Vec<_> = opened.collect();
-            self.hand_out(&mut chunks);
+            let handed = self.hand_out(&mut chunks);
+            self.or_lost(handed)?;
             self.call = Some(Call {
                 chunks,
                 scored: scored.to_vec(),
@@ -526,15 +763,17 @@ impl NanoGroup {
 
     /// Give the chunks of a call that opens a slot each for the state that their prompt keeps, where it lies behind one of their
     /// rows and a slot is left.
-    fn hand_out(&mut self, chunks: &mut [Chunk]) {
-        let beside = chunks.len();
+    fn hand_out(&mut self, chunks: &mut [Chunk]) -> Result<(), EngineError> {
         for chunk in chunks {
             let first = self.position(chunk.seat);
             let seats = self.seats_mut();
             let before = seats.asked(chunk.seat).and_then(|at| at.checked_sub(first));
             let before = before.filter(|before| (1..=chunk.tokens.len()).contains(before));
-            chunk.keeps = before.zip(before.and_then(|_| seats.spare(beside)));
+            if let Some(before) = before {
+                chunk.keeps = seats.spare()?.map(|slot| (before, slot));
+            }
         }
+        Ok(())
     }
 
     /// Run the next rows of a call as a wide pass, which stops between two layers where it would last past `until`. The last row
@@ -560,16 +799,30 @@ impl NanoGroup {
         until: Option<Instant>,
     ) -> Result<Option<bool>, EngineError> {
         if call.stands.is_empty() {
-            let mut room = wide.most();
-            for (index, chunk) in call.chunks.iter_mut().enumerate() {
+            // the cards gather the caches of a pass's seats, together no more than a window
+            let (block, window) = {
+                let seats = self.seats()?;
+                (seats.block(), seats.window_blocks())
+            };
+            let left = call.chunks.iter().enumerate().map(|(index, chunk)| {
                 let end = chunk.tokens.len() - usize::from(call.scored.contains(&index));
-                let count = end.saturating_sub(chunk.ran).min(room);
-                if count == 0 || call.stands.len() == MOST_RUNS {
-                    continue;
-                }
+                let first = self.position(chunk.seat) + chunk.ran;
+                (first, end.saturating_sub(chunk.ran))
+            });
+            let left: Vec<_> = left.collect();
+            let most = wide.most();
+            let (_, asked) = rows_of_pass(&left, most, (window, block));
+            if asked > wide.rooms().blocks() {
+                // no row of a chunk may fall to the passes of decode rows, which answer in other bits
+                let one = left.iter().filter(|own| own.1 > 0);
+                let one = one.map(|&(first, left)| (first + left.min(most)).div_ceil(block));
+                self.lend_room(wide, (asked, one.max().unwrap_or(0).min(window)))?;
+            }
+            let (counts, _) = rows_of_pass(&left, most, (wide.rooms().blocks(), block));
+            for (index, count) in counts {
+                let chunk = &mut call.chunks[index];
                 call.stands.push((index, chunk.ran..chunk.ran + count));
                 chunk.ran += count;
-                room -= count;
             }
         }
         if call.stands.is_empty() {
@@ -579,7 +832,7 @@ impl NanoGroup {
         for (index, _) in &call.stands {
             let chunk = &mut call.chunks[*index];
             if chunk.slot.is_none() {
-                chunk.slot = Some(self.seats_mut().free()?);
+                chunk.slot = Some(self.seats_mut().beside()?);
             }
         }
         for (index, own) in &call.stands {
@@ -600,25 +853,23 @@ impl NanoGroup {
                 seat: chunk.seat,
                 first: self.position(chunk.seat) + own.start,
                 tokens: tokens.collect::<Result<_, _>>()?,
+                blocks: self.seats()?.blocks(chunk.seat).to_vec(),
                 from,
                 to,
-                left: left.map(|(row, place)| (row - own.start, place)).collect(),
+                left: left
+                    .map(|(row, place)| (row - own.start, place.at()))
+                    .collect(),
                 keeps: chunk
                     .keeps
                     .filter(|(before, _)| own.contains(&(before - 1)))
                     .map(|(before, slot)| (before - own.start, slot)),
             });
         }
-        let blocks = self.pool()?;
-        let cards: Vec<_> = self.ranks.iter().map(Rank::wide).collect();
-        let ended = wide.pass(
-            (&cards, &self.embeddings, self.head.as_ref()),
-            &runs,
-            blocks,
-            until,
-        );
+        let cards = self.ranks.iter().map(Rank::wide);
+        let cards = cards.collect::<Result<_, _>>()?;
+        let head = self.head.as_ref();
+        let ended = wide.pass((cards, &self.embeddings, head), runs, until);
         let ended = self.or_lost(ended)?;
-        drop(runs);
         if ended {
             call.stands.clear();
         }
@@ -676,8 +927,16 @@ impl NanoGroup {
             let mut asks = Vec::new();
             // the chunks that end the pass in front of a state that is kept, and its slot
             let mut copies = Vec::new();
+            // what the scores of the pass's rows take of their room
+            let mut lines = 0;
             for (index, chunk) in call.chunks.iter_mut().enumerate() {
-                let mut count = (chunk.tokens.len() - chunk.ran).min(MOST_ROWS - rows.len());
+                let first = self.position(chunk.seat) + chunk.ran;
+                let count = (chunk.tokens.len() - chunk.ran).min(MOST_ROWS - rows.len());
+                let fits = |row: &usize| {
+                    lines += score_lines(first + row + 1);
+                    lines <= self.places.seen.lines
+                };
+                let mut count = (0..count).take_while(fits).count();
                 if count == 0 {
                     continue;
                 }
@@ -693,9 +952,8 @@ impl NanoGroup {
                 };
                 let to = match chunk.slot {
                     Some(slot) => slot,
-                    None => *chunk.slot.insert(self.seats_mut().free()?),
+                    None => *chunk.slot.insert(self.seats_mut().beside()?),
                 };
-                let first = self.position(chunk.seat) + chunk.ran;
                 let own = chunk.tokens[chunk.ran..chunk.ran + count].iter();
                 for (index, token) in own.enumerate() {
                     let RowToken::Id(token) = *token else {
@@ -772,9 +1030,45 @@ impl NanoGroup {
     }
 }
 
+/// The rows that a pass of at most `most` takes of each chunk, whose next position and number of rows `left` has, in a room for so
+/// many blocks of so many positions, and the blocks that their seats have there.
+fn rows_of_pass(
+    left: &[(usize, usize)],
+    most: usize,
+    (room, block): (usize, usize),
+) -> (Vec<(usize, usize)>, usize) {
+    let (mut counts, mut rows, mut blocks) = (Vec::new(), most, room);
+    for (index, &(first, left)) in left.iter().enumerate() {
+        let reach = (blocks * block).saturating_sub(first);
+        let count = left.min(rows).min(reach);
+        if count == 0 || counts.len() == MOST_RUNS {
+            continue;
+        }
+        counts.push((index, count));
+        rows -= count;
+        blocks -= (first + count).div_ceil(block);
+    }
+    (counts, room - blocks)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pass takes the rows whose seats the room holds, in the order of the chunks, and says how much of it they have.
+    #[test]
+    fn a_pass_takes_the_rows_that_the_room_holds() {
+        let left = [(0, 100), (640, 64), (64, 1000)];
+        let of = |room| rows_of_pass(&left, 1024, (room, 64));
+        assert_eq!(of(100), (vec![(0, 100), (1, 64), (2, 860)], 2 + 11 + 15));
+        // what lacks room waits, and a chunk behind it that has some goes on
+        assert_eq!(of(4), (vec![(0, 100), (2, 64)], 4));
+        assert_eq!(of(1), (vec![(0, 64)], 1));
+        assert_eq!(of(0), (vec![], 0));
+        assert_eq!(rows_of_pass(&[(0, 0)], 1024, (4, 64)), (vec![], 0));
+        let many = [(0, 1); MOST_RUNS + 1];
+        assert_eq!(rows_of_pass(&many, 1024, (64, 64)).1, MOST_RUNS);
+    }
 
     /// The rows of a verify or of a round that come before its last pass keep their sums where no prompt call has its own.
     #[test]
@@ -801,9 +1095,17 @@ mod tests {
     /// A run is never cut, and a pass is full before the next begins where the runs allow it.
     #[test]
     fn runs_go_whole_into_passes() {
-        assert_eq!(passes_of(&[4; 16]), [0..8, 8..16]);
-        assert_eq!(passes_of(&[30, 3, 29, 1]), [0..1, 1..3, 3..4]);
-        assert_eq!(passes_of(&[32, 32]), [0..1, 1..2]);
-        assert!(passes_of(&[]).is_empty());
+        let passes = |rows: &[usize]| {
+            let runs: Vec<_> = rows.iter().map(|&rows| (rows, false)).collect();
+            passes_of(&runs, 0)
+        };
+        assert_eq!(passes(&[4; 16]), [0..8, 8..16]);
+        assert_eq!(passes(&[30, 3, 29, 1]), [0..1, 1..3, 3..4]);
+        assert_eq!(passes(&[32, 32]), [0..1, 1..2]);
+        assert!(passes(&[]).is_empty());
+        // a pass ends in front of a run that it has no slot for, and the others go on beside it
+        let runs = [(2, true), (2, true), (1, false), (2, true), (1, false)];
+        assert_eq!(passes_of(&runs, 2), [0..3, 3..5]);
+        assert_eq!(passes_of(&[(2, true); 17], 16), [0..16, 16..17]);
     }
 }

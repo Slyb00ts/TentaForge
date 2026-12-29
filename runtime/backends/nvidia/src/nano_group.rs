@@ -8,18 +8,22 @@
 //! ([`crate::emitter::kernels::nano_chain`]). The host writes the rows of the embeddings and where every seat's state lies,
 //! starts the launches and reads the best words.
 //!
-//! **Every card has the whole cache**, 640 bytes a position and sparse layer, and its heads' part of every recurrent state.
+//! Every card has its share of cache positions, 640 bytes a position and sparse layer, and its heads' part of each recurrent state.
 //! A record is a slot of a card's records, and a row says which slot takes the state behind it. So rows that may be taken back,
-//! and prompts that may stop, write to slots of their own, and a seat that keeps them takes the slot: no state is copied
-//! ([`seats`]).
+//! and prompts that may stop, write to slots of their own, and a seat that keeps them takes the slot: no state is copied. A slot
+//! has memory while somebody needs it, and rows that find none run a second time where their seat keeps them ([`seats`]).
 
+mod crew;
 mod draws;
+mod gather;
 mod head;
+mod images;
 mod load;
 mod pages;
 mod parked;
 mod places;
 mod price;
+mod records;
 mod rounds;
 mod seats;
 mod serve;
@@ -28,30 +32,35 @@ mod wide;
 
 pub use head::nano_group_head_bytes;
 pub use load::GroupLoad;
+pub(crate) use places::SCORE_ROOM;
 pub(crate) use price::GroupPrice;
+pub(crate) use records::first_seat_bytes;
 
 use crate::driver::{
-    Arg, Card, DeviceBuffer, LoadedKernel, ModuleMap, PinnedBuffer, Stream, StreamKind,
+    Arg, Card, DeviceBuffer, DeviceView, GrowableBuffer, LoadedKernel, ModuleMap, PinnedBuffer,
+    Stream, StreamKind,
 };
 use crate::emitter::kernels::nano_chain::{
-    ANSWER, BLOCK_POSITIONS, CUTS, JOB, MOST_ROWS, ROW, RUN, SEEN, nano_chain, nano_chain_grid,
-    row, run,
+    ANSWER, BLOCK_POSITIONS, CUTS, MOST_ROWS, ROW, RUN, SEEN, nano_chain, nano_chain_grid, row, run,
 };
 use crate::engine::{EngineError, target_of};
-use crate::nano_seats::{NanoSeatPlaces, SeatMaps, SeatMemory};
+use crate::nano_seats::NanoSeatPlaces;
 use crate::row_staging::RowStaging;
+use crate::stream::{pool_arena, stream_extent_blocks};
 use draws::Draws;
 use head::GroupHead;
 use load::{Embeddings, Held};
-use places::{BLOCK, COUNTERS, HEADER, HEADS, WIDTH, Work, record_bytes};
+use places::{BLOCK, HEADER, HEADS, WIDTH, Work, record_bytes, score_lines};
+use records::SlotRanges;
 use rounds::Rounds;
 use seats::Seats;
-use serve::{Call, KeptRow};
+use serve::{Again, Call, KeptRow};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use table::Table;
+use table::{JobBook, Table};
+use tenta_tensor_parallel::nemochonk::group::block_positions;
 use tenta_tensor_parallel::nemochonk::pass::NanoPassShares;
 use wide::{Wide, WideCard, WideLayer};
 
@@ -98,7 +107,10 @@ const PASSES: [usize; 14] = [1, 2, 3, 4, 5, 6, 8, 10, 12, 16, 20, 24, 28, MOST_R
 
 /// A pass's jobs on a card.
 struct Pass {
-    jobs: DeviceBuffer,
+    /// The jobs of all passes, once.
+    jobs: Arc<DeviceBuffer>,
+    /// The numbers of the pass's own in their order, and behind them where its counters begin.
+    list: DeviceBuffer,
     count: usize,
     counters: usize,
     exchanges: usize,
@@ -115,10 +127,13 @@ struct Rank {
     timed: Option<(Arc<LoadedKernel>, DeviceBuffer)>,
     held: Held,
     /// What the wide pass reads of the share.
-    wide: Vec<WideLayer>,
+    wide: Arc<[WideLayer]>,
     work: DeviceBuffer,
-    /// The slots of the recurrent states, the cache, and the blocks of every seat.
+    /// The slots of the recurrent states, the bytes from one to the next and those of a state, the cache, and the blocks of
+    /// every seat.
     records: DeviceBuffer,
+    slot: usize,
+    state: usize,
     cache: DeviceBuffer,
     blocks: DeviceBuffer,
     /// Whether the card refuses its next pass or the next names of blocks, once: a test of what a failure leaves.
@@ -144,13 +159,19 @@ impl Rank {
     /// Where a row's answer has the factor that makes scores of its sums.
     const FACTOR: usize = 8;
 
-    fn wide(&self) -> WideCard<'_> {
-        WideCard {
-            layers: &self.wide,
-            records: &self.records,
-            cache: &self.cache,
-            stream: &self.stream,
-        }
+    fn wide(&self) -> Result<WideCard, EngineError> {
+        let whole = |buffer: &DeviceBuffer| buffer.alias(0, buffer.len());
+        Ok(WideCard {
+            layers: Arc::clone(&self.wide),
+            records: whole(&self.records)?,
+            slot: self.slot,
+            cache: whole(&self.cache)?,
+        })
+    }
+
+    /// The state of a slot.
+    fn state(&self, slot: usize) -> Result<DeviceView<'_>, EngineError> {
+        Ok(self.records.view(slot * self.slot, self.state)?)
     }
 }
 
@@ -164,12 +185,16 @@ const LAST_STAMP: u32 = 1 << 30;
 
 /// The model over a group's cards with its seats.
 pub struct NanoGroup {
+    /// Dropped first so a pending prompt finishes before its views of the ranks' matrices and work expire.
+    wide: Option<Wide>,
     ranks: Vec<Rank>,
     places: Work,
     embeddings: Arc<Embeddings>,
     seats: Mutex<Seats>,
-    /// The host's account of the records.
-    memory: Mutex<SeatMemory>,
+    /// The memory behind the cache of every card where it comes as seats grow, until the pool that gives it takes them.
+    caches: Vec<GrowableBuffer>,
+    /// The rows that ran a second time.
+    again: Again,
     /// The number of the next pass's first exchange. It is never zero, which is what fresh memory has.
     stamp: u32,
     /// Whether a pass failed on its way. The states and the cache may have a part of its rows then, so nobody goes on from them.
@@ -179,8 +204,6 @@ pub struct NanoGroup {
     /// Where the sums of the last call's rows lie that the host may ask for.
     kept: Vec<KeptRow>,
     draws: Vec<Draws>,
-    /// What prompts run on, where the experts have the kind that it multiplies.
-    wide: Option<Wide>,
     /// The rows of the last pass of decode rows inside a prompt, and its time.
     turn: (usize, Duration),
     head: Option<GroupHead>,
@@ -192,6 +215,11 @@ pub struct NanoGroup {
 }
 
 impl NanoGroup {
+    /// The cards of the group.
+    pub(crate) const fn ranks(&self) -> usize {
+        self.ranks.len()
+    }
+
     /// Bind the seats of `seats` over what a load brought to the cards. The cache has as many of their blocks as every card has
     /// room for beside `spare` bytes.
     ///
@@ -214,35 +242,45 @@ impl NanoGroup {
         });
         let wide_layers = wide_layers.collect::<Option<Vec<_>>>();
         let wide_layers = wide_layers.filter(|_| coded_prompt);
-        let wide = match &wide_layers {
-            Some(_) => Some(Wide::bind(&cards, shares, rows, &manifest.tensors, &seats)?),
-            None => None,
-        };
-        let mut wide_layers = wide_layers.unwrap_or_default().into_iter();
-        let places = Work::new(held.len(), seats.window * BLOCK_POSITIONS)?;
         let count = held.len();
-        let slots = Seats::slots(&seats);
+        let prompt = match &wide_layers {
+            Some(_) => Wide::work(count, &seats),
+            None => [0; 2],
+        };
+        let places = Work::new(count, seats.window * block_positions(count), prompt)?;
+        let records = SlotRanges::open(&cards, Seats::slots(&seats))?;
         let modules = ModuleMap::new();
         let zeroed = |card: &Arc<Card>, bytes: usize| {
             let buffer = card.alloc(bytes)?;
             buffer.fill(0)?;
             Ok::<_, EngineError>(buffer)
         };
-        let mut laid = Vec::with_capacity(count);
-        for held in held {
-            let card = Arc::clone(held.weights.card());
-            let work = zeroed(&card, places.bytes)?;
-            let records = zeroed(&card, slots * record_bytes(HEADS / count))?;
-            let blocks = zeroed(&card, 4 * seats.seats * seats.window)?;
-            let mut passes = BTreeMap::new();
-            for rows in PASSES {
-                let table = Table::new(&held.share, &places, work.address(), rows)?;
-                passes.insert(rows, Pass::lay(&table, &card)?);
+        let works = cards.iter().map(|card| zeroed(card, places.bytes));
+        let works: Vec<_> = works.collect::<Result<_, _>>()?;
+        let wide = match &wide_layers {
+            Some(_) => {
+                let own = works.iter();
+                let own = own.map(|work| work.alias(places.prompt, prompt.iter().sum()));
+                let own = own.collect::<Result<_, _>>()?;
+                let tensors = &manifest.tensors;
+                Some(Wide::bind(&cards, own, shares, rows, tensors, &seats)?)
             }
-            laid.push((card, held, work, records, blocks, passes));
+            None => None,
+        };
+        let mut wide_layers = wide_layers.unwrap_or_default().into_iter();
+        let mut laid = Vec::with_capacity(count);
+        for (held, work) in held.into_iter().zip(works) {
+            let card = Arc::clone(held.weights.card());
+            let blocks = zeroed(&card, 4 * seats.seats * seats.window)?;
+            let table = |rows| Table::new(&held.share, &places, work.address(), rows);
+            let tables = PASSES.into_iter().map(table);
+            let passes = Pass::lay(&card, tables)?;
+            let passes: BTreeMap<_, _> = PASSES.into_iter().zip(passes).collect();
+            laid.push((card, held, work, blocks, passes));
         }
         let mut ranks = Vec::with_capacity(count);
-        for (card, held, work, records, blocks, passes) in laid {
+        let mut caches = Vec::new();
+        for (index, (card, held, work, blocks, passes)) in laid.into_iter().enumerate() {
             let kernel =
                 nano_chain(target_of(&card)?).map_err(|e| EngineError(format!("{e:?}")))?;
             let chain = modules
@@ -251,7 +289,12 @@ impl NanoGroup {
             ranks.push(Rank {
                 #[cfg(test)]
                 timed: None,
-                cache: zeroed(&card, seats.blocks * BLOCK)?,
+                cache: if seats.grows {
+                    let extent = stream_extent_blocks(&[BLOCK], card.growable_granule()?);
+                    pool_arena(&card, (seats.blocks, BLOCK), Some(extent), &mut caches)?
+                } else {
+                    zeroed(&card, seats.blocks * BLOCK)?
+                },
                 stream: card.create_stream(StreamKind::blocking())?,
                 host: card.alloc_pinned(places.counters)?,
                 #[cfg(test)]
@@ -260,9 +303,11 @@ impl NanoGroup {
                 passes,
                 chain,
                 held,
-                wide: wide_layers.next().unwrap_or_default(),
+                wide: wide_layers.next().unwrap_or_default().into(),
                 work,
-                records,
+                records: records.buffer(index)?,
+                slot: records.slot(),
+                state: record_bytes(HEADS / count),
                 blocks,
             });
         }
@@ -280,18 +325,15 @@ impl NanoGroup {
             .map(|card| Draws::new(card, &modules, cards.len()))
             .collect::<Result<Vec<_>, _>>()?;
         let embeddings = Arc::new(embeddings);
-        let rounds = Rounds::new(&cards, &embeddings, Self::stretch_of(&places))?;
+        let rounds = Rounds::new(&cards, &embeddings, &places)?;
         introduce(&ranks, &places)?;
         Ok(Self {
             ranks,
             places,
             embeddings,
-            seats: Mutex::new(Seats::new(seats, seats.blocks)),
-            memory: Mutex::new(SeatMemory::new(
-                &seats,
-                record_bytes(HEADS) as u64,
-                SeatMaps::default(),
-            )),
+            seats: Mutex::new(Seats::new(seats, seats.blocks, count, records)),
+            caches,
+            again: Again::default(),
             stamp: 1,
             lost: AtomicBool::new(false),
             call: None,
@@ -329,13 +371,25 @@ impl NanoGroup {
     }
 
     /// The header of a pass over these rows, one a card.
+    ///
+    /// # Errors
+    /// Rows whose scores do not fit together: [`Work::passes`] keeps them apart.
     fn headers(&self, rows: &[GroupRow]) -> Result<Vec<Vec<u8>>, EngineError> {
         let window = self.seats()?.window_blocks();
         let count = self.ranks.len();
+        let mut lines = 0;
+        let scores = rows.iter().map(|row| {
+            let own = lines;
+            lines += score_lines(row.position + 1);
+            own as u32
+        });
+        let scores: Vec<_> = scores.collect();
+        if lines > self.places.seen.lines {
+            return Err("more scores than a Nano pass has room for".into());
+        }
         let mut headers = Vec::with_capacity(count);
         for (n, rank) in self.ranks.iter().enumerate() {
-            let slot =
-                |slot: usize| rank.records.address() + (slot * record_bytes(HEADS / count)) as u64;
+            let slot = |slot: usize| rank.records.address() + (slot * rank.slot) as u64;
             let mut header = vec![0_u8; HEADER];
             let (runs, lines) = header.split_at_mut(MOST_ROWS * RUN);
             let mut first = 0;
@@ -346,7 +400,8 @@ impl NanoGroup {
                 to[run::FROM..][..8].copy_from_slice(&slot(own[0].from).to_le_bytes());
                 first += own.len();
             }
-            for (own, to) in rows.iter().zip(lines.as_chunks_mut::<ROW>().0) {
+            let lines = lines.as_chunks_mut::<ROW>().0;
+            for ((own, before), to) in rows.iter().zip(&scores).zip(lines) {
                 *to = GroupRow::cached(
                     rank.blocks.address() + (4 * own.seat * window) as u64,
                     rank.cache.address(),
@@ -357,6 +412,7 @@ impl NanoGroup {
                 for (at, address) in [(row::RECORD, slot(own.to)), (row::LEAVES, leaves)] {
                     to[at..at + 8].copy_from_slice(&address.to_le_bytes());
                 }
+                to[row::SCORES..][..4].copy_from_slice(&before.to_le_bytes());
             }
             headers.push(header);
         }
@@ -430,7 +486,8 @@ impl NanoGroup {
         self.idle()?;
         self.kept.clear();
         for rank in &self.ranks {
-            rank.work.fill(0)?;
+            // what the attention of a prompt keeps lies behind all flags, and stays
+            rank.work.view(0, self.places.prompt)?.fill(0)?;
         }
         introduce(&self.ranks, &self.places)?;
         self.stamp = 1;
@@ -541,10 +598,10 @@ impl NanoGroup {
                     .view(to, bytes)?
                     .write_async(host, at, &rank.stream)?;
             }
-            let counters = 4 * pass.counters.min(COUNTERS);
-            rank.work
-                .view(places.counters, counters)?
-                .fill_async(0, &rank.stream)?;
+            let counters = 4 * pass.counters;
+            let begins = pass.list.view(4 * pass.count, counters)?;
+            let to = rank.work.view(places.counters, counters)?;
+            begins.copy_to_async(&to, &rank.stream)?;
             let jobs = pass.count;
             #[cfg(test)]
             let jobs = self.last_stage.map_or(jobs, |stage| pass.ends[stage]);
@@ -555,6 +612,7 @@ impl NanoGroup {
             let number = |value: usize| Arg::U32(value as u32);
             let mut args = vec![
                 Arg::Ptr(&pass.jobs),
+                Arg::Ptr(&pass.list),
                 at(places.counters),
                 at(places.lost),
                 at(places.header),
@@ -567,7 +625,7 @@ impl NanoGroup {
                 Arg::U32(self.stamp),
                 number(cut),
             ];
-            // the kernel counts in jobs of the table, so every cut stands where it does there
+            // the kernel counts in jobs of the list, so every cut stands where it does there
             args.extend(pass.cuts.map(number));
             #[cfg(test)]
             if let Some((chain, times)) = &rank.timed {
@@ -658,25 +716,62 @@ impl Best {
 }
 
 impl Pass {
-    /// Bring a pass's jobs to their card.
-    fn lay(table: &Table, card: &Arc<Card>) -> Result<Self, EngineError> {
-        let bytes: Vec<u8> = table.jobs.iter().flat_map(|job| *job.bytes()).collect();
-        let jobs = card.alloc(table.jobs.len() * JOB)?;
-        jobs.write(&bytes)?;
-        Ok(Self {
-            jobs,
-            count: table.jobs.len(),
-            counters: table.counters,
+    /// Bring the jobs of some passes to their card, those that several have once.
+    fn lay(
+        card: &Arc<Card>,
+        tables: impl IntoIterator<Item = Result<Table, EngineError>>,
+    ) -> Result<Vec<Self>, EngineError> {
+        let mut book = JobBook::default();
+        let mut laid = Vec::new();
+        for table in tables {
+            let mut table = table?;
+            let words = [book.take(&table), table.counters.clone()].concat();
+            let list = card.alloc(JobBook::list_bytes(&table))?;
+            list.write(
+                &words
+                    .into_iter()
+                    .flat_map(u32::to_le_bytes)
+                    .collect::<Vec<_>>(),
+            )?;
+            // the book has them
+            let count = std::mem::take(&mut table.jobs).len();
+            laid.push((table, count, list));
+        }
+        let jobs = card.alloc(book.bytes())?;
+        let bytes = book.jobs.iter().flat_map(|job| *job.bytes());
+        jobs.write(&bytes.collect::<Vec<_>>())?;
+        let jobs = Arc::new(jobs);
+        let passes = laid.into_iter().map(|(table, count, list)| Self {
+            jobs: Arc::clone(&jobs),
+            list,
+            count,
+            counters: table.counters.len(),
             exchanges: table.exchanges,
             cuts: table.cuts,
             cut: table.cut,
             #[cfg(test)]
-            ends: table.ends.clone(),
-        })
+            ends: table.ends,
+        });
+        Ok(passes.collect())
+    }
+
+    /// The bytes of the pass's jobs in their order.
+    #[cfg(test)]
+    fn jobs(&self) -> Vec<u8> {
+        use crate::emitter::kernels::nano_chain::JOB;
+        let mut list = vec![0; 4 * self.count];
+        let mut jobs = vec![0; self.jobs.len()];
+        let numbers = self.list.view(0, list.len()).unwrap();
+        numbers.read(&mut list).unwrap();
+        self.jobs.read(&mut jobs).unwrap();
+        let numbers = list.as_chunks().0.iter().map(|&b| u32::from_le_bytes(b));
+        numbers
+            .flat_map(|own| jobs[own as usize * JOB..][..JOB].to_vec())
+            .collect()
     }
 }
 
 const _: () = assert!(BLOCK_POSITIONS == crate::nano_attention::POSITIONS);
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

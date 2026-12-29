@@ -247,6 +247,7 @@ fn compute(op: &str, a: [u64; 4]) -> u64 {
         "setp.eq.and.u32" => u64::from(low(0) == low(1)) & a[2],
         "setp.gt.or.u32" => u64::from(low(0) > low(1)) | a[2],
         "cvt.u32.u64" => low(0),
+        "cvt.u16.u32" => a[0] & 0xffff,
         "setp.lt.and.u32" => u64::from(low(0) < low(1)) & a[2],
         "setp.ge.and.u32" => u64::from(low(0) >= low(1)) & a[2],
         "setp.lt.f32" => u64::from(float(0) < float(1)),

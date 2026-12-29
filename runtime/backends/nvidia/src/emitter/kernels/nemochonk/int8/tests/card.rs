@@ -7,7 +7,7 @@
 //! Every other GPU process of the card must be stopped first.
 
 use super::*;
-use crate::driver::{Arg, Card, DeviceBuffer, Driver, LoadedKernel, ModuleMap};
+use crate::driver::{Arg, Card, DeviceBuffer, Driver, GrowableBuffer, LoadedKernel, ModuleMap};
 use std::sync::Arc;
 use tenta_execution_artifact::{LineOrder, turn_mxfp4_tiles};
 use tenta_quant::coarse_rows;
@@ -42,6 +42,22 @@ impl Bench {
         let buffer = self.card.alloc(bytes.len()).unwrap();
         buffer.write(bytes).unwrap();
         buffer
+    }
+
+    /// `bytes` where a mapping begins and, in a mapping of their own, where it ends, with nothing mapped before and behind either: a
+    /// read outside them is a fault. The first of the answer holds the memory of the others.
+    fn at_the_edges(&self, bytes: &[u8]) -> ([GrowableBuffer; 2], [DeviceBuffer; 2]) {
+        let granule = self.card.growable_granule().unwrap();
+        let mapped = bytes.len().next_multiple_of(granule);
+        let edges = [granule, granule + mapped - bytes.len()].map(|at| {
+            let mut range = self.card.reserve_growable(mapped + 2 * granule, 1).unwrap();
+            range.map(granule, mapped).unwrap();
+            let edge = range.buffer().alias(at, bytes.len()).unwrap();
+            edge.write(bytes).unwrap();
+            (range, edge)
+        });
+        let [(first, begins), (last, ends)] = edges;
+        ([first, last], [begins, ends])
     }
 
     /// Run with guard words around the output, which show a store outside it.
@@ -995,6 +1011,135 @@ fn dense_tiles_are_timed_beside_the_exact_product() {
             module.launch(&grid, &args, None).unwrap();
         });
         eprintln!("{case} exact: {ms:.3} ms, {:.1} TOP/s", products / ms);
+    }
+}
+
+/// Every matrix of a prompt that a card of a tensor group lays in the order of its lanes, `[rows, columns]` and what is stored of it.
+const THREADED: [([usize; 2], Int8Out); 10] = [
+    ([3072, 3072], Int8Out::Halves),
+    ([9216, 3072], Int8Out::Halves),
+    ([4608, 3072], Int8Out::Halves),
+    ([1536, 3072], Int8Out::Plain),
+    ([3072, 1536], Int8Out::Plain),
+    ([12288, 3072], Int8Out::Activated),
+    ([3072, 12288], Int8Out::Plain),
+    ([4096, 3072], Int8Out::Activated),
+    ([768, 3072], Int8Out::Plain),
+    ([3072, 768], Int8Out::Plain),
+];
+
+/// A card lays every such matrix as the definition does, and its products have the bits of those over the file's rows for a block of
+/// any length. The launches of either are timed in a row, the file's first and last: a diagnostic, never a gate result.
+#[test]
+#[ignore = "opens card 0"]
+fn weights_in_the_order_of_the_lanes_leave_the_bits_of_the_file_on_a_card() {
+    let mut bench = Bench::open();
+    let lay = bench.load(&int8_threads(bench.target).unwrap());
+    for ([n, k], out) in THREADED {
+        let stored = bench.noise.matrix(Int8Weights::Q8_0, [n, k]);
+        let file = bench.buffer(&stored);
+        let own = bench.answer(stored.len(), |to| {
+            let args = [Arg::Ptr(&file), Arg::View(to), Arg::U32(k as u32)];
+            let grid = int8_threads_grid([k as u32, n as u32]).unwrap();
+            lay.launch(&grid, &args, None).unwrap();
+        });
+        assert!(own == threaded(&stored, k), "[{n}, {k}] as laid");
+        let runs = COLD.div_ceil(stored.len()).clamp(4, 24);
+        let copies =
+            [&stored, &own].map(|bytes| (0..runs).map(|_| bench.buffer(bytes)).collect::<Vec<_>>());
+        let most = 1024;
+        let mut rows = coded(&bench.noise.row(most * k), k);
+        rows.resize(rows.len() + 192 * int8_row_bytes(k), 0xff);
+        let input = bench.buffer(&rows);
+        let line = out.line(Int8Codes::Eight, n);
+        for tokens in [1, 8, 17, 64, 128, 256, 512, 1024] {
+            let tiles = [2, 4, 8, 16];
+            let tiles = *tiles.iter().find(|&&t| tokens <= 8 * t).unwrap_or(&16);
+            let one = tokens <= 8 * tiles;
+            let programs = [Int8Weights::Q8_0, Int8Weights::Threads].map(|weights| {
+                let matrix = dense((weights, out), tiles as u32, one);
+                let kernel = int8_product(bench.target, matrix, k as u32, out).unwrap();
+                let grid = int8_dense_grid(matrix, out, [n as u32, tokens as u32]);
+                (bench.load(&kernel), grid.unwrap())
+            });
+            let launch = |of: usize, copy: usize, to: Arg<'_>| {
+                let (module, grid) = &programs[of];
+                let args = [
+                    Arg::Ptr(&copies[of][copy]),
+                    Arg::Ptr(&input),
+                    to,
+                    Arg::U32(n as u32),
+                    Arg::U32(tokens as u32),
+                ];
+                module.launch(grid, &args, None).unwrap();
+            };
+            let answers =
+                [0, 1].map(|of| bench.answer(tokens * line, |to| launch(of, 0, Arg::View(to))));
+            let case = format!("[{n}, {k}] {out:?} over {tokens}");
+            assert!(answers[0] == answers[1], "{case}");
+            let room = bench.card.alloc(tokens * line).unwrap();
+            let us = [0, 1, 1, 0]
+                .map(|of| 1e3 * time(&bench, runs, &|run| launch(of, run, Arg::Ptr(&room))));
+            let own = [0, 1].map(|of| {
+                let own = programs[of].0.attributes();
+                format!("{own:?}")
+            });
+            eprintln!(
+                "{case}: file {:.1} {:.1}, lanes {:.1} {:.1} us; {} | {}",
+                us[0], us[3], us[1], us[2], own[0], own[1]
+            );
+        }
+    }
+}
+
+/// The laying of such a matrix and its products read nothing outside it: they run where its mapping begins and where it ends.
+#[test]
+#[ignore = "opens card 0"]
+fn a_matrix_at_the_edges_of_its_mapping_is_all_that_is_read() {
+    let mut bench = Bench::open();
+    let lay = bench.load(&int8_threads(bench.target).unwrap());
+    for ([n, k], out) in THREADED {
+        let stored = bench.noise.matrix(Int8Weights::Q8_0, [n, k]);
+        let own = threaded(&stored, k);
+        let (_files, files) = bench.at_the_edges(&stored);
+        for file in &files {
+            let laid = bench.answer(stored.len(), |to| {
+                let args = [Arg::Ptr(file), Arg::View(to), Arg::U32(k as u32)];
+                let grid = int8_threads_grid([k as u32, n as u32]).unwrap();
+                lay.launch(&grid, &args, None).unwrap();
+            });
+            assert!(laid == own, "[{n}, {k}] as laid");
+        }
+        let (_banks, banks) = bench.at_the_edges(&own);
+        let mut rows = coded(&bench.noise.row(256 * k), k);
+        rows.resize(rows.len() + 192 * int8_row_bytes(k), 0xff);
+        let input = bench.buffer(&rows);
+        let line = out.line(Int8Codes::Eight, n);
+        for (tokens, tiles, ahead) in [
+            (1, 2, true),
+            (17, 4, true),
+            (64, 8, true),
+            (64, 8, false),
+            (256, 16, false),
+        ] {
+            let matrix = dense((Int8Weights::Threads, out), tiles, ahead);
+            let kernel = int8_product(bench.target, matrix, k as u32, out).unwrap();
+            let grid = int8_dense_grid(matrix, out, [n as u32, tokens as u32]).unwrap();
+            let module = bench.load(&kernel);
+            let [first, last] = [0, 1].map(|edge| {
+                bench.answer(tokens * line, |to| {
+                    let args = [
+                        Arg::Ptr(&banks[edge]),
+                        Arg::Ptr(&input),
+                        Arg::View(to),
+                        Arg::U32(n as u32),
+                        Arg::U32(tokens as u32),
+                    ];
+                    module.launch(&grid, &args, None).unwrap();
+                })
+            });
+            assert!(first == last, "[{n}, {k}] over {tokens}");
+        }
     }
 }
 

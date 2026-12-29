@@ -117,7 +117,8 @@ pub(crate) trait LentBankStream {
 
 /// **The pieces of the key/value part of `blocks`** over `resolve`, the order of the image's part: every cached layer's
 /// keys (arena `2l`) of the blocks, then its values (arena `2l + 1`), `(key, value)` bytes a block, and past every layer the
-/// blocks' bytes in each arena behind them (the `Stream` engine's indexer lanes); a run of no byte is no piece, and no block
+/// blocks' bytes in each arena behind them (the `Stream` engine's indexer lanes, and the one arena of an engine that counts no
+/// cached layer, NemoChonk Nano's); a run of no byte is no piece, and no block
 /// is no piece.
 ///
 /// # Errors
@@ -144,13 +145,17 @@ pub(crate) fn kv_pieces(
         usize::try_from(figure).map_err(|_| io::Error::other("a block past this host's addresses"))
     };
     let runs = tenta_pool_runtime::transfer::block_runs(blocks);
-    let (mut pieces, mut at) = tenta_pool_runtime::transfer::image_pieces(
-        resolve,
-        &arenas,
-        &runs,
-        (bytes(key)?, bytes(value)?),
-    )
-    .map_err(io::Error::other)?;
+    let (mut pieces, mut at) = if arenas.is_empty() {
+        (Vec::new(), 0)
+    } else {
+        tenta_pool_runtime::transfer::image_pieces(
+            resolve,
+            &arenas,
+            &runs,
+            (bytes(key)?, bytes(value)?),
+        )
+        .map_err(io::Error::other)?
+    };
     for arena in arenas.len() * 2..resolve.pools.len() {
         let one = bytes(resolve.block_of(arena))?;
         let arena = u32::try_from(arena)

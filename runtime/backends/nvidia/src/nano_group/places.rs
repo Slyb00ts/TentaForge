@@ -6,11 +6,12 @@
 
 use crate::emitter::kernels::nano_chain::jobs::Steps;
 use crate::emitter::kernels::nano_chain::{
-    ANSWER, CACHE_ROW, CHOICE, CHUNK, CUTS, FLAG, GROUP, HEAD, LAYER_BLOCK, MOST_ROWS, PICK_ROW,
-    PICKS, READ, RECORD, ROW, RUN, ReadPlaces, SEEN, STREAMS, TILE, TILE_CODES, TILE_FP4, TILE_Q8,
-    TILE_SCALES,
+    ANSWER, CACHE_ROW, CHOICE, CHUNK, CUTS, FLAG, GROUP, HEAD, LAYER_BLOCK, LINE, MOST_ROWS,
+    PICK_ROW, PICKS, READ, RECORD, ROW, RUN, ReadPlaces, SEEN, SLICES, STREAMS, TILE, TILE_CODES,
+    TILE_FP4, TILE_Q8, TILE_SCALES,
 };
 use crate::engine::EngineError;
+use std::ops::Range;
 use tenta_core_types::ModelShape;
 use tenta_tensor_parallel::nemochonk::group::SUM_PARTS;
 pub(super) use tenta_tensor_parallel::nemochonk::group::{LATENT, QUERY_HEADS, WIDTH};
@@ -28,14 +29,15 @@ pub(super) const DENSE: usize = 12_288;
 pub(super) const VALUE: usize = 64;
 pub(super) const KEY: usize = 128;
 pub(super) const CHANNELS: usize = 256;
-/// The sparse layers, and the bytes of a block of the cache over all of them.
+/// The sparse layers, and the bytes that a card keeps of a block of the cache over all of them.
 pub(super) const SPARSE: usize = 8;
 const _: () = assert!(LAYERS == 32 + SPARSE && SPARSE == CUTS);
 pub(super) const BLOCK: usize = SPARSE * LAYER_BLOCK;
 /// The rows whose sums a card keeps for the host, those of all passes of a call.
 pub(super) const KEPT_ROWS: usize = 128;
-/// The positions that a row attends to, all that it sees or its choice of them.
+/// The positions that a row attends to, all that it sees or its choice of them, and the runs that all of them may be in one slice.
 pub(super) const ATTENDED: usize = SEEN;
+pub(super) const RUNS: usize = ATTENDED / CHUNK;
 /// The numbers of a row's queries for that choice.
 pub(super) const ASKED: usize = 512;
 /// The pieces of a product over the streams' columns: a job of all of them would wait for one read after another.
@@ -43,34 +45,54 @@ pub(super) use crate::emitter::kernels::nano_chain::PIECES;
 /// The rows of a job of a product.
 pub(super) const JOB_ROWS: usize = 32;
 
-/// A matrix, or one of the parts of its columns, as a card holds it: tiles of 16 rows and 32 columns.
+/// A matrix, or a part of its rows and columns, as a card holds it: tiles of 16 rows and 32 columns. Those of a part lie among
+/// the others of the matrix.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Matrix {
     pub at: u64,
     pub rows: usize,
     pub tiles: usize,
     pub fp4: bool,
+    /// The bytes from the tiles of 16 rows to the next ones.
+    pub unit: usize,
 }
 
 impl Matrix {
+    /// A whole matrix at an address.
+    pub const fn new(at: u64, [rows, tiles]: [usize; 2], fp4: bool) -> Self {
+        Self {
+            at,
+            rows,
+            tiles,
+            fp4,
+            unit: tiles * if fp4 { TILE_FP4 } else { TILE_Q8 },
+        }
+    }
+
+    /// The part of these rows and columns, whole tiles of both.
+    pub fn part(&self, rows: Range<usize>, columns: Range<usize>) -> Self {
+        let at = rows.start / 16 * self.unit + columns.start / TILE * self.tile();
+        Self {
+            at: self.at + at as u64,
+            rows: rows.len(),
+            tiles: columns.len() / TILE,
+            ..*self
+        }
+    }
+
     /// The bytes of a tile.
     pub const fn tile(&self) -> usize {
         if self.fp4 { TILE_FP4 } else { TILE_Q8 }
     }
 
-    /// The bytes of the tiles of 16 rows.
-    pub const fn unit(&self) -> usize {
-        self.tiles * self.tile()
-    }
-
     #[cfg(test)]
     pub const fn bytes(&self) -> usize {
-        self.rows / 16 * self.unit()
+        self.rows / 16 * self.unit
     }
 
     /// The address of a tile of a job's first row.
     pub const fn job(&self, job: usize, tile: usize) -> u64 {
-        self.at + (job * JOB_ROWS / 16 * self.unit() + tile * self.tile()) as u64
+        self.at + (job * JOB_ROWS / 16 * self.unit + tile * self.tile()) as u64
     }
 
     pub const fn jobs(&self) -> usize {
@@ -131,7 +153,7 @@ impl Slot {
         (FLAG + MOST_ROWS * self.columns * 4).next_multiple_of(256)
     }
 
-    const fn bytes(&self) -> usize {
+    pub const fn bytes(&self) -> usize {
         SUM_PARTS * self.apart()
     }
 
@@ -145,6 +167,43 @@ impl Slot {
         self.part(part) + FLAG + row * self.columns * 4
     }
 }
+
+/// Where the scores of the rows lie that choose their positions: those of a slice in so many [`LINE`]s, where a row has the ones that it
+/// needs behind the rows before it. The flags of the slices lie for themselves, because a prompt writes over all scores.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Scores {
+    flags: usize,
+    at: usize,
+    /// The lines of a slice, and how many rows of the longest have theirs there.
+    pub lines: usize,
+    pub rows: usize,
+}
+
+impl Scores {
+    /// The bytes from one slice to the next.
+    pub const fn apart(&self) -> usize {
+        self.lines * LINE
+    }
+
+    /// The first score of a slice, and its flag.
+    pub const fn slice(&self, slice: usize) -> [usize; 2] {
+        [self.at + slice * self.apart(), self.flags + slice * FLAG]
+    }
+}
+
+/// The [`LINE`]s that the scores of a row which sees so many positions take of every slice, none where it attends to all of them.
+pub(super) const fn score_lines(visible: usize) -> usize {
+    if visible > SEEN {
+        visible.div_ceil(SLICES * LINE / 4)
+    } else {
+        0
+    }
+}
+
+/// The room that the scores of a card's rows share, those of a pass and those of a launch of a prompt, for the two never run at
+/// once: sixteen million positions, or what one row sees where that is more. Rows that do not fit in it take turns. A launch of a
+/// prompt has a row for every multiprocessor of an RTX 3090 in it as deep as 200,000 positions, and less room leaves some idle there.
+pub(crate) const SCORE_ROOM: usize = 64 << 20;
 
 /// The work of a pass in a card's buffer, by offset. A place is used again in every layer: what fills it anew waits for
 /// everybody who reads it, by way of the exchange between them.
@@ -177,13 +236,15 @@ pub(super) struct Work {
     pub unit_tiles: usize,
     pub answers: usize,
     pub records: usize,
-    /// For the choice of a row that sees more: its input, its queries by piece and row, what the jobs know of it and its scores,
-    /// `window` numbers a row.
+    /// The records of the slices for each card's heads, [`Slot`] behind slot: a part has a line a row and head, then one of the heads'
+    /// maxima and masses.
+    pub slices: Slot,
+    /// For the choice of a row that sees more: its input, its queries by piece and row, what the jobs know of it and its scores by
+    /// slice.
     pub asked: Codes,
     pub queries: usize,
     pub choices: usize,
-    pub seen: usize,
-    pub window: usize,
+    pub seen: Scores,
     /// What rows of the prediction head read, both sides, and the products of it by piece and row. Its sums over the vocabulary
     /// leave those of the model's last pass alone.
     pub joined: Codes,
@@ -196,6 +257,8 @@ pub(super) struct Work {
     /// The slots of the sums that go to the streams and of those of the experts, two each in turn.
     pub sums: [Slot; 2],
     pub latents: [Slot; 2],
+    /// What the attention of a prompt has for itself, whose scores begin behind it, where [`Self::seen`] does.
+    pub prompt: usize,
     pub bytes: usize,
 }
 
@@ -205,8 +268,9 @@ pub(super) const COUNTERS: usize = 4096;
 pub(super) const HEADER: usize = MOST_ROWS * (RUN + ROW);
 
 impl Work {
-    /// The work of passes whose seats have at most `window` positions.
-    pub fn new(ranks: usize, window: usize) -> Result<Self, EngineError> {
+    /// The work of passes whose seats have at most `window` positions, with that of a prompt's attention: what it has for itself, and
+    /// its room for scores.
+    pub fn new(ranks: usize, window: usize, prompt: [usize; 2]) -> Result<Self, EngineError> {
         if ranks == 0 || !SUM_PARTS.is_multiple_of(ranks) {
             return Err("a Nano group has one, two or four ranks".into());
         }
@@ -222,8 +286,12 @@ impl Work {
         };
         let parts = SUM_PARTS / ranks;
         let row = |columns: usize| MOST_ROWS * 4 * columns;
-        let most = mixer_columns(ranks, false).max(mixer_columns(ranks, true));
+        let most = mixer_columns(ranks).max(sparse_columns(1));
         let unit_tiles = HIDDEN / ranks / TILE;
+        // the lines of a slice: those of the longest rows, as many as fit, and at least one row's
+        let longest = score_lines(window);
+        let room = SCORE_ROOM.max(prompt[1]) / (SLICES * LINE);
+        let lines = (MOST_ROWS * longest).min(room).max(longest);
         let slot = |take: &mut dyn FnMut(usize) -> usize, columns: usize| {
             let mut slot = Slot { at: 0, columns };
             slot.at = take(slot.bytes());
@@ -251,12 +319,16 @@ impl Work {
             units: std::array::from_fn(|_| take(Codes::bytes(unit_tiles))),
             unit_tiles,
             answers: take(parts * PICKS * row(LATENT)),
-            records: take(MOST_ROWS * QUERY_HEADS / ranks * (ATTENDED / CHUNK) * RECORD),
+            records: take(MOST_ROWS * QUERY_HEADS * (SLICES / ranks) * RUNS * RECORD),
+            slices: {
+                let columns = slice_lines(ranks) * LINE / 4;
+                let slot = Slot { at: 0, columns };
+                let at = take(ranks * slot.bytes());
+                Slot { at, ..slot }
+            },
             asked: codes(&mut take, WIDTH / TILE),
             queries: take(PIECES * row(ASKED)),
             choices: take(MOST_ROWS * CHOICE),
-            seen: take(row(window)),
-            window,
             joined: codes(&mut take, 2 * WIDTH / TILE),
             projected: take(PIECES * row(WIDTH)),
             drafted: take(row(VOCABULARY / ranks)),
@@ -265,8 +337,45 @@ impl Work {
             candidates: take(MOST_ROWS * candidates(ranks) * 8),
             sums: std::array::from_fn(|_| slot(&mut take, WIDTH)),
             latents: std::array::from_fn(|_| slot(&mut take, LATENT)),
+            seen: {
+                let flags = take(SLICES * FLAG);
+                Scores {
+                    flags,
+                    at: (flags + SLICES * FLAG).next_multiple_of(256) + prompt[0],
+                    lines,
+                    rows: lines
+                        .checked_div(longest)
+                        .map_or(MOST_ROWS, |n| n.min(MOST_ROWS)),
+                }
+            },
+            prompt: take(prompt[0] + prompt[1].max(SLICES * lines * LINE)),
             bytes: end,
         })
+    }
+
+    /// The passes of rows that see so many positions each, in their order: every pass has room for the scores of its rows.
+    pub fn passes(&self, sees: impl IntoIterator<Item = usize>) -> Vec<Range<usize>> {
+        let mut passes: Vec<Range<usize>> = Vec::new();
+        let mut lines = 0;
+        for (row, visible) in sees.into_iter().enumerate() {
+            let own = score_lines(visible);
+            match passes.last_mut() {
+                Some(last) if last.len() < MOST_ROWS && lines + own <= self.seen.lines => {
+                    last.end += 1;
+                    lines += own;
+                }
+                _ => {
+                    passes.push(row..row + 1);
+                    lines = own;
+                }
+            }
+        }
+        passes
+    }
+
+    /// The most passes that so many rows of seats of their own take.
+    pub const fn most_passes(&self, rows: usize) -> usize {
+        rows.div_ceil(self.seen.rows)
     }
 
     pub const fn units(&self, pick: usize) -> Codes {
@@ -282,13 +391,20 @@ pub(super) const fn candidates(ranks: usize) -> usize {
     VOCABULARY / ranks / 16
 }
 
-/// The numbers of a row's products in front of a mixer.
-pub(super) const fn mixer_columns(ranks: usize, sparse: bool) -> usize {
-    if sparse {
-        CACHE_ROW + QUERY_HEADS / ranks * CHANNELS
-    } else {
-        HEADS / ranks * (4 * KEY + 4 * VALUE) + 4 * HEADS
-    }
+/// The lines of a row in a slice's part for one card: a head's values each, then the maxima and the masses.
+pub(super) const fn slice_lines(ranks: usize) -> usize {
+    QUERY_HEADS / ranks + 1
+}
+
+/// The numbers of a row's products in front of the recurrence.
+pub(super) const fn mixer_columns(ranks: usize) -> usize {
+    HEADS / ranks * (4 * KEY + 4 * VALUE) + 4 * HEADS
+}
+
+/// The numbers of a row's products in front of a sparse layer whose cache so many cards have whole: one is a cache that the cards
+/// divide, to which each attends with every head.
+pub(super) const fn sparse_columns(whole: usize) -> usize {
+    CACHE_ROW + QUERY_HEADS / whole * CHANNELS
 }
 
 /// The constants of a turn: the writer's weights and gains, then those of two reads.

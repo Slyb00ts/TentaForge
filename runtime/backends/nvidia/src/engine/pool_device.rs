@@ -385,6 +385,14 @@ pub(crate) struct NvidiaPoolDevice<'a, E: PoolEngine + ?Sized = Engine> {
     resolve: NvidiaResolve,
 }
 
+/// **A card of a tensor group beside the first one** ([`PoolEngine::following_cards`]): its pools in the first card's arena
+/// order, each of the same bytes, and the stream that its blocks are moved on.
+pub(crate) struct FollowingCard {
+    pub card: std::sync::Arc<Card>,
+    pub maps: Vec<GrowableBuffer>,
+    pub stream: Stream,
+}
+
 /// **What the pool device reads its engine through** (ADR-0069: one device for every NVIDIA engine whose pool is backed in
 /// growable extents, the hybrid [`Engine`] and the dense `DenseEngine`): the pools' growable buffers (every attention
 /// layer's keys, then its values, the arenas' order), the true bytes of one block of one pool, the card's blocks and the
@@ -393,6 +401,15 @@ pub(crate) struct NvidiaPoolDevice<'a, E: PoolEngine + ?Sized = Engine> {
 /// blocks (the hybrid's padded graph rows write one; the dense engine has a decode graph a row count and none). The host
 /// store is the hybrid's alone: its methods answer none by default.
 pub(crate) trait PoolEngine {
+    /// **The other cards of a tensor group whose cards hold the same blocks**: what the first card's pools back, give back
+    /// and move, these do too, or none of them does. The pool manager counts the first card's bytes alone.
+    fn following_cards(&self) -> &[FollowingCard] {
+        &[]
+    }
+    /// The same, to map and unmap.
+    fn following_cards_mut(&mut self) -> &mut [FollowingCard] {
+        &mut []
+    }
     /// The pools' growable buffers, arena order (empty for a fixed pool).
     fn pool_maps(&self) -> &[GrowableBuffer];
     /// The same, to map and unmap.
@@ -967,6 +984,14 @@ impl<E: PoolEngine + ?Sized> NvidiaPoolDevice<'_, E> {
         )
     }
 
+    /// Pool `arena` of the first card, or of the group's card `card`.
+    fn pool_of(&mut self, card: usize, arena: usize) -> &mut GrowableBuffer {
+        match card.checked_sub(1) {
+            None => &mut self.engine.pool_maps_mut()[arena],
+            Some(other) => &mut self.engine.following_cards_mut()[other].maps[arena],
+        }
+    }
+
     /// The bytes of the scratch block a padded graph row writes (the block after the card's blocks), `None` for an engine
     /// that holds none: a block that may cross an extent's edge.
     fn scratch_bytes(&self) -> Option<(usize, usize)> {
@@ -977,24 +1002,27 @@ impl<E: PoolEngine + ?Sized> NvidiaPoolDevice<'_, E> {
         })
     }
 
-    /// **Maps the `count` extents from `first` in every pool as one map a pool** (`map_beside` over the range: a run of
-    /// contiguous unmapped granules is one physical allocation, never an extent at a time), each pool held to the card's
-    /// free memory left after the earlier pools' maps (one reading for the try). Answers whether any pool mapped
-    /// something, or the pool the card or the budget could not hold and what it was short of; **a refused try keeps
-    /// nothing it mapped**: the pools it mapped before the refused one give their map of this try back (`undo_last_map`,
-    /// the granules this try mapped alone), so the next, smaller try reads the card's free memory and the budget as they
-    /// were before it, and a pool keeps only what an earlier try that was held mapped.
+    /// Try a prefix in card order. Save only the runs that this call mapped, never
+    /// the pre-existing scratch block or a previously backed extent.
     fn map_range(
         &mut self,
         first: u32,
         count: u32,
-    ) -> NvidiaResult<Result<bool, (ArenaId, Short)>> {
+        mapped: &mut Vec<(usize, usize, Vec<usize>)>,
+    ) -> NvidiaResult<Option<(ArenaId, Short)>> {
         let end_extent = first.saturating_add(count);
-        let mut free = self.engine.pool_card().free_memory().map_err(refused)?;
-        let mut mapped = false;
-        // the pools this try mapped, given back if a later pool refuses it
-        let mut this_try: Vec<usize> = Vec::new();
-        for arena in 0..self.engine.pool_maps().len() {
+        let cards = 1 + self.engine.following_cards().len();
+        let pools = self.engine.pool_maps().len();
+        let mut free = 0;
+        for (card, arena) in (0..cards).flat_map(|card| (0..pools).map(move |arena| (card, arena)))
+        {
+            if arena == 0 {
+                free = match card.checked_sub(1) {
+                    None => self.engine.pool_card().free_memory(),
+                    Some(other) => self.engine.following_cards()[other].card.free_memory(),
+                }
+                .map_err(refused)?;
+            }
             let reserved = self.engine.pool_maps()[arena].reserved();
             let (from, _) = self
                 .extent_range(arena, first, reserved)
@@ -1003,7 +1031,7 @@ impl<E: PoolEngine + ?Sized> NvidiaPoolDevice<'_, E> {
                 .extent_range(arena, end_extent.saturating_sub(1).max(first), reserved)
                 .ok_or(NvidiaRefusal::InvalidCall("an extent past the pool"))?;
             let to = last + last_len;
-            let pool = &mut self.engine.pool_maps_mut()[arena];
+            let pool = self.pool_of(card, arena);
             let granule = pool.granule();
             let wanted = (from / granule..to.div_ceil(granule))
                 .filter(|g| !pool.is_mapped(g * granule, granule))
@@ -1019,31 +1047,53 @@ impl<E: PoolEngine + ?Sized> NvidiaPoolDevice<'_, E> {
             } else {
                 match pool.map_beside(from, to - from, free) {
                     Ok(bytes) => {
-                        mapped = true;
                         free = free.saturating_sub(bytes as u64);
-                        this_try.push(index);
+                        mapped.push((card, index, pool.take_last_map()));
                         continue;
                     }
                     Err(error) if error.is_budget_short() => pool
                         .take_budget_shortfall()
                         .map_or(Short::Device, Short::Ledger),
-                    Err(error) if error.is_out_of_memory() => Short::Device,
+                    Err(error)
+                        if error.is_out_of_memory()
+                            || error.name == crate::driver::ROOM_PRECHECK_SHORT =>
+                    {
+                        Short::Device
+                    }
                     Err(error) => return Err(refused(error)),
                 }
             };
-            for done in this_try.into_iter().rev() {
-                // a give-back the driver refuses (its wait refused inside a capture) leaves the granules mapped and
-                // charged, past the extents held, where the manager's give-back to the range's end unmaps them; said
-                if let Err(error) = self.engine.pool_maps_mut()[done].undo_last_map() {
-                    eprintln!(
-                        "tenta-backend-nvidia map_extents rollback_unmap=refused kept=mapped-and-charged refusal={error:?}"
-                    );
-                }
-            }
-            return Ok(Err((arena, short)));
+            return Ok(Some((arena, short)));
         }
-        Ok(Ok(mapped))
+        Ok(None)
     }
+}
+
+/// Map one try of a group. A short try leaves the last successful prefix in place.
+/// A hard failure aborts the entire search before it publishes a frontier. Undo
+/// every new map in reverse order even when one undo fails. A failed undo wins
+/// over the original refusal so the caller fences instead of trying a smaller map.
+pub(crate) fn try_maps<D: ?Sized, K, S, E>(
+    device: &mut D,
+    mapped: &mut Vec<K>,
+    apply: impl FnOnce(&mut D, &mut Vec<K>) -> Result<Option<S>, E>,
+    mut undo: impl FnMut(&mut D, K) -> Result<(), E>,
+) -> Result<Option<S>, E> {
+    let before = mapped.len();
+    let result = apply(device, mapped);
+    let keep = match result {
+        Ok(None) => return result,
+        Ok(Some(_)) => before,
+        Err(_) => 0,
+    };
+    let mut rollback = Ok(());
+    while mapped.len() > keep || (rollback.is_err() && !mapped.is_empty()) {
+        if let Some(key) = mapped.pop() {
+            rollback = rollback.and(undo(device, key));
+        }
+    }
+    rollback?;
+    result
 }
 
 /// **The most of `count` extents from a range's start every pool holds**, each try asked of `try_map` (a count from the
@@ -1231,8 +1281,7 @@ impl<E: PoolEngine + ?Sized> PoolArena for NvidiaPoolDevice<'_, E> {
     /// [`Self::map_range`]: the whole range first, then the most from `first` the card and the budget hold, so a short
     /// backing keeps what the card took instead of giving the whole range back: the 4090's warm-up, refused whole on a
     /// card holding 2.2 GB beside a `P` of 4.5 GB, had kept nothing). The extents held answer `held`; a refused try keeps
-    /// nothing of its own ([`Self::map_range`]), and what a refused rollback left the manager gives back to the range's
-    /// end (`reached`). A refusal answers `NeedsRoom` with the last refused pool and what it was short of (`Short::Ledger`
+    /// nothing of its own ([`try_maps`]), and a failed rollback fences the device. A refusal answers `NeedsRoom` with the last refused pool and what it was short of (`Short::Ledger`
     /// with the ledger's shortfall where the budget refused, `Short::Device` where the card did). The mapped frontier
     /// moves past the extents held where they continue it.
     fn map_extents(&mut self, first: u32, count: u32) -> NvidiaResult<ExtentsMapped> {
@@ -1242,15 +1291,20 @@ impl<E: PoolEngine + ?Sized> PoolArena for NvidiaPoolDevice<'_, E> {
             ));
         }
         let end_extent = first.saturating_add(count);
-        let mut newly = false;
-        let (held, short) = most_extents_held::<_, NvidiaRefusal>(count, |ask| {
-            Ok(match self.map_range(first, ask)? {
-                Ok(mapped) => {
-                    newly |= mapped;
-                    None
-                }
-                Err(short) => Some(short),
-            })
+        let mut mapped = Vec::new();
+        let (held, short) = most_extents_held(count, |ask| {
+            try_maps(
+                self,
+                &mut mapped,
+                |device, mapped| device.map_range(first, ask, mapped),
+                |device, (card, arena, runs)| {
+                    device
+                        .pool_of(card, arena)
+                        .undo_map(runs)
+                        .map(|_| ())
+                        .map_err(|error| torn(refused(error)))
+                },
+            )
         })?;
         let extent_blocks = extent_blocks_for(&*self.engine);
         let (first_block, end_block) = (
@@ -1269,7 +1323,7 @@ impl<E: PoolEngine + ?Sized> PoolArena for NvidiaPoolDevice<'_, E> {
             mapped_to: first + held,
             outcome: match short {
                 Some((arena, short)) => MapOutcome::NeedsRoom { arena, short },
-                None if newly => MapOutcome::Mapped,
+                None if !mapped.is_empty() => MapOutcome::Mapped,
                 None => MapOutcome::WasMapped,
             },
         })
@@ -1293,9 +1347,12 @@ impl<E: PoolEngine + ?Sized> PoolArena for NvidiaPoolDevice<'_, E> {
                     "an extent holding a byte of the scratch block is never given back",
                 ));
             }
-            freed += self.engine.pool_maps_mut()[arena]
-                .unmap(from, len)
-                .map_err(refused)?;
+            for card in 0..=self.engine.following_cards().len() {
+                freed += self
+                    .pool_of(card, arena)
+                    .unmap(from, len)
+                    .map_err(refused)?;
+            }
         }
         let first = index as usize * extent_blocks_for(&*self.engine);
         let frontier = self.engine.pool_frontier();
@@ -1315,7 +1372,11 @@ impl<E: PoolEngine + ?Sized> PoolArena for NvidiaPoolDevice<'_, E> {
     }
 
     fn free_now(&mut self) -> u64 {
-        self.engine.pool_card().free_memory().unwrap_or(0)
+        let others = self.engine.following_cards().iter();
+        let others = others.map(|other| &*other.card);
+        let cards = std::iter::once(self.engine.pool_card()).chain(others);
+        let free = cards.map(|card| card.free_memory().unwrap_or(0));
+        free.min().unwrap_or(0)
     }
 }
 
@@ -1353,6 +1414,9 @@ impl<E: PoolEngine + ?Sized> ComputeOrder for NvidiaPoolDevice<'_, E> {
     ///   buffer dropped on the loop, stalls for all of them.
     fn quiesce(&mut self) -> NvidiaResult<()> {
         self.settle_work()?;
+        for other in self.engine.following_cards() {
+            other.card.synchronize().map_err(refused)?;
+        }
         self.engine.pool_card().synchronize().map_err(refused)
     }
 
@@ -1478,6 +1542,18 @@ impl<E: PoolEngine + ?Sized> ComputeOrder for NvidiaPoolDevice<'_, E> {
                     pool(arena, at)?
                         .copy_to_async(&pool(to_arena, to)?, stream)
                         .map_err(refused)?;
+                    let size = |at| usize::try_from(at).map_err(|_| NvidiaRefusal::TooLarge);
+                    for other in engine.following_cards() {
+                        let part = |arena: usize, at: u64| {
+                            let pool = other.maps.get(arena);
+                            let pool =
+                                pool.ok_or(NvidiaRefusal::InvalidCall("a copy past the pools"))?;
+                            pool.buffer().alias(size(at)?, bytes).map_err(range)
+                        };
+                        part(to_arena, to)?
+                            .copy_from_async(&part(arena, at)?, bytes, &other.stream)
+                            .map_err(refused)?;
+                    }
                 }
                 (Located::Store { .. }, Located::Store { .. }) => {
                     return Err(NvidiaRefusal::InvalidCall("a copy between two store slots"));
@@ -2049,6 +2125,46 @@ mod tests {
             }),
             None
         );
+    }
+
+    /// A later hard failure rolls back any successful prefix that the search
+    /// has yet to publish. A shortage alone keeps that prefix for a smaller try.
+    #[test]
+    fn a_failed_extent_search_rolls_back_the_unpublished_prefix() {
+        for failure in ["free query", "map", "undo"] {
+            let mut mapped = Vec::new();
+            let mut undone = Vec::new();
+            let result = most_extents_held(8, |ask| {
+                try_maps(
+                    &mut undone,
+                    &mut mapped,
+                    |_, done| {
+                        done.push((ask, 0));
+                        match ask {
+                            8 => Ok(Some("short")),
+                            4 => {
+                                done.push((ask, 1));
+                                Ok(None)
+                            }
+                            6 if failure == "undo" => Ok(Some("short")),
+                            6 => Err(failure),
+                            _ => panic!("search continued after a hard failure"),
+                        }
+                    },
+                    |log, key| {
+                        log.push(key);
+                        if failure == "undo" && key.0 == 6 {
+                            Err("undo")
+                        } else {
+                            Ok(())
+                        }
+                    },
+                )
+            });
+            assert_eq!(result, Err(failure));
+            assert!(mapped.is_empty());
+            assert_eq!(undone, [(8, 0), (6, 0), (4, 1), (4, 0)]);
+        }
     }
 
     /// **A shared table's row names its seat by the table's row stride and the engine keeps its entries but the slack**: a

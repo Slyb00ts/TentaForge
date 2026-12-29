@@ -199,6 +199,7 @@ impl PromptShape {
 pub(super) struct CodedPrograms {
     /// The program of each entry of [`entries`] and its form, whose tile may be narrower than the entry's.
     tiles: Vec<(Arc<LoadedKernel>, Int8Matrix)>,
+    target: Target,
 }
 /// Eights of rows of codes of those programs' tiles, and whether a block of the entry is one of them. Such a block has one
 /// reader of each byte of a matrix and waits for memory, so its programs read ahead. Two readers lose by that from 129
@@ -226,37 +227,22 @@ const fn entries(codes: Int8Codes) -> &'static [(u32, bool)] {
 /// tile, its blocks are several. A wide tile of rows that take little shared memory is tall too, and any that activates its
 /// rows into a prompt's codes. The long tile of a prompt takes its stages as boxes where the card and the weights have that
 /// program ([`int8_boxed`]). The programs of decode rows read ahead on the GB10 alone: the asks are a tenth to a
-/// half of a launch of theirs on the RTX 3090, whose memory answers the copies as fast without them. A block of 65 to 128
-/// tokens takes two tiles of 64 that read ahead there: a quarter less time than one of 128.
+/// half of a launch of theirs on the RTX 3090, whose memory answers the copies as fast without them.
 const fn dense_form(
     target: Target,
     (weights, codes, out): (Int8Weights, Int8Codes, Int8Out),
     (tiles, one): (u32, bool),
 ) -> Int8Form {
     let widest = weights.widest(target, out);
-    let halved = matches!(
-        (target, weights, codes, tiles, one),
-        (
-            Target::Sm121a,
-            Int8Weights::Q8_0 | Int8Weights::Spans,
-            Int8Codes::Eight,
-            16,
-            true
-        )
-    );
     let whole = tiles <= widest;
     let asks = matches!((codes, target), (Int8Codes::Eight, _) | (_, Target::Sm121a));
-    let tiles = match (halved, whole) {
-        (true, _) => tiles / 2,
-        (_, true) => tiles,
-        _ => widest,
-    };
+    let tiles = if whole { tiles } else { widest };
     if !one && matches!(codes, Int8Codes::Eight) && int8_boxed(target, weights, tiles) {
         return Int8Form::Boxes;
     }
     let small = matches!(
         weights,
-        Int8Weights::Q8_0 | Int8Weights::Mxfp4 | Int8Weights::Spans
+        Int8Weights::Q8_0 | Int8Weights::Mxfp4 | Int8Weights::Spans | Int8Weights::Threads
     );
     Int8Form::Dense {
         tiles,
@@ -279,6 +265,39 @@ const fn wide(codes: Int8Codes, tokens: usize) -> usize {
         (Int8Codes::Eight, 129..=192) | (Int8Codes::Sixteen, 5..=8) => 2,
         (Int8Codes::Eight, 193..=256) | (Int8Codes::Sixteen, 9..=16) => 1,
         _ => 0,
+    }
+}
+
+/// The entry for one matrix of `rows` in a prompt's block of `tokens` whose rule is [`wide`]. A matrix of few rows has fewer
+/// tiles than the RTX 3090 has units, so tiles of fewer tokens finish sooner there, though each reads the matrix again
+/// (measured on sm_86 over [`Int8Weights::Threads`]: 768 rows over 128 tokens in 15 us, not 53). A block of 65 to 128 tokens
+/// takes two tiles of 64 that read ahead on the GB10, whatever its rows: a quarter less time than one of 128. A block's tile
+/// holds a whole number of the narrower ones, and a row has the same bits in all of them.
+const fn wide_for(
+    (target, weights): (Target, Int8Weights),
+    entry: usize,
+    [rows, tokens]: [u32; 2],
+) -> usize {
+    match (target, weights) {
+        (Target::Sm86, Int8Weights::Threads) => {}
+        (Target::Sm121a, Int8Weights::Q8_0 | Int8Weights::Spans) => {
+            return if matches!(tokens, 65..=128) { 4 } else { entry };
+        }
+        _ => return entry,
+    }
+    // Most tokens of a block in tiles of 32 and in tiles of 64.
+    let [short, middle] = match rows {
+        0..=1024 => [128, 512],
+        1025..=2048 => [128, 1024],
+        2049..=3072 => [64, 192],
+        3073..=4608 => [32, 128],
+        _ => return entry,
+    };
+    match tokens {
+        0..=16 => entry,
+        _ if tokens <= short => 5,
+        _ if tokens <= middle => 4,
+        _ => entry,
     }
 }
 
@@ -535,7 +554,10 @@ pub(super) fn coded_programs(
             .map_err(|e| named(e.to_string()))
     };
     let tiles: Result<_, _> = entries(codes).iter().map(load).collect();
-    Ok(CodedPrograms { tiles: tiles? })
+    Ok(CodedPrograms {
+        tiles: tiles?,
+        target,
+    })
 }
 
 /// The launch of a few decode rows over the matrices of one encoding.
@@ -868,6 +890,74 @@ pub(in crate::nano_arena) struct GdpBlock<'a> {
     pub(in crate::nano_arena) gated: DeviceView<'a>,
 }
 
+/// What a card of a tensor group leaves of a recurrent layer for its own rows of a block: the codes that the products of the heads
+/// read, the rates' rows in front of the gate and behind it, and the gate.
+pub(in crate::nano_arena) struct GdpFront<'a> {
+    pub(in crate::nano_arena) codes: DeviceView<'a>,
+    pub(in crate::nano_arena) projected: DeviceView<'a>,
+    pub(in crate::nano_arena) gate: DeviceView<'a>,
+    pub(in crate::nano_arena) rates: DeviceView<'a>,
+}
+
+/// The products of the queries, the keys and the values of some heads of the recurrence over the codes of a prompt's rows, as a
+/// card of a tensor group has them for the rows of all cards. Its share of the matrices lies in the lanes' order.
+pub(crate) struct NanoHeadPlanes {
+    programs: CodedPrograms,
+}
+
+impl NanoHeadPlanes {
+    /// Bytes of a row's codes.
+    pub(crate) const ROW: usize = CODE_ROW;
+
+    /// Bytes of so many rows of codes with what the widest tile reads behind them.
+    pub(crate) const fn codes(rows: usize) -> usize {
+        code_rows(Int8Codes::Eight, rows) * Self::ROW
+    }
+
+    pub(crate) fn load(card: &Arc<Card>, modules: &ModuleMap) -> Result<Self, EngineError> {
+        let weights = (Int8Weights::Threads, WIDTH as u32);
+        let target = super::target_of(card)?;
+        let codes = Int8Codes::Eight;
+        coded_programs(card, target, modules, weights, codes, Int8Out::Halves)
+            .map(|programs| Self { programs })
+    }
+
+    /// Queue the product of a matrix of `rows` rows at `weights` and the codes of `tokens` rows, whose planes go to `to` in FP16. The
+    /// codes have what a tile reads behind the last row.
+    pub(crate) fn queue(
+        &self,
+        weights: u64,
+        [codes, to]: [&DeviceView<'_>; 2],
+        [rows, tokens]: [usize; 2],
+        stream: &Stream,
+    ) -> Result<(), EngineError> {
+        let invalid = || EngineError::from("invalid Nano planes of some heads");
+        let CodedPrograms { tiles, target } = &self.programs;
+        let (form, out) = (Int8Codes::Eight, Int8Out::Halves);
+        let shape = [rows, tokens].map(|n| u32::try_from(n).unwrap_or(0));
+        let entry = wide(form, tokens);
+        let entry = wide_for((*target, tiles[entry].1.weights), entry, shape);
+        let (program, matrix) = &tiles[entry];
+        let reads = tokens.next_multiple_of(tile_tokens(form, entry)) * Self::ROW;
+        let views = [weights, codes.address(), to.address()];
+        let grid = int8_dense_grid(*matrix, out, shape).filter(|_| {
+            int8_views(out, views)
+                && codes.len() >= reads
+                && to.len() == out.line(form, rows) * tokens
+        });
+        let args = [
+            Arg::U64(weights),
+            Arg::View(codes),
+            Arg::View(to),
+            Arg::U32(shape[0]),
+            Arg::U32(shape[1]),
+        ];
+        program
+            .launch(&grid.ok_or_else(invalid)?, &args, Some(stream))
+            .map_err(|e| EngineError(e.to_string()))
+    }
+}
+
 /// Scratch offsets of a routed block behind its rows: the shared activation and output, the reduced latent rows, their
 /// expansion and the packet of the reduction.
 fn routed_places(tokens: usize) -> [usize; 5] {
@@ -1105,14 +1195,19 @@ impl<'a> Planes<'a> {
                 turns: None,
                 maps: Vec::new(),
             };
-            if let Some(CodedPrograms { tiles }) = programs {
+            if let Some(CodedPrograms { tiles, target }) = programs {
                 let from = codes.as_ref().ok_or_else(invalid)?;
                 let copy = matrix.spans.as_ref();
                 if let Some(copy) = copy.filter(|_| form == Int8Codes::Eight) {
                     job.weights = copy.view()?;
                 }
                 let views = [&job.weights, from, &job.output].map(|v| v.address());
-                let (program, form) = &tiles[tile];
+                let weights = (*target, tiles[tile].1.weights);
+                let entry = match form {
+                    Int8Codes::Eight => wide_for(weights, tile, [matrix.rows, count]),
+                    Int8Codes::Sixteen => tile,
+                };
+                let (program, form) = &tiles[entry];
                 job.launch = int8_dense_grid(*form, out, [matrix.rows, count])
                     .filter(|_| int8_views(out, views))
                     .ok_or_else(invalid)?;
@@ -1827,8 +1922,49 @@ impl NanoFeedForward {
         Ok(views)
     }
 
-    /// Let the other slices of a pass run between [`Self::stage_gdp_rows`] of this one and its [`Self::finish_gdp_rows`]. The
-    /// caller has taken away all that it needs of the planes.
+    /// [`Self::stage_gdp_rows`] for a card that owns the rows and has the planes of no head: the rates and the gate, and the codes
+    /// that those planes are made of.
+    pub(in crate::nano_arena) fn stage_gdp_front(
+        &mut self,
+        layer: usize,
+        pass: NanoTurn,
+    ) -> Result<GdpFront<'_>, EngineError> {
+        let tokens = pass.tokens();
+        let matrices = self
+            .projections
+            .get(&(layer, Projection::Attention))
+            .filter(|m| self.admits(pass) && shaped(m, WIDTH, &GDP_ROWS[RATED.start..]))
+            .ok_or("invalid Nano GDP front")?;
+        let place = pass.place();
+        let scratch = &self.several[place].scratch;
+        let planes = Planes::resolve(
+            matrices,
+            &self.arenas.buffers[0],
+            &self.several[place],
+            self.input((layer, false), pass),
+            tokens * QKV_AT,
+            tokens,
+        )?;
+        // the gate is what reads the codes here, so they lie there whoever has left them
+        if planes.codes.is_none() {
+            return Err("a Nano GDP front without codes".into());
+        }
+        let rows = |at: usize, bytes: usize| scratch.view(tokens * at, tokens * bytes);
+        let views = GdpFront {
+            codes: scratch.view(Block::coded_at(tokens), tokens * CODE_ROW)?,
+            projected: rows(QKV_AT, RATES)?,
+            gate: rows(QKV_AT + RATES, RESULT)?,
+            rates: rows(RATES_AT, RATES)?,
+        };
+        self.failed = true;
+        planes.submit()?;
+        self.several[place].staged[self.several[place].slice] =
+            Some((layer, Projection::Attention, tokens));
+        Ok(views)
+    }
+
+    /// Let the other slices of a pass run between [`Self::stage_gdp_front`] of this one and its [`Self::finish_gdp_rows`]. The
+    /// caller has taken away all that it needs of the front.
     pub(in crate::nano_arena) fn wait_for_heads(&mut self) {
         self.failed = false;
     }
@@ -2076,6 +2212,46 @@ mod tests {
         }
     }
 
+    /// What a block reads behind its codes holds every narrower tile, and other weights and cards keep the block's own.
+    #[test]
+    fn a_matrix_of_few_rows_takes_a_tile_inside_the_blocks() {
+        let codes = Int8Codes::Eight;
+        for tokens in 1..=MOST_TOKENS {
+            let entry = wide(codes, tokens);
+            let read = tokens.next_multiple_of(tile_tokens(codes, entry));
+            for rows in [768, 1536, 3072, 4096, 4608, 9216, 12288] {
+                let at = [rows, tokens as u32];
+                let own = wide_for((Target::Sm86, Int8Weights::Threads), entry, at);
+                assert!(own >= entry, "{rows} rows over {tokens}");
+                assert!(tokens.next_multiple_of(tile_tokens(codes, own)) <= read);
+                if rows > 4608 {
+                    assert_eq!(own, entry, "{rows} rows over {tokens}");
+                }
+                for other in [
+                    (Target::Sm121a, Int8Weights::Threads),
+                    (Target::Sm121a, Int8Weights::Mxfp4),
+                    (Target::Sm86, Int8Weights::Q8_0),
+                    (Target::Sm86, Int8Weights::Mxfp4),
+                ] {
+                    assert_eq!(wide_for(other, entry, at), entry);
+                }
+                for weights in [Int8Weights::Q8_0, Int8Weights::Spans] {
+                    let own = wide_for((Target::Sm121a, weights), entry, at);
+                    let halved = (65..=128).contains(&tokens);
+                    assert_eq!(own, if halved { 4 } else { entry });
+                }
+            }
+        }
+        let few = |rows, tokens| {
+            let entry = wide(codes, tokens as usize);
+            let weights = (Target::Sm86, Int8Weights::Threads);
+            tile_tokens(codes, wide_for(weights, entry, [rows, tokens]))
+        };
+        assert_eq!([few(768, 128), few(768, 129)], [32, 64]);
+        assert_eq!([few(3072, 192), few(3072, 193)], [64, 128]);
+        assert_eq!([few(9216, 65), few(9216, 1024)], [128, 192]);
+    }
+
     #[test]
     fn a_block_of_one_tile_reads_ahead_and_a_longer_one_does_not() {
         let prompts = (1..=MOST_TOKENS).map(|n| (Int8Codes::Eight, n));
@@ -2101,16 +2277,8 @@ mod tests {
                     unreachable!()
                 };
                 assert_eq!(tall, codes == Int8Codes::Eight);
-                // two tiles that read ahead stand for the one of 128 tokens on the GB10
-                let halved = target == Target::Sm121a
-                    && matches!(weights, Int8Weights::Q8_0)
-                    && codes == Int8Codes::Eight
-                    && (65..=128).contains(&tokens);
-                let whole = halved || tiles == entries(codes)[entry].0;
-                assert_eq!(
-                    tiles == 8,
-                    halved || entries(codes)[entry].0.min(widest) == 8
-                );
+                let whole = tiles == entries(codes)[entry].0;
+                assert_eq!(tiles, entries(codes)[entry].0.min(widest));
                 assert_eq!(whole, entries(codes)[entry].0 <= widest);
                 let asks = codes == Int8Codes::Eight || target == Target::Sm121a;
                 assert_eq!(
@@ -2131,7 +2299,9 @@ mod tests {
         for tokens in 65..=128 {
             for (out, tall) in [(Int8Out::Halves, false), (Int8Out::Activated, true)] {
                 let own = (Int8Weights::Spans, codes, out);
-                let form = dense_form(Target::Sm121a, own, entries(codes)[wide(codes, tokens)]);
+                let block = (Target::Sm121a, Int8Weights::Spans);
+                let entry = wide_for(block, wide(codes, tokens), [3072, tokens as u32]);
+                let form = dense_form(Target::Sm121a, own, entries(codes)[entry]);
                 let halves = Int8Form::Dense {
                     tiles: 8,
                     ahead: true,

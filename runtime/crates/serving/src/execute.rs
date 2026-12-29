@@ -31988,13 +31988,17 @@ impl ExecutorFlowRuntime {
             });
         // **A store that keeps one snapshot inside a pass needs no cut** ([`crate::prefix_cache::SnapshotStore::row_by_row`]):
         // it is asked for that one, before the answer's opening, and for the chunk points the seat stands on
-        let keeps_one = self.executor.try_borrow().is_ok_and(|executor| {
-            { executor.snapshot_store() }.is_some_and(|store| store.row_by_row)
-        });
-        let kept = keeps_one
-            .then(|| tenta_schedule::nemochonk::kept_snapshot(prompt_tokens.len() as u64))
-            .flatten()
-            .and_then(|point| usize::try_from(point).ok())
+        let keeping = { self.executor.try_borrow().ok() }
+            .and_then(|executor| executor.snapshot_store())
+            .filter(|store| store.row_by_row);
+        let keeps_one = keeping.is_some();
+        let kept = keeping
+            .and_then(|store| {
+                let point = tenta_schedule::nemochonk::kept_snapshot(prompt_tokens.len() as u64)?;
+                let point = usize::try_from(point).ok()?;
+                // on the store's own grid, which is wider where a block of its cache holds more positions
+                Some(point - point.checked_rem(store.grid)?)
+            })
             .filter(|point| {
                 *point > reusable
                     && *point <= frontier.of_prompt(shared_tokens)

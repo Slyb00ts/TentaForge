@@ -6210,6 +6210,7 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
                 // one by one, only the point the device kept and the seat's own end
                 let held = self.held.get(seat).copied().unwrap_or(0);
                 let kept = tenta_schedule::nemochonk::kept_snapshot(held as u64);
+                let kept = kept.map(|point| point - point % self.snapshot_grid as u64);
                 held < positions
                     || !positions.is_multiple_of(self.snapshot_grid)
                     || (self.snapshot_row_by_row
@@ -24246,18 +24247,19 @@ fn a_prompt_with_no_stable_prefix_makes_no_end_cut() {
 /// **A store that keeps one snapshot inside a pass is asked for that one alone, and no pass is cut for it**: a chat's
 /// prompt runs on its chunk grid as without a cache, whether the kept point lies in its last chunk, in the one before
 /// or on the grid between them, one snapshot is published there, and each later turn attaches where the turn before
-/// kept its own and answers as a cold run.
+/// kept its own and answers as a cold run. So on a store whose grid is wider than the shared one, where the point lies on the
+/// store's own.
 ///
-/// **Mutations.** Publish at every grid point of the store: the fixture refuses all but the kept one, so the asks
-/// outnumber the prompts. Cut the last chunk as for a standing store: the passes are not the chunk grid's.
+/// **Mutations.** Ask at the shared grid's point of the wider store: the fixture refuses it. Publish at every grid point of the
+/// store: the fixture refuses all but the kept one, so the asks outnumber the prompts. Cut the last chunk as for a standing store: the passes are not the chunk grid's.
 #[test]
 fn a_store_that_keeps_one_snapshot_inside_a_pass_is_asked_for_that_one_alone() {
-    let world = || {
+    let world = |grid: usize| {
         let mut world = ConcurrentWorld::over(
             ScriptedSteps::new(vec![0; 64])
                 .not_rewinding()
                 .snapshotting(8)
-                .on_snapshot_grid(32)
+                .on_snapshot_grid(grid)
                 .folding_row_by_row(),
         )
         .expect("a one-seat world");
@@ -24267,10 +24269,17 @@ fn a_store_that_keeps_one_snapshot_inside_a_pass_is_asked_for_that_one_alone() {
     let ask =
         |turns: &[PromptTurn]| ServingRequest::generation(credential(), MODEL, turns.to_vec());
     let around = "user:".len() + "\n".len();
-    for (prompt, kept) in [(485, 448), (517, 480), (540, 512)] {
+    for (grid, prompt, kept) in [
+        (32, 485, 448),
+        (32, 517, 480),
+        (32, 540, 512),
+        (64, 485, 448),
+        (64, 517, 448),
+        (64, 540, 512),
+    ] {
         let question = "Witaj ".repeat(90)[..prompt - around].to_owned();
         let mut turns = vec![PromptTurn::of("user", &question)];
-        let mut chat = world();
+        let mut chat = world(grid);
         let first = run_one(&mut chat, &ask(&turns)).expect("turn 1");
         assert_eq!(first.prompt_tokens(), prompt);
         let passes = chat.steps.borrow().prefilled.clone();
@@ -24291,15 +24300,19 @@ fn a_store_that_keeps_one_snapshot_inside_a_pass_is_asked_for_that_one_alone() {
             let (handle, _, positions) = published[turn];
             assert_eq!(positions, stands, "{prompt}");
             turns.push(PromptTurn::of("assistant", answer));
-            turns.push(PromptTurn::of("user", next));
+            // longer than a unit of either grid, so every turn has a point of its own
+            turns.push(PromptTurn::of("user", &next.repeat(9)));
             let later = run_one(&mut chat, &ask(&turns)).expect("a later turn");
             let attached = share_words(&chat, "attach");
             assert_eq!(attached.last(), Some(&(handle, 0, stands)), "{prompt}");
             assert_eq!(later.reused_prefix_tokens(), stands);
-            let alone = run_one(&mut world(), &ask(&turns)).expect("the same turn, cold");
+            let alone = run_one(&mut world(grid), &ask(&turns)).expect("the same turn, cold");
             assert_eq!(later.committed_tokens(), alone.committed_tokens());
-            let end = later.prompt_tokens() as u64;
-            stands = tenta_schedule::nemochonk::kept_snapshot(end).expect("long enough") as usize;
+            let end = later.prompt_tokens();
+            let point = tenta_schedule::nemochonk::kept_snapshot(end as u64).expect("long enough");
+            stands = point as usize / grid * grid;
+            // in front of the answer's opening, and no more than a unit of the grid before it
+            assert!(stands + 16 <= end && end < stands + 16 + grid, "{end}");
         }
     }
 }

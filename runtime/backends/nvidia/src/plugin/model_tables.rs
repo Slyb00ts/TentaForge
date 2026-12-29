@@ -2362,7 +2362,7 @@ extern "C" fn plan_working_set_bytes(
             };
         // NemoChonk Nano answers a plan by its own rule
         let state = if crate::plugin::nano::is_nano(&shape) {
-            crate::plugin::nano::resolve_plan(&plan, Some(capability))
+            crate::plugin::nano::resolve_working_set(&plan, Some(capability), integrated)
                 .map(|_| crate::emitter::kernels::recurrence::StateFormat::F32)
         } else {
             crate::plugin::precision::resolve(

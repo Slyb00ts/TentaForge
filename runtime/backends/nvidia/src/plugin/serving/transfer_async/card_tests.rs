@@ -73,10 +73,10 @@ impl Region {
         body: impl FnOnce(&mut [u8]) -> R,
     ) -> R {
         let from = (PAGE + at) as u64;
-        let mut lender =
-            StepEngine::card_transfer(&mut served.engine).expect("an engine that moves images");
-        let bytes = lender
-            .regions()
+        let mut cards =
+            StepEngine::card_transfers(&mut served.engine).expect("an engine that moves images");
+        let mut regions = cards.regions().expect("a card");
+        let bytes = regions
             .host_slice(HostRegionId(self.id), from..from + length as u64)
             .expect("the region's bytes, no copy naming them");
         body(bytes)

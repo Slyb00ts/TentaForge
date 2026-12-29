@@ -586,7 +586,7 @@ impl Drop for NanoOperators {
 mod context;
 #[path = "nano_owned.rs"]
 mod owned;
-pub(crate) use owned::{LANES, NanoOwner, PLANES};
+pub(crate) use owned::{HEAD_INPUTS, LANES, NanoOwner, NanoRooms, PLANES};
 #[path = "nano_passes.rs"]
 mod passes;
 #[path = "nano_session.rs"]

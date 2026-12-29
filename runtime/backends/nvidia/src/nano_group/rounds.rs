@@ -11,27 +11,26 @@
 
 use super::draws::{drawn_at, drawn_rows};
 use super::load::Embeddings;
-use super::places::{HEADER, VOCABULARY, WIDTH};
+use super::places::{HEADER, VOCABULARY, WIDTH, Work};
 use super::{Best, GroupRow, Kind, NanoGroup, Rank, Sides, error};
 use crate::driver::{Card, Event, PinnedBuffer};
-use crate::emitter::kernels::nano_chain::{ANSWER, MOST_ROWS};
+use crate::emitter::kernels::nano_chain::ANSWER;
 use crate::emitter::kernels::sampled_pick::{PARAMS_BYTES, SAMPLED_RECORD_BYTES};
 use crate::engine::EngineError;
 use crate::nano_arena::{ROUND_ROWS, SpanRow, SpanToken};
 use crate::nano_group::serve::record;
 use crate::sampled_picker::record_words;
+use std::ops::Range;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use tenta_device::plugin::repr::SamplingParamsRepr;
 
-/// Rounds that may be on the cards, and the passes of one.
+/// Rounds that may be on the cards.
 const ROUNDS: usize = 2;
-const PASSES: usize = ROUND_ROWS / MOST_ROWS;
 /// Bytes of a row's embedding, and where the word lies that lets the cards go on.
 const EMBEDDING: usize = 4 * WIDTH;
 const WORD: usize = ROUND_ROWS * EMBEDDING;
-const _: () = assert!(ROUND_ROWS.is_multiple_of(MOST_ROWS));
 
 fn held<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
     lock.lock().unwrap_or_else(PoisonError::into_inner)
@@ -54,7 +53,8 @@ type Queued = (Arc<Landed>, Arc<Ran>);
 
 /// The rows of a round, and which of them are drawn.
 struct Ran {
-    rows: usize,
+    /// The rows of each pass.
+    passes: Vec<Range<usize>>,
     drawn: Vec<bool>,
     /// Bytes of a pass's stretch, and how far its answers lie behind the word.
     stretch: usize,
@@ -77,23 +77,26 @@ impl Landed {
             let bytes = bytes.and_then(|bytes| bytes.try_into().ok());
             bytes.map_or(u32::MAX, u32::from_le_bytes)
         };
-        let passes = 0..ran.rows.div_ceil(MOST_ROWS);
+        let passes = 0..ran.passes.len();
         let mut lost = passes.flat_map(|pass| self.back.iter().map(move |back| (pass, back)));
         if lost.any(|(pass, back)| word(back, pass * ran.stretch) != 0) {
             return Err("a card of a Nano group waited too long for another".into());
         }
         let records = self.records.iter().map(PinnedBuffer::as_slice);
         let records: Vec<_> = records.map(record_words).collect();
-        let rows = (0..ran.rows).map(|row| {
-            let at = row / MOST_ROWS * ran.stretch + ran.answers + ANSWER * (row % MOST_ROWS);
+        let rows = ran.passes.iter().enumerate();
+        let rows = rows.flat_map(|(pass, rows)| rows.clone().map(move |row| (pass, rows, row)));
+        let rows = rows.map(|(pass, rows, row)| {
+            let own = row - rows.start;
+            let at = pass * ran.stretch + ran.answers + ANSWER * own;
             let ranks = self.back.iter();
             let ranks = ranks.map(|back| [0, 4, 8, 12].map(|field| word(back, at + field)));
             let best = Best::of(&ranks.collect::<Vec<_>>());
             if !ran.drawn[row] {
                 return record(&best);
             }
-            let [card, own] = drawn_at(row % MOST_ROWS, records.len());
-            records[card][row / MOST_ROWS * drawn_rows(records.len()) + own]
+            let [card, own] = drawn_at(own, records.len());
+            records[card][pass * drawn_rows(records.len()) + own]
         });
         Ok(rows.collect())
     }
@@ -207,11 +210,12 @@ pub(super) struct Rounds {
 
 impl Rounds {
     /// What the rounds take of the host beside the first of so many cards. The others have all but the embeddings.
-    pub fn price(stretch: usize, ranks: usize) -> Vec<u64> {
-        let drawn = PASSES * drawn_rows(ranks);
+    pub fn price(places: &Work, ranks: usize) -> Vec<u64> {
+        let passes = places.most_passes(ROUND_ROWS);
+        let drawn = passes * drawn_rows(ranks);
         let slot = [
-            PASSES * HEADER,
-            PASSES * stretch,
+            passes * HEADER,
+            passes * NanoGroup::stretch_of(places),
             WORD + 4,
             drawn * PARAMS_BYTES,
             drawn * SAMPLED_RECORD_BYTES,
@@ -224,7 +228,7 @@ impl Rounds {
     pub fn new(
         cards: &[Arc<Card>],
         embeddings: &Arc<Embeddings>,
-        stretch: usize,
+        places: &Work,
     ) -> Result<Option<Self>, EngineError> {
         if cards.iter().any(|card| card.stream_wait_gate().is_err()) {
             return Ok(None);
@@ -238,16 +242,18 @@ impl Rounds {
             let made = cards.iter().map(|card| Ok(card.create_event()?));
             made.collect::<Result<Vec<_>, EngineError>>()
         };
-        let drawn = PASSES * drawn_rows(cards.len());
+        let passes = places.most_passes(ROUND_ROWS);
+        let stretch = NanoGroup::stretch_of(places);
+        let drawn = passes * drawn_rows(cards.len());
         let slot = || {
             let (embedded, address) = first.alloc_pinned_mapped(WORD + 4)?;
             Ok::<_, EngineError>(Slot {
-                headers: pinned(PASSES * HEADER)?,
+                headers: pinned(passes * HEADER)?,
                 embedded: Arc::new(Mutex::new(embedded)),
                 word: address + WORD as u64,
                 params: pinned(drawn * PARAMS_BYTES)?,
                 landed: Arc::new(Landed {
-                    back: pinned(PASSES * stretch)?,
+                    back: pinned(passes * stretch)?,
                     ends: events()?,
                     copied: events()?,
                     records: pinned(drawn * SAMPLED_RECORD_BYTES)?,
@@ -312,7 +318,7 @@ impl NanoGroup {
         let picked = picked.max();
         let turn = match (picked, &before) {
             (None, _) => None,
-            (Some(row), Some((last, (landed, ran)))) if *last != round && row < ran.rows => {
+            (Some(row), Some((last, (landed, ran)))) if *last != round && row < ran.drawn.len() => {
                 Some((Arc::clone(landed), Arc::clone(ran)))
             }
             _ => return Err("a pick of no row of the Nano round before".into()),
@@ -354,6 +360,7 @@ impl NanoGroup {
                 event.synchronize()?;
             }
         }
+        let passes = places.passes(own.iter().map(|row| row.position + 1));
         self.turn_names()?;
         let tokens = rows.iter().map(|row| row.token).collect::<Vec<_>>();
         let word = if turn.is_some() {
@@ -374,7 +381,8 @@ impl NanoGroup {
                     rank.stream.wait_word_at_least(slot.word, word)?;
                 }
             }
-            for (pass, own) in own.chunks(MOST_ROWS).enumerate() {
+            for (pass, rows) in passes.iter().enumerate() {
+                let (first, own) = (rows.start, &own[rows.clone()]);
                 let headers = self.headers(own)?;
                 for (to, header) in slot.headers.iter_mut().zip(&headers) {
                     to.copy_in(pass * HEADER, header)?;
@@ -384,7 +392,7 @@ impl NanoGroup {
                     let sides = slot.headers.iter().zip(&slot.landed.back);
                     let sides = sides.map(|(header, back)| Sides {
                         header: (header, pass * HEADER),
-                        embedded: (&embedded, pass * MOST_ROWS * EMBEDDING),
+                        embedded: (&embedded, first * EMBEDDING),
                         back: (back, pass * stretch),
                     });
                     let sides: Vec<_> = sides.collect();
@@ -392,7 +400,6 @@ impl NanoGroup {
                     let exchanges = self.queue(Kind::Model, own.len(), &sides, chooses)?;
                     self.stamp = self.stamp.wrapping_add(exchanges as u32);
                 }
-                let first = pass * MOST_ROWS;
                 let asked = draws.iter().filter_map(|&(row, params)| {
                     let row = (row as usize).checked_sub(first)?;
                     (row < own.len()).then_some((row as u32, params))
@@ -413,7 +420,7 @@ impl NanoGroup {
         };
         let queued = queue();
         let ran = Arc::new(Ran {
-            rows: rows.len(),
+            passes,
             drawn,
             stretch,
             answers: places.best - places.lost,

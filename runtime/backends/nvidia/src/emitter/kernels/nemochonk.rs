@@ -15,6 +15,8 @@ pub mod int8;
 pub(crate) mod join;
 #[cfg(any(test, target_os = "linux", target_os = "windows"))]
 pub mod lists;
+#[cfg(any(test, target_os = "linux", target_os = "windows"))]
+pub mod pieces;
 pub mod residual;
 #[cfg(any(test, target_os = "linux", target_os = "windows"))]
 pub mod route;
@@ -729,7 +731,7 @@ mod tests {
         use crate::emitter::kernels::{nano_prefill, nano_product};
         use sparse::partial::{units as attend, whole};
         const COLUMNS: u32 = 3072;
-        let plain: [fn(Target) -> Result<PtxKernel, EmitError>; 39] = [
+        let plain: [fn(Target) -> Result<PtxKernel, EmitError>; 38] = [
             nano_rates,
             nano_opening,
             nano_gate,
@@ -745,8 +747,7 @@ mod tests {
             block::nano_gate_single,
             block::heads::nano_recurrence_heads,
             block::heads::nano_history_heads,
-            block::heads::nano_heads_pack,
-            block::heads::nano_heads_unpack,
+            |target| block::heads::nano_heads_unpack(target, &[6; 4]),
             residual::nano_latent,
             residual::nano_latent_share,
             |target| residual::nano_residual(target, residual::TurnRows::Coded),

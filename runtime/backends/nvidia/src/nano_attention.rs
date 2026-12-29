@@ -337,6 +337,8 @@ pub(crate) struct AttentionShape {
     pub(crate) slices: usize,
     /// The rows of a widest prefix whose answers fit together.
     pub(crate) lanes: usize,
+    /// The most bytes that answers have together, where those of one row take no more: rows that do not fit take turns.
+    pub(crate) most: usize,
     /// Whether the rows of a seat begin again from its first position behind the last one, in a window of [`READ_ROWS`]. Then a
     /// row sees those before it from [`first_seen`] on, round the ring.
     pub(crate) ring: bool,
@@ -376,6 +378,7 @@ impl Places {
             rows,
             slices,
             lanes,
+            most,
             ..
         } = shape;
         // What a slice sends lies packed at its place at the start: its lanes, then their reach, then the cache rows.
@@ -386,6 +389,7 @@ impl Places {
         let tables = heads + seats * shape.list();
         let table = 4 * window.div_ceil(POSITIONS);
         let answers = (tables + seats * table).next_multiple_of(256);
+        let one = LIST + (4 * scored(window)).max(tiles(window) * RECORDS);
         Self {
             sent,
             faults,
@@ -394,7 +398,7 @@ impl Places {
             tables,
             table,
             answers,
-            room: lanes * (LIST + (4 * scored(window)).max(tiles(window) * RECORDS)),
+            room: (lanes * one).min(most.max(one)),
         }
     }
 
@@ -406,6 +410,12 @@ impl Places {
 /// Card memory of the attention of `shape`.
 pub(crate) fn work(shape: AttentionShape) -> usize {
     Places::of(shape).bytes()
+}
+
+/// The two parts of that memory: what the attention keeps from one launch to the next, and behind it the room of a launch's answers.
+pub(crate) fn work_parts(shape: AttentionShape) -> [usize; 2] {
+    let at = Places::of(shape);
+    [at.answers, at.room]
 }
 
 struct Programs {
@@ -529,6 +539,15 @@ pub(crate) struct SeatAttention {
 
 impl SeatAttention {
     pub(crate) fn bind(card: &Arc<Card>, shape: AttentionShape) -> Result<Self, EngineError> {
+        Self::bind_over(card.alloc(work(shape))?, shape)
+    }
+
+    /// The attention over memory of its owner, of [`work_parts`] at least. Others may use the second part while no launch runs.
+    pub(crate) fn bind_over(
+        work: DeviceBuffer,
+        shape: AttentionShape,
+    ) -> Result<Self, EngineError> {
+        let card = &Arc::clone(work.card());
         if [
             shape.seats,
             shape.window,
@@ -549,7 +568,9 @@ impl SeatAttention {
             loaded.map_err(error)
         };
         let at = Places::of(shape);
-        let work = card.alloc(at.bytes())?;
+        if work.len() < at.bytes() {
+            return Err(invalid());
+        }
         work.view(0, at.answers)?.fill(0)?;
         Ok(Self {
             programs: Programs {
@@ -1030,6 +1051,7 @@ mod tests {
             rows,
             slices: 1,
             lanes: 16,
+            most: usize::MAX,
             ring: false,
             units: true,
         }

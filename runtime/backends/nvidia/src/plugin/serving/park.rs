@@ -31,8 +31,8 @@
 
 use std::collections::BTreeMap;
 
+use crate::engine::EngineError;
 use crate::engine::copy_queue::PARK_REGION;
-use crate::engine::{CUDA_POOL_BLOCK_POSITIONS, EngineError};
 use crate::plugin::error::{NvidiaRefusal, NvidiaResult};
 use crate::plugin::image_runs::SeatImages;
 use crate::plugin::serving::transfer::{IMAGE_ROWS, import_missed, missed};
@@ -40,9 +40,6 @@ use crate::plugin::serving::{ServedModel, StepEngine};
 use tenta_pool_runtime::transfer::StreamOf;
 use tenta_pool_runtime::transfer::{CopyDirection, HostSpan};
 use tenta_pool_runtime::{ParkRange, ParkRanges};
-
-/// The positions in one pool block.
-const BLOCK: usize = CUDA_POOL_BLOCK_POSITIONS as usize;
 
 /// **The smallest parked-seat store a refused reservation is cut to** ([`ServedModel::hold_park_store`]): below it the store
 /// is left out, since it would hold almost no seat (one Gemma 4 E2B seat of 8,256 positions is 57,016,320 bytes).
@@ -309,18 +306,19 @@ impl<E: StepEngine> ServedModel<E> {
         };
         let held = self.seats.held(seat);
         let blocks_held = self.seats.held_blocks(seat);
+        let block = self.seats.block();
         let standing = if self.seats.lanes() > 1 {
             // a ring holds only the window its own end reads (ADR-0069 amendment of 2026-12-05, decision 9)
             held == positions
         } else if self.seats_rewind() {
             // parked through the grid, standing where it stood
-            positions.is_multiple_of(BLOCK)
+            positions.is_multiple_of(block)
                 && held <= positions
-                && held.div_ceil(BLOCK) * BLOCK == positions
+                && held.div_ceil(block) * block == positions
         } else {
             held == positions
         };
-        if positions == 0 || held == 0 || !standing || blocks_held < held.div_ceil(BLOCK) {
+        if positions == 0 || held == 0 || !standing || blocks_held < held.div_ceil(block) {
             return Ok(false);
         }
         if self.parked.seats.contains_key(&handle) {
@@ -334,7 +332,7 @@ impl<E: StepEngine> ServedModel<E> {
             };
             blocks
         } else {
-            held.div_ceil(BLOCK)
+            held.div_ceil(block)
         };
         let whole = self.engine.seat_copies().map(|c| c.seat_bytes(blocks));
         let (kv_bytes, page_bytes) = match whole {

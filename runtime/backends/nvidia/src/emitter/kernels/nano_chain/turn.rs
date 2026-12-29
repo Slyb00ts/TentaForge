@@ -152,9 +152,9 @@ pub(super) fn turn(k: &mut KernelBuilder, at: &Frame) -> Result<(), EmitError> {
         for (t, value) in old[0].iter().enumerate() {
             put!(k, "ld.global.f32 {value}, [{from}+{}];", 128 * t);
         }
-        for t in 0..HELD {
-            for stream in 1..3 {
-                put!(k, "mov.f32 {}, {};", old[stream][t], old[0][t]);
+        for (t, first) in old[0].iter().enumerate() {
+            for stream in &old[1..] {
+                put!(k, "mov.f32 {}, {first};", stream[t]);
             }
         }
     }
@@ -331,8 +331,8 @@ pub(super) fn latent(k: &mut KernelBuilder, at: &Frame) -> Result<(), EmitError>
     }
     let energy = k.reg(RegClass::F32);
     put!(k, "mov.f32 {energy}, 0f00000000;");
-    for t in 0..HELD {
-        let [a, b, c, d] = [pieces[0][t], pieces[1][t], pieces[2][t], pieces[3][t]];
+    for (t, a) in pieces[0].iter().enumerate() {
+        let [b, c, d] = [pieces[1][t], pieces[2][t], pieces[3][t]];
         put!(k, "add.rn.f32 {a}, {a}, {b};");
         put!(k, "add.rn.f32 {c}, {c}, {d};");
         put!(k, "add.rn.f32 {a}, {a}, {c};");

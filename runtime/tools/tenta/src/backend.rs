@@ -2422,6 +2422,12 @@ pub(crate) fn a_rank_takes_its_own_pool(
     backend == Backend::Amd && shape.gdp != [0; 4]
 }
 
+/// **Whether a tensor group of `backend` runs under the one byte budget**: every backend's but NVIDIA's, and there NemoChonk
+/// Nano's (`gdp`, a GDP model), whose cards each map the same blocks and the same slots of the recurrent states.
+pub(crate) fn a_group_takes_one_budget(backend: Backend, gdp: bool) -> bool {
+    !backend.is_nvidia() || gdp
+}
+
 /// **Whether `backend` takes a snapshot of a GDP model's seat** (NemoChonk Nano: groups 28 and 29 for it), so the host keeps
 /// its prompts' prefixes and a store for the pages. A backend joins with the words that take one and give it back.
 pub(crate) const fn gives_gdp_snapshots(backend: Backend) -> bool {
@@ -2430,9 +2436,19 @@ pub(crate) const fn gives_gdp_snapshots(backend: Backend) -> bool {
 
 /// **Whether `backend` moves a GDP model's cached prefixes to host memory and back** (groups 30 and 44 on their handles), so the
 /// tiers below the prefix cache and their move pool are opened for it. A backend joins with the words that carry them: AMD
-/// gives every card's part of the image to that card (`tenta_pool_runtime::transfer::ranks`).
-pub(crate) const fn moves_gdp_prefixes(backend: Backend) -> bool {
-    matches!(backend, Backend::Amd)
+/// gives every card's part of the image to that card (`tenta_pool_runtime::transfer::ranks`), and NVIDIA's cards do where
+/// they run the model `by_tensors`, each with its share of the positions and its heads' part of a record. A span by layers and a
+/// card that shares the host's memory keep the prefixes where they are.
+pub(crate) fn moves_gdp_prefixes(backend: Backend, by_tensors: bool) -> bool {
+    match backend {
+        Backend::Amd => true,
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        Backend::Nvidia => by_tensors && !nvidia_unified(),
+        _ => {
+            let _ = by_tensors;
+            false
+        }
+    }
 }
 
 /// **Whether `backend` parks a GDP model's seat whole in host memory** (group 16 on such a seat, ADR-0055), so the host has a
@@ -5426,7 +5442,7 @@ fn dflash_apple_device_bytes(
 /// offer is made, and the image is planned as the card's (held to the room past the card's ceiling, else charged to
 /// it), not as host memory under `--ram`.
 #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
-fn nvidia_unified() -> bool {
+pub(crate) fn nvidia_unified() -> bool {
     static UNIFIED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *UNIFIED.get_or_init(|| {
         tenta_backend_nvidia::driver::Driver::load()

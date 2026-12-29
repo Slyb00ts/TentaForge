@@ -26,7 +26,6 @@
 //! does not admit the asker, a header that is not this model's layout, a pool without the room. A refusal is for a
 //! host that broke the contract (a window out of order, an import into a seat that holds blocks).
 
-use crate::engine::CUDA_POOL_BLOCK_POSITIONS;
 use crate::plugin::error::{NvidiaRefusal, NvidiaResult};
 use crate::plugin::seats::NvidiaSeatPool;
 use crate::plugin::serving::{ServedModel, StepEngine};
@@ -36,12 +35,7 @@ use tenta_device::plugin::repr::PrefixTransferRepr;
 use tenta_pool_runtime::transfer::CopyDirection;
 use tenta_pool_runtime::transfer::HostSpan;
 use tenta_pool_runtime::transfer::StreamOf;
-use tenta_pool_runtime::transfer::{
-    CardLayout, ENGINE_DENSE, ENGINE_MIXED, ImageLayout, ImportWindows, superseded_header,
-};
-
-/// The positions in one pool block.
-const BLOCK: u64 = CUDA_POOL_BLOCK_POSITIONS as u64;
+use tenta_pool_runtime::transfer::{CardLayout, ImageLayout, ImportWindows, superseded_header};
 
 /// The miss of an image whose header is not this model's layout for its positions.
 const NOT_THIS_LAYOUT: &str = "the image is not this model's layout for its positions";
@@ -69,20 +63,20 @@ pub(super) fn image_layout<E: StepEngine>(
     let blocks = seats.image_block_count(end)?;
     let lanes = seats.image_lanes(engine.kv_lanes(), end)?;
     let (key, value) = engine.kv_block_bytes();
+    // The header describes one complete table block. The copy planner still
+    // uses the piece on each card. Two and four ranks have different block
+    // orders even when the total image length and page size coincide.
+    let pieces = u64::try_from(engine.host_blocks()).ok()?;
     let word = |figure: u64| u32::try_from(figure).ok();
     Some(ImageLayout {
-        engine: if engine.snapshot_page_bytes() == 0 {
-            ENGINE_DENSE
-        } else {
-            ENGINE_MIXED
-        },
+        engine: engine.image_engine(),
         positions,
         lanes,
         cards: vec![CardLayout {
             kv_bytes: engine.kv_image_bytes(blocks),
             state_bytes: super::page_bytes(engine),
-            key_block: word(key)?,
-            value_block: word(value)?,
+            key_block: word(key.checked_mul(pieces)?)?,
+            value_block: word(value.checked_mul(pieces)?)?,
             layers: u32::try_from(engine.cached_layers()).ok()?,
             ring,
         }],
@@ -446,7 +440,7 @@ impl<E: StepEngine> ServedModel<E> {
                 "the pool cannot map the image's positions",
             ));
         }
-        let blocks = positions.div_ceil(BLOCK as usize);
+        let blocks = positions.div_ceil(self.seats.block());
         let block_bytes = self.seats.block_bytes().max(1);
         let card =
             match tenta_pool_runtime::SeatPool::prepare_import_room(self, seat, blocks, wait)? {
@@ -488,7 +482,7 @@ impl<E: StepEngine> ServedModel<E> {
             };
         }
         let wanted = positions
-            .div_ceil(BLOCK as usize)
+            .div_ceil(self.seats.block())
             .saturating_sub(self.seats.held_blocks(seat));
         let room = self.seats.room_for(seat).unwrap_or(0);
         NvidiaRefusal::PoolBlocksShort {
@@ -578,8 +572,11 @@ impl<E: StepEngine> ServedModel<E> {
         {
             return None;
         }
-        // an engine whose card moves no image (a tensor group) misses at no cost
-        self.engine.image_stream()?;
+        // an engine whose card moves no image (a tensor group) misses at no cost; one that moves its prefixes by group 44
+        // alone answers the length, and a window that is asked for here is a miss
+        if !self.engine.moves_prefixes_alone() {
+            self.engine.image_stream()?;
+        }
         layout.image_bytes()
     }
 

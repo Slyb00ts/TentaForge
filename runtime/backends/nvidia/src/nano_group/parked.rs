@@ -6,11 +6,10 @@
 // =============================================================================
 
 //! A seat that waits in host memory while others need its blocks keeps its page ([`super::pages`]) and, behind it, its blocks in
-//! the order of its positions. Every card has the whole cache with the same bits, so on the way out each card brings an equal
-//! part of the blocks, all links at once, and on the way in every card takes them all.
+//! the order of its positions, one card's pieces of all of them behind another's. So each card moves its own, all links at once.
 
 use super::NanoGroup;
-use super::places::{BLOCK, HEADS, record_bytes};
+use super::places::BLOCK;
 use crate::driver::PinnedBuffer;
 use crate::engine::EngineError;
 use std::sync::Arc;
@@ -31,7 +30,8 @@ impl NanoGroup {
         way: CopyDirection,
     ) -> Result<(), EngineError> {
         let slot = self.admit_page(seat, self.page_bytes())?;
-        let end = at.checked_add(self.page_bytes() + blocks.len() * BLOCK);
+        let pieces = blocks.len() * BLOCK * self.ranks.len();
+        let end = at.checked_add(self.page_bytes() + pieces);
         if end.is_none_or(|end| end > store.len()) {
             return Err("a parked Nano seat past its store".into());
         }
@@ -50,30 +50,18 @@ impl NanoGroup {
         (store, at): (&PinnedBuffer, usize),
         way: CopyDirection,
     ) -> Result<(), EngineError> {
-        let state = record_bytes(HEADS / self.ranks.len());
         let behind = at + self.page_bytes();
-        let part = blocks.len().div_ceil(self.ranks.len());
         for (index, rank) in self.ranks.iter().enumerate() {
             #[cfg(test)]
             rank.refuses()?;
-            let own = rank.records.view(slot * state, state)?;
-            let (place, stream) = (at + index * state, &rank.stream);
-            let first = match way {
-                CopyDirection::Out => {
-                    own.read_async(store, place, stream)?;
-                    (index * part).min(blocks.len())
-                }
-                CopyDirection::In => {
-                    own.write_async(store, place, stream)?;
-                    0
-                }
-            };
-            let last = match way {
-                CopyDirection::Out => (first + part).min(blocks.len()),
-                CopyDirection::In => blocks.len(),
-            };
-            let mut place = behind + first * BLOCK;
-            for (first, count) in block_runs(&blocks[first..last]) {
+            let own = rank.state(slot)?;
+            let (place, stream) = (at + index * rank.state, &rank.stream);
+            match way {
+                CopyDirection::Out => own.read_async(store, place, stream)?,
+                CopyDirection::In => own.write_async(store, place, stream)?,
+            }
+            let mut place = behind + index * blocks.len() * BLOCK;
+            for (first, count) in block_runs(blocks) {
                 let own = rank.cache.view(first as usize * BLOCK, count * BLOCK)?;
                 match way {
                     CopyDirection::Out => own.read_async(store, place, stream)?,

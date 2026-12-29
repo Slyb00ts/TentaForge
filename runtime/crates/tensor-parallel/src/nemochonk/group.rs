@@ -1,13 +1,14 @@
 // =============================================================================
 // File: group.rs
-// Description: How a tensor group of any number of ranks divides Nano: its matrices, its sums and its exchanges.
+// Description: How a tensor group of any number of ranks divides Nano: its matrices, its sums and its cache.
 // Example: let split = nano_split("blk.4.ffn_down_exps.weight", &geometry)?; let parts = group_parts(2)?;
 // =============================================================================
 
-//! Every rank runs every layer. The heads of the recurrence and of the sparse queries, the hidden units of every pair (routed,
-//! shared and dense) and the rows of the output matrix are divided, the positions of the sparse layers are striped, and the
-//! small matrices stand on every rank. The router, the streams' weights, the norms, the rates and the taps are numbers that a
-//! load makes its constants of ([`NanoSplit::Load`]).
+//! Every rank runs every layer. The heads of the recurrence, the hidden units of every pair (routed, shared and dense) and the
+//! rows of the output matrix are divided, and so are the positions of the sparse layers, whose keys, values and selection keys
+//! no two ranks keep: a rank attends with every head to its own [`attention_slice`]s. The small matrices stand on every rank.
+//! The router, the streams' weights, the norms, the rates and the taps are numbers that a load makes its constants of
+//! ([`NanoSplit::Load`]).
 //!
 //! **The order of a sum is the model's, not the group's.** A product whose columns are divided is computed in
 //! [`SUM_PARTS`] parts of fixed columns, each by one rank, and the parts are added as `(p0 + p1) + (p2 + p3)`. A rank adds
@@ -17,11 +18,7 @@
 use super::pass::PASS_HEADS;
 use super::refuse;
 use crate::TensorParallelResult;
-use crate::partition::{
-    STEP_COLUMNS, SliceRecord, combine_slice_records, floor_partition, fold_slice_records,
-    rank_tree_sum,
-};
-use std::f32::consts::LOG2_E;
+use crate::partition::{STEP_COLUMNS, floor_partition, rank_tree_sum};
 use std::ops::Range;
 use tenta_core_types::ModelShape;
 use tenta_execution_artifact::{NanoRowGeometry, nemochonk_branches};
@@ -31,8 +28,7 @@ pub const SUM_PARTS: usize = 4;
 /// The width of the residual streams, and that of the experts' latent rows.
 pub const WIDTH: usize = ModelShape::nemochonk_nano().hidden;
 pub const LATENT: usize = 768;
-/// The words of one record of the sparse attention, a head's values with their maximum and mass, and its heads.
-const RECORD: usize = 256 + 2;
+/// The heads of the sparse attention.
 pub const QUERY_HEADS: usize = 16;
 
 /// The parts of a sum that each of `ranks` ranks computes, in rank order.
@@ -123,10 +119,51 @@ fn layer_of(name: &str) -> TensorParallelResult<Option<(bool, &str)>> {
     Ok(Some((sparse, matrix)))
 }
 
+/// Whether every rank holds the tensor `name` whole for the rows of a prompt that are its own ([`super::pass`]), so that its share
+/// of the group's sums is a part of that one copy: the projections of a sparse layer, those of the experts' latent rows, the shared
+/// and dense pairs, the recurrence's gate and every mixer's output. The rule is QEngine's: a matrix is whole on a card where a row of
+/// the card's own goes in and its answer stays there. The recurrence's other inputs are not of these ([`nano_head_inputs`]).
+///
+/// # Errors
+/// A tensor of a layer that the model does not have.
+pub fn nano_shared_whole(name: &str) -> TensorParallelResult<bool> {
+    let Some((sparse, matrix)) = layer_of(name)? else {
+        return Ok(false);
+    };
+    Ok(match matrix {
+        "attn_q.weight" | "attn_k.weight" | "attn_v.weight" => sparse,
+        "attn_gate.weight" => !sparse,
+        "attn_output.weight"
+        | "ffn_up.weight"
+        | "ffn_down.weight"
+        | "ffn_up_shexp.weight"
+        | "ffn_down_shexp.weight"
+        | "ffn_latent_down.weight"
+        | "ffn_latent_up.weight" => true,
+        _ => false,
+    })
+}
+
+/// Whether the tensor `name` is one of the queries, keys and values of the recurrence. A rank has the rows of its own heads and no
+/// others: it multiplies them by the codes of every rank's rows, and nobody else reads the products.
+///
+/// # Errors
+/// A tensor of a layer that the model does not have.
+pub fn nano_head_inputs(name: &str) -> TensorParallelResult<bool> {
+    let inputs = ["attn_q.weight", "attn_k.weight", "attn_v.weight"];
+    Ok(layer_of(name)?.is_some_and(|(sparse, matrix)| !sparse && inputs.contains(&matrix)))
+}
+
 /// How a group holds the tensor `name` of the model's prediction head, which is one more sparse and routed layer.
 #[must_use]
 pub fn nano_head_split(name: &str, shape: &NanoRowGeometry) -> NanoSplit {
-    layer_split(name, true, shape)
+    match name {
+        // the head's cache lies whole on every rank, which attends with its own heads alone
+        "attn_q.weight" => NanoSplit::Rows {
+            of: 256 * QUERY_HEADS as u64,
+        },
+        _ => layer_split(name, true, shape),
+    }
 }
 
 /// The planes of a tensor whose rows belong to the heads of the recurrence and are read for them alone: how many bands of all
@@ -164,10 +201,9 @@ fn layer_split(matrix: &str, sparse: bool, shape: &NanoRowGeometry) -> NanoSplit
         "ffn_up.weight" | "ffn_up_shexp.weight" => all,
         "ffn_down_exps.weight" | "ffn_down.weight" | "ffn_down_shexp.weight" => NanoSplit::Columns,
         "attn_output.weight" => NanoSplit::Columns,
-        "attn_q.weight" => NanoSplit::Rows {
-            of: 256 * QUERY_HEADS as u64,
-        },
-        "attn_k.weight"
+        // a rank attends to its own positions with every head
+        "attn_q.weight"
+        | "attn_k.weight"
         | "attn_v.weight"
         | "indexer.attn_k.weight"
         | "indexer.attn_q_b.weight"
@@ -185,14 +221,20 @@ pub fn sum_of_parts(parts: &[f32]) -> f32 {
     rank_tree_sum(parts)
 }
 
-/// The slice of a sparse layer's attention that a position belongs to. A rank of a group holds whole slices: rank `r` of
-/// `ranks` those that are `r` modulo `ranks`.
+/// The slice of a sparse layer's attention that a position belongs to. A rank of a group holds whole slices, and the cache of
+/// nothing else: rank `r` of `ranks` has those that are `r` modulo `ranks`.
 #[must_use]
 pub const fn attention_slice(position: usize) -> usize {
     position / crate::partition::GRID_BLOCK_POSITIONS % SUM_PARTS
 }
 
-/// The slices that a rank holds, in the order in which it folds them.
+/// The positions that a block of a group's cache names. Every rank keeps [`crate::partition::GRID_BLOCK_POSITIONS`] of them.
+#[must_use]
+pub const fn block_positions(ranks: usize) -> usize {
+    ranks * crate::partition::GRID_BLOCK_POSITIONS
+}
+
+/// The slices that a rank holds.
 ///
 /// # Errors
 /// As [`group_parts`], or a rank outside the group.
@@ -201,114 +243,16 @@ pub fn rank_slices(rank: usize, ranks: usize) -> TensorParallelResult<Vec<usize>
     if rank >= own.len() {
         return Err(refuse("a rank outside its Nano group"));
     }
-    // two slices that are equal modulo two are folded first, whoever holds them
-    let order = [0, 2, 1, 3];
-    Ok(order
-        .into_iter()
-        .filter(|slice| slice % ranks == rank)
-        .collect())
+    Ok((rank..SUM_PARTS).step_by(ranks).collect())
 }
 
-/// Fold what the slices of a rank left into the one record that it sends.
-///
-/// # Errors
-/// No record, or records of different widths.
-pub fn fold_rank(slices: &[SliceRecord]) -> TensorParallelResult<SliceRecord> {
-    match slices {
-        [own] => Ok(own.clone()),
-        [_, _] => fold_slice_records(slices, LOG2_E),
-        [a, b, c, d] => {
-            let halves =
-                [[a, b], [c, d]].map(|pair| fold_slice_records(&pair.map(Clone::clone), LOG2_E));
-            let [low, high] = halves;
-            fold_slice_records(&[low?, high?], LOG2_E)
-        }
-        _ => Err(refuse("a Nano rank holds one, two or four slices")),
-    }
-}
-
-/// The attended row of a head from the record of every rank, in rank order. Slices without a position have the maximum of an
-/// empty set.
-///
-/// # Errors
-/// As [`fold_rank`].
-pub fn combine_ranks(ranks: &[SliceRecord]) -> TensorParallelResult<Vec<f32>> {
-    let whole = match ranks {
-        [_, _, _, _] => {
-            // rank r holds slice r, so the pairs of the order stand two apart
-            let [a, b, c, d] = [0, 2, 1, 3].map(|slice| ranks.get(slice).cloned());
-            let four = [a, b, c, d].into_iter().collect::<Option<Vec<_>>>();
-            fold_rank(&four.ok_or_else(|| refuse("missing Nano slices"))?)?
-        }
-        _ => fold_rank(ranks)?,
-    };
-    combine_slice_records(&[whole], LOG2_E)
-}
-
-/// What the ranks of a group tell each other in one pass, and the room that takes.
-///
-/// A rank stores its row straight into a slot of every other rank and goes on when theirs have come. It starts an exchange
-/// only behind the one before, whose rows its peers may still be reading, so every peer has two slots in turn.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct NanoExchanges {
-    ranks: usize,
-    rows: usize,
-}
-
-impl NanoExchanges {
-    /// Of a group whose passes have at most `rows` rows.
-    ///
-    /// # Errors
-    /// As [`group_parts`], or a pass without rows.
-    pub fn new(ranks: usize, rows: usize) -> TensorParallelResult<Self> {
-        group_parts(ranks)?;
-        if rows == 0 {
-            return Err(refuse("a Nano exchange without rows"));
-        }
-        Ok(Self { ranks, rows })
-    }
-
-    /// The values of a row behind a mixer.
-    pub const MIXER: usize = WIDTH;
-    /// The values of a row behind a routed layer's experts and shared pair, which cross together: the pair's row, then the
-    /// experts' latent one. A dense layer sends the first alone.
-    pub const PAIR: usize = WIDTH + LATENT;
-    /// The words of a row in front of a sparse layer's fold: the record of every head.
-    pub const FOLD: usize = QUERY_HEADS * RECORD;
-    /// The words of a row in front of a sparse selection: the scores that a rank would choose and their places.
-    pub const CHOICE: usize = 2 * super::TOP;
-
-    /// The bytes of one slot.
-    #[must_use]
-    pub const fn slot_bytes(&self) -> usize {
-        let mut most = Self::MIXER;
-        let kinds = [Self::PAIR, Self::FOLD, Self::CHOICE];
-        let mut kind = 0;
-        while kind < kinds.len() {
-            #[allow(clippy::indexing_slicing)]
-            if kinds[kind] > most {
-                most = kinds[kind];
-            }
-            kind += 1;
-        }
-        (4 * most * self.rows).next_multiple_of(256)
-    }
-
-    /// Where the rows of `peer` come on the card of `rank` in the exchange of this number, none for the rank itself.
-    #[must_use]
-    pub fn slot(&self, rank: usize, peer: usize, exchange: usize) -> Option<usize> {
-        if rank >= self.ranks || peer >= self.ranks || rank == peer {
-            return None;
-        }
-        let place = peer - usize::from(peer > rank);
-        Some((2 * place + exchange % 2) * self.slot_bytes())
-    }
-
-    /// The bytes of a rank's slots together.
-    #[must_use]
-    pub const fn bytes(&self) -> usize {
-        2 * (self.ranks - 1) * self.slot_bytes()
-    }
+/// How many of the first `positions` positions lie in `slice`.
+#[must_use]
+pub const fn slice_positions(positions: usize, slice: usize) -> usize {
+    const PIECE: usize = crate::partition::GRID_BLOCK_POSITIONS;
+    let turn = SUM_PARTS * PIECE;
+    let rest = (positions % turn).saturating_sub(slice * PIECE);
+    positions / turn * PIECE + if rest < PIECE { rest } else { PIECE }
 }
 
 #[cfg(test)]
@@ -361,6 +305,37 @@ mod tests {
         assert!(part_columns(1500).is_err());
     }
 
+    /// A matrix whose input and answer are a rank's own rows' lies whole on it, the recurrence's inputs lie there for its heads alone,
+    /// and no matrix is of both kinds.
+    #[test]
+    fn a_rank_holds_whole_what_its_own_rows_go_through() {
+        let heads = ["attn_q", "attn_k", "attn_v"];
+        let whole = [
+            "attn_output",
+            "ffn_up",
+            "ffn_down",
+            "ffn_up_shexp",
+            "ffn_down_shexp",
+            "ffn_latent_down",
+            "ffn_latent_up",
+        ];
+        let neither = ["ffn_up_exps", "ffn_down_exps", "ssm_beta", "ffn_gate_inp"];
+        for (layer, sparse) in [(0, false), (3, true)] {
+            assert_eq!(nemochonk_branches(layer).unwrap().0, sparse);
+            let of = |name: &str| {
+                let name = format!("blk.{layer}.{name}.weight");
+                let kinds = [nano_shared_whole(&name), nano_head_inputs(&name)];
+                kinds.map(Result::unwrap)
+            };
+            assert!(whole.iter().all(|name| of(name) == [true, false]));
+            assert!(heads.iter().all(|name| of(name) == [sparse, !sparse]));
+            assert_eq!(of("attn_gate"), [!sparse, false]);
+            assert!(neither.iter().all(|name| of(name) == [false, false]));
+        }
+        assert!(!nano_shared_whole("output.weight").unwrap());
+        assert!(!nano_head_inputs("output.weight").unwrap());
+    }
+
     #[test]
     fn the_tensors_of_a_layer_are_divided_by_what_they_are() {
         let rows = |rows| NanoRowGeometry {
@@ -383,7 +358,7 @@ mod tests {
                 NanoSplit::Rows { of: 12_288 },
             ),
             ("blk.0.ffn_down.weight", 3072, NanoSplit::Columns),
-            ("blk.3.attn_q.weight", 4096, NanoSplit::Rows { of: 4096 }),
+            ("blk.3.attn_q.weight", 4096, NanoSplit::Every),
             ("blk.3.attn_k.weight", 256, NanoSplit::Every),
             ("blk.3.attn_output.weight", 3072, NanoSplit::Columns),
             ("blk.3.indexer.attn_q_b.weight", 512, NanoSplit::Every),
@@ -514,57 +489,45 @@ mod tests {
         assert_eq!(answers[0], answers[2]);
     }
 
-    /// The fold of a head over a group's slices, some of which are empty.
+    /// Every position has one slice, one rank and one place on it, and a slice counts what lies in front of any position.
     #[test]
-    fn a_sparse_fold_has_equal_bits_over_one_two_and_four_ranks() {
-        let slice = |index: usize, empty: bool| SliceRecord {
-            accumulator: if empty {
-                vec![0.; 8]
-            } else {
-                noise(11 + index as u64, 8)
-            },
-            maximum: if empty {
-                f32::NEG_INFINITY
-            } else {
-                noise(90 + index as u64, 1)[0] / 1e6
-            },
-            total: if empty { 0. } else { 1.7 + index as f32 },
-        };
-        for empty in 0..15 {
-            let slices: Vec<_> = (0..SUM_PARTS)
-                .map(|i| slice(i, empty >> i & 1 == 1))
+    fn the_cache_grid_gives_a_rank_whole_slices() {
+        use crate::partition::{GRID_BLOCK_POSITIONS, block_slice};
+        for ranks in GROUPS {
+            let mut taken = vec![std::collections::BTreeSet::new(); ranks];
+            for position in 0..512 {
+                let piece = position / GRID_BLOCK_POSITIONS;
+                let rank = block_slice(piece, ranks);
+                let own = rank_slices(rank, ranks).unwrap();
+                assert!(own.contains(&attention_slice(position)));
+                let place = (
+                    position / block_positions(ranks),
+                    position % GRID_BLOCK_POSITIONS,
+                );
+                assert!(taken[rank].insert(place));
+            }
+            assert!(taken.iter().all(|own| own.len() == 512 / ranks));
+            let mut every: Vec<_> = (0..ranks)
+                .flat_map(|rank| rank_slices(rank, ranks).unwrap())
                 .collect();
-            let row = |ranks: usize| {
-                let sent: Vec<_> = (0..ranks)
-                    .map(|rank| {
-                        let own = rank_slices(rank, ranks).unwrap().into_iter();
-                        fold_rank(&own.map(|s| slices[s].clone()).collect::<Vec<_>>()).unwrap()
-                    })
-                    .collect();
-                let row = combine_ranks(&sent).unwrap();
-                assert!(row.iter().all(|v| v.is_finite()));
-                row.into_iter().map(f32::to_bits).collect::<Vec<_>>()
-            };
-            assert_eq!(row(1), row(2), "{empty}");
-            assert_eq!(row(1), row(4), "{empty}");
+            every.sort_unstable();
+            assert_eq!(every, [0, 1, 2, 3]);
+        }
+        for positions in 0..300 {
+            let own = [0, 1, 2, 3].map(|slice| slice_positions(positions, slice));
+            let want = [0, 1, 2, 3].map(|slice| {
+                (0..positions)
+                    .filter(|&at| attention_slice(at) == slice)
+                    .count()
+            });
+            assert_eq!(own, want, "{positions}");
         }
         assert!(rank_slices(2, 2).is_err() && rank_slices(0, 3).is_err());
     }
 
+    /// The choice of positions is the same set whoever scored them.
     #[test]
-    fn the_cache_grid_gives_a_rank_whole_slices() {
-        for ranks in GROUPS {
-            for position in 0..512 {
-                let block = position / crate::partition::GRID_BLOCK_POSITIONS;
-                let rank = crate::partition::block_slice(block, ranks);
-                assert!(
-                    rank_slices(rank, ranks)
-                        .unwrap()
-                        .contains(&attention_slice(position))
-                );
-            }
-        }
-        // the choice of positions is the same set whoever scored them
+    fn a_choice_does_not_know_who_scored() {
         let scores = noise(17, 9000);
         let chosen = GROUPS.map(|ranks| {
             let mut own = vec![Vec::new(); ranks];
@@ -575,29 +538,5 @@ mod tests {
             selected_positions(&views, 8999).unwrap()
         });
         assert!(chosen[0] == chosen[1] && chosen[0] == chosen[2]);
-    }
-
-    #[test]
-    fn slots_of_two_exchanges_in_turn_never_meet() {
-        for ranks in GROUPS {
-            let own = NanoExchanges::new(ranks, 32).unwrap();
-            assert_eq!(own.slot_bytes(), 32 * 4 * 16 * 258);
-            for rank in 0..ranks {
-                let mut taken = Vec::new();
-                for exchange in 6..8 {
-                    for peer in 0..ranks {
-                        let slot = own.slot(rank, peer, exchange);
-                        assert_eq!(slot.is_none(), peer == rank);
-                        taken.extend(slot);
-                    }
-                }
-                taken.sort_unstable();
-                let every: Vec<_> = (0..2 * (ranks - 1)).map(|i| i * own.slot_bytes()).collect();
-                assert_eq!(taken, every);
-                assert_eq!(own.bytes(), every.len() * own.slot_bytes());
-                assert_eq!(own.slot(rank, ranks, 0), None);
-            }
-        }
-        assert!(NanoExchanges::new(3, 1).is_err() && NanoExchanges::new(2, 0).is_err());
     }
 }

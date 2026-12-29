@@ -1885,6 +1885,9 @@ pub struct GrowableBuffer {
     mapped: Vec<Option<u64>>,
     /// **The mapped runs by their first granule**: its granules and the allocation that backs them, unmapped whole.
     runs: std::collections::BTreeMap<usize, (usize, u64)>,
+    /// Allocations whose release failed after a failed map or a successful unmap.
+    /// They stay charged until a final release attempt on drop.
+    unreleased: Vec<(u64, usize)>,
     /// The first granules of the runs the last successful map made, for [`GrowableBuffer::undo_last_map`].
     last_map: Vec<usize>,
     /// **The granules of one extent**: no run crosses an extent boundary, so an unmap past a live top gives back every
@@ -1896,6 +1899,8 @@ pub struct GrowableBuffer {
     /// **What the budget lacked at the last map it refused** ([`BUDGET_SHORT`]): the ledger's shortfall, `P`, the room or
     /// the cap, for a caller that tells the budget's refusal from the card's ([`Self::take_budget_shortfall`]).
     budget_shortfall: Option<tenta_cache::one_budget::Shortfall>,
+    /// The ordinals of the other cards that reach what later maps give ([`Self::open_to`]).
+    peers: Vec<i32>,
 }
 
 /// The refusal of a map the card's free memory is less than ([`GrowableBuffer::map_beside`]'s own room bound, which
@@ -2006,10 +2011,12 @@ impl Card {
             granule,
             mapped: vec![None; reserved / granule],
             runs: std::collections::BTreeMap::new(),
+            unreleased: Vec::new(),
             last_map: Vec::new(),
             extent: unit.div_ceil(granule).max(1),
             account: None,
             budget_shortfall: None,
+            peers: Vec::new(),
         })
     }
 
@@ -2107,6 +2114,15 @@ impl GrowableBuffer {
     /// whose charged maps are unmapped already, before it drops with bytes another count holds).
     pub fn detach_account(&mut self) {
         self.account = None;
+    }
+
+    /// **These cards reach what is mapped from now on**, which a copy between cards needs of a range such as this one: the
+    /// contexts' own word for it ([`Card::enable_peer_access`]) leaves reserved ranges out.
+    pub fn open_to<'a>(&mut self, peers: impl IntoIterator<Item = &'a Arc<Card>>) {
+        let own = self.card.info().ordinal;
+        let peers = peers.into_iter().map(|peer| peer.info().ordinal);
+        let peers = peers.filter(|&peer| peer != own);
+        self.peers = peers.filter_map(|peer| i32::try_from(peer).ok()).collect();
     }
 
     /// **The bytes of one extent**: no mapped run crosses an extent's boundary, so an unmap of a whole extent gives every run
@@ -2217,11 +2233,14 @@ impl GrowableBuffer {
         }
         self.card.bind()?;
         let prop = self.card.allocation_prop();
-        let access = MemAccessDesc {
-            location_kind: MEM_LOCATION_TYPE_DEVICE,
-            location_id: prop.location_id,
-            flags: MEM_ACCESS_FLAGS_PROT_READWRITE,
-        };
+        let access: Vec<_> = std::iter::once(prop.location_id)
+            .chain(self.peers.iter().copied())
+            .map(|location_id| MemAccessDesc {
+                location_kind: MEM_LOCATION_TYPE_DEVICE,
+                location_id,
+                flags: MEM_ACCESS_FLAGS_PROT_READWRITE,
+            })
+            .collect();
         // the device's one byte budget grants the bytes before any of them is mapped; a budget a refused map shrank takes
         // back what the card can give again first, read now (a caller's reading serves several pools in turn, and the
         // pools mapped since it would count twice beside the ledger's mapped bytes), as a refusal is told a fresh reading
@@ -2242,6 +2261,7 @@ impl GrowableBuffer {
             None => None,
         };
         let mut done: Vec<usize> = Vec::new();
+        let pending = self.unreleased.len();
         for (start, count) in &runs {
             let at = self.base + (start * self.granule) as u64;
             match self.map_run(at, count * self.granule, &prop) {
@@ -2253,16 +2273,7 @@ impl GrowableBuffer {
                     done.push(*start);
                 }
                 Err(error) => {
-                    // a map's own rollback: nothing of the refused map was ever launched over
-                    let _ = self.settle();
-                    for start in done {
-                        self.unmap_run(start);
-                    }
-                    if let (Some(account), Some(grant)) = (&self.account, grant) {
-                        // the driver refused what the budget granted: the budget falls to what the card can give, asked now
-                        let free = self.card.measured_free_memory().unwrap_or(0);
-                        let _ = account.refused(grant, free);
-                    }
+                    self.undo_unpublished(&done, pending, grant)?;
                     return Err(error);
                 }
             }
@@ -2280,18 +2291,15 @@ impl GrowableBuffer {
             let at = self.base + (start * self.granule) as u64;
             // SAFETY: every run of the span is mapped; `access` is valid for the call.
             let granted = self.card.driver.check("cuMemSetAccess", unsafe {
-                (self.card.driver.entries.vmm_set_access)(at, granules * self.granule, &access, 1)
+                (self.card.driver.entries.vmm_set_access)(
+                    at,
+                    granules * self.granule,
+                    access.as_ptr(),
+                    access.len(),
+                )
             });
             if let Err(error) = granted {
-                // a map's own rollback: nothing of the refused map was ever launched over
-                let _ = self.settle();
-                for start in done {
-                    self.unmap_run(start);
-                }
-                if let (Some(account), Some(grant)) = (&self.account, grant) {
-                    let free = self.card.measured_free_memory().unwrap_or(0);
-                    let _ = account.refused(grant, free);
-                }
+                self.undo_unpublished(&done, pending, grant)?;
                 return Err(error);
             }
         }
@@ -2302,16 +2310,58 @@ impl GrowableBuffer {
         for &(start, granules) in &spans {
             let at = self.base + (start * self.granule) as u64;
             // SAFETY: the span is mapped and writable by this card.
-            self.card.driver.check("cuMemsetD8", unsafe {
+            let cleared = self.card.driver.check("cuMemsetD8", unsafe {
                 (self.card.driver.entries.memset_d8)(at, 0, granules * self.granule)
-            })?;
+            });
+            if let Err(error) = cleared {
+                // Access and the ledger grant already stand. This buffer has not yet
+                // joined the caller's successful maps, so undo it here.
+                self.undo_last_map()
+                    .map_err(|_| refusal("cuMemsetD8", "failed to roll back a new mapping"))?;
+                return Err(error);
+            }
         }
         Ok(needed)
     }
 
+    /// Roll back before the grant is published. Only complete rollback may
+    /// return a shortage. Any bytes the driver kept stay on the ledger.
+    fn undo_unpublished(
+        &mut self,
+        starts: &[usize],
+        pending: usize,
+        grant: Option<tenta_cache::one_budget::Grant>,
+    ) -> Result<(), DriverError> {
+        // No work has been launched on these runs. Undo each even if an earlier
+        // stream reports a fault. Never reuse this device after such a fault.
+        let settled = self.settle();
+        let (_, undone) = release_runs(starts.iter().copied().rev(), |start| self.unmap_run(start));
+        let mapped = starts
+            .iter()
+            .filter_map(|start| self.runs.get(start))
+            .map(|(count, _)| count * self.granule)
+            .sum::<usize>();
+        let held = mapped
+            + self.unreleased[pending..]
+                .iter()
+                .map(|(_, bytes)| bytes)
+                .sum::<usize>();
+        if let (Some(account), Some(grant)) = (&self.account, grant) {
+            let free = self.card.measured_free_memory().unwrap_or(0);
+            settle_refused_map(account, grant, held as u64, free);
+        }
+        if held != 0 || undone.is_err() || settled.is_err() {
+            return Err(refusal(
+                "cuMemUnmap",
+                "failed to roll back an unpublished mapping",
+            ));
+        }
+        Ok(())
+    }
+
     /// Creates `bytes` (whole granules) of physical memory and maps it at `at`; the caller gives the card access.
     fn map_run(
-        &self,
+        &mut self,
         at: CuDevicePtr,
         bytes: usize,
         prop: &MemAllocationProp,
@@ -2328,9 +2378,7 @@ impl GrowableBuffer {
             (entries.vmm_map)(at, bytes, 0, handle, 0)
         });
         if let Err(error) = mapped {
-            // SAFETY: `handle` was created above and is released once.
-            unsafe { (entries.vmm_release)(handle) };
-            self.card.free_figure.gave(bytes);
+            self.release(handle, bytes)?;
             return Err(error);
         }
         if crate::diagnostics::memory_audit_on() {
@@ -2345,19 +2393,24 @@ impl GrowableBuffer {
     /// # Errors
     /// A driver refusal to make the card's context current.
     pub fn undo_last_map(&mut self) -> Result<usize, DriverError> {
-        if self.last_map.is_empty() {
+        let runs = self.take_last_map();
+        self.undo_map(runs)
+    }
+
+    /// Keep a receipt across a search for the largest mappable prefix. A later
+    /// failed try must not overwrite the receipt for an earlier successful one.
+    pub(crate) fn take_last_map(&mut self) -> Vec<usize> {
+        std::mem::take(&mut self.last_map)
+    }
+
+    /// Undo exactly the runs of a successful map of this buffer.
+    pub(crate) fn undo_map(&mut self, runs: Vec<usize>) -> Result<usize, DriverError> {
+        if runs.is_empty() {
             return Ok(0);
         }
         self.card.bind()?;
         self.settle()?;
-        let mut freed = 0;
-        for start in std::mem::take(&mut self.last_map) {
-            freed += self.unmap_run(start);
-        }
-        if let Some(account) = &self.account {
-            account.unmapped(freed as u64);
-        }
-        Ok(freed)
+        self.unmap_charged(runs.into_iter().rev())
     }
 
     /// Unmaps every mapped run lying wholly inside `offset..offset + len` and answers the bytes given back to the card. A
@@ -2385,14 +2438,7 @@ impl GrowableBuffer {
             .filter(|(start, (count, _))| **start + *count <= high)
             .map(|(start, _)| *start)
             .collect();
-        let mut freed = 0;
-        for start in inside {
-            freed += self.unmap_run(start);
-        }
-        if let Some(account) = &self.account {
-            account.unmapped(freed as u64);
-        }
-        Ok(freed)
+        self.unmap_charged(inside)
     }
 
     /// Waits for every operation queued on the card's blocking streams and its legacy stream ([`Card::synchronize`]): a
@@ -2407,26 +2453,86 @@ impl GrowableBuffer {
         self.card.synchronize()
     }
 
-    /// Unmaps and releases the run that starts at granule `start`, answering its bytes.
-    fn unmap_run(&mut self, start: usize) -> usize {
-        let Some((count, handle)) = self.runs.remove(&start) else {
-            return 0;
+    /// Return only bytes that the driver actually released. A failed undo
+    /// fences the group even if its driver status itself said out of memory.
+    fn unmap_charged(
+        &mut self,
+        starts: impl IntoIterator<Item = usize>,
+    ) -> Result<usize, DriverError> {
+        let (freed, result) = release_runs(starts, |start| self.unmap_run(start));
+        if let Some(account) = &self.account {
+            account.unmapped(freed as u64);
+        }
+        result.map(|()| freed)
+    }
+
+    fn release(&mut self, handle: u64, bytes: usize) -> Result<(), DriverError> {
+        // SAFETY: the allocation is live and no mapping of it remains.
+        if let Err(error) = self.card.driver.check("cuMemRelease", unsafe {
+            (self.card.driver.entries.vmm_release)(handle)
+        }) {
+            self.unreleased.push((handle, bytes));
+            return Err(error);
+        }
+        self.card.free_figure.gave(bytes);
+        Ok(())
+    }
+
+    /// A failed unmap leaves the run in the table for teardown. A failed
+    /// release leaves only the handle, so teardown never unmaps a range twice.
+    fn unmap_run(&mut self, start: usize) -> Result<usize, DriverError> {
+        let Some(&(count, handle)) = self.runs.get(&start) else {
+            return Ok(0);
         };
         let at = self.base + (start * self.granule) as u64;
         let bytes = count * self.granule;
-        // SAFETY: the run was mapped by `map_beside` from `handle`, and both are given back once.
+        // SAFETY: the live run was mapped by `map_beside` from `handle`.
+        self.card.driver.check("cuMemUnmap", unsafe {
+            (self.card.driver.entries.vmm_unmap)(at, bytes)
+        })?;
+        self.runs.remove(&start);
         if crate::diagnostics::memory_audit_on() {
             super::audit::mapped(at, -(bytes as i64));
         }
-        unsafe {
-            (self.card.driver.entries.vmm_unmap)(at, bytes);
-            (self.card.driver.entries.vmm_release)(handle);
+        self.mapped[start..start + count].fill(None);
+        self.release(handle, bytes)?;
+        Ok(bytes)
+    }
+}
+
+/// Try every run, even after a failure. Only complete releases return bytes.
+fn release_runs(
+    starts: impl IntoIterator<Item = usize>,
+    mut release: impl FnMut(usize) -> Result<usize, DriverError>,
+) -> (usize, Result<(), DriverError>) {
+    let mut freed = 0;
+    let mut result = Ok(());
+    for start in starts {
+        match release(start) {
+            Ok(bytes) => freed += bytes,
+            Err(error) => result = result.and(Err(error)),
         }
-        self.card.free_figure.gave(bytes);
-        for slot in &mut self.mapped[start..start + count] {
-            *slot = None;
-        }
-        bytes
+    }
+    (freed, result)
+}
+
+/// The remaining grant belongs to the failed map, never to the earlier runs.
+fn settle_refused_map(
+    account: &tenta_cache::device_ledger::Account,
+    mut grant: tenta_cache::one_budget::Grant,
+    held: u64,
+    free: u64,
+) {
+    if held == 0 {
+        let _ = account.refused(grant, free);
+    } else if held >= grant.bytes() {
+        account.mapped(grant);
+    } else if let Some(kept) = grant.split(held) {
+        account.mapped(kept);
+        account.cancelled(grant);
+    } else {
+        // A granule mismatch is fatal. Keep the entire charge.
+        account.mapped(grant);
     }
 }
 
@@ -2443,17 +2549,18 @@ impl Drop for GrowableBuffer {
             // the buffer goes whatever the wait answers: nothing holds it any more
             let _ = self.settle();
             let starts: Vec<usize> = self.runs.keys().copied().collect();
-            let mut freed = 0;
-            for start in starts {
-                freed += self.unmap_run(start);
+            let _ = self.unmap_charged(starts);
+            for (handle, bytes) in std::mem::take(&mut self.unreleased) {
+                if self.release(handle, bytes).is_ok()
+                    && let Some(account) = &self.account
+                {
+                    account.unmapped(bytes as u64);
+                }
             }
-            // what a buffer dropped while its account lives held mapped goes back to the device's budget (a drafter's
-            // ring record given up with the drafter while the target serves)
-            if let Some(account) = &self.account {
-                account.unmapped(freed as u64);
+            if self.runs.is_empty() {
+                // SAFETY: the reservation no longer holds any mapped run.
+                unsafe { (self.card.driver.entries.vmm_address_free)(self.base, self.reserved) };
             }
-            // SAFETY: the range was reserved by `reserve_growable` and nothing is mapped in it now.
-            unsafe { (self.card.driver.entries.vmm_address_free)(self.base, self.reserved) };
         }
     }
 }
@@ -5167,6 +5274,33 @@ mod account_refuses_tests {
     use tenta_cache::device_ledger::DeviceLedger;
 
     const GRANULE: u64 = 2 << 20;
+
+    /// The driver fails on the middle undo. Later runs still go back, and the
+    /// account keeps exactly the allocation the driver did not give back.
+    #[test]
+    fn only_a_released_run_refunds_its_charge() {
+        for failed in [None, Some(1), Some(3)] {
+            let account = DeviceLedger::new().account(8 * GRANULE, GRANULE).unwrap();
+            let grant = account.request(3 * GRANULE).unwrap();
+            let mut tried = Vec::new();
+            let (freed, result) = super::release_runs((0..3).rev(), |run| {
+                tried.push(run);
+                if failed == Some(3) || failed == Some(run) {
+                    Err(super::refusal("cuMemUnmap", "refused"))
+                } else {
+                    Ok(GRANULE as usize)
+                }
+            });
+            assert_eq!(tried, [2, 1, 0]);
+            assert_eq!(result.is_err(), failed.is_some());
+            let retained = failed.unwrap_or(0) as u64 * GRANULE;
+            assert_eq!(freed as u64, 3 * GRANULE - retained);
+            super::settle_refused_map(&account, grant, retained, 8 * GRANULE);
+            assert_eq!(account.own_mapped(), retained);
+            assert_eq!(account.promised(), 0);
+            assert_eq!(account.free(), 8 * GRANULE - retained);
+        }
+    }
 
     /// **A map over many buffers is refused by its whole size before the first of them is mapped**: a state page of 60
     /// granules beside a budget with 31 free (one RTX 3090's in a crowd) is refused and leaves the budget as it was, the

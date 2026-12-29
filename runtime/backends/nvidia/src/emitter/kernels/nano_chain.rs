@@ -9,13 +9,17 @@
 //! their numbers, so a waiting block never keeps the one it waits for from starting. The idea of one launch whose parts wait
 //! on counters is QEngine's.
 //!
+//! **A pass is a list of jobs**, by their numbers in a table that the passes of a card share: most jobs are the same in a pass of
+//! two rows and in one of twenty.
+//!
 //! **Cards tell each other in the same way.** The jobs of a part of a sum store it in the card's own memory. The last of them
 //! copies it to one card after another, each time with a flag behind it ([`send`]), and every card reads all parts at home.
 //! Many blocks that store into other cards, or one that stores into several by turns, take several times as long on RTX 3090s,
 //! and so does reading the parts where they were made. A flag has the number of its pass and exchange, so nobody clears one.
 //!
-//! **Matrices are laid anew at the load** ([`arrange`]): tiles of 16 rows and 32 columns in the order in which the integer
-//! matrix unit takes them, each with its rows' scales behind it. The values are the file's.
+//! **Matrices are laid anew at the load** ([`arrange`], and [`super::nemochonk::int8::int8_threads`] for `Q8_0`): tiles of 16
+//! rows and 32 columns in the order in which the integer matrix unit takes them, with their rows' scales. The values are the
+//! file's.
 //!
 //! **Rows are multiplied as 16-bit codes**, two planes of signed bytes with one scale for 32 columns. A tile's sum is an
 //! exact integer, so a row has the same bits in every pass, whatever its neighbours are.
@@ -76,6 +80,8 @@ pub use tenta_schedule::nemochonk::PICKS;
 pub const PICK_ROW: usize = 8 * PICKS;
 /// The bytes of a row of the sparse layers' cache.
 pub const CACHE_ROW: usize = 640;
+/// The slices that the positions of a divided cache go round.
+pub use tenta_tensor_parallel::nemochonk::group::SUM_PARTS as SLICES;
 /// The positions of a job of the attention, and the bytes of its record for a head: the values, then the maximum and the mass.
 pub const CHUNK: usize = 64;
 pub const RECORD: usize = 4 * 256 + 16;
@@ -113,6 +119,8 @@ pub mod row {
     /// is nowhere.
     pub const LEAVES: usize = 32;
     pub const BEFORE: usize = 40;
+    /// How many [`LINE`](super::LINE)s of the scores of a slice lie before the row's, where the row chooses its positions.
+    pub const SCORES: usize = 52;
 }
 /// The shared memory of a block, by its largest job.
 const SHARED: u32 = {
@@ -172,11 +180,11 @@ pub enum Op {
     Keep = 10,
     /// Attends to some positions.
     Attend = 11,
-    /// Folds what [`Op::Attend`] left of a head.
+    /// Folds what [`Op::Attend`] left of a head, or the slices of it.
     Fold = 12,
     /// Makes a row's input to the queries of the selection.
     Ask = 13,
-    /// Scores a share of the positions.
+    /// Scores a share of a slice's positions.
     Scan = 14,
     /// Finds the bin of the last score that a row takes.
     Mark = 15,
@@ -188,10 +196,16 @@ pub enum Op {
     Join = 18,
     /// Leaves a row's readout for the head.
     Leave = 19,
+    /// Tells the other cards what this one has of a slice of the positions.
+    Tell = 20,
+    /// Counts the scores of a share of the positions.
+    Count = 21,
+    /// Lays the positions that a row takes apart by slices.
+    Deal = 22,
 }
 
 impl Op {
-    const ALL: [Self; 20] = [
+    const ALL: [Self; 23] = [
         Self::Turn,
         Self::ProductQ8,
         Self::ProductFp4,
@@ -212,6 +226,9 @@ impl Op {
         Self::List,
         Self::Join,
         Self::Leave,
+        Self::Tell,
+        Self::Count,
+        Self::Deal,
     ];
 }
 
@@ -278,7 +295,8 @@ struct Frame {
     /// The rows of the pass, and its header: the runs and where each row's cache stands.
     rows: Reg,
     header: Reg,
-    /// The number of the job's exchange in this pass.
+    /// The number of the pass's first exchange, and of the job's.
+    stamp: Reg,
     number: Reg,
 }
 
@@ -493,7 +511,7 @@ const BLOCKS: u32 = 4;
 /// How often a block looks before it takes a card or a job for lost: some seconds.
 const LOOKS: u32 = 1 << 24;
 
-/// The launch of a table's `jobs`.
+/// The launch of a pass of so many `jobs`.
 #[must_use]
 pub fn nano_chain_grid(jobs: usize) -> Option<LaunchConfig> {
     let jobs = u32::try_from(jobs).ok().filter(|&jobs| jobs > 0)?;
@@ -504,10 +522,10 @@ pub fn nano_chain_grid(jobs: usize) -> Option<LaunchConfig> {
     })
 }
 
-/// The chain. Bind the table, the counters, the word that a lost job raises, the header of the pass (its runs, then its rows),
+/// The chain. Bind the table, the pass's list of its jobs in that, the counters, the word that a lost job raises, the header of the pass (its runs, then its rows),
 /// the addresses of the cards' work by rank, the card's own, its rank, how many there are, the pass's rows, the first job and the
 /// number of the pass's first exchange. Then how many jobs a sparse layer has for a choice, zero in a pass where a row makes one,
-/// and the first of them in each of the [`CUTS`] layers.
+/// and where the first of them stands in the list for each of the [`CUTS`] layers.
 ///
 /// # Errors
 /// Invalid PTX program.
@@ -538,7 +556,9 @@ fn chain(target: Target, timed: bool) -> Result<PtxKernel, EmitError> {
     k.exact_block([THREADS, 1, 1])?;
     k.shared(SHARED, 0);
     k.min_ctas(BLOCKS);
-    for name in ["table", "counters", "lost", "header", "peers", "area"] {
+    for name in [
+        "table", "list", "counters", "lost", "header", "peers", "area",
+    ] {
         k.param(name, ArgKind::Ptr)?;
     }
     for name in ["rank", "ranks", "rows", "first", "stamp"] {
@@ -551,9 +571,11 @@ fn chain(target: Target, timed: bool) -> Result<PtxKernel, EmitError> {
     if timed {
         k.param("times", ArgKind::Ptr)?;
     }
-    let [table, counters, lost, header, peers, area] =
-        ["table", "counters", "lost", "header", "peers", "area"].map(|name| k.ld_param(name));
-    let (table, counters, lost) = (table?, counters?, lost?);
+    let [table, list, counters, lost, header, peers, area] = [
+        "table", "list", "counters", "lost", "header", "peers", "area",
+    ]
+    .map(|name| k.ld_param(name));
+    let (table, list, counters, lost) = (table?, list?, counters?, lost?);
     let [rank, ranks, rows, first, stamp] =
         ["rank", "ranks", "rows", "first", "stamp"].map(|name| k.ld_param(name));
     let first = first?;
@@ -571,7 +593,11 @@ fn chain(target: Target, timed: bool) -> Result<PtxKernel, EmitError> {
         put!(k, "setp.ge.u32 {past}, {index}, {start};");
         put!(k, "@{past} add.u32 {index}, {index}, {cut};");
     }
-    let job = place(k, table, index, JOB);
+    let stamp = stamp?;
+    let own = k.reg(RegClass::B32);
+    let listed = place(k, list, index, 4);
+    put!(k, "ld.global.u32 {own}, [{listed}];");
+    let job = place(k, table, own, JOB);
     let number = k.reg(RegClass::B32);
     let at = Frame {
         job,
@@ -585,11 +611,12 @@ fn chain(target: Target, timed: bool) -> Result<PtxKernel, EmitError> {
         area: area?,
         rows: rows?,
         header: header?,
+        stamp,
         number,
     };
     let word = at.number(k, field::OP);
     let exchange = at.number(k, field::EXCHANGE);
-    put!(k, "add.u32 {number}, {exchange}, {};", stamp?);
+    put!(k, "add.u32 {number}, {exchange}, {stamp};");
     let done = at.number(k, field::DONE);
     let times = if timed {
         let times = k.ld_param("times")?;
@@ -644,6 +671,9 @@ fn chain(target: Target, timed: bool) -> Result<PtxKernel, EmitError> {
             Op::List => select::list(k, &at)?,
             Op::Join => join::join(k, &at)?,
             Op::Leave => join::leave(k, &at)?,
+            Op::Tell => select::tell(k, &at)?,
+            Op::Count => select::count(k, &at)?,
+            Op::Deal => select::deal(k, &at)?,
         }
         k.line("bra.uni over;");
     }
@@ -745,7 +775,7 @@ fn lose(
 /// The bytes from the flag of a part to its first row.
 pub const FLAG: usize = 256;
 /// The bytes of a load or store of a whole block, 16 a thread.
-const LINE: usize = 16 * THREADS as usize;
+pub const LINE: usize = 16 * THREADS as usize;
 /// The [`LINE`]s that a sender has on their way at once: a row of the streams.
 const TURN_LINES: usize = 12;
 

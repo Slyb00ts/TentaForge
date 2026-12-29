@@ -37,6 +37,7 @@ const WORK_BYTES: usize = 2 * ROW_BYTES + 4 * WIDEST;
 
 #[path = "nano_block.rs"]
 mod block;
+pub(crate) use block::NanoHeadPlanes;
 pub(super) use block::{
     CodedTurn, MOST_SLICES, PromptShape, ROWS_WORK, RowCoding, codes, work as block_work,
 };
@@ -788,12 +789,14 @@ impl NanoFeedForward {
             let copied = copied
                 .map(|spans| spans.copy(&arenas.buffers[0], (start, bytes), [shape[1], shape[2]]))
                 .transpose()?;
+            let threaded = arenas.owned && codes[0] && super::threaded(&name, &g);
             let mut of = |codes: Int8Codes| -> Result<_, EngineError> {
                 let Some(weights) = Int8Weights::of(code) else {
                     return Ok(None);
                 };
                 let weights = match (codes, &copied) {
                     (Int8Codes::Eight, Some(_)) => Int8Weights::Spans,
+                    (Int8Codes::Eight, None) if threaded => Int8Weights::Threads,
                     _ => weights,
                 };
                 let out = block::coded_out(out, codes);
@@ -991,17 +994,17 @@ impl NanoFeedForward {
                 add(Projection::IndexQuery, &["indexer.attn_q_b"])?;
                 add(Projection::IndexWeights, &["indexer.proj"])?;
             } else {
-                add(
-                    Projection::Attention,
-                    &[
-                        "attn_q",
-                        "attn_k",
-                        "attn_v",
-                        "ssm_beta",
-                        "ssm_alpha",
-                        "attn_gate",
-                    ],
-                )?;
+                let all = [
+                    "attn_q",
+                    "attn_k",
+                    "attn_v",
+                    "ssm_beta",
+                    "ssm_alpha",
+                    "attn_gate",
+                ];
+                // The heads of a tensor group have their planes from the cards that hold them ([`NanoHeadPlanes`]).
+                let own = if arenas.owned { &all[3..] } else { &all[..] };
+                add(Projection::Attention, own)?;
             }
             add(Projection::Output, &["attn_output"])?;
             let (suffix, mid) = match branch {

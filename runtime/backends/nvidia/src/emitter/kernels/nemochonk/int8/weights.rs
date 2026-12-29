@@ -22,6 +22,8 @@ pub enum Int8Weights {
     Mxfp4Tiles,
     /// A `Q8_0` matrix's copy with one scale for 128 columns ([`spans`](super::spans)).
     Spans,
+    /// A `Q8_0` matrix in the order that the lanes of a warp take it ([`threads`](super::threads)).
+    Threads,
     Q6K,
     Q5K,
     Q4K,
@@ -155,16 +157,17 @@ impl Int8Weights {
     }
 
     /// Whether a tile of so many eights may load a stage ahead of its product. A lane of the copy's 128 tokens has no
-    /// registers left for one (measured: it spills 32 bytes on sm_121a).
+    /// registers left for one (measured: it spills 32 bytes on sm_121a). Over [`Self::Threads`] the stage goes to registers, and a
+    /// second one takes 1 to 3 us a launch longer (measured on sm_86).
     #[must_use]
     pub const fn loads_ahead(self, tiles: u32) -> bool {
-        !matches!((self, tiles), (Self::Spans, 16))
+        !matches!((self, tiles), (Self::Spans, 16) | (Self::Threads, _))
     }
 
     /// Columns and bytes of a unit. Four blocks of 32 columns are whole words, a super-block is only whole halfwords.
     pub(super) const fn unit(self) -> [u32; 2] {
         match self {
-            Self::Q8_0 => [128, 136],
+            Self::Q8_0 | Self::Threads => [128, 136],
             Self::Mxfp4 | Self::Mxfp4Columns | Self::Mxfp4Tiles => [128, 68],
             Self::Spans => [256, super::spans::UNIT],
             Self::Q6K => [256, 210],
@@ -193,6 +196,7 @@ impl Int8Weights {
             | Self::Mxfp4Columns
             | Self::Mxfp4Tiles
             | Self::Spans
+            | Self::Threads
             | Self::Q6K
             | Self::Q5K
             | Self::Q4K
@@ -205,7 +209,12 @@ impl Int8Weights {
     pub(super) const fn stage_is_a_span(self) -> bool {
         matches!(
             self,
-            Self::Q8_0 | Self::Mxfp4 | Self::Mxfp4Columns | Self::Mxfp4Tiles | Self::Spans
+            Self::Q8_0
+                | Self::Mxfp4
+                | Self::Mxfp4Columns
+                | Self::Mxfp4Tiles
+                | Self::Spans
+                | Self::Threads
         )
     }
 
@@ -218,7 +227,7 @@ impl Int8Weights {
         match self {
             Self::Q8_0 => &Q8_0,
             Self::Mxfp4 => &MXFP4,
-            Self::Mxfp4Columns | Self::Mxfp4Tiles => &[],
+            Self::Mxfp4Columns | Self::Mxfp4Tiles | Self::Threads => &[],
             Self::Spans => &SPANS,
             Self::Q6K => &Q6_K,
             Self::Q5K => &Q5_K,
@@ -321,6 +330,7 @@ impl Int8Weights {
             Self::Mxfp4Columns => "mxfp4_columns",
             Self::Mxfp4Tiles => "mxfp4_tiles",
             Self::Spans => "spans",
+            Self::Threads => "threads",
             Self::Q6K => "q6_k",
             Self::Q5K => "q5_k",
             Self::Q4K => "q4_k",

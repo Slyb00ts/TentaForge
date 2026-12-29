@@ -14,8 +14,10 @@ use super::*;
 
 /// The tiles that a warp asks for at once.
 const SPAN: usize = 4;
-/// The bytes of a tile and its rows' scales, by encoding.
-pub const TILE_Q8: usize = 512 + 32;
+/// The bytes of a tile and its rows' scales, by encoding. Those of a span of `Q8_0` lie behind its codes
+/// ([`super::super::nemochonk::int8::int8_threads`] lays it).
+pub const TILE_Q8: usize = CODES_Q8 + 32;
+const CODES_Q8: usize = 512;
 pub const TILE_FP4: usize = 256 + 16;
 /// The number whose last bits are a sum's: a whole number added to its bits is added to its value.
 const ADDEND: u32 = 0x4b40_0000;
@@ -24,8 +26,8 @@ const ADDEND: u32 = 0x4b40_0000;
 struct Tile {
     /// The weights as they lie on the card, four words or two.
     words: Vec<Reg>,
-    /// The scales of row `g` and `g + 8`.
-    rows: [Reg; 2],
+    /// The scales of row `g` and `g + 8` as they lie there: halves of one word, or two exponents.
+    rows: Vec<Reg>,
     /// The first group's codes and scales.
     codes: [Reg; 4],
     scales: [Reg; 2],
@@ -60,7 +62,7 @@ pub(super) fn product(k: &mut KernelBuilder, at: &Frame, fp4: bool) -> Result<()
     k.label(&format!("placed_{name}"))?;
     let tile = step(k, weights, at.warp, unit);
     let own = place(k, tile, at.lane, if fp4 { 8 } else { 16 });
-    let row_scales = place(k, tile, side, if fp4 { 1 } else { 2 });
+    let row_scales = place(k, tile, side, if fp4 { 1 } else { 16 });
     let first_codes = {
         let row = place(k, codes, side, CELL as usize);
         place(k, row, quarter, 16)
@@ -98,7 +100,9 @@ pub(super) fn product(k: &mut KernelBuilder, at: &Frame, fp4: bool) -> Result<()
             words: (0..if fp4 { 2 } else { 4 })
                 .map(|_| k.reg(RegClass::B32))
                 .collect(),
-            rows: regs(k, RegClass::F32),
+            rows: (0..if fp4 { 2 } else { 1 })
+                .map(|_| k.reg(RegClass::B32))
+                .collect(),
             codes: regs(k, RegClass::B32),
             scales: regs(k, RegClass::F32),
         };
@@ -108,10 +112,9 @@ pub(super) fn product(k: &mut KernelBuilder, at: &Frame, fp4: bool) -> Result<()
         put!(k, "mov.b32 {word}, 0;");
     }
     // Ask for the next span and move on to the one behind it.
-    let half = k.reg(RegClass::B16);
     let ask = |k: &mut KernelBuilder, set: &[Tile]| {
         for (i, tile) in set.iter().enumerate() {
-            let to = i * tile_bytes;
+            let to = i * if fp4 { TILE_FP4 } else { CODES_Q8 };
             let list = tile.words.iter().map(Reg::to_string).collect::<Vec<_>>();
             put!(
                 k,
@@ -133,22 +136,21 @@ pub(super) fn product(k: &mut KernelBuilder, at: &Frame, fp4: bool) -> Result<()
                 i * TILE_SCALES
             );
         }
-        for (i, tile) in set.iter().enumerate() {
-            for (j, row) in tile.rows.iter().enumerate() {
-                if fp4 {
-                    let bits = k.reg(RegClass::B32);
+        if fp4 {
+            for (i, tile) in set.iter().enumerate() {
+                for (j, row) in tile.rows.iter().enumerate() {
                     let to = i * tile_bytes + 256 + 8 * j;
-                    put!(k, "ld.global.u8 {bits}, [{row_scales}+{to}];");
-                    // the codes are twice the values, so the exponent is one less
-                    put!(k, "sub.u32 {bits}, {bits}, 1;");
-                    put!(k, "shl.b32 {bits}, {bits}, 23;");
-                    put!(k, "mov.b32 {row}, {bits};");
-                } else {
-                    let to = i * tile_bytes + 512 + 16 * j;
-                    put!(k, "ld.global.b16 {half}, [{row_scales}+{to}];");
-                    put!(k, "cvt.f32.f16 {row}, {half};");
+                    put!(k, "ld.global.u8 {row}, [{row_scales}+{to}];");
                 }
             }
+        } else {
+            let list: Vec<_> = set.iter().map(|tile| tile.rows[0].to_string()).collect();
+            put!(
+                k,
+                "ld.global.v4.b32 {{{}}}, [{row_scales}+{}];",
+                list.join(", "),
+                SPAN * CODES_Q8
+            );
         }
         for (pointer, by) in [
             (own, SPAN * tile_bytes),
@@ -170,8 +172,41 @@ pub(super) fn product(k: &mut KernelBuilder, at: &Frame, fp4: bool) -> Result<()
                         let (c, d) = decode_paired(k, tile.words[1], &tables, masks);
                         [a, b, c, d]
                     } else {
-                        [tile.words[0], tile.words[1], tile.words[2], tile.words[3]]
+                        // a lane has its columns by turns from either half of the tile
+                        let [a, b, c, d] = [0, 1, 2, 3].map(|i| tile.words[i]);
+                        [
+                            (a, c, 0x6420),
+                            (b, d, 0x6420),
+                            (a, c, 0x7531),
+                            (b, d, 0x7531),
+                        ]
+                        .map(|(low, high, of)| {
+                            let word = k.reg(RegClass::B32);
+                            put!(k, "prmt.b32 {word}, {low}, {high}, {of:#x};");
+                            word
+                        })
                     }
+                })
+                .collect();
+            // the numbers are made here, so that no warp waits for a span that it has just asked for
+            let factors: Vec<[Reg; 2]> = set
+                .iter()
+                .map(|tile| {
+                    [0, 1].map(|j| {
+                        let (bits, row) = (k.reg(RegClass::B32), k.reg(RegClass::F32));
+                        if fp4 {
+                            // the codes are twice the values, so the exponent is one less
+                            put!(k, "sub.u32 {bits}, {}, 1;", tile.rows[j]);
+                            put!(k, "shl.b32 {bits}, {bits}, 23;");
+                            put!(k, "mov.b32 {row}, {bits};");
+                        } else {
+                            let half = k.reg(RegClass::B16);
+                            put!(k, "shr.u32 {bits}, {}, {};", tile.rows[0], 16 * j);
+                            put!(k, "cvt.u16.u32 {half}, {bits};");
+                            put!(k, "cvt.f32.f16 {row}, {half};");
+                        }
+                        row
+                    })
                 })
                 .collect();
             for (group, sums) in sums.iter().enumerate() {
@@ -219,7 +254,7 @@ pub(super) fn product(k: &mut KernelBuilder, at: &Frame, fp4: bool) -> Result<()
                         })
                         .collect()
                 };
-                for ((tile, a), (codes, scales)) in set.iter().zip(&decoded).zip(own) {
+                for ((rows, a), (codes, scales)) in factors.iter().zip(&decoded).zip(own) {
                     let [high, low]: [[Reg; 4]; 2] =
                         [regs(k, RegClass::B32), regs(k, RegClass::B32)];
                     k.mma_s8_m16n8k32_to(high, *a, [codes[0], codes[1]], [addend; 4])?;
@@ -231,12 +266,7 @@ pub(super) fn product(k: &mut KernelBuilder, at: &Frame, fp4: bool) -> Result<()
                         put!(k, "sub.rn.f32 {whole}, {whole}, 0f{ADDEND:08X};");
                         put!(k, "sub.rn.f32 {rest}, {rest}, 0f{ADDEND:08X};");
                         put!(k, "fma.rn.f32 {whole}, {whole}, 0f43800000, {rest};");
-                        put!(
-                            k,
-                            "mul.rn.f32 {by}, {}, {};",
-                            tile.rows[i / 2],
-                            scales[i % 2]
-                        );
+                        put!(k, "mul.rn.f32 {by}, {}, {};", rows[i / 2], scales[i % 2]);
                         put!(k, "fma.rn.f32 {sum}, {whole}, {by}, {sum};");
                     }
                 }

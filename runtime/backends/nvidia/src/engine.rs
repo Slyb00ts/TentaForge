@@ -43,6 +43,7 @@ mod runs;
 pub(crate) mod staged_reads;
 pub(crate) mod tier_store;
 pub(crate) mod transfer;
+pub(crate) mod transfer_ranks;
 mod verify;
 pub(crate) use dflash::ring_room_asked;
 pub(crate) use dflash::take_ring_room;

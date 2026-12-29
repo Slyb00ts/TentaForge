@@ -2464,7 +2464,14 @@ impl Models {
                 ));
             }
             let ranks = crate::plugin::span::admit_ranks(device, ranks)?;
-            return nano.share(session.manifest(), ranks);
+            let cards = ranks.len();
+            nano.share(session.manifest(), ranks)?;
+            let workspace = record.workspace;
+            if let Some(workspace) = self.workspaces.get_mut(&workspace) {
+                let (limits, policy) = (&mut workspace.limits, &workspace.policy);
+                limits.pool_blocks = crate::plugin::nano::group_pool_blocks(limits, policy, cards);
+            }
+            return Ok(());
         }
         // Gemma 4's and Muse Glimmer's programs are the dense engine's: their groups cut their ranks by the same residency
         // model of the manifest
@@ -2740,10 +2747,9 @@ impl Models {
                     .to_owned(),
             ));
         }
-        if one_budget && record.tensor.is_some() {
+        if one_budget && record.tensor.is_some() && record.nano.is_none() {
             return Ok(Err(
-                "the one-budget pool is built for one card; a tensor group of it is not built"
-                    .to_owned(),
+                "a tensor group runs under the one byte budget for NemoChonk Nano alone".to_owned(),
             ));
         }
         // **a key/value disk tier lies below the one byte budget's host store** (ABI 66 role 21): asked of a plan

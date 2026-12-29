@@ -2554,7 +2554,7 @@ fn note_models_without_a_seat_image(
     if !backend::parks_gdp_seats(arguments.backend) {
         let _said = arguments.models_park_no_seat.set(());
     }
-    if !backend::moves_gdp_prefixes(arguments.backend)
+    if !backend::moves_gdp_prefixes(arguments.backend, arguments.tensor_span)
         && arguments.models_keep_no_image.set(()).is_ok()
     {
         println!(
@@ -2585,10 +2585,11 @@ fn nano_budget(backend: backend::Backend, shape: &tenta_serving::plugin::ModelSh
 /// where its backend moves no image of its prefixes ([`backend::moves_gdp_prefixes`]). On the others its composition opens the
 /// tiers the start's plan holds a move pool for.
 fn keeps_no_tier(
-    backend: backend::Backend,
+    (backend, by_tensors): (backend::Backend, bool),
     shape: Option<&tenta_serving::plugin::ModelShapeRepr>,
 ) -> bool {
-    shape.is_some_and(|shape| shape.gdp != [0; 4]) && !backend::moves_gdp_prefixes(backend)
+    shape.is_some_and(|shape| shape.gdp != [0; 4])
+        && !backend::moves_gdp_prefixes(backend, by_tensors)
 }
 
 /// Whether a model of `shape` keeps no store beside its seats: a GDP model where its backend takes no snapshot of a seat.
@@ -6528,7 +6529,8 @@ fn resident_composition(
     // the grid a shared prefix of this model ends on, as its backend declared it in this model's own plan
     let radix_grid = precision::reuse_grid_of(session.precision_plan()?.as_deref());
     let tiers = cache_tiers_announced(arguments)?;
-    let tiers = if keeps_no_tier(arguments.backend, session.model_shape().ok().as_ref()) {
+    let cards = (arguments.backend, arguments.tensor_span);
+    let tiers = if keeps_no_tier(cards, session.model_shape().ok().as_ref()) {
         tenta_serving::prefix_tiers::TierBudgets::default().idling(tiers.idle)
     } else {
         per_model_disk(tiers.for_model(name), name)?
@@ -6571,7 +6573,10 @@ fn resident_composition(
         .swapping_seats(swap_host_bytes(arguments)? > 0)
         // a counted exception's seats are counted at their smallest promise and swap nothing out: a request on seats laid
         // out by lanes takes its whole reach at its open there (`counted_slots`)
-        .promising_whole_reach(CountedException::of(arguments, true).is_some())
+        .promising_whole_reach(
+            !precision::names_pool_accounting()
+                && CountedException::of(arguments, true, false).is_some(),
+        )
         .blending_prefixes(arguments.blend)
         .batching_decode(arguments.batched_decode)
         .speculating(arguments.speculation)
@@ -10718,9 +10723,11 @@ fn span_cards(
     let (manifest, manifest_hash) = artifact.manifest();
     let shape = artifact.shape();
     // **The stages are priced beside what the process registers once they are loaded**, as one card's plan is
-    // ([`registered_after_the_load`]): every card maps it. A tensor group's ranks answer their own figures and read no such
-    // entry
-    if !arguments.tensor_span {
+    // ([`registered_after_the_load`]): every card maps it. So are the ranks of a GDP model's tensor group on a backend that
+    // prices it; those of any other group answer their own figures and read no such entry
+    let priced = shape.gdp != [0; 4]
+        && host.lists_precision_role(tenta_serving::plugin::precision_role::HOST_REGISTRATIONS)?;
+    if !arguments.tensor_span || priced {
         name_the_registered_host_memory(arguments, host, &shape, 0)?;
     }
     let encodings = backend::declared_cache_encodings(arguments.backend)?;
@@ -13263,24 +13270,45 @@ fn soft_cap_of(arguments: &Arguments) -> io::Result<Option<usize>> {
         .transpose()
 }
 
+/// What [`one_budget_applies`] reads of a model that a server serves.
+trait Admitted {
+    /// Whether it is a GDP model, NemoChonk Nano. A model that nobody has read yet is none.
+    fn is_gdp(&self) -> bool;
+}
+
+impl Admitted for DeclaredModel {
+    fn is_gdp(&self) -> bool {
+        false
+    }
+}
+
+impl<M: plugin_session::PlanModel> Admitted for (&DeclaredModel, bool, std::rc::Rc<M>) {
+    fn is_gdp(&self) -> bool {
+        self.2.shape().gdp != [0; 4]
+    }
+}
+
 /// **Whether this server cuts its pool as one byte budget** (ABI 50): one model on one card whose backend declares
 /// `one-budget-pool`, handing seats out on demand, with no pool, host allowance or `@` budget the operator wrote. Every other
 /// server is a [`CountedException`] or is refused by name ([`server_seats`]).
 fn one_budget_applies(
     arguments: &Arguments,
     host: &impl plugin_session::PlanReadings,
-    admitted: &[impl Sized],
+    admitted: &[impl Admitted],
 ) -> io::Result<bool> {
-    // a tensor group is one card's budget per rank (the backend caps each rank's own cut at `P`); NVIDIA's group is not built
-    // under it (its backend refuses the pool kind with a group by name), a group across processes keeps its count
+    // a tensor group is one card's budget per rank (the backend caps each rank's own cut at `P`); of NVIDIA's groups NemoChonk
+    // Nano's alone is built under it (its backend refuses the pool kind with another by name), a group across processes keeps
+    // its count
     // ... and an AMD member of a group across processes (AMD's members under one budget, 2026-11-16): each member states its
     // `P` and the members cut the least (`member_span_plan`)
     let member = arguments.member.is_some()
         && arguments.tensor_span
         && arguments.backend == backend::Backend::Amd;
-    let group =
-        (arguments.tensor_span && arguments.devices.len() >= 2 && !arguments.backend.is_nvidia())
-            || member;
+    let gdp = admitted.iter().all(Admitted::is_gdp);
+    let group = (arguments.tensor_span
+        && arguments.devices.len() >= 2
+        && backend::a_group_takes_one_budget(arguments.backend, gdp))
+        || member;
     // ... and an AMD span of stages (AMD's (e) of 2026-11-17: `reserve_on_every_stage` backs each stage's room on its own
     // card and answers the least): every stage takes one `P` from its own card, as a tensor group's ranks do
     // (the dense engine too, since d552026b9: it takes one byte budget on a span as the mixed engine does)
@@ -13334,8 +13362,8 @@ fn pool_fits_one_budget(arguments: &Arguments) -> io::Result<bool> {
 }
 
 /// **The seats a server's workspace is cut with** (ABI 50, the memory plan's S2; AMD's order of 2026-11-17: every road is
-/// under one byte budget; the count road goes, one small fit kept for NVIDIA tensor groups, non-AMD members across
-/// processes and backends without seat-lifecycle and one-budget-pool). Under one byte budget ([`one_budget_applies`]) the
+/// under one byte budget; the count road goes, one small fit kept for NVIDIA tensor groups but NemoChonk Nano's, non-AMD
+/// members across processes and backends without seat-lifecycle and one-budget-pool). Under one byte budget ([`one_budget_applies`]) the
 /// seats are ids, table bytes bounded by the passes' width and the operator's soft cap (and the CPU's workspace seats), and
 /// what a sequence holds is drawn from `P` (`tenta serve capacity=dynamic pool=one-budget id_bound=..`). On the four roads
 /// [`CountedException`] names the count is [`counted_slots`]'; any other road is refused by name before a report is read.
@@ -13441,6 +13469,7 @@ fn server_seats(
     let exception = CountedException::of(
         arguments,
         host.declares_seat_lifecycle()? && host.declares_one_budget_pool()?,
+        admitted.iter().all(Admitted::is_gdp),
     )
     .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, NO_SEAT_ROAD))?;
     counted_slots(
@@ -13458,19 +13487,19 @@ fn server_seats(
 /// their span's plan or their load; several models beside `--span tensor` (off NVIDIA) or
 /// beside several cards off AMD ran on one card past the cards `--devices` named, and are refused here with the rest.
 const NO_SEAT_ROAD: &str = "tenta serve: this server is neither under one byte budget (one card, replicas, an AMD span \
-     by layers or tensor group, an AMD member) nor a counted exception (an NVIDIA tensor group or span by layers, a member \
+     by layers or tensor group, an AMD member) nor a counted exception (an NVIDIA span by layers or tensor group of another model than NemoChonk Nano, a member \
      across processes not AMD's, a backend without seat-lifecycle and one-budget-pool): a span by layers is AMD's and \
      NVIDIA's, a tensor group and a member need --span tensor and their cards, and several models run on one --devices \
      card or as --span replicas";
 
 /// **The four roads that still cut a workspace for a fixed seat count** (AMD's order of 2026-11-17: every road is under
-/// one byte budget; the count road goes, one small fit kept for NVIDIA tensor groups, non-AMD members across processes
-/// and backends without seat-lifecycle and one-budget-pool). Each goes with the change that puts it under one budget,
+/// one byte budget; the count road goes, one small fit kept for NVIDIA tensor groups but NemoChonk Nano's (under the budget
+/// since 2026-12-28), non-AMD members across processes and backends without seat-lifecycle and one-budget-pool). Each goes with the change that puts it under one budget,
 /// and [`counted_slots`] with the last of them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CountedException {
-    /// `--span tensor` on NVIDIA: its backend refuses `POOL_ONE_BUDGET` beside a group by name (the 3090 session's
-    /// "TP under one budget" removes it).
+    /// `--span tensor` on NVIDIA of any model but NemoChonk Nano: its backend refuses `POOL_ONE_BUDGET` beside such a group by
+    /// name (the 3090 session's "TP under one budget" removes it).
     NvidiaTensorGroup,
     /// A span by layers on NVIDIA (`--devices` of several cards, no `--span`): the stages of its routed stream engine and
     /// of its Nano engine are cut outside the one budget, a fixed pool each (its backend refuses `POOL_ONE_BUDGET` beside
@@ -13484,16 +13513,16 @@ enum CountedException {
 
 impl CountedException {
     /// **The exception a server's road is**, or `None` where it is none of the four; `one_budget_backend` is whether the
-    /// backend declares both `seat-lifecycle` and `one-budget-pool`. Every road it names is one [`one_budget_applies`]
-    /// refuses, so the fit is never reached beside one byte budget.
-    fn of(arguments: &Arguments, one_budget_backend: bool) -> Option<Self> {
+    /// backend declares both `seat-lifecycle` and `one-budget-pool`, and `gdp` whether the served model is NemoChonk Nano. Every
+    /// road it names is one [`one_budget_applies`] refuses, so the fit is never reached beside one byte budget.
+    fn of(arguments: &Arguments, one_budget_backend: bool, gdp: bool) -> Option<Self> {
         if !one_budget_backend {
             Some(Self::BackendWithoutOneBudget)
         } else if arguments.member.is_some() && arguments.backend != backend::Backend::Amd {
             Some(Self::MemberAcrossProcesses)
         } else if arguments.tensor_span
             && arguments.member.is_none()
-            && arguments.backend.is_nvidia()
+            && !backend::a_group_takes_one_budget(arguments.backend, gdp)
         {
             Some(Self::NvidiaTensorGroup)
         } else if !arguments.tensor_span
@@ -13528,7 +13557,7 @@ impl CountedException {
 /// a count in an equal part of the card (or their own `@` budget) and the server cuts the least; a backend that hands seats
 /// out on demand clips it by the operator's soft cap, and one that provisions them at load refuses that cap by name.
 ///
-/// **Used by exactly four roads**, and deleted with the last of them: an NVIDIA tensor group, an NVIDIA span by layers, a
+/// **Used by exactly four roads**, and deleted with the last of them: an NVIDIA tensor group but NemoChonk Nano's, an NVIDIA span by layers, a
 /// member of a group across processes that is not AMD's, and a backend that does not declare both `seat-lifecycle` and `one-budget-pool`. Every line
 /// it prints names which (`tenta serve capacity=counted exception=<word> slots=N stopped=..`). The verify lanes are the
 /// plan's (`verify_lanes_request`): the slot-preserving lane search went with the count road.
@@ -29629,7 +29658,7 @@ mod ",
             .split_once("host.placement_reports_on(")
             .expect("the cards' reports");
         assert!(before.contains(
-            "if !arguments.tensor_span { name_the_registered_host_memory(arguments, host, &shape, 0)?; }"
+            "if !arguments.tensor_span || priced { name_the_registered_host_memory(arguments, host, &shape, 0)?; }"
         ));
         assert!(cards.contains(
             "device.fixed = charged_working_set(answer, granule).saturating_add(*headroom);"
@@ -38139,34 +38168,35 @@ fn one_budget_applies(",
         // a backend that does not declare both predicates is counted whatever its road
         for arguments in [one("amd"), one("cpu"), group("amd"), member("amd")] {
             assert_eq!(
-                CountedException::of(&arguments, false),
+                CountedException::of(&arguments, false, false),
                 Some(BackendWithoutOneBudget)
             );
         }
         // beside both: one card, AMD's tensor group and AMD's member are under one budget
         for arguments in [one("amd"), one("cpu"), group("amd"), member("amd")] {
-            assert_eq!(CountedException::of(&arguments, true), None);
+            assert_eq!(CountedException::of(&arguments, true, false), None);
         }
         assert_eq!(
-            CountedException::of(&member("cpu"), true),
+            CountedException::of(&member("cpu"), true, false),
             Some(MemberAcrossProcesses)
         );
         // each backend where this build has it: `--backend nvidia` parses only on a Linux or Windows build with it
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
         {
             assert_eq!(
-                CountedException::of(&group("nvidia"), true),
+                CountedException::of(&group("nvidia"), true, false),
                 Some(NvidiaTensorGroup)
             );
+            assert_eq!(CountedException::of(&group("nvidia"), true, true), None);
             assert_eq!(
-                CountedException::of(&member("nvidia"), true),
+                CountedException::of(&member("nvidia"), true, true),
                 Some(MemberAcrossProcesses)
             );
-            assert_eq!(CountedException::of(&one("nvidia"), true), None);
+            assert_eq!(CountedException::of(&one("nvidia"), true, false), None);
             let mut span = group("nvidia");
             span.tensor_span = false;
             assert_eq!(
-                CountedException::of(&span, true),
+                CountedException::of(&span, true, true),
                 Some(CountedException::NvidiaLayerSpan)
             );
         }
@@ -40595,9 +40625,16 @@ fn one_budget_applies(",
         assert_eq!(shares.map(|share| share.2), [8 << 30, tier, 4 << 30]);
         // its composition opens what the plan holds the move pool for, and one whose prefixes nobody moves opens none beside
         // another model either
-        let own = |backend, shape| keeps_no_tier(backend, Some(shape));
+        let own = |backend, shape| keeps_no_tier((backend, false), Some(shape));
         assert!(!own(backend::Backend::Amd, &nano) && own(backend::Backend::Cpu, &nano));
         assert!(!own(backend::Backend::Cpu, &hybrid));
+        // the cards of a tensor group move what a span by layers keeps
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        for by_tensors in [false, true] {
+            let cards = (backend::Backend::Nvidia, by_tensors);
+            let moves = by_tensors && !backend::nvidia_unified();
+            assert_eq!(keeps_no_tier(cards, Some(&nano)), !moves);
+        }
     }
 
     /// **A persistent tier's computation identity keeps every word but budgets, addresses and the

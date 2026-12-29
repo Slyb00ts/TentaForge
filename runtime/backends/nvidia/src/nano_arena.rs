@@ -8,7 +8,7 @@ use crate::driver::{
     CLASS_GRANULE, Card, CardInfo, DeviceBuffer, PinnedBuffer, host_available_memory,
 };
 use crate::emitter::kernels::nano_product::q8_columns::q8_turns;
-use crate::emitter::kernels::nemochonk::int8::int8_spans_grid;
+use crate::emitter::kernels::nemochonk::int8::{int8_spans_grid, int8_threads_grid};
 use crate::engine::{EngineError, target_of};
 use crate::kernel::Target;
 use crate::nano_cache::{CachedArenaLayout, Home, Interval, Unbound, sole_card};
@@ -215,6 +215,19 @@ pub struct NanoCopies {
 /// Whether a matrix is one that a card copies with one scale a span: a `Q8_0` projection of a layer of the target that a
 /// prompt reads in codes.
 fn spanned(name: &str, shape: &NanoRowGeometry) -> bool {
+    coded(name, shape).is_some_and(|grid| int8_spans_grid(grid).is_some())
+}
+
+/// Whether a matrix that a card of a tensor group holds whole lies in the order of the lanes that read it
+/// ([`int8_threads`]): the group's load lays it so, for the card's own rows of a prompt and for its share of the group's sums.
+///
+/// [`int8_threads`]: crate::emitter::kernels::nemochonk::int8::int8_threads
+pub(crate) fn threaded(name: &str, shape: &NanoRowGeometry) -> bool {
+    coded(name, shape).is_some_and(|grid| int8_threads_grid(grid).is_some())
+}
+
+/// The columns and rows of a `Q8_0` projection of a layer of the target that a prompt reads in codes.
+fn coded(name: &str, shape: &NanoRowGeometry) -> Option<[u32; 2]> {
     let own = |rest: &str| {
         let (layer, matrix) = rest.split_once('.')?;
         let layer = layer.parse::<usize>().ok()?;
@@ -222,9 +235,8 @@ fn spanned(name: &str, shape: &NanoRowGeometry) -> bool {
         Some(layer < HEAD_LAYER && products::codes(matrix))
     };
     let grid = [shape.columns, shape.rows].map(|n| u32::try_from(n).unwrap_or(0));
-    name.strip_prefix("blk.").and_then(own).unwrap_or(false)
-        && shape.ggml_type == 8
-        && int8_spans_grid(grid).is_some()
+    let reads = name.strip_prefix("blk.").and_then(own).unwrap_or(false);
+    (reads && shape.ggml_type == 8).then_some(grid)
 }
 
 /// Whether a matrix is one that such a card copies: the `Q8_0` down projection of a dense layer or of a shared branch. The
@@ -764,6 +776,7 @@ mod tests {
 #[path = "nano_products.rs"]
 mod products;
 use crate::emitter::kernels::nemochonk::int8::Int8Codes;
+pub(crate) use products::NanoHeadPlanes;
 pub use products::{NanoFeedForward, Projection};
 use products::{PromptShape, handoff_bytes};
 
@@ -778,7 +791,9 @@ mod tables;
 
 #[path = "nano_operators.rs"]
 mod operators;
-pub(crate) use operators::{Drafts, HeadPick, LANES, NanoOwner, PLANES, PageCopy, READOUT};
+pub(crate) use operators::{
+    Drafts, HEAD_INPUTS, HeadPick, LANES, NanoOwner, NanoRooms, PLANES, PageCopy, READOUT,
+};
 pub use operators::{
     GROUP_ROWS, HEAD_ROWS, HeadInput, NanoOperators, NanoSession, NanoSpan, ROUND_ROWS, Readout,
     RowToken, SeatRows, SpanRow, SpanRun, SpanToken, nano_head_bytes, nano_head_ends_drafts,

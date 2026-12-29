@@ -29,8 +29,11 @@ use crate::driver::{
 };
 use crate::emitter::kernels::elementwise::CHAIN_SOURCE_NONE;
 use crate::engine::pages::PageTake;
-use crate::engine::pool_device::{NvidiaPoolDevice, PoolEngine, StoreSpots, pool_extents_for};
-use crate::engine::transfer::TransferJobs;
+use crate::engine::pool_device::{
+    FollowingCard, NvidiaPoolDevice, NvidiaResolve, PoolEngine, StoreSpots, pool_extents_for,
+};
+use crate::engine::transfer::{CardLender, TransferJobs};
+use crate::engine::transfer_ranks::CardLenders;
 use crate::engine::{
     CUDA_POOL_BLOCK_POSITIONS, CardStepFlight, ChainPlan, EngineError, EngineLimits, EngineShape,
     MixedRun, NO_STATE_PAGE, NO_STATE_PAGE_ROOM, POOL_FULL, PromptReturn, SpeculativeRun, StepRow,
@@ -73,19 +76,23 @@ mod group;
 
 use drafting::{NanoDrafting, drafts_on};
 use group::group_places;
-pub(crate) use group::{resolve_group_plan, tensor_placement};
+pub(crate) use group::{group_pool_blocks, resolve_group_plan, tensor_placement};
 
 /// Positions of a pool block.
 const BLOCK: usize = CUDA_POOL_BLOCK_POSITIONS as usize;
 
-/// Where a seat may be published, with its state there: at the end of every other block, which is behind the last whole
-/// question of a chat with few rows left to run. No row's bits depend on the block it runs in, so a prompt may be cut there,
-/// and a run may start at any position (`nano_span`'s test `a_prompt_leaves_the_same_bits_wherever_it_is_cut`).
-const SNAPSHOT_GRID: SnapshotGrid = SnapshotGrid {
-    positions: 2 * BLOCK as u64,
-    cuts_exact: true,
-};
-const _: () = assert!(SNAPSHOT_GRID.positions == KEPT_GRID);
+/// Where a seat may be published, with its state there, for blocks of `block` positions: at the end of every other block of
+/// sixteen, and of every one of a group's wider blocks, which is behind the last whole question of a chat with few rows left
+/// to run. No row's bits depend on the block it runs in, so a prompt may be cut there, and a run may start at any position
+/// (`nano_span`'s test `a_prompt_leaves_the_same_bits_wherever_it_is_cut`).
+const fn snapshot_grid(block: usize) -> SnapshotGrid {
+    let block = block as u64;
+    SnapshotGrid {
+        positions: if block > KEPT_GRID { block } else { KEPT_GRID },
+        cuts_exact: true,
+    }
+}
+const _: () = assert!(2 * BLOCK as u64 == KEPT_GRID);
 
 /// The most rows of a prompt that run as one block, what a lone prompt's chunk run fills.
 pub const NANO_BLOCK_ROWS: usize = crate::emitter::kernels::nemochonk::block::MOST_TOKENS;
@@ -286,6 +293,29 @@ pub(crate) fn kv_block_bytes(key: u32, value: u32) -> NvidiaResult<KvBlockBytesR
 /// # Errors
 /// A cache pair that is not required in FP8 E4M3, or a required entry this engine does not compute.
 pub(crate) fn resolve_plan(plan: &[Role], target: Option<(u32, u32)>) -> Result<Vec<Role>, String> {
+    resolve_entries(plan, target, false)
+}
+
+/// The host prices each device before it asks the tensor group for its split. A discrete
+/// card must include the page tables of the group's move pool in that first quote.
+/// Only [`CudaNanoLoad::resolve`] admits the plan against the actual placement.
+///
+/// # Errors
+/// As [`resolve_plan`], except that a discrete card can price a valid move pool.
+pub(crate) fn resolve_working_set(
+    plan: &[Role],
+    target: Option<(u32, u32)>,
+    integrated: bool,
+) -> Result<Vec<Role>, String> {
+    resolve_entries(plan, target, !integrated)
+}
+
+/// [`resolve_plan`], where the cached prefixes `move` to host memory and back or stay on the cards.
+fn resolve_entries(
+    plan: &[Role],
+    target: Option<(u32, u32)>,
+    moves: bool,
+) -> Result<Vec<Role>, String> {
     let asked = |wanted: &Role| {
         plan.iter().any(|entry| {
             entry.role == wanted.role
@@ -336,8 +366,14 @@ pub(crate) fn resolve_plan(plan: &[Role], target: Option<(u32, u32)>) -> Result<
                     crate::plugin::precision::host_registrations(std::slice::from_ref(entry))
                         .is_some()
                 }
-                // These three have no spelling for none.
-                role::KV_HOST_STORE | role::MOVE_POOL | role::KV_DISK_STORE => false,
+                // the host's memory for the prefixes on their way, whose page tables are priced with the others'
+                role::MOVE_POOL => {
+                    moves
+                        && crate::plugin::precision::move_pool(std::slice::from_ref(entry))
+                            .is_some()
+                }
+                // These two have no spelling for none.
+                role::KV_HOST_STORE | role::KV_DISK_STORE => false,
                 _ => known && native,
             };
             if computed {
@@ -493,6 +529,28 @@ pub(crate) fn limits(policy: &Policy) -> NvidiaResult<EngineLimits> {
     })
 }
 
+/// Limit a loan priced by the first account to what every card can spare.
+fn group_loan(accounts: &[Arc<Account>], bytes: u64) -> u64 {
+    let Some((first, rest)) = accounts.split_first() else {
+        return bytes;
+    };
+    let room = |account: &Arc<Account>| tenta_pool_runtime::budget_free(Some(account));
+    let promised = room(first).saturating_sub(bytes);
+    rest.iter().fold(bytes.min(first.free()), |loan, account| {
+        loan.min(room(account).saturating_sub(promised))
+            .min(account.free())
+    })
+}
+
+/// The number of entries before the slack entry in a seat's shared block table.
+/// Only a tensor group divides a block across ranks. A span keeps a full row on each stage.
+const fn row_blocks(limits: &EngineLimits, ranks: Option<usize>) -> usize {
+    limits.max_blocks.div_ceil(match ranks {
+        Some(ranks) => ranks,
+        None => 1,
+    })
+}
+
 /// The seats that a load binds on `cards` cards, `shared` for a tensor group. Their window is the one that the working set was
 /// priced for, also where the pool has fewer blocks: the attention cuts a pass into launches by the room of a window's scores.
 const fn bound_places(
@@ -502,7 +560,13 @@ const fn bound_places(
     grows: bool,
 ) -> NanoSeatPlaces {
     if shared {
-        return group_places(limits.seats, limits.max_blocks, limits.pool_blocks);
+        // the pool is counted in the group's blocks, the window in those of one card
+        return group_places(
+            limits.seats,
+            row_blocks(limits, Some(cards)),
+            limits.pool_blocks,
+            grows,
+        );
     }
     NanoSeatPlaces {
         seats: limits.seats,
@@ -614,8 +678,8 @@ pub(crate) fn working_parts(query: &placement::NvidiaCardQuery) -> NvidiaResult<
     let beside = query.beside.as_ref().ok_or_else(|| {
         unanswered("its working set is priced from its manifest, and none was handed over")
     })?;
-    let answers =
-        resolve_plan(&beside.plan, query.compute_capability).map_err(NvidiaRefusal::NotComputed)?;
+    let answers = resolve_working_set(&beside.plan, query.compute_capability, query.integrated)
+        .map_err(NvidiaRefusal::NotComputed)?;
     let seat = seat_plan(places, (&answers, query.compute_capability), None);
     let held = NanoHolding::of(&beside.manifest, &seat, (&[u64::MAX], u64::MAX))?;
     let [held] = held[..] else {
@@ -1061,6 +1125,10 @@ impl Answered {
 struct GrownCache {
     card: Arc<Card>,
     maps: Vec<GrowableBuffer>,
+    /// The caches of a group's other cards, which have memory for the same blocks.
+    others: Vec<FollowingCard>,
+    /// What each card's memory is charged to, once the pool has a budget.
+    accounts: Vec<Arc<Account>>,
     /// The blocks from the first on that have memory.
     frontier: usize,
     /// The compactions' copies. It takes turns with the default stream, which every operator runs on.
@@ -1088,6 +1156,8 @@ pub(crate) struct CudaNanoEngine {
     drafting: RefCell<NanoDrafting>,
     /// The page-locked store of the seats that wait in host memory.
     store: Option<Arc<PinnedBuffer>>,
+    /// The copies of cached prefixes on each card of a tensor group, none for one card or a span.
+    images: Vec<TransferJobs>,
 }
 
 impl SeatCopies for CudaNanoEngine {
@@ -1122,11 +1192,28 @@ impl CudaNanoEngine {
         held: Vec<NanoHolding>,
         limits: EngineLimits,
     ) -> NvidiaResult<Self> {
-        let maps = span.memory_mut().take_cache();
+        let images = span
+            .image_cards()
+            .map(|(card, _, _)| TransferJobs::new(card, false))
+            .collect::<Result<_, _>>()?;
+        let mut maps = span.take_caches();
+        let mut others = Vec::new();
+        for (index, map) in maps.split_off(maps.len().min(1)).into_iter().enumerate() {
+            let card = span
+                .card(1 + index)
+                .ok_or_else(|| unanswered("a cache on no card"))?;
+            others.push(FollowingCard {
+                stream: card.create_stream(StreamKind::blocking())?,
+                card: Arc::clone(card),
+                maps: vec![map],
+            });
+        }
         let grown = match span.card(0).filter(|_| !maps.is_empty()) {
             Some(card) => Some(GrownCache {
                 card: Arc::clone(card),
                 maps,
+                others,
+                accounts: Vec::new(),
                 frontier: 0,
                 stream: card.create_stream(StreamKind::blocking())?,
                 transfer: TransferJobs::new(card, false)?,
@@ -1140,6 +1227,7 @@ impl CudaNanoEngine {
             rows: vec![Vec::new(); limits.seats],
             drafting: RefCell::new(NanoDrafting::new(limits.seats)),
             store: None,
+            images,
             limits,
             answered: Answered::Nothing,
             picks: Vec::new(),
@@ -1155,20 +1243,35 @@ impl CudaNanoEngine {
         Self::over(span, Vec::new(), EngineLimits { seats, ..limits }).unwrap()
     }
 
+    /// An engine over a tensor group whose seats nobody has taken.
+    #[cfg(test)]
+    pub(crate) fn of_group(group: NanoGroup, limits: EngineLimits) -> Self {
+        let span = NanoCards::Tensors(Box::new(group));
+        Self::over(span, Vec::new(), limits).unwrap()
+    }
+
     /// Run the first decode passes of every stage ([`NanoCards::first_passes`]). One card's cache has no memory before a
     /// seat is promised some, so its first extent, a block for each of their seats and more, is mapped for them alone.
     fn first_passes(&mut self) -> Result<(), EngineError> {
         let extent = |map: &GrowableBuffer| map.extent_bytes().min(map.reserved());
-        for map in self.pool_maps_mut() {
+        for map in self.caches_mut() {
             map.map(0, extent(map))?;
         }
         self.span.first_passes()?;
         self.span.trim()?;
         self.span.idle()?;
-        for map in self.pool_maps_mut() {
+        for map in self.caches_mut() {
             map.unmap(0, extent(map))?;
         }
         Ok(())
+    }
+
+    /// The memory of a cache that grows, on every card.
+    fn caches_mut(&mut self) -> impl Iterator<Item = &mut GrowableBuffer> {
+        self.grown.iter_mut().flat_map(|grown| {
+            let others = grown.others.iter_mut().flat_map(|other| &mut other.maps);
+            grown.maps.iter_mut().chain(others)
+        })
     }
 
     /// An engine that stands on no card and holds nothing, for what the serving words ask before a step.
@@ -1196,6 +1299,7 @@ impl CudaNanoEngine {
             placed: Vec::new(),
             drafting: RefCell::default(),
             store: None,
+            images: Vec::new(),
         }
     }
 
@@ -1205,7 +1309,7 @@ impl CudaNanoEngine {
 
     /// The cards of a tensor group, and `None` for one card or a span.
     pub(crate) fn group_ranks(&self) -> Option<usize> {
-        matches!(self.span, NanoCards::Tensors(_)).then_some(self.held.len())
+        matches!(self.span, NanoCards::Tensors(_)).then_some(self.images.len())
     }
 
     /// The ledger of a stage against what its card says, and `None` past the last.
@@ -1219,7 +1323,7 @@ impl CudaNanoEngine {
         let mut held = *held;
         if let Some(grown) = &self.grown {
             held.cache = mapped_bytes(&grown.maps);
-            held.state = self.span.memory().mapped_bytes();
+            held.state = self.span.records_mapped();
         }
         let report = placement::report(&crate::plugin::card::CardFacts::of_card(card))?;
         ledger(&held, (report.device_total, report.device_free)).map(Some)
@@ -1384,6 +1488,15 @@ impl PoolEngine for CudaNanoEngine {
         self.grown.as_mut().map_or(&mut [], |grown| &mut grown.maps)
     }
 
+    fn following_cards(&self) -> &[FollowingCard] {
+        self.grown.as_ref().map_or(&[], |grown| &grown.others)
+    }
+
+    fn following_cards_mut(&mut self) -> &mut [FollowingCard] {
+        let grown = self.grown.as_mut();
+        grown.map_or(&mut [], |grown| &mut grown.others)
+    }
+
     fn pool_block_size(&self) -> usize {
         nano_seats::block_bytes(&LAYERS)
     }
@@ -1426,7 +1539,7 @@ impl PoolEngine for CudaNanoEngine {
     }
 
     fn row_blocks(&self) -> usize {
-        self.limits.max_blocks
+        row_blocks(&self.limits, self.group_ranks())
     }
 
     fn write_row(&mut self, seat: usize, row: &[u32]) -> Result<(), EngineError> {
@@ -1752,9 +1865,25 @@ impl StepEngine for CudaNanoEngine {
         true
     }
 
-    /// Every card of a tensor group has the whole cache, so a block costs it on each.
+    /// A block of a tensor group holds as many times the positions of one card's as it has cards, a piece on each.
+    fn table_block_positions(&self) -> usize {
+        BLOCK * self.group_ranks().unwrap_or(1)
+    }
+
+    /// The host counts a group's cache in blocks of sixteen positions, as one card's.
+    fn host_blocks(&self) -> usize {
+        self.group_ranks().unwrap_or(1)
+    }
+
+    fn pool_account_count(&self) -> usize {
+        1 + self.following_cards().len()
+    }
+
+    /// Every card of a tensor group has a piece of the same size of every block. The byte budget is one card's, and the others hold
+    /// the same.
     fn pool_block_bytes(&self) -> Option<u64> {
-        Some(block_bytes(&LAYERS) * self.group_ranks().unwrap_or(1) as u64)
+        let cards = self.group_ranks().filter(|_| self.grown.is_none());
+        Some(block_bytes(&LAYERS) * cards.unwrap_or(1) as u64)
     }
 
     fn pool_mapped_blocks(&self) -> usize {
@@ -1783,15 +1912,21 @@ impl StepEngine for CudaNanoEngine {
         self.grown.as_ref().and_then(|_| pool_extents_for(self))
     }
 
-    /// Of a span, the placement of each stage names what its own card has free.
+    /// A growing tensor group reports the sum across ranks, like its mapped
+    /// bytes. A span by layers reports the individual stages separately.
     fn card_free_now(&self) -> Option<u64> {
-        let card = self.span.card(0).filter(|_| self.held.len() == 1)?;
-        card.reported_free().ok()
+        let count = self.pool_account_count();
+        if count != self.held.len() {
+            return None;
+        }
+        (0..count).try_fold(0_u64, |sum, rank| {
+            sum.checked_add(self.span.card(rank)?.reported_free().ok()?)
+        })
     }
 
     /// The state a seat folds its positions into: a seat that has one is never rewound.
     fn snapshot_page_bytes(&self) -> u64 {
-        self.state_page_bytes()
+        self.span.page_bytes() as u64
     }
 
     /// The seat's state behind its last row. What the prediction head knows of the seat is no part of it.
@@ -1814,7 +1949,7 @@ impl StepEngine for CudaNanoEngine {
     }
 
     fn snapshot_grid(&self) -> SnapshotGrid {
-        SNAPSHOT_GRID
+        snapshot_grid(self.table_block_positions())
     }
 
     fn snapshot_page_maker(&self) -> Result<Option<PinnedPageMaker>, EngineError> {
@@ -1838,8 +1973,12 @@ impl StepEngine for CudaNanoEngine {
 
     /// A seat's next question goes on from here, however many calls the prompt's last rows took.
     fn prompt_ends_at(&mut self, slot: usize, end: u64) {
-        let at = kept_snapshot(end).and_then(|at| usize::try_from(at).ok());
-        self.span.keeps_at(slot, at);
+        let grid = self.snapshot_grid().positions;
+        // on the group's own grid, as the host reads it
+        let at = kept_snapshot(end).map(|at| at / grid * grid);
+        let at = at.filter(|at| *at > 0);
+        self.span
+            .keeps_at(slot, at.and_then(|at| usize::try_from(at).ok()));
         self.notes_prompt_end(slot, usize::try_from(end).ok());
     }
 
@@ -1893,41 +2032,55 @@ impl StepEngine for CudaNanoEngine {
         None
     }
 
+    fn verify_note_promise(&mut self, slot: usize, promised: bool) -> bool {
+        if let NanoCards::Tensors(cards) = &mut self.span {
+            cards.promise(slot, promised);
+        }
+        true
+    }
+
     fn state_pages_missing(&self, seats: &[usize]) -> usize {
-        let memory = self.span.memory();
-        let missing = |seat: &&usize| memory.records().page(**seat).is_none();
-        seats.iter().filter(missing).count()
+        self.span.records_missing(seats)
     }
 
     fn state_pages_free(&self) -> usize {
-        self.span.memory().records().free_pages()
+        self.span.records_free(self.rows.len())
     }
 
     fn state_pages_spare(&self) -> usize {
-        self.span.memory().records().spare_pages()
+        self.span.records_spare()
     }
 
     fn state_page_bytes(&self) -> u64 {
-        self.span.memory().records().page_bytes()
+        self.span.record_bytes()
     }
 
     fn state_records_still_wanted(&self, promised: &[usize]) -> u64 {
-        let memory = self.span.memory();
-        memory
-            .records()
-            .records_still_wanted(|seat| promised.contains(&seat))
+        self.span.records_wanted(promised)
     }
 
     fn one_budget_state_mapped(&self) -> u64 {
-        self.span.memory().mapped_bytes()
+        self.span.records_mapped()
+    }
+
+    fn prompt_room_bytes(&self, promised: &[usize]) -> u64 {
+        self.span.prompt_room_bytes(promised)
+    }
+
+    fn prompt_room(&self) -> [u64; 2] {
+        self.span.prompt_room()
+    }
+
+    fn size_prompt_room(&mut self, bytes: u64) -> Result<bool, EngineError> {
+        self.span.size_prompt_room(bytes)
     }
 
     fn next_state_page_map_bytes(&self) -> u64 {
-        self.span.memory().next_map_bytes()
+        self.span.next_map_bytes()
     }
 
     fn state_takes_map_bytes(&self, takes: usize) -> u64 {
-        self.span.memory().takes_map_bytes(takes)
+        self.span.takes_map_bytes(takes)
     }
 
     fn trim_state_pages(&self) -> NvidiaResult<usize> {
@@ -1946,12 +2099,17 @@ impl StepEngine for CudaNanoEngine {
     }
 
     fn seat_record_bytes(&self, slot: usize) -> u64 {
-        let memory = self.span.memory();
-        let held = self
+        self.grown.as_ref().map_or(0, |_| self.span.bytes_of(slot))
+    }
+
+    /// The host prices outstanding promises on the first card. Keep the same
+    /// room for them on every follower, even where another account also spends.
+    fn lend_spare_room(&mut self, bytes: u64) {
+        let accounts = self
             .grown
             .as_ref()
-            .and_then(|_| memory.records().page(slot));
-        held.map_or(0, |_| memory.records().page_bytes())
+            .map_or(&[][..], |grown| grown.accounts.as_slice());
+        self.span.lends(group_loan(accounts, bytes));
     }
 
     fn join_device_ledger(&mut self, p: u64) -> NvidiaResult<Option<Arc<Account>>> {
@@ -1960,19 +2118,75 @@ impl StepEngine for CudaNanoEngine {
         };
         let attach = engine_failed("engine-attach-ledger");
         let granule = grown.maps.first().map_or(0, GrowableBuffer::granule);
-        let account = grown.card.ledger().account(p, granule as u64);
-        let account = Arc::new(account.map_err(refused)?);
-        for map in &mut grown.maps {
-            map.attach_account(Arc::clone(&account))
-                .map_err(|error| attach(error.into()))?;
+        let own = std::iter::once((&grown.card, &mut grown.maps));
+        let others = grown.others.iter_mut();
+        let others = others.map(|other| (&other.card, &mut other.maps));
+        let mut accounts = Vec::new();
+        for (card, maps) in own.chain(others) {
+            let account = card.ledger().account(p, granule as u64);
+            let account = Arc::new(account.map_err(refused)?);
+            for map in maps {
+                map.attach_account(Arc::clone(&account))
+                    .map_err(|error| attach(error.into()))?;
+            }
+            accounts.push(account);
         }
-        let records = self.span.memory_mut().attach(&account);
-        records.map_err(|error| attach(error.into()))?;
-        Ok(Some(account))
+        self.span.attach(&accounts).map_err(attach)?;
+        let first = accounts.first().cloned();
+        grown.accounts = accounts;
+        Ok(first)
     }
 
-    fn kv_image_bytes(&self, _blocks: usize) -> u64 {
-        0
+    /// The pieces of a block of all cards.
+    fn kv_image_bytes(&self, blocks: usize) -> u64 {
+        blocks as u64 * block_bytes(&LAYERS) * self.group_ranks().unwrap_or(1) as u64
+    }
+
+    /// The cache is one arena of whole blocks, and no layer has one of its own ([`StepEngine::cached_layers`]).
+    fn kv_block_bytes(&self) -> (u64, u64) {
+        (block_bytes(&LAYERS), 0)
+    }
+
+    fn moves_prefixes_alone(&self) -> bool {
+        !self.images.is_empty()
+    }
+
+    fn discard_imported_state(&mut self, seat: usize) -> Result<(), EngineError> {
+        if let NanoCards::Tensors(group) = &mut self.span {
+            group.discard_imported_state(seat)?;
+        }
+        Ok(())
+    }
+
+    fn image_engine(&self) -> u32 {
+        tenta_pool_runtime::transfer::ENGINE_GDP
+    }
+
+    fn card_transfers(&mut self) -> Option<CardLenders<'_>> {
+        let blocks = u32::try_from(self.limits.pool_blocks).ok()?;
+        let cards = self.images.iter_mut().zip(self.span.image_cards());
+        let lend = |(transfer, (card, compute, cache))| CardLender {
+            transfer,
+            card,
+            compute,
+            resolve: NvidiaResolve {
+                pools: vec![cache],
+                block_bytes: block_bytes(&LAYERS),
+                arena_block_bytes: Vec::new(),
+                resident: blocks,
+                store: None,
+                pages: Vec::new(),
+                mapped: blocks,
+                disk: None,
+            },
+        };
+        CardLenders::of(cards.map(lend).collect())
+    }
+
+    /// The copies run behind the zeros of a record that is taken now.
+    fn take_state_page_spots(&self, slot: usize) -> Result<Vec<(u64, u64)>, EngineError> {
+        self.acquire_state(slot)?;
+        self.span.record_spots(slot)
     }
 
     fn export_blocks(

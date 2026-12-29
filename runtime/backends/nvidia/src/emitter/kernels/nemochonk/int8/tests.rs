@@ -7,7 +7,7 @@
 use super::*;
 use definition::{
     Group, answer, blocks, coded, groups, int16_answer, int16_blocks, int16_coded, int16_codes,
-    spanned, table,
+    spanned, table, threaded,
 };
 use interpreter::{Memory, run};
 use tenta_execution_artifact::{LineOrder, TURNED_ROWS, turn_mxfp4_tiles};
@@ -38,7 +38,7 @@ const ALL: [Int8Weights; 12] = [
 fn dense((weights, out): (Int8Weights, Int8Out), tiles: u32, ahead: bool) -> Int8Matrix {
     let small = matches!(
         weights,
-        Int8Weights::Q8_0 | Int8Weights::Mxfp4 | Int8Weights::Spans
+        Int8Weights::Q8_0 | Int8Weights::Mxfp4 | Int8Weights::Spans | Int8Weights::Threads
     );
     let tall = out == Int8Out::Activated || tiles >= 16 && small;
     let ahead = ahead && weights.loads_ahead(tiles);
@@ -573,6 +573,60 @@ fn a_copy_with_one_scale_a_span_is_written_as_defined() {
         lone(Int8Weights::Spans, 1),
     ] {
         assert!(int8_product(Target::Sm121a, matrix, 3072, Int8Out::Plain).is_err());
+    }
+}
+
+/// The lanes' order of a matrix is the definition's, and a product over it has the bits of one over the file's rows, in every tile
+/// and for every number of tokens.
+#[test]
+fn weights_in_the_order_of_the_lanes_leave_the_bits_of_the_file() {
+    let mut noise = Noise::new();
+    for ([rows, columns], out) in [
+        ([144, 256], Int8Out::Plain),
+        ([48, 768], Int8Out::Plain),
+        ([80, 256], Int8Out::Halves),
+        ([128, 1536], Int8Out::Activated),
+    ] {
+        let bank = noise.matrix(Int8Weights::Q8_0, [rows, columns]);
+        let own = threaded(&bank, columns);
+        assert_eq!(own.len(), bank.len());
+        let grid = int8_threads_grid([columns as u32, rows as u32]).unwrap();
+        for target in TARGETS {
+            let kernel = int8_threads(target).unwrap();
+            assert_eq!(kernel.descriptor.bounds.max_local_bytes, 0);
+            let mut memory = Memory::default();
+            let [from, to] = [bank.clone(), vec![0; bank.len()]].map(|data| memory.add(data));
+            run(&kernel, &grid, &[from, to, columns as u64], &mut memory);
+            assert!(memory.bytes(to) == own, "{target:?}");
+        }
+        for tokens in [1, 19, 129] {
+            let x = noise.row(tokens * columns);
+            let answer = |weights, bank: &[u8], tiles, ahead| {
+                let matrix = dense((weights, out), tiles, ahead);
+                dense_answer(matrix, out, bank, [rows, columns], &x)
+            };
+            let file = answer(Int8Weights::Q8_0, &bank, 4, false);
+            for (tiles, ahead) in [(2, false), (2, true), (4, true), (8, true), (16, false)] {
+                let same = answer(Int8Weights::Threads, &own, tiles, ahead) == file;
+                assert!(
+                    same,
+                    "[{rows}, {columns}] {out:?} {tokens} in {tiles} {ahead}"
+                );
+            }
+        }
+    }
+    // whole warps' rows and whole pairs of spans, and a prompt's dense product alone
+    for shape in [[128, 16], [0, 16], [256, 24], [256, 0]] {
+        assert!(int8_threads_grid(shape).is_none());
+    }
+    let tile = dense((Int8Weights::Threads, Int8Out::Plain), 2, true);
+    assert!(int8_dense_grid(tile, Int8Out::Plain, [72, 4]).is_none());
+    for matrix in [
+        wide(Int8Weights::Threads, 2, true),
+        routed(Int8Weights::Threads),
+        lone(Int8Weights::Threads, 1),
+    ] {
+        assert!(int8_product(Target::Sm86, matrix, 3072, Int8Out::Plain).is_err());
     }
 }
 

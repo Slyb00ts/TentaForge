@@ -177,6 +177,8 @@ const fn lost() -> NvidiaRefusal {
 pub(crate) struct NvidiaRegions {
     card: Arc<Card>,
     regions: Vec<(HostRegionId, HostRegistration)>,
+    /// Where the regions lie that another card of the same model registered: `(address, bytes)`.
+    learned: Vec<(HostRegionId, (u64, u64))>,
     next: u64,
     named: Vec<(HostRegionId, Range<u64>, Weak<Event>)>,
     /// Copies may still run that no event follows (a batch whose event was not recorded and whose stream's wait failed):
@@ -208,6 +210,7 @@ impl NvidiaRegions {
         Self {
             card: Arc::clone(card),
             regions: Vec::new(),
+            learned: Vec::new(),
             next: 1,
             named: Vec::new(),
             torn: false,
@@ -300,7 +303,11 @@ impl NvidiaRegions {
 
     /// **Whether a batch still in the driver names `range` of `region`** (any of it for `None`), the completed ones
     /// forgotten first; every range is named once the regions are torn.
-    fn named_in_flight(&mut self, region: HostRegionId, range: Option<&Range<u64>>) -> bool {
+    pub(crate) fn named_in_flight(
+        &mut self,
+        region: HostRegionId,
+        range: Option<&Range<u64>>,
+    ) -> bool {
         if self.torn {
             return true;
         }
@@ -311,15 +318,31 @@ impl NvidiaRegions {
         })
     }
 
-    /// The address of `bytes` of `region` from `offset`, `None` unless they lie wholly inside it.
     /// Whether `bytes` from `offset` lie wholly inside the registered `region`.
     pub(crate) fn holds_range(&self, region: HostRegionId, offset: u64, bytes: u64) -> bool {
         self.range(region, offset, bytes).is_some()
     }
 
+    /// Where the region lies that this card registered or learned.
+    pub(crate) fn extent(&self, region: HostRegionId) -> Option<(u64, u64)> {
+        let own = self.region(region);
+        own.map(|own| (own.address(), own.len() as u64))
+            .or_else(|| {
+                let mut learned = self.learned.iter();
+                learned.find(|(id, _)| *id == region).map(|(_, at)| *at)
+            })
+    }
+
+    /// Have the copies of this card find a region that another card of the model registered, or find it no more.
+    pub(crate) fn learn(&mut self, region: HostRegionId, extent: Option<(u64, u64)>) {
+        self.learned.retain(|(id, _)| *id != region);
+        self.learned.extend(extent.map(|extent| (region, extent)));
+    }
+
+    /// The address of `bytes` of `region` from `offset`, `None` unless they lie wholly inside it.
     fn range(&self, region: HostRegionId, offset: u64, bytes: u64) -> Option<u64> {
-        let (address, len) = match self.region(region) {
-            Some(registration) => (registration.address(), registration.len() as u64),
+        let (address, len) = match self.extent(region) {
+            Some(extent) => extent,
             None => {
                 let pinned = if region == PARK_REGION {
                     self.park.as_ref()?

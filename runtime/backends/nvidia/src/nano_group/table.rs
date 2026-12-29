@@ -6,27 +6,34 @@
 
 use super::places::*;
 use crate::emitter::kernels::nano_chain::jobs::{
-    Activate, Head, Job, Leaves, Planes, Product, Steps, Turn,
+    Activate, CacheSlice, FoldRecords, Folded, Folds, Head, Job, Leaves, Planes, Product, Steps,
+    Turn,
 };
 use crate::emitter::kernels::nano_chain::{
-    ANSWER, BATCH, CHOICE, CHUNK, CHUNK_HEADS, CONSTANTS, CUTS, HEAD, LAYER_BLOCK, PICK_ROW, PICKS,
-    READ, RECORD, ReadPlaces, SHARES, TILE, TURN_TILES, turn_flag,
+    ANSWER, BATCH, BLOCK_POSITIONS, CHOICE, CHUNK, CHUNK_HEADS, CONSTANTS, CUTS, FLAG, HEAD, JOB,
+    LAYER_BLOCK, LINE, MOST_ROWS, PICK_ROW, PICKS, READ, RECORD, ReadPlaces, SHARES, SLICES, TILE,
+    TURN_TILES, turn_flag,
 };
 use crate::engine::EngineError;
+use std::collections::HashMap;
 use std::ops::Range;
 use tenta_tensor_parallel::nemochonk::group::{SUM_PARTS, group_parts, part_columns};
 
-/// Jobs that others wait for: their counter, and how many they are.
+/// What every counter comes to. It begins as far below as there are jobs that count, so a job says the same in a pass of any rows.
+const FULL: usize = 1 << 24;
+
+/// Jobs that others wait for, by their counter. Nobody waits for a stage of none.
 #[derive(Clone, Copy, Debug)]
 struct Stage {
     counter: usize,
-    jobs: usize,
+    none: bool,
 }
 
 /// The jobs of a pass of so many rows.
 pub(super) struct Table {
     pub jobs: Vec<Job>,
-    pub counters: usize,
+    /// Where every counter begins.
+    pub counters: Vec<u32>,
     /// The exchanges of a pass. The number of its first is the pass's stamp.
     pub exchanges: usize,
     /// The first of the jobs of a choice in every sparse layer, and how many each has.
@@ -35,6 +42,37 @@ pub(super) struct Table {
     /// How many jobs there are up to the end of every stage.
     #[cfg(test)]
     pub ends: Vec<usize>,
+}
+
+/// The jobs of a card's passes, each of them once, and those of every pass in their order. The passes of all numbers of rows have
+/// most jobs in common.
+#[derive(Default)]
+pub(super) struct JobBook {
+    pub jobs: Vec<Job>,
+    numbers: HashMap<Job, u32>,
+}
+
+impl JobBook {
+    /// Take the jobs of a pass, and answer their numbers.
+    pub fn take(&mut self, table: &Table) -> Vec<u32> {
+        let number = |job: &Job| {
+            *self.numbers.entry(*job).or_insert_with(|| {
+                self.jobs.push(*job);
+                self.jobs.len() as u32 - 1
+            })
+        };
+        table.jobs.iter().map(number).collect()
+    }
+
+    /// The bytes of a pass on the card beside the jobs: its list, then where its counters begin.
+    pub const fn list_bytes(table: &Table) -> usize {
+        4 * (table.jobs.len() + table.counters.len())
+    }
+
+    /// The bytes of the jobs.
+    pub const fn bytes(&self) -> usize {
+        self.jobs.len() * JOB
+    }
 }
 
 /// Where the rows of a read lie for a product.
@@ -66,10 +104,9 @@ struct Builder<'a> {
     base: u64,
     rows: usize,
     parts: Range<usize>,
-    /// The bytes of a block of the cache over all the layers that it has.
-    block: usize,
+    cache: Cache,
     jobs: Vec<Job>,
-    counters: usize,
+    counters: Vec<u32>,
     exchanges: usize,
     /// How many sums went to the streams and how many of the experts, whose slots take turns.
     sums: usize,
@@ -80,10 +117,19 @@ struct Builder<'a> {
     ends: Vec<usize>,
 }
 
+/// How the pass's cache lies on the cards.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Cache {
+    /// Every card keeps its slices of the positions, over all sparse layers.
+    Divided,
+    /// Every card keeps all positions of the one layer.
+    Whole,
+}
+
 impl Table {
     /// The pass of a card whose work lies at `base`. It takes fewer rows too: the jobs of a row that is not there end at once.
     pub fn new(share: &Share, work: &Work, base: u64, rows: usize) -> Result<Self, EngineError> {
-        Self::of(share, work, base, rows, BLOCK, |builder| builder.pass())
+        Self::of(share, work, base, rows, Cache::Divided, |b| b.pass())
     }
 
     /// The pass of the prediction head, whose only layer the share has. Without answers its rows only go into the cache.
@@ -95,7 +141,7 @@ impl Table {
         rows: usize,
         answers: bool,
     ) -> Result<Self, EngineError> {
-        Self::of(share, work, base, rows, LAYER_BLOCK, |builder| {
+        Self::of(share, work, base, rows, Cache::Whole, |builder| {
             builder.head(join, answers)
         })
     }
@@ -105,7 +151,7 @@ impl Table {
         work: &Work,
         base: u64,
         rows: usize,
-        block: usize,
+        cache: Cache,
         build: impl FnOnce(&mut Builder<'_>) -> Result<(), EngineError>,
     ) -> Result<Self, EngineError> {
         let parts = group_parts(share.ranks).map_err(|e| EngineError(e.to_string()))?;
@@ -116,9 +162,9 @@ impl Table {
             base,
             rows,
             parts: parts.ok_or("a rank outside its Nano group")?,
-            block,
+            cache,
             jobs: Vec::new(),
-            counters: 0,
+            counters: Vec::new(),
             exchanges: 0,
             sums: 0,
             latents: 0,
@@ -127,7 +173,7 @@ impl Table {
             ends: Vec::new(),
         };
         build(&mut b)?;
-        if b.counters > COUNTERS {
+        if b.counters.len() > COUNTERS {
             return Err("too many counters for a Nano pass".into());
         }
         let cut = b.choices.first().map_or(0, Range::len);
@@ -156,25 +202,26 @@ impl Builder<'_> {
         self.base + place as u64
     }
 
+    /// A counter of so many jobs.
+    fn counter(&mut self, jobs: usize) -> usize {
+        self.counters.push((FULL - jobs) as u32);
+        self.counters.len() - 1
+    }
+
     /// Add jobs that wait for up to two stages.
     fn stage(&mut self, behind: &[Stage], jobs: impl IntoIterator<Item = Job>) -> Stage {
-        let counter = self.counters;
-        self.counters += 1;
-        let before = self.jobs.len();
+        let jobs: Vec<_> = jobs.into_iter().collect();
+        let none = jobs.is_empty();
+        let counter = self.counter(jobs.len());
         self.jobs.extend(jobs.into_iter().map(|job| {
-            behind
-                .iter()
-                .enumerate()
-                .fold(job.counts(counter), |job, (i, stage)| {
-                    job.behind(i, stage.counter, stage.jobs)
-                })
+            let waits = behind.iter().enumerate().filter(|(_, stage)| !stage.none);
+            waits.fold(job.counts(counter), |job, (i, stage)| {
+                job.behind(i, stage.counter, FULL)
+            })
         }));
         #[cfg(test)]
         self.ends.push(self.jobs.len());
-        Stage {
-            counter,
-            jobs: self.jobs.len() - before,
-        }
+        Stage { counter, none }
     }
 
     fn batches(&self) -> impl Iterator<Item = usize> + Clone + use<> {
@@ -221,7 +268,7 @@ impl Builder<'_> {
                     matrix.fp4,
                     &Product {
                         weights: matrix.job(job, first_tile),
-                        unit: matrix.unit(),
+                        unit: matrix.unit,
                         tiles: rows.tiles,
                         codes: rows.codes,
                         scales: rows.scales,
@@ -243,7 +290,7 @@ impl Builder<'_> {
         let step = 4 * columns;
         (0..PIECES)
             .flat_map(|piece| {
-                let to = to + (piece * step * self.rows) as u64;
+                let to = to + (piece * step * MOST_ROWS) as u64;
                 self.product(
                     matrix,
                     piece * tiles,
@@ -271,9 +318,6 @@ impl Builder<'_> {
         let number = self.exchanges;
         self.exchanges += 1;
         let rows = self.rows_of(&codes);
-        // the jobs of a part count themselves, for the last of them to send it
-        let counters = self.counters;
-        self.counters += self.parts.len();
         let mut jobs = Vec::new();
         for (index, part) in self.parts.clone().enumerate() {
             let (cut, matrix) = cuts
@@ -282,13 +326,15 @@ impl Builder<'_> {
                 .ok_or("missing part of a Nano sum")?;
             let tiles = cut.own.len() / TILE;
             let skipped = (cut.own.start - cut.stored.start) / TILE;
+            // the jobs of a part count themselves, for the last of them to send it
+            let counter = self.counter(matrix.jobs());
             let made = self.product(*matrix, skipped, rows.part(index * tiles, tiles), |job| {
                 Leaves::Sent {
                     to: slot.row(part, 0) + job * JOB_ROWS * 4,
                     step: 4 * WIDTH,
                     part: slot.part(part),
-                    counter: counters + index,
-                    jobs: matrix.jobs(),
+                    counter,
+                    jobs: FULL,
                 }
             });
             jobs.extend(made.into_iter().map(|job| job.tells(number)));
@@ -403,7 +449,7 @@ impl Builder<'_> {
                 row,
                 tile,
                 parts: raw,
-                part_step: 4 * WIDTH * b.rows,
+                part_step: 4 * WIDTH * MOST_ROWS,
                 row_step: 4 * WIDTH,
                 extra: 0,
                 ..b.reads(first)
@@ -429,7 +475,7 @@ impl Builder<'_> {
             return Err("a Nano head without a cache".into());
         };
         // the queries are for rows that attend
-        let columns = mixer_columns(self.share.ranks, true);
+        let columns = self.columns(true);
         let (jobs, _) = self.inputs(&inputs[..3], columns);
         let products = self.stage(&[ready], jobs);
         self.keep(products, columns, *norm, *number);
@@ -452,10 +498,29 @@ impl Builder<'_> {
 
     /// Where a sparse layer lies in a block of the cache.
     fn planes(&self, number: usize) -> Planes {
+        let (block, cards) = match self.cache {
+            Cache::Divided => (BLOCK, self.share.ranks),
+            Cache::Whole => (LAYER_BLOCK, 1),
+        };
         Planes {
             at: number * LAYER_BLOCK,
-            block: self.block,
+            block,
+            bits: (cards * BLOCK_POSITIONS).trailing_zeros(),
         }
+    }
+
+    /// The numbers of a row's products in front of a mixer.
+    fn columns(&self, sparse: bool) -> usize {
+        match (sparse, self.cache) {
+            (false, _) => mixer_columns(self.share.ranks),
+            (true, Cache::Divided) => sparse_columns(1),
+            (true, Cache::Whole) => sparse_columns(self.share.ranks),
+        }
+    }
+
+    /// The slices of a divided cache that the card keeps.
+    fn slices(&self) -> impl Iterator<Item = usize> + Clone + use<> {
+        (self.share.rank..SLICES).step_by(self.share.ranks)
     }
 
     /// Take the rows into the cache of a sparse layer.
@@ -469,7 +534,7 @@ impl Builder<'_> {
                 let line = raw + (row * step) as u64;
                 let own = energies + (row * WIDTH / TILE * 4) as u64;
                 let choice = choices + (row * CHOICE) as u64;
-                Job::keep([line, own, norm, choice], step * self.rows, layer, row)
+                Job::keep([line, own, norm, choice], step * MOST_ROWS, layer, row)
             })
             .collect();
         self.stage(&[wait], kept)
@@ -477,10 +542,7 @@ impl Builder<'_> {
 
     fn layer(&mut self, ready: Stage, layer: &Layer, next: bool) -> Result<Stage, EngineError> {
         let read = self.read(0);
-        let columns = mixer_columns(
-            self.share.ranks,
-            matches!(layer.mixer, Mixer::Sparse { .. }),
-        );
+        let columns = self.columns(matches!(layer.mixer, Mixer::Sparse { .. }));
         let inputs: &[Matrix] = match &layer.mixer {
             Mixer::Heads { inputs, .. } => inputs,
             Mixer::Sparse { inputs, .. } => inputs,
@@ -581,7 +643,7 @@ impl Builder<'_> {
                     active,
                     row,
                     pieces: raw + (job * 2 * TILE * 4) as u64,
-                    piece_step: step * self.rows,
+                    piece_step: step * MOST_ROWS,
                     row_step: step,
                     energies,
                     codes: self.at(codes),
@@ -613,7 +675,7 @@ impl Builder<'_> {
                 Job::head(&Head {
                     run,
                     raw: self.at(self.work.mixer),
-                    piece_step: 4 * columns * self.rows,
+                    piece_step: 4 * columns * MOST_ROWS,
                     row_step: 4 * columns,
                     energies: self.energies(0),
                     constants: constants + (head * CONSTANTS) as u64,
@@ -636,26 +698,25 @@ impl Builder<'_> {
         self.stage(&[wait], jobs)
     }
 
-    /// Choose the positions of every row that sees more than it attends to: jobs that a pass without such a row leaves out.
+    /// Choose the positions of every row that sees more than it attends to: jobs that a pass without such a row leaves out, and
+    /// `behind` them those of the attention that only such a row has.
     fn choose(
         &mut self,
         ready: Stage,
         kept: Stage,
         (matrix, asks): (Matrix, u64),
         layer: Planes,
-    ) -> Result<Stage, EngineError> {
+        behind: Vec<Job>,
+    ) -> Result<[Stage; 2], EngineError> {
         let begins = self.jobs.len();
         let places = self.at(self.work.reads);
         let energies = self.energies(0);
         let choice = self.at(self.work.choices);
-        let scores = self.at(self.work.seen);
-        let window = 4 * self.work.window;
-        let of = move |row: usize| {
-            [
-                choice + (row * CHOICE) as u64,
-                scores + (row * window) as u64,
-            ]
-        };
+        let seen = self.work.seen;
+        let apart = seen.apart();
+        let [first, flags] = seen.slice(0);
+        let scores = self.at(first);
+        let of = move |row: usize| [choice + (row * CHOICE) as u64, scores];
         let asks: Vec<_> = (0..self.rows)
             .map(|row| {
                 let numbers = places + (ReadPlaces::ROWS + row * 4 * WIDTH) as u64;
@@ -673,33 +734,54 @@ impl Builder<'_> {
         let queries = self.stage(&[asked], jobs);
         // one row alone wants all of the card
         let count = self.rows;
-        let shares = (256 / count).max(16);
+        let slices = self.slices();
+        let shares = (256 / count).max(16) * self.share.ranks / SLICES;
         let rows = 0..count;
         let scans = rows.clone().flat_map(|row| {
-            (0..shares).map(move |share| {
+            let places = slices
+                .clone()
+                .flat_map(move |slice| (0..shares).map(move |share| (slice, share)));
+            places.map(move |(slice, share)| {
                 let [choice, scores] = of(row);
                 Job::scan(
-                    [raw + (row * step) as u64, choice, scores],
-                    step * count,
+                    [
+                        raw + (row * step) as u64,
+                        choice,
+                        scores + (slice * apart) as u64,
+                    ],
+                    step * MOST_ROWS,
                     layer,
+                    slice,
                     [row, share, shares],
                 )
             })
         });
         let scans: Vec<_> = scans.collect();
         let scanned = self.stage(&[kept, queries], scans);
+        // every card has all scores behind the exchange
+        let number = self.exchanges;
+        self.exchanges += 1;
+        let tells = slices.map(|slice| Job::tell(seen.slice(slice), 0, None, slice).tells(number));
+        self.stage(&[scanned], tells);
         let pairs = rows
             .clone()
             .flat_map(|row| (0..SHARES / 2).map(move |pair| (row, pair)));
+        let counts = pairs
+            .clone()
+            .map(|(row, pair)| Job::count(of(row), apart, row, pair).hears(number, flags, FLAG));
+        let counted = self.stage(&[], counts);
         let marks = pairs
             .clone()
-            .map(|(row, pair)| Job::mark(of(row), row, pair));
-        let marked = self.stage(&[scanned], marks);
-        let settled = self.stage(&[marked], rows.map(|row| Job::settle(of(row), row)));
-        let lists = pairs.map(|(row, pair)| Job::list(of(row), row, pair));
+            .map(|(row, pair)| Job::mark(of(row), apart, row, pair));
+        let marked = self.stage(&[counted], marks);
+        let settles = rows.clone().map(|row| Job::settle(of(row), apart, row));
+        let settled = self.stage(&[marked], settles);
+        let lists = pairs.map(|(row, pair)| Job::list(of(row), apart, row, pair));
         let listed = self.stage(&[settled], lists);
+        let dealt = self.stage(&[listed], rows.map(|row| Job::deal(of(row)[0], row)));
+        let behind = self.stage(&[kept, dealt], behind);
         self.choices.push(begins..self.jobs.len());
-        Ok(listed)
+        Ok([dealt, behind])
     }
 
     fn attention(
@@ -714,50 +796,127 @@ impl Builder<'_> {
         let raw = self.at(self.work.mixer);
         let first = self.energies(0);
         let energies = move |row: usize| first + (row * WIDTH / TILE * 4) as u64;
-        let (step, piece) = (4 * columns, 4 * columns * self.rows);
+        let (step, piece) = (4 * columns, 4 * columns * MOST_ROWS);
         let layer = self.planes(number);
         let line = move |row: usize| raw + (row * step) as u64;
         let kept = self.keep(wait, columns, norm, number);
-        let chosen = self.choose(ready, kept, asks, layer)?;
         let choices = self.at(self.work.choices);
         let choice = move |row: usize| choices + (row * CHOICE) as u64;
         let own = QUERY_HEADS / self.share.ranks;
-        let chunks = ATTENDED / CHUNK;
-        let of_head = ATTENDED / CHUNK * RECORD;
+        let (slices, heads): (Vec<_>, _) = match self.cache {
+            Cache::Divided => (
+                self.slices()
+                    .map(|index| CacheSlice { index, of: SLICES })
+                    .collect(),
+                QUERY_HEADS,
+            ),
+            Cache::Whole => (vec![CacheSlice { index: 0, of: 1 }], own),
+        };
         let records = self.at(self.work.records);
-        let record = move |row: usize, head: usize| records + ((row * own + head) * of_head) as u64;
+        let count = slices.len();
+        let record = move |row: usize, slice: usize, head: usize| {
+            records + (((row * count + slice) * heads + head) * RUNS * RECORD) as u64
+        };
         let queries = before[3];
-        let mut jobs = Vec::new();
-        for row in 0..self.rows {
-            for head in (0..own).step_by(CHUNK_HEADS) {
-                let raw = line(row) + (queries + 4 * CHANNELS * head) as u64;
-                jobs.extend((0..chunks).map(|chunk| {
-                    let to = record(row, head) + (chunk * RECORD) as u64;
-                    Job::attend(
-                        [raw, energies(row), to, choice(row)],
-                        piece,
-                        layer,
-                        [row, chunk * CHUNK, of_head],
-                    )
-                    .chooses()
-                }));
+        let runs = |runs: Range<usize>| {
+            let mut jobs = Vec::new();
+            for row in 0..self.rows {
+                for (place, &slice) in slices.iter().enumerate() {
+                    for head in (0..heads).step_by(CHUNK_HEADS) {
+                        let raw = line(row) + (queries + 4 * CHANNELS * head) as u64;
+                        jobs.extend(runs.clone().map(|run| {
+                            let to = record(row, place, head) + (run * RECORD) as u64;
+                            Job::attend(
+                                [raw, energies(row), to, choice(row)],
+                                piece,
+                                layer,
+                                slice,
+                                [row, run * CHUNK, RUNS * RECORD],
+                            )
+                        }));
+                    }
+                }
             }
-        }
-        let seen = self.stage(&[kept, chosen], jobs);
+            jobs
+        };
+        // a row without a choice has no more runs in a slice than an equal part of what a row attends to
+        let most = RUNS / slices[0].of;
+        let (few, more) = (runs(0..most), runs(most..RUNS));
+        let few: Vec<_> = few.into_iter().map(Job::chooses).collect();
+        let [chosen, more] = self.choose(ready, kept, asks, layer, more)?;
+        let seen = [self.stage(&[kept, chosen], few), more];
         let codes = Codes {
             tiles: QUERY_HEADS * CHANNELS / self.share.ranks / TILE,
             ..self.work.mixed
         };
+        let coded = |b: &Self, head: usize| Folded::Codes {
+            to: codes.tile(head * CHANNELS / TILE).map(|place| b.at(place)),
+            steps: codes.steps(),
+        };
+        let runs_of = |row: usize, place: usize, head: usize| {
+            let values = record(row, place, head);
+            FoldRecords {
+                values,
+                heads: values + (4 * CHANNELS) as u64,
+                step: RECORD,
+                count: Folds::Runs(slices[place]),
+            }
+        };
+        let of_row = |row: usize| (0..own).map(move |head| (row, head));
+        if self.cache == Cache::Whole {
+            let jobs = (0..self.rows).flat_map(of_row).map(|(row, head)| {
+                Job::fold(&runs_of(row, 0, head), choice(row), coded(self, head), row).chooses()
+            });
+            let jobs: Vec<_> = jobs.collect();
+            return Ok(self.stage(&seen, jobs));
+        }
+        // every slice's record goes to the card that has the head's output
+        let slot = self.work.slices;
+        let place_of = |card: usize, slice: usize, row: usize, head: usize| {
+            let line = slot.row(slice, row) + card * slot.bytes();
+            (line + head * LINE, line + own * LINE + 16 * head)
+        };
         let mut jobs = Vec::new();
         for row in 0..self.rows {
-            jobs.extend((0..own).map(|head| {
-                let places = codes
-                    .tile(head * CHANNELS / TILE)
-                    .map(|place| self.at(place));
-                Job::fold([record(row, head), choice(row)], places, codes.steps(), row)
-            }));
+            for (place, slice) in slices.iter().enumerate() {
+                jobs.extend((0..heads).map(|head| {
+                    let (values, top) = place_of(head / own, slice.index, row, head % own);
+                    let to = Folded::Record {
+                        values: self.at(values),
+                        head: self.at(top),
+                    };
+                    Job::fold(&runs_of(row, place, head), choice(row), to, row).chooses()
+                }));
+            }
         }
-        Ok(self.stage(&[seen], jobs))
+        let folded = self.stage(&seen, jobs);
+        let number = self.exchanges;
+        self.exchanges += 1;
+        let lines = slice_lines(self.share.ranks);
+        let tells = slices.iter().map(|slice| {
+            let part = slot.part(slice.index);
+            let places = [part + FLAG, part];
+            Job::tell(places, slot.bytes(), Some(lines), slice.index).tells(number)
+        });
+        let tells: Vec<_> = tells.collect();
+        self.stage(&[folded], tells);
+        let rank = self.share.rank;
+        let jobs = (0..self.rows).flat_map(of_row).map(|(row, head)| {
+            let (values, top) = place_of(rank, 0, row, head);
+            let from = FoldRecords {
+                values: self.at(values),
+                heads: self.at(top),
+                step: slot.apart(),
+                count: Folds::Slices,
+            };
+            Job::fold(&from, choice(row), coded(self, head), row).hears(
+                number,
+                slot.part(0) + rank * slot.bytes(),
+                slot.apart(),
+            )
+        });
+        let jobs: Vec<_> = jobs.collect();
+        Ok(self.stage(&[], jobs))
     }
 
     /// Choose the experts of every row and round what goes into them.
@@ -818,7 +977,7 @@ impl Builder<'_> {
             matrix.fp4,
             &Product {
                 weights: matrix.job(job, 0),
-                unit: matrix.unit(),
+                unit: matrix.unit,
                 tiles,
                 codes: self.at(codes),
                 scales: self.at(scales),
@@ -827,7 +986,7 @@ impl Builder<'_> {
                     scales: 0,
                 },
                 pick: self.pick(row, own),
-                expert: rows / 16 * matrix.unit(),
+                expert: rows / 16 * matrix.unit,
                 row: Some(row),
                 leaves,
             },
@@ -855,7 +1014,7 @@ impl Builder<'_> {
     fn answers(&mut self, units: Stage, routed: &Routed) -> Result<(Stage, Matrix), EngineError> {
         let work = self.work;
         let answer = |index: usize, row: usize, own: usize| {
-            work.answers + ((index * self.rows + row) * PICKS + own) * LATENT * 4
+            work.answers + ((index * MOST_ROWS + row) * PICKS + own) * LATENT * 4
         };
         let mut downs = Vec::new();
         for (index, _) in self.parts.clone().enumerate() {
@@ -875,19 +1034,21 @@ impl Builder<'_> {
         }
         let slot = work.latents[self.latents % 2];
         let number = self.exchanges;
-        let counters = self.counters;
-        self.counters += self.parts.len();
-        let weighed: Vec<_> = self
-            .parts
-            .clone()
-            .enumerate()
-            .flat_map(|(index, part)| (0..self.rows).map(move |row| (index, part, row)))
-            .map(|(index, part, row)| {
+        let parts = self.parts.clone().enumerate();
+        let parts: Vec<_> = parts
+            .map(|(index, part)| (index, part, self.counter(self.rows)))
+            .collect();
+        let weighed: Vec<_> = parts
+            .into_iter()
+            .flat_map(|(index, part, counter)| {
+                (0..self.rows).map(move |row| (index, part, counter, row))
+            })
+            .map(|(index, part, counter, row)| {
                 Job::weigh(
                     [self.at(answer(index, row, 0)), self.pick(row, 0)],
                     LATENT * 4,
                     [slot.row(part, row), slot.part(part)],
-                    [counters + index, self.rows],
+                    [counter, FULL],
                     row,
                 )
                 .tells(number)
@@ -945,8 +1106,9 @@ struct Sum {
     number: usize,
 }
 
-/// The parts of a sum that every rank waits for.
+/// The parts of a sum that every rank waits for, and a head's values in the lines of a slice's part.
 const _: () = assert!(SUM_PARTS == 4 && READ.is_multiple_of(16));
+const _: () = assert!(4 * CHANNELS == LINE && 16 * QUERY_HEADS <= LINE && FLAG.is_multiple_of(16));
 
 #[cfg(test)]
 mod tests;

@@ -1756,10 +1756,11 @@ impl NvidiaResidentEngine {
             | Self::Stream(_)
             | Self::StreamSpan(_)
             | Self::Vision(_) => crate::plugin::composition::of_one_card(),
-            // every card has the whole cache, as its placement answers
+            // every card has the cache of its own slice of the positions, as its placement answers
             Self::Nano(engine) => match engine.group_ranks() {
                 Some(ranks) => TensorCompositionRepr {
-                    layout: TensorPlacementRepr::LAYOUT_WHOLE,
+                    layout: TensorPlacementRepr::LAYOUT_GRID,
+                    slices: ranks as u32,
                     ..crate::plugin::composition::of_group(
                         ranks as u32,
                         tenta_core_types::ModelShape::nemochonk_nano().hidden as u32,
@@ -2186,7 +2187,22 @@ impl StepEngine for NvidiaResidentEngine {
     fn table_block_positions(&self) -> usize {
         match self {
             Self::DenseGroup(group) => group.engine.table_block_positions(),
+            Self::Nano(engine) => StepEngine::table_block_positions(&**engine),
             _ => crate::engine::CUDA_POOL_BLOCK_POSITIONS as usize,
+        }
+    }
+
+    fn host_blocks(&self) -> usize {
+        match self {
+            Self::Nano(engine) => StepEngine::host_blocks(&**engine),
+            _ => 1,
+        }
+    }
+
+    fn pool_account_count(&self) -> usize {
+        match self {
+            Self::Nano(engine) => StepEngine::pool_account_count(&**engine),
+            _ => 1,
         }
     }
 
@@ -3148,6 +3164,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Card(engine) => StepEngine::kv_block_bytes(&**engine),
             Self::Dense(engine) => StepEngine::kv_block_bytes(&**engine),
             Self::Stream(engine) => StepEngine::kv_block_bytes(&**engine),
+            Self::Nano(engine) => StepEngine::kv_block_bytes(&**engine),
             // the encoders, the speech decoder and the tower export no blocks; a group exports none of its pieces
             _ => (0, 0),
         }
@@ -4038,6 +4055,7 @@ impl StepEngine for NvidiaResidentEngine {
     fn verify_note_promise(&mut self, slot: usize, drafting: bool) -> bool {
         match self {
             Self::Card(engine) => engine.verify_note_promise(slot, drafting),
+            Self::Nano(engine) => engine.verify_note_promise(slot, drafting),
             _ => true,
         }
     }
@@ -4510,6 +4528,36 @@ impl StepEngine for NvidiaResidentEngine {
         }
     }
 
+    fn card_transfers(&mut self) -> Option<crate::engine::transfer_ranks::CardLenders<'_>> {
+        if let Self::Nano(engine) = self {
+            return StepEngine::card_transfers(&mut **engine);
+        }
+        let card = self.card_transfer()?;
+        crate::engine::transfer_ranks::CardLenders::of(vec![card])
+    }
+
+    fn moves_prefixes_alone(&self) -> bool {
+        matches!(self, Self::Nano(engine) if StepEngine::moves_prefixes_alone(&**engine))
+    }
+
+    fn discard_imported_state(&mut self, seat: usize) -> Result<(), EngineError> {
+        if let Self::Nano(engine) = self {
+            return StepEngine::discard_imported_state(&mut **engine, seat);
+        }
+        Ok(())
+    }
+
+    fn image_engine(&self) -> u32 {
+        if let Self::Nano(engine) = self {
+            return StepEngine::image_engine(&**engine);
+        }
+        if self.snapshot_page_bytes() == 0 {
+            tenta_pool_runtime::transfer::ENGINE_DENSE
+        } else {
+            tenta_pool_runtime::transfer::ENGINE_MIXED
+        }
+    }
+
     fn state_page_spots(&self, slot: usize) -> Option<Vec<(u64, u64)>> {
         match self {
             Self::Card(engine) => StepEngine::state_page_spots(&**engine, slot),
@@ -4522,6 +4570,7 @@ impl StepEngine for NvidiaResidentEngine {
         match self {
             Self::Card(engine) => StepEngine::take_state_page_spots(&**engine, slot),
             Self::Stream(engine) => StepEngine::take_state_page_spots(&**engine, slot),
+            Self::Nano(engine) => StepEngine::take_state_page_spots(&**engine, slot),
             _ => Err(EngineError("this engine keeps no state pages".into())),
         }
     }
@@ -4571,6 +4620,33 @@ impl StepEngine for NvidiaResidentEngine {
             Self::VoxCpm2(engine) => StepEngine::trim_state_pages(&**engine),
             Self::Nano(engine) => StepEngine::trim_state_pages(&**engine),
             _ => Ok(0),
+        }
+    }
+
+    fn lend_spare_room(&mut self, bytes: u64) {
+        if let Self::Nano(engine) = self {
+            StepEngine::lend_spare_room(&mut **engine, bytes);
+        }
+    }
+
+    fn prompt_room_bytes(&self, promised: &[usize]) -> u64 {
+        match self {
+            Self::Nano(engine) => StepEngine::prompt_room_bytes(&**engine, promised),
+            _ => 0,
+        }
+    }
+
+    fn prompt_room(&self) -> [u64; 2] {
+        match self {
+            Self::Nano(engine) => StepEngine::prompt_room(&**engine),
+            _ => [0; 2],
+        }
+    }
+
+    fn size_prompt_room(&mut self, bytes: u64) -> Result<bool, EngineError> {
+        match self {
+            Self::Nano(engine) => StepEngine::size_prompt_room(&mut **engine, bytes),
+            _ => Ok(true),
         }
     }
 

@@ -12,7 +12,10 @@ use crate::driver::{Arg, Card, DeviceBuffer, LoadedKernel, ModuleMap};
 use crate::emitter::kernels::nano_chain::{
     CONSTANTS, HEAD, READ, TILE, nano_chain_arrange, nano_chain_arrange_grid,
 };
+use crate::emitter::kernels::nemochonk::int8::{int8_threads, int8_threads_grid};
+use crate::emitter::{EmitError, PtxKernel};
 use crate::engine::{EngineError, target_of};
+use crate::nano_arena::threaded;
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
@@ -22,6 +25,10 @@ use tenta_execution_artifact::{
     NanoMtpHead, NanoRowGeometry, ResidentMetadataContext, chunk_hash, nemochonk_branches,
 };
 use tenta_tensor_parallel::TensorParallelResult;
+use tenta_tensor_parallel::nemochonk::group::{
+    NanoSplit, PartColumns, group_parts, nano_head_inputs, nano_shared_whole, nano_split,
+    part_columns,
+};
 #[cfg(test)]
 use tenta_tensor_parallel::nemochonk::pass::NanoPassShares;
 use tenta_tensor_parallel::nemochonk::{NanoRankLayout, NanoUpload};
@@ -85,8 +92,9 @@ pub struct GroupLoad {
 pub(super) struct Held {
     pub share: Share,
     pub weights: DeviceBuffer,
-    /// Its addresses stand in the share, as those of the weights do.
-    pub _constants: DeviceBuffer,
+    /// Their addresses stand in the share, as those of the weights do: the constants, and where the share is of the model the
+    /// matrices that the card has whole.
+    pub _beside: Vec<DeviceBuffer>,
 }
 
 /// The token embeddings, `Q8_0` rows of the file.
@@ -151,11 +159,16 @@ impl Embeddings {
 pub(super) type WideHeld = (Vec<WideLayer>, [DeviceBuffer; 2]);
 
 impl GroupLoad {
-    /// Whether every matrix of the file has a kind that the chain multiplies: `Q8_0`, or `MXFP4` for the experts.
+    /// Whether every matrix of the file has a kind that the chain multiplies: `Q8_0`, or `MXFP4` for the experts. What a prompt's rows
+    /// read from the same copy is `Q8_0`.
     pub fn takes(manifest: &ExecutionManifest) -> bool {
         manifest.tensors.iter().all(|tensor| {
+            let of =
+                |asks: fn(&str) -> TensorParallelResult<bool>| asks(&tensor.name).unwrap_or(false);
+            let both = of(nano_shared_whole) || of(nano_head_inputs);
+            let kinds: &[u32] = if both { &[Q8] } else { &[0, Q8, 30, FP4] };
             let shape = tensor.nano_row_geometry();
-            shape.is_ok_and(|shape| [0, Q8, 30, FP4].contains(&shape.ggml_type))
+            shape.is_ok_and(|shape| kinds.contains(&shape.ggml_type))
         })
     }
 
@@ -252,23 +265,34 @@ impl GroupLoad {
 
     /// Lay the matrices anew and gather the constants of every card.
     pub(super) fn finish(
-        self,
+        mut self,
         manifest: &ExecutionManifest,
     ) -> Result<(Vec<Held>, Embeddings, RowsLoad), EngineError> {
         let (layout, Arenas { cards, beside }) = self.upload.finish().map_err(error)?;
         let [embeddings, numbers] = beside;
         let tensors = tensors_of(manifest)?;
         let ranks = cards.len();
-        let (_, room) = Laying::dry(&tensors, &layout, Laying::share)?;
-        let held = cards.into_iter().enumerate().map(|(rank, weights)| {
-            let source = (&layout, numbers.as_slice());
-            let mut laying = Laying::new(&tensors, source, (rank, ranks), &weights, room)?;
+        let layouts = Layouts {
+            own: &layout,
+            rows: Some(&self.rows.layout),
+        };
+        let (_, room) = Laying::dry(&tensors, layouts, Laying::share)?;
+        let cards = cards.into_iter().zip(&mut self.rows.buffers).enumerate();
+        let held = cards.map(|(rank, (weights, whole))| {
+            // Decode reads its share even if the wide pass never opens or is dropped. Keep the allocation
+            // with the share and lend the whole matrix to the wide pass.
+            let view = whole.alias(0, whole.len())?;
+            let whole = std::mem::replace(whole, view);
+            let source = (layouts, numbers.as_slice());
+            let held = (&weights, Some(&whole));
+            let mut laying = Laying::new(&tensors, source, (rank, ranks), held, room)?;
+            laying.lay_whole()?;
             let share = laying.share()?;
             let constants = laying.seal()?;
             Ok(Held {
                 share,
+                _beside: vec![constants, whole],
                 weights,
-                _constants: constants,
             })
         });
         let held = held.collect::<Result<Vec<_>, EngineError>>()?;
@@ -290,14 +314,20 @@ impl GroupLoad {
         for (rank, weights) in cards.into_iter().enumerate() {
             let heads = shares.ranks()[rank].heads.clone();
             // the constants of the heads alone
-            let (_, room) = Laying::dry(&tensors, &layout, |laying| {
+            let layouts = Layouts {
+                own: &layout,
+                rows: Some(&self.rows.layout),
+            };
+            let (_, room) = Laying::dry(&tensors, layouts, |laying| {
                 let recurrent =
                     |&index: &usize| matches!(nemochonk_branches(index), Some((false, _)));
                 let mut layers = (0..LAYERS).filter(recurrent);
                 layers.try_for_each(|index| laying.heads(index, heads.clone()).map(drop))
             })?;
-            let source = (&layout, numbers.as_slice());
-            let mut laying = Laying::new(&tensors, source, (rank, ranks), &weights, room)?;
+            let source = (layouts, numbers.as_slice());
+            let held_by = (&weights, self.rows.buffers.get(rank));
+            let mut laying = Laying::new(&tensors, source, (rank, ranks), held_by, room)?;
+            laying.lay_whole()?;
             let mut layers = Vec::with_capacity(LAYERS);
             for index in 0..LAYERS {
                 let (sparse, branch) =
@@ -308,7 +338,14 @@ impl GroupLoad {
                 let mixer = if sparse {
                     WideMixer::Sparse { number }
                 } else {
+                    let mut inputs = [0; 3];
+                    for (at, name) in inputs.iter_mut().zip(["q", "k", "v"]) {
+                        *at = laying
+                            .matrix(&format!("blk.{index}.attn_{name}.weight"))?
+                            .at;
+                    }
                     WideMixer::Heads {
+                        inputs,
                         constants: laying.heads(index, heads.clone())?,
                         record: (index - number) * heads.len() * HEAD,
                     }
@@ -335,11 +372,17 @@ impl GroupLoad {
 
 /// The share of the first card of a group, laid nowhere: its matrices have the shapes of a loaded one and its addresses begin
 /// at zero. It says what the jobs of a pass take, which is the same on every card. With it the bytes of a card's constants.
+/// `rows` is the layout of what a card has whole.
 pub(super) fn share_of(
     manifest: &ExecutionManifest,
     layout: &NanoRankLayout,
+    rows: &NanoRankLayout,
 ) -> Result<(Share, usize), EngineError> {
-    let (share, room) = Laying::dry(&tensors_of(manifest)?, layout, Laying::share)?;
+    let layouts = Layouts {
+        own: layout,
+        rows: Some(rows),
+    };
+    let (share, room) = Laying::dry(&tensors_of(manifest)?, layouts, Laying::share)?;
     Ok((share, room.bytes()))
 }
 
@@ -351,7 +394,11 @@ pub(super) fn share_of_head(
 ) -> Result<((Share, Join), usize), EngineError> {
     let named = named_of(head);
     let tensors = image_tensors(&named);
-    let (held, room) = Laying::dry(&tensors, layout, |laying| laying.head(output))?;
+    let layouts = Layouts {
+        own: layout,
+        rows: None,
+    };
+    let (held, room) = Laying::dry(&tensors, layouts, |laying| laying.head(output))?;
     Ok((held, room.bytes()))
 }
 
@@ -412,16 +459,20 @@ pub(super) fn head_of(
     let [_, numbers] = &arenas.beside;
     let held = arenas.cards.into_iter().zip(cards).enumerate();
     held.map(|(rank, (weights, (_, output)))| {
-        let (_, room) = Laying::dry(&tensors, &layout, |laying| laying.head(*output))?;
-        let (source, place) = ((&layout, numbers.as_slice()), (rank, cards.len()));
-        let mut laying = Laying::new(&tensors, source, place, &weights, room)?;
+        let layouts = Layouts {
+            own: &layout,
+            rows: None,
+        };
+        let (_, room) = Laying::dry(&tensors, layouts, |laying| laying.head(*output))?;
+        let (source, place) = ((layouts, numbers.as_slice()), (rank, cards.len()));
+        let mut laying = Laying::new(&tensors, source, place, (&weights, None), room)?;
         let (share, join) = laying.head(*output)?;
         let constants = laying.seal()?;
         Ok(HeldHead {
             held: Held {
                 share,
                 weights,
-                _constants: constants,
+                _beside: vec![constants],
             },
             join,
         })
@@ -431,10 +482,17 @@ pub(super) fn head_of(
 
 type Tensors<'a> = BTreeMap<&'a str, ((u32, u64), NanoRowGeometry)>;
 
+/// Where a card's tensors lie: its share of the group's, and for the model's layers what every card has whole.
+#[derive(Clone, Copy)]
+struct Layouts<'a> {
+    own: &'a NanoRankLayout,
+    rows: Option<&'a NanoRankLayout>,
+}
+
 /// One card's matrices on their way to tiles.
 struct Laying<'a> {
     tensors: &'a Tensors<'a>,
-    layout: &'a NanoRankLayout,
+    layouts: Layouts<'a>,
     rank: usize,
     ranks: usize,
     /// Where they lie. A price has none: its addresses begin at zero and its numbers are zero.
@@ -461,6 +519,8 @@ impl Room {
 /// The card's side of a [`Laying`].
 struct Ground<'a> {
     weights: &'a DeviceBuffer,
+    /// What the card has whole, where the load has it.
+    whole: Option<&'a DeviceBuffer>,
     /// What the load reads and no card holds.
     numbers: &'a [u8],
     /// They are as long as what a dry run laid.
@@ -471,18 +531,20 @@ struct Ground<'a> {
     programs: [Arc<LoadedKernel>; 2],
 }
 
-/// Which of a card's two buffers has a matrix.
+/// Which of a card's buffers has a matrix.
 #[derive(Clone, Copy)]
 enum Lies {
     Weights,
+    Whole,
     Constants,
 }
 
 impl Ground<'_> {
-    const fn buffer(&self, of: Lies) -> &DeviceBuffer {
+    fn buffer(&self, of: Lies) -> Result<&DeviceBuffer, EngineError> {
         match of {
-            Lies::Weights => self.weights,
-            Lies::Constants => &self.constants,
+            Lies::Weights => Ok(self.weights),
+            Lies::Whole => (self.whole).ok_or_else(|| "no whole Nano matrices".into()),
+            Lies::Constants => Ok(&self.constants),
         }
     }
 }
@@ -495,14 +557,14 @@ impl<'a> Laying<'a> {
     /// the same on every card.
     fn dry<T>(
         tensors: &'a Tensors<'a>,
-        layout: &'a NanoRankLayout,
+        layouts: Layouts<'a>,
         lay: impl FnOnce(&mut Self) -> Result<T, EngineError>,
     ) -> Result<(T, Room), EngineError> {
         let mut own = Self {
             tensors,
-            layout,
+            layouts,
             rank: 0,
-            ranks: layout.arena_bytes().len(),
+            ranks: layouts.own.arena_bytes().len(),
             ground: None,
             constants: Vec::new(),
             rated: 0,
@@ -520,33 +582,36 @@ impl<'a> Laying<'a> {
 
     fn new(
         tensors: &'a Tensors<'a>,
-        (layout, numbers): (&'a NanoRankLayout, &'a [u8]),
+        (layouts, numbers): (Layouts<'a>, &'a [u8]),
         (rank, ranks): (usize, usize),
-        weights: &'a DeviceBuffer,
+        (weights, whole): (&'a DeviceBuffer, Option<&'a DeviceBuffer>),
         room: Room,
     ) -> Result<Self, EngineError> {
         let card = weights.card();
         let target = target_of(card)?;
         let modules = ModuleMap::new();
-        let load = |fp4: bool| {
-            let kernel =
-                nano_chain_arrange(target, fp4).map_err(|e| EngineError(format!("{e:?}")))?;
+        let load = |kernel: Result<PtxKernel, EmitError>| {
+            let kernel = kernel.map_err(|e| EngineError(format!("{e:?}")))?;
             modules
                 .load(card, &kernel.descriptor, &kernel.image)
                 .map_err(error)
         };
         Ok(Self {
             tensors,
-            layout,
+            layouts,
             rank,
             ranks,
             ground: Some(Ground {
                 weights,
+                whole,
                 numbers,
                 constants: card.alloc(room.bytes())?,
                 room,
                 staged: card.alloc(STAGED)?,
-                programs: [load(false)?, load(true)?],
+                programs: [
+                    load(int8_threads(target))?,
+                    load(nano_chain_arrange(target))?,
+                ],
             }),
             constants: Vec::new(),
             rated: 0,
@@ -569,13 +634,10 @@ impl<'a> Laying<'a> {
         fp4: bool,
     ) -> Result<Matrix, EngineError> {
         let buffer = self.ground.as_ref().map(|ground| ground.buffer(of));
-        let matrix = Matrix {
-            at: buffer.map_or(0, DeviceBuffer::address) + at as u64,
-            rows,
-            tiles,
-            fp4,
-        };
-        let (unit, stride) = (matrix.unit(), matrix.unit() / 16);
+        let buffer = buffer.transpose()?;
+        let start = buffer.map_or(0, DeviceBuffer::address) + at as u64;
+        let matrix = Matrix::new(start, [rows, tiles], fp4);
+        let unit = matrix.unit;
         let units = rows / 16;
         if !rows.is_multiple_of(16) || unit > STAGED {
             return Err("a Nano matrix that is no whole tiles".into());
@@ -589,12 +651,19 @@ impl<'a> Laying<'a> {
             let own = buffer.alias(at + first * unit, count * unit)?;
             let staged = ground.staged.alias(0, count * unit)?;
             staged.copy_from(&own, count * unit)?;
-            let grid = nano_chain_arrange_grid(count * 16, tiles).ok_or("an empty Nano matrix")?;
-            let [stride, tiles, rows] = [stride, tiles, count * 16].map(|n| Arg::U32(n as u32));
+            let rows = count * 16;
+            let mut args = vec![Arg::Ptr(&staged), Arg::Ptr(&own)];
+            let grid = if fp4 {
+                args.extend([unit / 16, tiles, rows].map(|n| Arg::U32(n as u32)));
+                nano_chain_arrange_grid(rows, tiles)
+            } else {
+                args.push(Arg::U32((tiles * TILE) as u32));
+                int8_threads_grid([tiles * TILE, rows].map(|n| n as u32))
+            };
             ground.programs[usize::from(fp4)]
                 .launch(
-                    &grid,
-                    &[Arg::Ptr(&staged), Arg::Ptr(&own), stride, tiles, rows],
+                    &grid.ok_or("a Nano matrix that is no whole pieces")?,
+                    &args,
                     None,
                 )
                 .map_err(error)?;
@@ -602,10 +671,68 @@ impl<'a> Laying<'a> {
         Ok(matrix)
     }
 
+    /// Lay every matrix anew that the card has whole and that a prompt reads in codes. The card's own rows and its share of the
+    /// group's sums read them so.
+    fn lay_whole(&self) -> Result<(), EngineError> {
+        let Some(rows) = self.layouts.rows else {
+            return Ok(());
+        };
+        let size = |n: u64| usize::try_from(n).map_err(error);
+        for (name, ((span, start), shape)) in self.tensors {
+            if threaded(name, shape) && nano_shared_whole(name).map_err(error)? {
+                let at = rows.whole(0, *span, *start).map_err(error)?;
+                let tiles = size(shape.columns)? / TILE;
+                self.arrange(Lies::Whole, size(at)?, size(shape.rows)?, tiles, false)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The card's parts of a matrix that it has whole.
+    fn shared(&self, rows: &NanoRankLayout, name: &str) -> Result<Vec<Matrix>, EngineError> {
+        let ((span, start), shape) = self.tensor(name)?;
+        if !threaded(name, &shape) {
+            return Err(EngineError(format!("no Nano chain over the whole {name}")));
+        }
+        let size = |n: u64| usize::try_from(n).map_err(error);
+        let at = rows.whole(0, span, start).map_err(error)?;
+        let ground = self.ground.as_ref();
+        let base = ground
+            .map(|ground| ground.buffer(Lies::Whole))
+            .transpose()?;
+        let [count, columns] = [size(shape.rows)?, size(shape.columns)?];
+        let base = base.map_or(0, DeviceBuffer::address);
+        let whole = Matrix::new(base + at, [count, columns / TILE], false);
+        Ok(match nano_split(name, &shape).map_err(error)? {
+            NanoSplit::Every => vec![whole],
+            NanoSplit::Rows { of } if of == shape.rows => {
+                let own = count / self.ranks;
+                vec![whole.part(self.rank * own..(self.rank + 1) * own, 0..columns)]
+            }
+            NanoSplit::Columns => {
+                let parts = group_parts(self.ranks).map_err(error)?;
+                let own = parts
+                    .get(self.rank)
+                    .ok_or("a rank outside its Nano group")?;
+                let cuts = part_columns(columns).map_err(error)?;
+                let cuts = cuts.get(own.clone()).ok_or("missing Nano parts")?;
+                let part = |cut: &PartColumns| whole.part(0..count, cut.stored.clone());
+                cuts.iter().map(part).collect()
+            }
+            _ => return Err(EngineError(format!("no share of the whole {name}"))),
+        })
+    }
+
     /// The card's parts of a matrix, one where only its rows are divided.
     fn parts(&self, name: &str) -> Result<Vec<Matrix>, EngineError> {
+        if let Some(rows) = self.layouts.rows
+            && nano_shared_whole(name).map_err(error)?
+        {
+            return self.shared(rows, name);
+        }
         let ((span, start), _) = self.tensor(name)?;
-        let share = self.layout.share(self.rank, span, start).map_err(error)?;
+        let layout = self.layouts.own;
+        let share = layout.share(self.rank, span, start).map_err(error)?;
         let fp4 = match share.shape.ggml_type {
             Q8 => false,
             FP4 => true,
@@ -637,7 +764,7 @@ impl<'a> Laying<'a> {
     /// The bytes of a tensor that the load alone reads.
     fn bytes(&self, name: &str) -> Result<(NanoRowGeometry, Vec<u8>), EngineError> {
         let ((span, start), shape) = self.tensor(name)?;
-        let at = self.layout.loading(span, start).map_err(error)?;
+        let at = self.layouts.own.loading(span, start).map_err(error)?;
         let at = usize::try_from(at).map_err(error)?;
         let count = usize::try_from(shape.bytes()).map_err(error)?;
         let Some(ground) = &self.ground else {
@@ -815,7 +942,7 @@ impl<'a> Laying<'a> {
         let weight = |own: &str| name(&format!("{own}.weight"));
         let mixer = if sparse {
             let query = self.matrix(&weight("attn_q"))?;
-            if query.rows != QUERY_HEADS / self.ranks * CHANNELS {
+            if ![1, self.ranks].contains(&(QUERY_HEADS * CHANNELS / query.rows.max(1))) {
                 return Err("Nano queries of other heads".into());
             }
             let inputs = [

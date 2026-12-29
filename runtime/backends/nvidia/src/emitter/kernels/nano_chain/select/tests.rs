@@ -46,6 +46,18 @@ impl Bench {
         Self { card, chain }
     }
 
+    /// Run another kernel.
+    pub fn launch(&self, kernel: &PtxKernel, grid: &LaunchConfig, args: &[Arg<'_>]) {
+        let modules = ModuleMap::new();
+        let program = modules.load(&self.card, &kernel.descriptor, &kernel.image);
+        program.unwrap().launch(grid, args, None).unwrap();
+        self.card.synchronize().unwrap();
+    }
+
+    pub fn target(&self) -> Target {
+        crate::engine::target_of(&self.card).unwrap()
+    }
+
     pub fn put(&self, bytes: &[u8]) -> DeviceBuffer {
         let buffer = self.card.alloc(bytes.len().max(4)).unwrap();
         buffer.write(bytes).unwrap();
@@ -63,6 +75,11 @@ impl Bench {
 
     /// Run stages of jobs one behind another.
     pub fn run(&self, stages: Vec<Vec<Job>>, header: &DeviceBuffer, rows: usize) {
+        self.run_as(0, stages, header, rows);
+    }
+
+    /// Run them as the card of this rank would.
+    pub fn run_as(&self, rank: u32, stages: Vec<Vec<Job>>, header: &DeviceBuffer, rows: usize) {
         let mut jobs = Vec::new();
         let mut behind = 0;
         for (counter, stage) in stages.into_iter().enumerate() {
@@ -78,17 +95,20 @@ impl Bench {
         }
         let bytes: Vec<u8> = jobs.iter().flat_map(|job| *job.bytes()).collect();
         let table = self.put(&bytes);
+        let list = (0..jobs.len() as u32).flat_map(u32::to_le_bytes);
+        let list = self.put(&list.collect::<Vec<_>>());
         let [counters, lost, peers] = [256, 4, 64].map(|bytes| self.zeros(bytes));
         let mut args = vec![
             Arg::Ptr(&table),
+            Arg::Ptr(&list),
             Arg::Ptr(&counters),
             Arg::Ptr(&lost),
             Arg::Ptr(header),
             Arg::Ptr(&peers),
             Arg::Ptr(&peers),
         ];
-        // the only card, all rows, the stamp of the pass and no jobs left out
-        args.extend([0, 1, rows as u32, 0, 7, 0].map(Arg::U32));
+        // the rank, a group of one that hears nobody, all rows, the stamp of the pass and no jobs left out
+        args.extend([rank, 1, rows as u32, 0, 7, 0].map(Arg::U32));
         args.extend([0; CUTS].map(Arg::U32));
         self.chain
             .launch(&nano_chain_grid(jobs.len()).unwrap(), &args, None)
@@ -124,7 +144,8 @@ enum Keys {
     None,
 }
 
-/// Rows of one seat choose the positions of the definition, whatever their scores are and whoever runs beside them.
+/// Rows of one seat choose the positions of the definition, whatever their scores are and whoever runs beside them, and have them by
+/// slices.
 #[test]
 #[ignore = "opens card 0"]
 fn rows_choose_the_positions_of_the_definition() {
@@ -175,6 +196,14 @@ fn rows_choose_the_positions_of_the_definition() {
             let position = (visible - ROWS + row) as u32;
             to[row::POSITION..][..4].copy_from_slice(&position.to_le_bytes());
         }
+        // the rows' scores of a slice lie behind one another, each in lines of its own length
+        let sees = |row: usize| visible - ROWS + row + 1;
+        let lines = |row: usize| sees(row).div_ceil(PARTS * LINE / 4);
+        let before = |row: usize| (0..row).map(lines).sum::<usize>();
+        for row in 0..ROWS {
+            let to = MOST_ROWS * RUN + row * ROW + row::SCORES;
+            header[to..to + 4].copy_from_slice(&(before(row) as u32).to_le_bytes());
+        }
         let header = bench.put(&header);
         let numbers = 4 * QUERIES * INDEX;
         let pieces: Vec<f32> = (0..PIECES * ROWS * QUERIES * INDEX)
@@ -196,24 +225,22 @@ fn rows_choose_the_positions_of_the_definition() {
                 .write(&bytes)
                 .unwrap();
         }
-        let seen = bench.zeros(ROWS * 4 * visible);
-        let of = |row: usize| {
-            [
-                choices.address() + (row * CHOICE) as u64,
-                seen.address() + (row * 4 * visible) as u64,
-            ]
-        };
+        let apart = before(ROWS) * LINE;
+        let seen = bench.zeros(PARTS * apart);
+        let of = |row: usize| [choices.address() + (row * CHOICE) as u64, seen.address()];
         let layer = Planes {
             at: 0,
             block: LAYER_BLOCK,
+            bits: BLOCK_POSITIONS.trailing_zeros(),
         };
-        for shares in [16, 256] {
+        for shares in [4, 64] {
             let scans = (0..ROWS).flat_map(|row| {
                 let queries = queries.address() + (row * numbers) as u64;
-                (0..shares).map(move |share| {
+                (0..PARTS * shares).map(move |own| {
                     let [choice, scores] = of(row);
-                    let places = [row, share, shares];
-                    Job::scan([queries, choice, scores], numbers * ROWS, layer, places)
+                    let (slice, share) = (own % PARTS, own / PARTS);
+                    let from = [queries, choice, scores + (slice * apart) as u64];
+                    Job::scan(from, numbers * ROWS, layer, slice, [row, share, shares])
                 })
             });
             let pairs = (0..ROWS).flat_map(|row| (0..SHARES / 2).map(move |pair| (row, pair)));
@@ -222,18 +249,33 @@ fn rows_choose_the_positions_of_the_definition() {
                     scans.collect(),
                     pairs
                         .clone()
-                        .map(|(row, i)| Job::mark(of(row), row, i))
+                        .map(|(row, i)| Job::count(of(row), apart, row, i))
                         .collect(),
-                    (0..ROWS).map(|row| Job::settle(of(row), row)).collect(),
-                    pairs.map(|(row, i)| Job::list(of(row), row, i)).collect(),
+                    pairs
+                        .clone()
+                        .map(|(row, i)| Job::mark(of(row), apart, row, i))
+                        .collect(),
+                    (0..ROWS)
+                        .map(|row| Job::settle(of(row), apart, row))
+                        .collect(),
+                    pairs
+                        .map(|(row, i)| Job::list(of(row), apart, row, i))
+                        .collect(),
+                    (0..ROWS).map(|row| Job::deal(of(row)[0], row)).collect(),
                 ],
                 &header,
                 ROWS,
             );
             let (scores, choice) = (floats(&seen), words(&choices));
             for row in 0..ROWS {
-                let sees = visible - ROWS + row + 1;
-                let scores = &scores[row * visible..][..sees];
+                let sees = sees(row);
+                let slice_of = |position: usize| position / BLOCK_POSITIONS % PARTS;
+                let scores: Vec<_> = (0..sees)
+                    .map(|position| {
+                        let own = position / TURN * BLOCK_POSITIONS + position % BLOCK_POSITIONS;
+                        scores[slice_of(position) * apart / 4 + before(row) * LINE / 4 + own]
+                    })
+                    .collect();
                 let own = &choice[row * CHOICE / 4..][..CHOICE / 4];
                 let case = format!("{visible} {keys:?} {below} {shares} row {row}");
                 assert_eq!(own[BAD / 4], 0, "{case}");
@@ -256,10 +298,19 @@ fn rows_choose_the_positions_of_the_definition() {
                     let away = (f64::from(scores[position]) - want).abs();
                     assert!(away <= 1e-4 * want.abs().max(1.), "{case} at {position}");
                 }
-                let want = selected_positions(&[scores], sees).unwrap();
-                let list: Vec<_> = own[LIST / 4..].iter().map(|&at| at as usize).collect();
-                let first = list.iter().zip(&want).position(|(a, b)| a != b);
-                assert_eq!(first, None, "{case}");
+                let want = selected_positions(&[&scores], sees).unwrap();
+                let list = |at: usize, count: usize| -> Vec<_> {
+                    let own = own[at / 4..][..count].iter();
+                    own.map(|&at| at as usize).collect()
+                };
+                assert!(list(LIST, SEEN) == want, "{case}");
+                for slice in 0..PARTS {
+                    let place = list(OF_SLICE + 8 * slice, 2);
+                    let kept = want.iter().filter(|&&at| slice_of(at) == slice);
+                    let kept: Vec<_> = kept.copied().collect();
+                    let dealt = list(SLICED + 4 * place[0], place[1]);
+                    assert!(dealt == kept, "{case} slice {slice}");
+                }
             }
         }
     }

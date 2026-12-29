@@ -9,10 +9,11 @@
 //! *back* runs behind what they send back: the end of the mixer, the shared branch, the experts' sum and the turns. Between the
 //! two a lane has its rows in places of its own, so the other lane runs meanwhile in the same scratch.
 //!
-//! What crosses lies in the lane's buffer, a run a card ([`NanoOwner::packets`], [`NanoOwner::planes`],
-//! [`NanoOwner::picks`], [`NanoOwner::codes`], [`NanoOwner::answers`], [`NanoOwner::sums`]). The other half of a layer is the group's
-//! (`nano_group::wide`).
+//! What crosses lies in the lane's buffer ([`NanoOwner::inputs`], [`NanoOwner::planes`], [`NanoOwner::picks`],
+//! [`NanoOwner::codes`]), and what comes back a run a card ([`NanoRooms::answers`], [`NanoRooms::sums`]). The other half of a layer is
+//! the group's (`nano_group::wide`).
 
+use super::super::products::NanoHeadPlanes;
 use super::super::products::{NanoTurn, PromptShape, ROW_AT, ROWS_WORK, block_work};
 use super::super::{
     NanoArenas, NanoCopies, NanoPart, NanoScope, branches, error, every_layer, tables,
@@ -21,8 +22,7 @@ use super::residual::AsideRows;
 use super::{MODEL, NanoOperators, Update, debit, recurrence};
 use crate::driver::{Arg, Card, DeviceBuffer, DeviceView, LoadedKernel, ModuleMap};
 use crate::emitter::kernels::nemochonk::block::heads::{
-    ANSWER, PACKET, nano_heads_pack, nano_heads_pack_grid, nano_heads_unpack,
-    nano_heads_unpack_grid,
+    ANSWER, RATES, nano_heads_unpack, nano_heads_unpack_grid,
 };
 use crate::emitter::kernels::nemochonk::residual::{
     EXPERT_WIDTH, NANO_LOCAL_ROW, NANO_PACKET_BYTES, NANO_PACKET_HEAD,
@@ -31,12 +31,14 @@ use crate::emitter::kernels::nemochonk::route::{Jobs, ROUTE_BIAS, nano_route, ro
 use crate::emitter::{EmitError, PtxKernel};
 use crate::engine::{EngineError, target_of};
 use crate::nano_attention::{self, AttentionShape, CachePlanes, RowOrder, SeatAttention, SeatRun};
+use crate::nano_group::SCORE_ROOM;
 use crate::nano_seats::NanoSeatPlaces;
 use crate::row_staging::Uploads;
 use std::sync::Arc;
 use tenta_core_types::ContentHash;
 use tenta_execution_artifact::ManifestTensorDescriptor;
 use tenta_tensor_parallel::nemochonk::NanoRankLayout;
+use tenta_tensor_parallel::nemochonk::group::block_positions;
 use tenta_tensor_parallel::nemochonk::pass::{NanoPassShares, PASS_HEADS};
 
 /// The lanes of a pass.
@@ -50,8 +52,9 @@ pub(crate) const PLANES: usize = 4 * 640;
 /// Bytes of a sparse row's queries, of its index queries, of their weights and of what the attention answers.
 const SPARSE: [usize; 4] = [4 * 4096, 4 * 512, 4 * 4, 4 * 4096];
 const SPARSE_ROW: usize = SPARSE[0] + SPARSE[1] + SPARSE[2] + SPARSE[3] + PLANES;
-/// Bytes of a row's packets for all heads.
-const PACKETS: usize = PACKET as usize * PASS_HEADS;
+/// Bytes of what the heads of every card read of a row: its codes and its rates.
+pub(crate) const HEAD_INPUTS: [usize; 2] = [NanoHeadPlanes::ROW, RATES];
+const INPUTS: usize = HEAD_INPUTS[0] + HEAD_INPUTS[1];
 /// Bytes of a region of staged uploads: the lanes and the blocks of the attention for the rows of every card.
 const REGION: usize = 4 << 20;
 /// The most parts of a sum: the experts of a row, whose reduction adds them.
@@ -76,8 +79,8 @@ impl Places {
         Self::SUMS_AT + self.parts * SUM
     }
 
-    const SENT: usize = if PACKETS > SPARSE_ROW {
-        PACKETS
+    const SENT: usize = if INPUTS > SPARSE_ROW {
+        INPUTS
     } else {
         SPARSE_ROW
     };
@@ -101,11 +104,65 @@ impl Places {
 const _: () = assert!(Places { parts: 1 }.row() >= NANO_PACKET_BYTES);
 const _: () = assert!(Places { parts: 1 }.row() >= Places::SUMS_AT + 10 * SUM);
 
+/// Where a card's own rows have what crosses, a buffer a lane: what the threads of the other cards read of an owner.
+pub(crate) struct NanoRooms {
+    lanes: Vec<DeviceBuffer>,
+    shares: NanoPassShares,
+}
+
+impl NanoRooms {
+    fn places(&self) -> Places {
+        Places {
+            parts: self.shares.parts(),
+        }
+    }
+
+    /// The part of a lane of `rows` rows that starts `at` bytes a row, `length` bytes of it.
+    fn part(
+        &self,
+        (lane, rows): (usize, usize),
+        at: usize,
+        length: usize,
+    ) -> Result<DeviceBuffer, EngineError> {
+        let room = self.lanes.get(lane).ok_or_else(invalid)?;
+        Ok(room.alias(rows * at, length)?)
+    }
+
+    /// Where the results of a card's heads go for a lane of so many rows, `[rows, heads, ANSWER]`.
+    pub(crate) fn answers(
+        &self,
+        (lane, rows): (usize, usize),
+        rank: usize,
+    ) -> Result<DeviceBuffer, EngineError> {
+        let heads = &self.shares.ranks().get(rank).ok_or_else(invalid)?.heads;
+        let row = ANSWER as usize;
+        self.part(
+            (lane, rows),
+            self.places().answers_at() + heads.start * row,
+            rows * heads.len() * row,
+        )
+    }
+
+    /// Where a part of the experts' sums goes, a line of [`EXPERT_WIDTH`] numbers a row.
+    pub(crate) fn sums(
+        &self,
+        (lane, rows): (usize, usize),
+        part: usize,
+    ) -> Result<DeviceBuffer, EngineError> {
+        self.part((lane, rows), Places::SUMS_AT + part * SUM, rows * SUM)
+    }
+
+    /// The gates and the names of the picks of a lane's rows, [`NANO_PACKET_HEAD`] a row.
+    pub(crate) fn picks(&self, (lane, rows): (usize, usize)) -> Result<DeviceBuffer, EngineError> {
+        let at = self.places().picks_at();
+        self.part((lane, rows), at, rows * NANO_PACKET_HEAD)
+    }
+}
+
 /// One lane's rows of the card.
 struct Lane {
     /// How many it has in the pass, and those of the attention's slices that are theirs.
     rows: usize,
-    room: DeviceBuffer,
     aside: Option<AsideRows>,
 }
 
@@ -115,12 +172,11 @@ pub(crate) struct NanoOwner {
     attention: SeatAttention,
     uploads: Uploads,
     lanes: Vec<Lane>,
-    shares: NanoPassShares,
+    rooms: Arc<NanoRooms>,
     rank: usize,
     /// The slice of the attention for each lane and card, where it has rows, and the rows of the pass.
     slices: Vec<Vec<Option<usize>>>,
     rows: usize,
-    pack: Arc<LoadedKernel>,
     unpack: Arc<LoadedKernel>,
     pick: Arc<LoadedKernel>,
     /// What moves the router's scores of each layer, [`ROUTE_BIAS`] bytes each, and nothing for a layer without experts.
@@ -139,7 +195,6 @@ impl NanoOwner {
         layout: &NanoRankLayout,
         tensors: &[ManifestTensorDescriptor],
         shares: &NanoPassShares,
-        seats: &NanoSeatPlaces,
     ) -> Result<[Vec<u64>; 2], EngineError> {
         admit_parts(shares.parts())?;
         let ranks = shares.ranks().len();
@@ -167,12 +222,15 @@ impl NanoOwner {
         };
         let layers = MODEL.layers;
         let mut card = vec![all - left];
-        card.extend([
-            nano_attention::work(Self::attention(ranks, seats)) as u64,
-            (layers * ROUTE_BIAS) as u64,
-        ]);
+        card.push((layers * ROUTE_BIAS) as u64);
         card.extend([(shape.rows * places.row()) as u64; LANES]);
         Ok([card, vec![REGION as u64; 2]])
+    }
+
+    /// What the attention of the card's rows works in: its own part, and behind it the room of the scores, which the group's passes of
+    /// decode rows use too.
+    pub(crate) fn work(ranks: usize, seats: &NanoSeatPlaces) -> [usize; 2] {
+        nano_attention::work_parts(Self::attention(ranks, seats))
     }
 
     /// What the attention is asked for the rows of every card of the group.
@@ -180,19 +238,20 @@ impl NanoOwner {
         let shape = PromptShape::owned(ranks);
         AttentionShape {
             seats: seats.seats,
-            window: seats.window * nano_attention::POSITIONS,
+            window: seats.window * block_positions(ranks),
             rows: shape.rows,
             slices: LANES * ranks,
             lanes: shape.lanes,
+            most: SCORE_ROOM,
             ring: false,
             units: true,
         }
     }
 
-    /// Bind the matrices that `layout` has put into `buffer` for the card `rank` of the group.
+    /// Bind the matrices that `layout` has put into `buffer` for the card `rank` of the group, whose attention works in `work`.
     pub(crate) fn bind(
         (layout, address): (&Arc<NanoRankLayout>, &ContentHash),
-        buffer: DeviceBuffer,
+        [buffer, work]: [DeviceBuffer; 2],
         tensors: &[ManifestTensorDescriptor],
         (shares, rank): (&NanoPassShares, usize),
         seats: &NanoSeatPlaces,
@@ -201,7 +260,7 @@ impl NanoOwner {
         let card = Arc::clone(buffer.card());
         let target = target_of(&card)?;
         let weights = Arc::new(NanoArenas::of_rows(layout, address, buffer, ranks));
-        let [priced, _] = Self::price(layout, tensors, shares, seats)?;
+        let [priced, _] = Self::price(layout, tensors, shares)?;
         let all = u64::MAX / 2;
         let (ops, left, _) = NanoOperators::bind(weights, tensors, &[all], all)?;
         if left[..] != [all - priced[0]] {
@@ -218,12 +277,16 @@ impl NanoOwner {
         let places = Places {
             parts: shares.parts(),
         };
-        let lane = |_| -> Result<Lane, EngineError> {
-            Ok(Lane {
-                rows: 0,
-                room: card.alloc(shape.rows * places.row())?,
-                aside: None,
-            })
+        let heads = shares.ranks().iter().map(|share| share.heads.len());
+        let heads: Vec<_> = heads.collect();
+        let room = |_| card.alloc(shape.rows * places.row());
+        let rooms = NanoRooms {
+            lanes: (0..LANES).map(room).collect::<Result<_, _>>()?,
+            shares: shares.clone(),
+        };
+        let lane = |_| Lane {
+            rows: 0,
+            aside: None,
         };
         let layers = MODEL.layers;
         let biases = card.alloc(layers * ROUTE_BIAS)?;
@@ -234,15 +297,14 @@ impl NanoOwner {
         }
         Ok(Self {
             ops,
-            attention: SeatAttention::bind(&card, attention)?,
+            attention: SeatAttention::bind_over(work, attention)?,
             uploads: Uploads::new(&card, REGION)?,
-            lanes: (0..LANES).map(lane).collect::<Result<_, _>>()?,
-            shares: shares.clone(),
+            lanes: (0..LANES).map(lane).collect(),
+            rooms: Arc::new(rooms),
             rank,
             slices: Vec::new(),
             rows: 0,
-            pack: load(nano_heads_pack(target))?,
-            unpack: load(nano_heads_unpack(target))?,
+            unpack: load(nano_heads_unpack(target, &heads))?,
             pick: load(nano_route(target, Jobs::Picks, None))?,
             biases,
         })
@@ -252,22 +314,21 @@ impl NanoOwner {
         self.ops.weights.buffers[0].card()
     }
 
-    /// Name the blocks of a seat in the order of its positions.
-    pub(crate) fn place_seat(&mut self, seat: usize, blocks: &[u32]) -> Result<(), EngineError> {
-        self.attention.place_seat(seat, blocks, &mut self.uploads)
-    }
-
-    /// Begin a pass, whose rows are `lanes`: for each lane and card the runs of the card's rows. Every position up to the last
-    /// has its block among the first `blocks` of the cache.
-    pub(crate) fn open(
+    /// Begin a pass, whose rows are `lanes`: for each lane and card the runs of the card's rows. `seats` names the blocks of sixteen
+    /// positions of its seats, in the order of their positions, among the first `blocks` of the planes that [`Self::attend`] is given.
+    pub(crate) fn open<'a>(
         &mut self,
         lanes: &[Vec<Vec<SeatRun>>],
+        seats: impl IntoIterator<Item = (usize, &'a Vec<u32>)>,
         blocks: usize,
     ) -> Result<(), EngineError> {
         if lanes.len() > LANES || self.lanes.iter().any(|lane| lane.aside.is_some()) {
             return Err(invalid());
         }
         self.uploads.begin()?;
+        for (seat, names) in seats {
+            self.attention.place_seat(seat, names, &mut self.uploads)?;
+        }
         let mut own = Vec::new();
         self.slices.clear();
         for lane in lanes {
@@ -285,13 +346,13 @@ impl NanoOwner {
         words.view(0, words.len())?.fill(0)?;
         self.attention
             .stage(&own, RowOrder::Units, blocks, &mut self.uploads)?;
-        let places = self.places();
+        let parts = self.rooms.places().parts;
         for (index, lane) in self.lanes.iter_mut().enumerate() {
             let runs = lanes.get(index).and_then(|lane| lane.get(self.rank));
             lane.rows = runs.map_or(0, |runs| rows(runs));
             if lane.rows > 0 {
-                let heads = sum_heads(lane.rows, places.parts);
-                let at = lane.room.view(Places::HEADS_AT, heads.len())?;
+                let heads = sum_heads(lane.rows, parts);
+                let at = self.rooms.lanes[index].view(Places::HEADS_AT, heads.len())?;
                 self.uploads.put(&at, &heads)?;
             }
         }
@@ -299,27 +360,27 @@ impl NanoOwner {
     }
 
     fn places(&self) -> Places {
-        Places {
-            parts: self.shares.parts(),
-        }
+        self.rooms.places()
+    }
+
+    /// What the threads of the other cards read of this card's own rows.
+    pub(crate) fn rooms(&self) -> &Arc<NanoRooms> {
+        &self.rooms
     }
 
     /// The bytes of the lane's buffer that start `at` bytes a row, `length` of them.
     fn room(&self, lane: usize, at: usize, length: usize) -> Result<DeviceBuffer, EngineError> {
-        let lane = self.lanes.get(lane).ok_or_else(invalid)?;
-        Ok(lane.room.alias(lane.rows * at, length)?)
+        self.rooms.part((lane, self.own(lane)), at, length)
     }
 
-    /// Where the lane's rows leave the packets for the heads of a card, `[rows, heads, PACKET]`.
-    pub(crate) fn packets(&self, lane: usize, rank: usize) -> Result<DeviceBuffer, EngineError> {
-        let heads = &self.shares.ranks().get(rank).ok_or_else(invalid)?.heads;
-        let row = PACKET as usize;
-        let rows = self.own(lane);
-        self.room(
-            lane,
-            self.places().sent_at() + heads.start * row,
-            rows * heads.len() * row,
-        )
+    /// Where the lane's rows leave what the heads of every card read of them, [`HEAD_INPUTS`] a row.
+    pub(crate) fn inputs(&self, lane: usize) -> Result<[DeviceBuffer; 2], EngineError> {
+        let (at, rows) = (self.places().sent_at(), self.own(lane));
+        let [codes, rates] = HEAD_INPUTS;
+        Ok([
+            self.room(lane, at, rows * codes)?,
+            self.room(lane, at + codes, rows * rates)?,
+        ])
     }
 
     /// Where they leave the cache rows of a sparse layer, [`PLANES`] a row.
@@ -329,31 +390,12 @@ impl NanoOwner {
 
     /// The gates and the names of the picks of the lane's rows behind its last [`Self::route`], [`NANO_PACKET_HEAD`] a row.
     pub(crate) fn picks(&self, lane: usize) -> Result<DeviceBuffer, EngineError> {
-        let bytes = self.own(lane) * NANO_PACKET_HEAD;
-        self.room(lane, self.places().picks_at(), bytes)
+        self.rooms.picks((lane, self.own(lane)))
     }
 
     /// The codes of the lane's latent rows behind its last [`Self::route`].
     pub(crate) fn codes(&self, lane: usize) -> Result<DeviceBuffer, EngineError> {
         self.ops.products.waiting_latents(lane, self.own(lane))
-    }
-
-    /// Where the results of a card's heads go, `[rows, heads, ANSWER]`.
-    pub(crate) fn answers(&self, lane: usize, rank: usize) -> Result<DeviceBuffer, EngineError> {
-        let heads = &self.shares.ranks().get(rank).ok_or_else(invalid)?.heads;
-        let row = ANSWER as usize;
-        let rows = self.own(lane);
-        self.room(
-            lane,
-            self.places().answers_at() + heads.start * row,
-            rows * heads.len() * row,
-        )
-    }
-
-    /// Where a part of the experts' sums goes, a line of [`EXPERT_WIDTH`] numbers a row.
-    pub(crate) fn sums(&self, lane: usize, part: usize) -> Result<DeviceBuffer, EngineError> {
-        let own = self.own(lane) * SUM;
-        self.room(lane, Places::SUMS_AT + part * SUM, own)
     }
 
     /// The lane's rows on this card.
@@ -412,26 +454,10 @@ impl NanoOwner {
     }
 
     fn front_heads(&mut self, lane: usize, id: usize, pass: NanoTurn) -> Result<(), EngineError> {
-        let rows = pass.tokens();
-        let gate = self.gate(lane)?;
-        let gate = gate.view(0, gate.len())?;
-        let cards = 0..self.shares.ranks().len();
-        let packets = cards.map(|rank| self.packets(lane, rank));
-        let packets = packets.collect::<Result<Vec<_>, _>>()?;
-        let (shares, program) = (&self.shares, &self.pack);
-        self.ops.queue_heads(id, pass, &gate, |[planes, rates]| {
-            for (own, packets) in shares.ranks().iter().zip(&packets) {
-                let packets = packets.view(0, packets.len())?;
-                let views = [planes, rates, &packets];
-                let bytes = views.map(DeviceView::len);
-                let grid = nano_heads_pack_grid(rows, own.heads.len(), bytes);
-                let mut args = views.map(Arg::View).to_vec();
-                args.extend([rows, own.heads.start].map(|n| Arg::U32(n as u32)));
-                let queued = program.launch(&grid.ok_or_else(invalid)?, &args, None);
-                queued.map_err(error)?;
-            }
-            Ok(())
-        })
+        let [codes, rates] = self.inputs(lane)?;
+        let places = [codes, rates, self.gate(lane)?];
+        let [codes, rates, gate] = places.each_ref().map(|at| at.view(0, at.len()));
+        self.ops.queue_heads(id, pass, [&codes?, &rates?, &gate?])
     }
 
     fn gate(&self, lane: usize) -> Result<DeviceBuffer, EngineError> {
@@ -501,8 +527,8 @@ impl NanoOwner {
         self.attention.run([&queries?, &merged?], index, cache)
     }
 
-    /// Run the back of a layer behind the others' work: [`Self::answers`] or what [`Self::attend`] left, and the
-    /// [`Self::sums`]. The rows of the next layer stand at the scratch start then, for its front.
+    /// Run the back of a layer behind the others' work: [`NanoRooms::answers`] or what [`Self::attend`] left, and the
+    /// [`NanoRooms::sums`]. The rows of the next layer stand at the scratch start then, for its front.
     pub(crate) fn back(&mut self, lane: usize, id: usize) -> Result<(), EngineError> {
         let (sparse, branch) = branches(id).ok_or_else(invalid)?;
         self.turn_to(lane)?;
@@ -520,23 +546,17 @@ impl NanoOwner {
         } else {
             let gate = self.gate(lane)?;
             let gate = gate.view(0, gate.len())?;
-            let cards = 0..self.shares.ranks().len();
-            let answers = cards.map(|rank| self.answers(lane, rank));
-            let answers = answers.collect::<Result<Vec<_>, _>>()?;
-            let (shares, program) = (&self.shares, &self.unpack);
+            let answers = self.room(lane, self.places().answers_at(), rows * ANSWERS)?;
+            let answers = answers.view(0, answers.len())?;
+            let program = &self.unpack;
             self.ops.advance((id, false), |ops| {
                 ops.finish_heads(id, pass, &gate, |result| {
-                    for (own, answers) in shares.ranks().iter().zip(&answers) {
-                        let answers = answers.view(0, answers.len())?;
-                        let views = [&answers, result];
-                        let bytes = views.map(DeviceView::len);
-                        let grid = nano_heads_unpack_grid(rows, own.heads.len(), bytes);
-                        let mut args = views.map(Arg::View).to_vec();
-                        args.extend([rows, own.heads.start].map(|n| Arg::U32(n as u32)));
-                        let queued = program.launch(&grid.ok_or_else(invalid)?, &args, None);
-                        queued.map_err(error)?;
-                    }
-                    Ok(())
+                    let views = [&answers, result];
+                    let grid = nano_heads_unpack_grid(rows, views.map(DeviceView::len));
+                    let mut args = views.map(Arg::View).to_vec();
+                    args.push(Arg::U32(rows as u32));
+                    let queued = program.launch(&grid.ok_or_else(invalid)?, &args, None);
+                    queued.map(|_| ()).map_err(error)
                 })
             })?;
         }
@@ -663,14 +683,14 @@ mod tests {
         assert!(admit_parts(0).is_err() && admit_parts(11).is_err());
     }
 
-    /// The parts of a lane's buffer follow each other, and what a sparse layer keeps fits where the packets go.
+    /// The parts of a lane's buffer follow each other, and what a sparse layer keeps fits where the heads' inputs go.
     #[test]
     fn a_lanes_places_are_apart() {
         for parts in 1..=8 {
             let at = Places { parts };
             let ends = [
                 Places::SUMS_AT + parts * SUM,
-                at.sent_at() + PACKETS.max(PLANES + SPARSE.iter().sum::<usize>()),
+                at.sent_at() + INPUTS.max(PLANES + SPARSE.iter().sum::<usize>()),
                 at.answers_at() + ANSWERS,
                 at.gate_at() + GATE,
                 at.picks_at() + NANO_PACKET_HEAD,
@@ -683,7 +703,13 @@ mod tests {
                 at.row(),
             ];
             assert!(ends.iter().zip(starts).all(|(&end, start)| end <= start));
-            let own = [at.sent_at(), at.answers_at(), at.gate_at(), PLANES];
+            let own = [
+                at.sent_at(),
+                at.answers_at(),
+                at.gate_at(),
+                PLANES,
+                HEAD_INPUTS[0],
+            ];
             assert!(own.iter().all(|at| at % 16 == 0));
         }
     }

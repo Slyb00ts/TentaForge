@@ -7,7 +7,7 @@
 use super::{JOB, Op, field};
 
 /// One line of a chain's table.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Job([u8; JOB]);
 
 /// The bytes from one of a kind to the next, in the order in which the kernel names them.
@@ -114,11 +114,47 @@ pub struct Head {
     pub inputs: [usize; 7],
 }
 
-/// Where a sparse layer lies in a block of the cache, and the bytes of the block over all of them.
+/// Where a sparse layer lies in a block of the cache, the bytes of the block over all of them, and the bits of a position below
+/// the number of its block, of which a card has a piece.
 #[derive(Clone, Copy, Debug)]
 pub struct Planes {
     pub at: usize,
     pub block: usize,
+    pub bits: u32,
+}
+
+/// One of the slices that the positions of a cache go round.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CacheSlice {
+    pub index: usize,
+    pub of: usize,
+}
+
+/// Where a fold has a head's records from: the values and the maximum of the first and the bytes between two of them.
+#[derive(Clone, Copy, Debug)]
+pub struct FoldRecords {
+    pub values: u64,
+    pub heads: u64,
+    pub step: usize,
+    pub count: Folds,
+}
+
+/// How many records a fold takes.
+#[derive(Clone, Copy, Debug)]
+pub enum Folds {
+    /// As many as the row has runs of [`super::CHUNK`] positions in the slice.
+    Runs(CacheSlice),
+    /// One of every slice.
+    Slices,
+}
+
+/// Where a fold leaves a head.
+#[derive(Clone, Copy, Debug)]
+pub enum Folded {
+    /// As codes, from the first tile's on, with their scales.
+    Codes { to: [u64; 2], steps: Steps },
+    /// As one record.
+    Record { values: u64, head: u64 },
 }
 
 impl Job {
@@ -365,37 +401,75 @@ impl Job {
         Self::new(
             Op::Keep,
             &[raw, energies, norm, layer.at as u64, choice],
-            &[row, piece_step, layer.block],
+            &[row, piece_step, layer.block, layer.bits as usize],
         )
     }
 
-    /// The attention of a row's first heads at `raw` to the positions from `first` on, their records `step` bytes apart, by the
-    /// row's choice.
+    /// The attention of a row's first heads at `raw` to the positions of a slice from number `first` on, their records `step` bytes
+    /// apart, by the row's choice.
     #[must_use]
     pub fn attend(
         [raw, energies, record, choice]: [u64; 4],
         piece_step: usize,
         layer: Planes,
+        slice: CacheSlice,
         [row, first, step]: [usize; 3],
     ) -> Self {
         Self::new(
             Op::Attend,
             &[raw, energies, layer.at as u64, record, choice],
-            &[row, piece_step, first, step, layer.block],
+            &[
+                row,
+                piece_step,
+                first,
+                step,
+                layer.block,
+                slice.index,
+                slice.of,
+                layer.bits as usize,
+            ],
         )
     }
 
+    /// The records of a head as one, by the row's choice.
     #[must_use]
-    pub fn fold(
-        [record, choice]: [u64; 2],
-        [codes, scales]: [u64; 2],
-        steps: Steps,
-        row: usize,
-    ) -> Self {
+    pub fn fold(from: &FoldRecords, choice: u64, to: Folded, row: usize) -> Self {
+        let ([first, second], steps) = match to {
+            Folded::Codes { to, steps } => (to, [steps.codes, steps.scales]),
+            Folded::Record { values, head } => ([values, head], [0, 0]),
+        };
+        let (count, slice) = match from.count {
+            Folds::Runs(slice) => (0, slice),
+            Folds::Slices => (super::SLICES, CacheSlice { index: 0, of: 1 }),
+        };
         Self::new(
             Op::Fold,
-            &[record, codes, scales, choice],
-            &[row, steps.codes, steps.scales],
+            &[from.values, from.heads, first, second, choice],
+            &[
+                row,
+                steps[0],
+                steps[1],
+                from.step,
+                count,
+                slice.index,
+                slice.of,
+            ],
+        )
+    }
+
+    /// Tell the other cards, by the flag at `flag`, the `lines` of each row of a slice's part for each of them, whose regions lie
+    /// `regions` bytes apart, or what the rows have scored of the slice. Those lines begin at `to`.
+    #[must_use]
+    pub fn tell(
+        [to, flag]: [usize; 2],
+        regions: usize,
+        lines: Option<usize>,
+        slice: usize,
+    ) -> Self {
+        Self::new(
+            Op::Tell,
+            &[to as u64, flag as u64],
+            &[regions, lines.unwrap_or(0), slice],
         )
     }
 
@@ -413,25 +487,41 @@ impl Job {
         )
     }
 
-    /// The scores of one of the shares of the positions, by the row's queries.
+    /// The scores of one of the shares of a slice's positions, by the row's queries, among those of the slice at `scores`.
     #[must_use]
     pub fn scan(
         [queries, choice, scores]: [u64; 3],
         piece_step: usize,
         layer: Planes,
+        slice: usize,
         [row, share, shares]: [usize; 3],
     ) -> Self {
         Self::new(
             Op::Scan,
             &[queries, choice, scores, layer.at as u64],
-            &[row, piece_step, share, shares, layer.block],
+            &[
+                row,
+                piece_step,
+                share,
+                shares,
+                layer.block,
+                slice,
+                layer.bits as usize,
+            ],
         )
+    }
+
+    /// How many of a row's scores each bin has, over two of the [`super::SHARES`] shares. The scores of a slice lie `apart` bytes from
+    /// those of the next. All rows name the first of all scores: the header says which of them are a row's.
+    #[must_use]
+    pub fn count([choice, scores]: [u64; 2], apart: usize, row: usize, pair: usize) -> Self {
+        Self::new(Op::Count, &[choice, scores], &[row, pair, apart])
     }
 
     /// Two of the [`super::SHARES`] shares of a row's scores in front of its last one.
     #[must_use]
-    pub fn mark([choice, scores]: [u64; 2], row: usize, pair: usize) -> Self {
-        Self::new(Op::Mark, &[choice, scores], &[row, pair])
+    pub fn mark([choice, scores]: [u64; 2], apart: usize, row: usize, pair: usize) -> Self {
+        Self::new(Op::Mark, &[choice, scores], &[row, pair, apart])
     }
 
     /// One side of what a row of the prediction head reads: zero the embedding, one the readout that its header names.
@@ -452,14 +542,20 @@ impl Job {
     }
 
     #[must_use]
-    pub fn settle([choice, scores]: [u64; 2], row: usize) -> Self {
-        Self::new(Op::Settle, &[choice, scores], &[row])
+    pub fn settle([choice, scores]: [u64; 2], apart: usize, row: usize) -> Self {
+        Self::new(Op::Settle, &[choice, scores], &[row, apart])
     }
 
     /// The part of a row's list that two shares have.
     #[must_use]
-    pub fn list([choice, scores]: [u64; 2], row: usize, pair: usize) -> Self {
-        Self::new(Op::List, &[choice, scores], &[row, pair])
+    pub fn list([choice, scores]: [u64; 2], apart: usize, row: usize, pair: usize) -> Self {
+        Self::new(Op::List, &[choice, scores], &[row, pair, apart])
+    }
+
+    /// A row's list by the slices that the card keeps.
+    #[must_use]
+    pub fn deal(choice: u64, row: usize) -> Self {
+        Self::new(Op::Deal, &[choice], &[row])
     }
 }
 

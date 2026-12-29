@@ -151,11 +151,12 @@ fn loaded<L: Upload, T>(
     made
 }
 
-/// The blocks of the window that a server gives a seat of this model.
-const SERVED_WINDOW: usize = 1 << 16;
+/// The positions of the window that a server gives a seat of this model.
+const SERVED_WINDOW: usize = 1 << 20;
 
-fn seats_of(seats: usize, positions: usize) -> NanoSeatPlaces {
-    let window = positions / BLOCK_POSITIONS;
+/// Seats of so many positions over a group of `ranks` cards, or over cards that have a whole cache each for one.
+pub(crate) fn seats_of(ranks: usize, seats: usize, positions: usize) -> NanoSeatPlaces {
+    let window = positions.div_ceil(block_positions(ranks));
     NanoSeatPlaces {
         seats,
         window,
@@ -171,21 +172,49 @@ fn blocks_of(places: &NanoSeatPlaces, seat: usize) -> Vec<u32> {
     blocks.collect()
 }
 
-/// The model over the first `count` cards, with seats of so many positions.
-fn group(count: usize, seats: usize, positions: usize) -> NanoGroup {
+/// The model over the first `count` cards, whose seats nobody has taken.
+pub(crate) fn sealed(count: usize, places: NanoSeatPlaces) -> NanoGroup {
     loaded(count, None, GroupLoad::open, |load, manifest, _| {
-        let places = seats_of(seats, positions);
-        let mut group = NanoGroup::new(load, manifest, places, true).unwrap();
-        for seat in 0..seats {
-            group.take(seat).unwrap();
-            group.place_seat(seat, &blocks_of(&places, seat)).unwrap();
-        }
-        group
+        NanoGroup::new(load, manifest, places, true).unwrap()
     })
 }
 
+/// The model over the first `count` cards, with seats of so many positions.
+fn group(count: usize, seats: usize, positions: usize) -> NanoGroup {
+    let places = seats_of(count, seats, positions);
+    let mut group = sealed(count, places);
+    for seat in 0..seats {
+        group.take(seat).unwrap();
+        group.place_seat(seat, &blocks_of(&places, seat)).unwrap();
+    }
+    group
+}
+
+/// The share of a card reads rows of the whole matrices even when the prompt path has never opened.
+#[test]
+#[ignore = "opens the first four cards and reads the whole MXFP4 model twice"]
+fn decode_keeps_the_same_matrices_without_a_wide_pass() {
+    let (words, _) = text();
+    let places = seats_of(4, 1, 4 * block_positions(4));
+    let answer = |wide| {
+        let mut group = loaded(4, None, GroupLoad::open, |load, manifest, _| {
+            NanoGroup::new(load, manifest, places, wide).unwrap()
+        });
+        assert_eq!(group.wide.is_some(), wide);
+        group.take(0).unwrap();
+        group.place_seat(0, &blocks_of(&places, 0)).unwrap();
+        let mut bits = Vec::new();
+        for &word in &words[..16] {
+            bits.push(next(&mut group, 0, word));
+        }
+        bits
+    };
+    let with = answer(true);
+    assert_eq!(answer(false), with);
+}
+
 /// The words of a text that another engine wrote, and where its own begin.
-fn text() -> (Vec<u32>, usize) {
+pub(crate) fn text() -> (Vec<u32>, usize) {
     text_of(tenta_test_models::path("whole/nano-group-words.txt"))
 }
 
@@ -360,7 +389,7 @@ fn a_seat_goes_on_from_a_state_that_a_prompt_kept() {
     let (words, _) = text();
     let window = 32_768;
     let mut group = group(4, 4, window);
-    let places = seats_of(4, window);
+    let places = seats_of(4, 4, window);
     let ids: Vec<_> = words.iter().map(|&token| RowToken::Id(token)).collect();
     let ids: Vec<_> = ids.iter().copied().cycle().take(20_000).collect();
     let budgets = [None, Some(std::time::Duration::ZERO)];
@@ -438,7 +467,7 @@ fn a_seat_goes_on_from_a_state_that_a_prompt_kept() {
 }
 
 /// **A seat that waited in host memory is the seat that never moved**: behind a prompt and decode rows, on other blocks and in
-/// another seat's place, after somebody else wrote its own. Every card has the same bytes of its blocks, those of the store. A
+/// another seat's place, after somebody else wrote its own. Every card has its own pieces of the blocks, those of the store. A
 /// place past the store has no effect, and the group goes on.
 #[test]
 #[ignore = "opens the first four cards and reads the whole MXFP4 model"]
@@ -446,7 +475,7 @@ fn a_seat_comes_back_from_host_memory_as_it_left() {
     let (words, _) = text();
     let window = 32_768;
     let mut group = group(4, 4, window);
-    let places = seats_of(4, window);
+    let places = seats_of(4, 4, window);
     let ids: Vec<_> = words.iter().map(|&token| RowToken::Id(token)).collect();
     let ids: Vec<_> = ids.iter().copied().cycle().take(17_000).collect();
     let card = Arc::clone(group.card(0).unwrap());
@@ -457,11 +486,11 @@ fn a_seat_comes_back_from_host_memory_as_it_left() {
                 next(&mut group, seat, token);
             }
         }
-        let blocks = (rows + steps).div_ceil(BLOCK_POSITIONS);
+        let blocks = (rows + steps).div_ceil(block_positions(4));
         let (own, mut other) = (blocks_of(&places, 1), blocks_of(&places, 3));
         other.reverse();
         let state = group.page_bytes();
-        let bytes = state + blocks * BLOCK;
+        let bytes = state + 4 * blocks * BLOCK;
         let store = Arc::new(card.alloc_pinned(4096 + bytes).unwrap());
         let out = CopyDirection::Out;
         let before = store.as_slice().to_vec();
@@ -473,11 +502,9 @@ fn a_seat_comes_back_from_host_memory_as_it_left() {
             .unwrap();
         let left = began.elapsed();
         assert!(store.as_slice()[4096..4096 + state] == group.page(1).unwrap());
-        for rank in &group.ranks {
-            for (&id, image) in own
-                .iter()
-                .zip(store.as_slice()[4096 + state..].chunks(BLOCK))
-            {
+        let pieces = store.as_slice()[4096 + state..].chunks(blocks * BLOCK);
+        for (rank, pieces) in group.ranks.iter().zip(pieces) {
+            for (&id, image) in own.iter().zip(pieces.chunks(BLOCK)) {
                 let mut held = vec![0; BLOCK];
                 let own = rank.cache.view(id as usize * BLOCK, BLOCK).unwrap();
                 own.read(&mut held).unwrap();
@@ -522,7 +549,7 @@ fn a_seat_comes_back_from_host_memory_as_it_left() {
     assert!(group.prompt(&call, &[0], budget).unwrap());
     let room = group.page_bytes() + 200 * BLOCK;
     let store = Arc::new(card.alloc_pinned(2 * room).unwrap());
-    let blocks = texts.map(|text| text.len().div_ceil(BLOCK_POSITIONS));
+    let blocks = texts.map(|text| text.len().div_ceil(block_positions(4)));
     for n in [0, 1] {
         let own = &blocks_of(&places, n + 1)[..blocks[n]];
         let out = CopyDirection::Out;
@@ -558,7 +585,9 @@ fn a_wide_prompt_is_timed() {
     let mut group = group(4, 1, window);
     let ids: Vec<_> = words.iter().map(|&token| RowToken::Id(token)).collect();
     let ids: Vec<_> = ids.iter().copied().cycle().take(window).collect();
-    for rows in [256, 512, 1024, 2048, 4096, 7168, 8192, 32_768] {
+    for rows in [
+        32, 64, 128, 256, 512, 1024, 1536, 2048, 4096, 7168, 8192, 32_768,
+    ] {
         let mut times = Vec::new();
         for _ in 0..4 {
             group.reset(0).unwrap();
@@ -672,13 +701,14 @@ fn a_pass_of_one_client_is_timed_beside_one_of_many() {
     }
 }
 
-/// The numbers of a seat's record in slot `slot`, layer by layer and head by head, from cards of so many heads.
-fn states(cards: &[(&DeviceBuffer, usize)], slot: usize) -> Vec<f32> {
+/// The numbers of a seat's record in slot `slot`, layer by layer and head by head, from cards of so many heads whose slots lie so
+/// many bytes apart.
+fn states(cards: &[(&DeviceBuffer, usize, usize)], slot: usize) -> Vec<f32> {
     let records: Vec<_> = cards
         .iter()
-        .map(|&(records, heads)| {
+        .map(|&(records, heads, stride)| {
             let mut bytes = vec![0; record_bytes(heads)];
-            let own = records.view(slot * bytes.len(), bytes.len()).unwrap();
+            let own = records.view(slot * stride, bytes.len()).unwrap();
             own.read(&mut bytes).unwrap();
             bytes
         })
@@ -686,7 +716,7 @@ fn states(cards: &[(&DeviceBuffer, usize)], slot: usize) -> Vec<f32> {
     let layers = 0..places::LAYERS - places::SPARSE;
     let rows = layers.flat_map(|layer| {
         let cards = records.iter().zip(cards);
-        cards.flat_map(move |(bytes, (_, heads))| {
+        cards.flat_map(move |(bytes, (_, heads, _))| {
             let row = heads * record_bytes(1) / (places::LAYERS - places::SPARSE);
             bytes[layer * row..][..row].as_chunks().0
         })
@@ -816,7 +846,8 @@ fn cards_with_uneven_shares_leave_the_states_of_equal_ones() {
                 kept = own.seen.take();
             }
             let slot = group.seats().unwrap().slot(0).unwrap();
-            let cards: Vec<_> = group.ranks.iter().map(|rank| (&rank.records, 6)).collect();
+            let cards = group.ranks.iter();
+            let cards: Vec<_> = cards.map(|rank| (&rank.records, 6, rank.slot)).collect();
             let behind = states(&cards, slot);
             if !wide {
                 group.reset(0).unwrap();
@@ -915,7 +946,7 @@ fn cards_with_uneven_shares_leave_the_states_of_equal_ones() {
             .own
             .iter()
             .zip(&heads)
-            .map(|(own, &n)| (&own.0, n))
+            .map(|(own, &n)| (&own.0, n, record_bytes(n)))
             .collect();
         let [whole, cut] = [0, 1].map(|slot| states(&records, slot));
         let same = whole
@@ -955,7 +986,7 @@ fn passes_that_stop_leave_the_bits_of_whole_ones_at_any_depth() {
         let most = alone.wide.most().min(PASS) / 16 * 16;
         let same = |alone: &WideAlone| {
             let own = alone.own.iter().zip(&heads);
-            let records: Vec<_> = own.map(|(own, &n)| (&own.0, n)).collect();
+            let records: Vec<_> = own.map(|(own, &n)| (&own.0, n, record_bytes(n))).collect();
             let [whole, cut] = [0, 1].map(|slot| states(&records, slot));
             let mut both = whole.iter().zip(&cut);
             assert!(whole.iter().any(|x| *x != 0.0) && whole.iter().all(|x| x.is_finite()));
@@ -1115,25 +1146,26 @@ fn the_ends_of_a_pass_take_what_is_foretold() {
 /// The wide pass of a prompt over shares of any size, with nothing that runs decode rows beside it.
 struct WideAlone {
     wide: Wide,
-    held: Vec<load::WideHeld>,
-    embeddings: Embeddings,
+    held: Vec<(Arc<[wide::WideLayer]>, [DeviceBuffer; 2])>,
+    embeddings: Arc<Embeddings>,
     /// The rows of the output matrix.
     output: Embeddings,
-    /// The records, the cache and the stream of each card.
-    own: Vec<(DeviceBuffer, DeviceBuffer, crate::driver::Stream)>,
-    blocks: usize,
+    /// The records and the cache of each card, and the bytes of a record there.
+    own: Vec<(DeviceBuffer, DeviceBuffer, usize)>,
+    places: NanoSeatPlaces,
 }
 
 impl WideAlone {
     fn open(shares: &NanoPassShares, seats: usize, positions: usize) -> Self {
-        let places = seats_of(seats, positions);
+        let ranks = shares.ranks().len();
+        let places = seats_of(ranks, seats, positions);
         // the room for the scores of a row goes by the window, which on a server is longer than any seat's blocks
         let bound = NanoSeatPlaces {
-            window: SERVED_WINDOW,
+            window: SERVED_WINDOW / block_positions(ranks),
             ..places
         };
         let mut output = Vec::new();
-        let (mut wide, held, embeddings, cards) = loaded(
+        let (wide, held, embeddings, cards) = loaded(
             shares.ranks().len(),
             Some(&mut output),
             |context, address, metadata, cards| {
@@ -1147,7 +1179,11 @@ impl WideAlone {
                     }
                 }
                 let tensors = &manifest.tensors;
-                let wide = Wide::bind(cards, shares.clone(), rows, tensors, &bound).unwrap();
+                let work = Wide::work(ranks, &bound).iter().sum();
+                let works = cards.iter().map(|card| card.alloc(work).unwrap());
+                let works = works.collect();
+                let wide = Wide::bind(cards, works, shares.clone(), rows, tensors, &bound);
+                let wide = wide.unwrap();
                 (wide, held, embeddings, cards.to_vec())
             },
         );
@@ -1161,20 +1197,19 @@ impl WideAlone {
                 // one more, for a pass whose state nobody goes on from
                 zeroed(card, (seats + 1) * record_bytes(share.heads.len())),
                 zeroed(card, places.blocks * BLOCK),
-                card.create_stream(StreamKind::blocking()).unwrap(),
+                record_bytes(share.heads.len()),
             )
         });
         let own = own.collect();
-        for seat in 0..seats {
-            wide.place_seat(seat, &blocks_of(&places, seat)).unwrap();
-        }
+        let held = held.into_iter();
+        let held = held.map(|(layers, buffers)| (layers.into(), buffers));
         Self {
             wide,
-            held,
-            embeddings,
+            held: held.collect(),
+            embeddings: Arc::new(embeddings),
             output: Embeddings::of_rows(output, 34 * WIDTH / 32),
             own,
-            blocks: places.blocks,
+            places,
         }
     }
 
@@ -1194,31 +1229,30 @@ impl WideAlone {
         tokens: &[u32],
         budget: Option<std::time::Duration>,
     ) -> Vec<std::time::Duration> {
-        let cards = self.held.iter().zip(&self.own);
-        let cards = cards.map(|((layers, _), (records, cache, stream))| WideCard {
-            layers,
-            records,
-            cache,
-            stream,
-        });
-        let cards: Vec<_> = cards.collect();
-        let run = WideRun {
-            keeps: None,
-            seat: slots[0],
-            first,
-            tokens: tokens.to_vec(),
-            from: slots[0],
-            to: slots[1],
-            left: Vec::new(),
-        };
         let mut calls = Vec::new();
         loop {
+            let cards = self.held.iter().zip(&self.own);
+            let cards = cards.map(|((layers, _), (records, cache, slot))| WideCard {
+                layers: Arc::clone(layers),
+                records: records.alias(0, records.len()).unwrap(),
+                slot: *slot,
+                cache: cache.alias(0, cache.len()).unwrap(),
+            });
+            let cards: Vec<_> = cards.collect();
+            let run = WideRun {
+                keeps: None,
+                seat: slots[0],
+                first,
+                tokens: tokens.to_vec(),
+                blocks: blocks_of(&self.places, slots[0]),
+                from: slots[0],
+                to: slots[1],
+                left: Vec::new(),
+            };
             let began = Instant::now();
             let until = budget.map(|budget| began + budget);
-            let given = (&cards[..], &self.embeddings, None);
-            let ended = self
-                .wide
-                .pass(given, std::slice::from_ref(&run), self.blocks, until);
+            let given = (cards, &self.embeddings, None);
+            let ended = self.wide.pass(given, vec![run], until);
             calls.push(began.elapsed());
             if ended.unwrap() {
                 return calls;
@@ -1313,7 +1347,7 @@ fn the_loss_of_a_prompt_pass_stays_near_that_of_exact_rows() {
         Some(&mut output),
         GroupLoad::open,
         |load, manifest, _| {
-            let places = seats_of(1, positions);
+            let places = seats_of(4, 1, positions);
             let mut group = NanoGroup::new(load, manifest, places, true).unwrap();
             group.take(0).unwrap();
             group.place_seat(0, &blocks_of(&places, 0)).unwrap();
@@ -1414,7 +1448,7 @@ fn rows_of_a_span(
     mut then: impl FnMut(usize, usize, u32, Vec<f32>),
 ) {
     let rows = texts.iter().map(Vec::len).max().unwrap();
-    let places = seats_of(1, rows.next_multiple_of(BLOCK_POSITIONS));
+    let places = seats_of(1, 1, rows.next_multiple_of(BLOCK_POSITIONS));
     let mut span = loaded(
         4,
         None,
@@ -1489,7 +1523,7 @@ fn another_order_of_equal_shares_moves_rows_by_rounding_alone() {
     let mut output = Vec::new();
     let open = GroupLoad::open;
     let mut group = loaded(4, Some(&mut output), open, |load, manifest, _| {
-        let places = seats_of(1, positions);
+        let places = seats_of(4, 1, positions);
         let mut group = NanoGroup::new(load, manifest, places, true).unwrap();
         group.take(0).unwrap();
         group.place_seat(0, &blocks_of(&places, 0)).unwrap();
@@ -1689,7 +1723,7 @@ fn every_row_leaves_the_head_what_the_output_matrix_reads() {
         Some(&mut output),
         GroupLoad::open,
         |load, manifest, _| {
-            let places = seats_of(2, places::ATTENDED);
+            let places = seats_of(4, 2, places::ATTENDED);
             let mut group = NanoGroup::new(load, manifest, places, true).unwrap();
             for seat in 0..2 {
                 group.take(seat).unwrap();
@@ -1884,6 +1918,99 @@ fn rows_that_choose_their_positions_have_the_same_bits_alone_and_together() {
     }
 }
 
+/// Rows whose scores do not fit together have the same bits in passes behind one another: runs of a verify, which are cut inside,
+/// rounds that are queued and rows of a prompt that takes a decode row's jobs.
+#[test]
+#[ignore = "opens as many cards as a group has here and reads the whole MXFP4 model"]
+fn rows_whose_scores_take_turns_have_the_same_bits() {
+    const LENGTH: usize = 5000;
+    const RUNS: [usize; 4] = [1, 7, 3, 5];
+    let driver = Driver::load().unwrap();
+    let count = [4, 2, 1]
+        .into_iter()
+        .find(|&count| driver.open(count as u32 - 1).is_ok());
+    let (words, _) = text();
+    let mut group = group(count.unwrap(), RUNS.len(), 12_288);
+    let word = |position: usize| words[position % words.len()];
+    let ids: Vec<_> = (0..LENGTH).map(|at| RowToken::Id(word(at))).collect();
+    let more: Vec<_> = (0..40).map(|at| RowToken::Id(word(at))).collect();
+    let run: Vec<_> = (LENGTH..LENGTH + 8).map(word).collect();
+    let whole = group.places.seen.lines;
+    // room for two rows, then for one
+    let two = 2 * places::score_lines(LENGTH + 64);
+    let mut answers = Vec::new();
+    for (lines, replay) in [
+        (whole, false),
+        (two, false),
+        (two - 1, false),
+        (two - 1, true),
+    ] {
+        group.places.seen.lines = lines;
+        let mut own = Vec::new();
+        for seat in 0..RUNS.len() {
+            own.extend(read(&mut group, seat, &[&ids], None));
+        }
+        let runs = RUNS.iter().enumerate();
+        let runs = runs.map(|(seat, &rows)| SpanRun {
+            seat,
+            position: LENGTH,
+            tokens: &run[..rows],
+        });
+        // Force cuts inside both a verification and its replay when no optional slots fit.
+        if replay {
+            group.lends(0);
+            group.trim().unwrap();
+        }
+        let before = group.again.rows;
+        own.extend(group.verify(&runs.collect::<Vec<_>>()).unwrap());
+        let keeps: Vec<_> = RUNS.into_iter().enumerate().collect();
+        group.keep(&keeps).unwrap();
+        if replay {
+            assert_eq!(group.again.rows - before, 7 + 3 + 5);
+        }
+        // two passes are as many as a round of this window has room for in host memory
+        if lines >= two && group.chains() {
+            for round in 0..2 {
+                let rows = (0..RUNS.len()).map(|seat| SpanRow {
+                    seat,
+                    position: group.position(seat),
+                    token: match round {
+                        0 => SpanToken::Id(word(seat)),
+                        _ => SpanToken::Picked(seat as u32),
+                    },
+                });
+                let rows: Vec<_> = rows.collect();
+                group.submit(&rows, &[], round).unwrap();
+            }
+            for round in 0..2 {
+                own.extend(group.collect(round).unwrap());
+            }
+        } else {
+            let rows = (0..RUNS.len()).map(|seat| decode_row(&group, seat, word(seat)));
+            let rows: Vec<_> = rows.collect();
+            let picks = group.step(&rows).unwrap();
+            let rows = picks.iter().enumerate();
+            let rows = rows.map(|(seat, pick)| decode_row(&group, seat, pick[0]));
+            let rows: Vec<_> = rows.collect();
+            own.extend(picks);
+            own.extend(group.step(&rows).unwrap());
+        }
+        let wide = group.wide.take();
+        let chunks = [1, 2].map(|seat| SeatRows {
+            seat,
+            tokens: &more,
+        });
+        while group.prompt(&chunks, &[0, 1], None).unwrap() {}
+        own.extend(group.prompt_picks().unwrap());
+        group.wide = wide;
+        assert!(own.iter().all(|pick| pick[0] != u32::MAX));
+        answers.push(own);
+    }
+    assert_eq!(answers[0], answers[1], "two rows a pass");
+    assert_eq!(answers[0], answers[2], "a row a pass");
+    assert_eq!(answers[0], answers[3], "a row a pass without spare slots");
+}
+
 /// A diagnostic for a look at a pass's inside: what every card's work holds behind the stages that `nano-group-stages.txt`
 /// names, each from a run of its own of the position it names, and the times of every job of a pass, as files in the
 /// folder of temporary files.
@@ -1940,8 +2067,7 @@ fn the_inside_of_a_pass_is_written() {
         let count = group.ranks[0].passes[&rows].count;
         // the first card's jobs, and where its stages end
         let pass = &group.ranks[0].passes[&rows];
-        let mut jobs = vec![0; pass.count * JOB];
-        pass.jobs.read(&mut jobs).unwrap();
+        let jobs = pass.jobs();
         std::fs::write(folder.join(format!("group-jobs-{rows}.bin")), jobs).unwrap();
         let ends: Vec<_> = pass.ends.iter().map(usize::to_string).collect();
         std::fs::write(
@@ -1979,6 +2105,7 @@ fn the_inside_of_a_pass_is_written() {
 /// Print what a pass of `rows` rows of each of `seats` seats takes behind a prompt of `length`, and by what its jobs do: how
 /// much later the last job of each stage ends than everything before it, and what the blocks were busy with.
 fn time_stages(group: &mut NanoGroup, words: &[u32], seats: usize, length: usize, rows: usize) {
+    use crate::emitter::kernels::nano_chain::JOB;
     use crate::emitter::kernels::nano_chain::{TIMES, nano_chain_timed};
     const TURNS: usize = 40;
     let modules = ModuleMap::new();
@@ -1992,15 +2119,14 @@ fn time_stages(group: &mut NanoGroup, words: &[u32], seats: usize, length: usize
             let chain = modules.load(&card, &kernel.descriptor, &kernel.image);
             rank.timed = Some((chain.unwrap(), card.alloc(count * TIMES).unwrap()));
         }
-        let runs: Vec<_> = (0..seats)
-            .map(|seat| SpanRun {
-                seat,
-                position: length,
-                tokens: &words[seat..seat + rows],
-            })
-            .collect();
         let began = Instant::now();
         for _ in 0..TURNS {
+            let runs = (0..seats).map(|seat| SpanRun {
+                seat,
+                position: group.position(seat),
+                tokens: &words[seat..seat + rows],
+            });
+            let runs: Vec<_> = runs.collect();
             group.verify(&runs).unwrap();
             for seat in 0..seats {
                 group.drop_run(seat);
@@ -2012,8 +2138,7 @@ fn time_stages(group: &mut NanoGroup, words: &[u32], seats: usize, length: usize
         "{seats} seats of {rows} rows behind {length}: {each:.3?} ms a pass, plain and timed"
     );
     let pass = &group.ranks[0].passes[&all];
-    let mut jobs = vec![0; pass.count * JOB];
-    pass.jobs.read(&mut jobs).unwrap();
+    let jobs = pass.jobs();
     let (count, ends) = (pass.count, pass.ends.clone());
     for rank in &mut group.ranks {
         let (_, buffer) = rank.timed.take().unwrap();
@@ -2026,7 +2151,7 @@ fn time_stages(group: &mut NanoGroup, words: &[u32], seats: usize, length: usize
             .map(|own| [0, 1, 2, 3].map(|n| u64::from_le_bytes(own.as_chunks().0[n])))
             .collect();
         // by kind: how much the pass grew behind its stages, and its blocks' busy time
-        let mut kinds = [[0_u64; 2]; 20];
+        let mut kinds = [[0_u64; 2]; 32];
         let mut first = 0;
         // jobs that a pass leaves out have no times
         let begins = times.iter().map(|own| own[0]).filter(|&at| at > 0);
@@ -2098,8 +2223,7 @@ fn a_card_builds_the_programs_of_a_group() {
     let modules = ModuleMap::new();
     let kernels = [
         nano_chain(target).unwrap(),
-        nano_chain_arrange(target, false).unwrap(),
-        nano_chain_arrange(target, true).unwrap(),
+        nano_chain_arrange(target).unwrap(),
     ];
     for kernel in &kernels {
         let text = std::env::temp_dir().join(format!("{}.ptx", kernel.descriptor.name));
@@ -2119,7 +2243,7 @@ fn rounds_behind_one_another_have_the_picks_of_rounds_alone() {
     const SEATS: usize = 40;
     const TURNS: usize = 12;
     let (words, _) = text();
-    let mut group = group(4, SEATS, 4 * BLOCK_POSITIONS);
+    let mut group = group(4, SEATS, 4 * block_positions(4));
     assert!(group.chains(), "the cards wait for no word of the host");
     let begins = |group: &mut NanoGroup| {
         for seat in 0..SEATS {
@@ -2219,8 +2343,9 @@ fn rounds_behind_one_another_have_the_picks_of_rounds_alone() {
     }
     // blocks that are named while the round before runs: the host waits for no card, and the rounds have the same picks
     const NAMED: usize = 32;
-    const LONG: usize = 2 * BLOCK_POSITIONS + 2;
-    let places = seats_of(SEATS, 4 * BLOCK_POSITIONS);
+    const BLOCK: usize = block_positions(4);
+    const LONG: usize = 2 * BLOCK + 2;
+    let places = seats_of(4, SEATS, 4 * BLOCK);
     let first: Vec<_> = words[..NAMED]
         .iter()
         .map(|&word| SpanToken::Id(word))
@@ -2238,10 +2363,10 @@ fn rounds_behind_one_another_have_the_picks_of_rounds_alone() {
             group.place_seat(seat, named).unwrap();
         }
         for turn in 0..LONG {
-            if late == 1 && turn > 0 && turn.is_multiple_of(BLOCK_POSITIONS) {
+            if late == 1 && turn > 0 && turn.is_multiple_of(BLOCK) {
                 for seat in 0..NAMED {
                     let own = blocks_of(&places, seat);
-                    let named = &own[..=turn / BLOCK_POSITIONS];
+                    let named = &own[..=turn / BLOCK];
                     group.place_seat(seat, named).unwrap();
                 }
                 assert!(!group.all_done().unwrap(), "a name waited for a round");
@@ -2338,7 +2463,9 @@ fn a_group_that_is_loaded_again_leaves_the_cards_the_same_memory() {
 fn a_call_that_stands_answers_its_own_scores_behind_rounds_and_verifies() {
     const BESIDE: usize = 33;
     let (words, _) = text();
-    let mut group = group(4, BESIDE + 2, 4 * BLOCK_POSITIONS);
+    let places = seats_of(4, BESIDE + 2, 4 * block_positions(4));
+    let mut group = group(4, BESIDE + 2, 4 * block_positions(4));
+    a_cut_seat_leaves_its_prompt(&mut group, &blocks_of(&places, 0), &words);
     // every row of the prompt is a decode row, so that a pass ends with a chunk
     group.wide = None;
     let chunks: [Vec<_>; 2] = [0, 40].map(|at| {
@@ -2388,14 +2515,423 @@ fn a_call_that_stands_answers_its_own_scores_behind_rounds_and_verifies() {
     }
 }
 
+/// **A run whose states found no memory is the run that had a slot a row.** Seats verify in rounds, more of them than passes
+/// have slots for, and keep none, some or all of their rows, neighbours in one commit and in the next: once with a slot behind
+/// every row, and once with none, where the kept rows run again. The picks, the scores, the states, the cache rows and what the
+/// rows leave for the head are the same bits round by round, and so are the rows and a prompt that the seats go on with.
+#[test]
+#[ignore = "opens the first four cards and reads the whole MXFP4 model and the pinned drafter"]
+fn rows_that_run_again_leave_the_bits_of_rows_with_slots() {
+    use tenta_pool_runtime::head_drafts::HeadSeat;
+    use tenta_serving::dflash::{CATALOGUE, SERVING_NEMOCHONK_MTP, drafter_by_id};
+    const SEATS: usize = 20;
+    const ROUNDS: usize = 12;
+    /// The seat whose rows leave something for the head.
+    const DRAFTS: usize = 3;
+    let entry = drafter_by_id(CATALOGUE, SERVING_NEMOCHONK_MTP).unwrap();
+    let place = format!("drafters/{SERVING_NEMOCHONK_MTP}");
+    let place = std::path::Path::new(tenta_test_models::cached(&place));
+    let image = tenta_serving::mtp::NanoMtpImage::load_pinned(entry, place).unwrap();
+    let (words, _) = text();
+    let window = 2 * block_positions(4);
+    let places = seats_of(4, SEATS, window);
+    let mut group = group(4, SEATS, window);
+    group.attach_head(&image.head, &image.bytes).unwrap();
+    let joined = group.drafts_mut().unwrap();
+    assert!(joined.joins(DRAFTS, &mut HeadSeat::default()));
+    let word = |seat: usize, position: usize| words[(97 * seat + position) % words.len()];
+    // a run has one to five rows, of which the seat keeps none, some or all
+    let tries = |seat: usize, round: usize| 1 + (seat + round) % 5;
+    let keeps = |seat: usize, round: usize| match (tries(seat, round), (2 * seat + round) % 3) {
+        (1, _) => 1,
+        (_, 0) => 0,
+        (rows, 1) => rows - 1,
+        (rows, _) => rows,
+    };
+    let round_of = |group: &mut NanoGroup, round: usize| {
+        let given = group.drafts_mut().unwrap();
+        let given_rows = given.readouts(tries(DRAFTS, round), 0);
+        assert_eq!(given_rows.len(), tries(DRAFTS, round));
+        given.leave(DRAFTS, given_rows.clone());
+        let tokens: Vec<Vec<_>> = (0..SEATS)
+            .map(|seat| {
+                let first = group.position(seat);
+                let rows = first..first + tries(seat, round);
+                rows.map(|position| word(seat, position)).collect()
+            })
+            .collect();
+        let runs = tokens.iter().enumerate().map(|(seat, tokens)| SpanRun {
+            seat,
+            position: group.position(seat),
+            tokens,
+        });
+        let runs: Vec<_> = runs.collect();
+        (group.verify(&runs).unwrap(), given_rows)
+    };
+    let left = |group: &NanoGroup, given: &[crate::nano_arena::Readout]| {
+        let head = group.head.as_ref().unwrap();
+        let mut all = Vec::new();
+        for (rank, given) in (0..4).flat_map(|rank| given.iter().map(move |own| (rank, own))) {
+            let mut bytes = vec![0; WIDTH * 4];
+            let place = head.places(rank, given.at(), 1).unwrap();
+            place.read(&mut bytes).unwrap();
+            all.push(bytes);
+        }
+        all
+    };
+    // what a round leaves of each seat: its position, its state and the rows of its cache on every card
+    let stands = |group: &NanoGroup| {
+        group.idle().unwrap();
+        let seats = (0..SEATS).map(|seat| {
+            let position = group.position(seat);
+            let mut bytes = Vec::new();
+            let blocks = blocks_of(&places, seat);
+            for rank in &group.ranks {
+                for &block in &blocks[..position.div_ceil(block_positions(4))] {
+                    let mut own = vec![0; BLOCK];
+                    let place = rank.cache.view(block as usize * BLOCK, BLOCK).unwrap();
+                    place.read(&mut own).unwrap();
+                    bytes.extend(own);
+                }
+            }
+            (position, group.page(seat).unwrap(), bytes)
+        });
+        seats.collect::<Vec<_>>()
+    };
+    let mut sides = Vec::new();
+    for slots in [true, false] {
+        for seat in 0..SEATS {
+            group.reset(seat).unwrap();
+        }
+        // a call gives few slots memory, so that a round has them all behind some calls
+        group.lends(if slots { u64::MAX } else { 0 });
+        if slots {
+            for _ in 0..8 {
+                round_of(&mut group, 4);
+                (0..SEATS).for_each(|seat| group.drop_run(seat));
+                (0..SEATS).for_each(|seat| group.reset(seat).unwrap());
+            }
+        } else {
+            group.trim().unwrap();
+        }
+        // whole blocks are compared, so the rows that nobody has written are alike on both sides
+        group.idle().unwrap();
+        for rank in &group.ranks {
+            let all = places.blocks * BLOCK;
+            rank.cache.view(0, all).unwrap().fill(0).unwrap();
+        }
+        let before = group.again.rows;
+        let (mut answers, mut owed, mut took) = (Vec::new(), 0, 0.);
+        for round in 0..ROUNDS {
+            let began = Instant::now();
+            let (picks, given) = round_of(&mut group, round);
+            took += began.elapsed().as_secs_f64() * 1e3;
+            let scores = [0, picks.len() - 1].map(|row| group.scores(row).unwrap());
+            let of_head = left(&group, &given);
+            let commits = (0..SEATS).map(|seat| (seat, keeps(seat, round)));
+            let commits: Vec<_> = commits
+                .filter(|&(seat, _)| tries(seat, round) > 1)
+                .collect();
+            let kept = commits.iter().map(|own| own.1 as u64);
+            owed += if slots { 0 } else { kept.sum::<u64>() };
+            // half of the seats in a commit of their own, neighbours in both
+            let (even, odd): (Vec<_>, Vec<_>) = commits.into_iter().partition(|own| own.0 % 2 == 0);
+            let began = Instant::now();
+            group.keep(&even).unwrap();
+            group.keep(&odd).unwrap();
+            took += began.elapsed().as_secs_f64() * 1e3;
+            assert_eq!(
+                of_head,
+                left(&group, &given),
+                "round {round}: rows for the head"
+            );
+            answers.push((picks, scores, of_head, stands(&group)));
+        }
+        assert_eq!(group.again.rows - before, owed, "rows that ran again");
+        eprintln!(
+            "slots {slots}: {owed} rows again, {:.2} ms a round with its commits",
+            took / ROUNDS as f64
+        );
+        // the seats go on: a row each, then a prompt
+        let rows =
+            (0..SEATS).map(|seat| decode_row(&group, seat, word(seat, group.position(seat))));
+        let rows: Vec<_> = rows.collect();
+        let steps = group.step(&rows).unwrap();
+        let ids: Vec<_> = words[..20]
+            .iter()
+            .map(|&token| RowToken::Id(token))
+            .collect();
+        let chunks = [4, 5].map(|seat| SeatRows { seat, tokens: &ids });
+        assert!(!group.prompt(&chunks, &[0, 1], None).unwrap());
+        let prompts = group.prompt_picks().unwrap();
+        sides.push((answers, steps, prompts, stands(&group)));
+    }
+    let [slots, again] = [&sides[0], &sides[1]];
+    for (round, (slots, again)) in slots.0.iter().zip(&again.0).enumerate() {
+        assert_eq!(slots.0, again.0, "round {round}: picks");
+        assert!(slots.1 == again.1, "round {round}: scores");
+        assert!(slots.2 == again.2, "round {round}: rows for the head");
+        for (seat, (slots, again)) in slots.3.iter().zip(&again.3).enumerate() {
+            let same = (slots.0 == again.0, slots.1 == again.1, slots.2 == again.2);
+            assert_eq!(same, (true, true, true), "round {round}, seat {seat}");
+        }
+    }
+    assert_eq!(
+        (&slots.1, &slots.2),
+        (&again.1, &again.2),
+        "rows behind the rounds"
+    );
+    assert!(slots.3 == again.3, "states behind the rounds");
+}
+
+/// **Prompts in a room that holds few of them have the bits of prompts in a whole one**: three of them behind texts of their own in
+/// one call, which run as one pass, as passes of the seats that fit, and in a room that grows while a pass stands in it.
+#[test]
+#[ignore = "opens the first four cards and reads the whole MXFP4 model"]
+fn a_small_room_leaves_the_bits_of_a_whole_one() {
+    const BEHIND: [usize; 3] = [4096, 9000, 2048];
+    const ROWS: [usize; 3] = [2100, 1900, 700];
+    let (words, _) = text();
+    let ids = words.iter().map(|&token| RowToken::Id(token));
+    let ids: Vec<_> = ids.cycle().take(16_384).collect();
+    // The full room is capped at one seat's window. Leave room for all three
+    // prefixes after rounding both sizes to whole device granules.
+    let mut group = group(4, BEHIND.len(), 24_576);
+    let whole = group.prompt_room()[0];
+    let part = |seat: usize, rows: Range<usize>| SeatRows {
+        seat,
+        tokens: &ids[701 * seat..][rows],
+    };
+    let call: Vec<_> = (0..BEHIND.len())
+        .map(|seat| part(seat, BEHIND[seat]..BEHIND[seat] + ROWS[seat]))
+        .collect();
+    let scored = [0, 1, 2];
+    let lengths = scored.map(|seat| BEHIND[seat] + ROWS[seat]);
+    let longest = group.prompt_room_bytes(&[lengths[1]]);
+    let together = group.prompt_room_bytes(&lengths);
+    assert!(0 < longest && longest < together && together <= whole);
+    let mut answers = Vec::new();
+    for (room, lent) in [(whole, u64::MAX), (longest, 0), (longest, u64::MAX), (0, 0)] {
+        for (seat, &behind) in BEHIND.iter().enumerate() {
+            group.reset(seat).unwrap();
+            assert!(!group.prompt(&[part(seat, 0..behind)], &[], None).unwrap());
+            group.prompt_picks().unwrap();
+        }
+        assert!(group.size_prompt_room(room).unwrap());
+        assert_eq!(group.prompt_room(), [room, 0]);
+        group.lends(lent);
+        let began = Instant::now();
+        let budget = Some(std::time::Duration::ZERO);
+        let mut stops = 0;
+        while group.prompt(&call, &scored, budget).unwrap() {
+            stops += 1;
+            let [mapped, stands] = group.prompt_room();
+            assert!(stands == 0 || stands == mapped);
+            // a promise that comes meanwhile may ask for more of it, and none for less than the pass has
+            if stands > 0 && lent == 0 {
+                assert!(group.size_prompt_room(0).is_err());
+                assert!(
+                    group
+                        .size_prompt_room(whole.min(mapped + (2 << 20)))
+                        .unwrap()
+                );
+            }
+        }
+        eprintln!(
+            "room {room}, lent {}: {stops} stops, {:?}",
+            lent > 0,
+            began.elapsed()
+        );
+        let picks = group.prompt_picks().unwrap();
+        let scores = scored.map(|row| group.scores(row).unwrap());
+        let pages = scored.map(|seat| group.page(seat).unwrap());
+        answers.push((picks, scores, pages));
+    }
+    for (index, other) in answers.iter().enumerate().skip(1) {
+        assert_eq!(answers[0].0, other.0, "picks of way {index}");
+        assert!(answers[0].1 == other.1, "scores of way {index}");
+        assert!(answers[0].2 == other.2, "states of way {index}");
+    }
+}
+
+/// **A copy between ranges that were mapped in pieces has the bits and the rate of one between allocations**: every card sends its
+/// quarter to the others over the edges of the pieces, one pair both ways and all twelve ways at once, while a range grows.
+#[test]
+#[ignore = "opens the first four cards"]
+fn cards_copy_into_ranges_mapped_in_pieces() {
+    const REGION: usize = 32 << 20;
+    const PIECE: usize = 22 << 20;
+    const ROUNDS: usize = 8;
+    let driver = Driver::load().unwrap();
+    let cards: Vec<_> = (0..4).map(|own| driver.open(own).unwrap()).collect();
+    for (own, card) in cards.iter().enumerate() {
+        for (_, peer) in cards.iter().enumerate().filter(|(other, _)| *other != own) {
+            card.enable_peer_access(peer).unwrap();
+        }
+    }
+    let bytes = cards.len() * REGION;
+    let open = |card: &Arc<Card>| {
+        let mut map = card.reserve_growable(bytes + PIECE, 2 << 20).unwrap();
+        map.open_to(&cards);
+        for at in (0..bytes).step_by(PIECE) {
+            map.map(at, PIECE.min(bytes - at)).unwrap();
+        }
+        map
+    };
+    let mut maps: Vec<_> = cards.iter().map(open).collect();
+    let ranges: Vec<_> = maps.iter().map(|map| map.buffer()).collect();
+    let plain: Vec<_> = cards
+        .iter()
+        .map(|card| card.alloc(bytes).unwrap())
+        .collect();
+    let text = |card: usize| -> Vec<u8> {
+        let words = 0..REGION as u32 / 4;
+        let words = words.map(|word| word.wrapping_mul(0x9e37_79b9) ^ card as u32);
+        words.flat_map(u32::to_le_bytes).collect()
+    };
+    let texts: Vec<_> = (0..cards.len()).map(text).collect();
+    let all = (0..4).flat_map(|from| (0..4).map(move |to| (from, to)));
+    let all: Vec<_> = all.filter(|(from, to)| from != to).collect();
+    for (name, rooms) in [("range", &ranges), ("allocation", &plain)] {
+        for ways in [
+            &[(0, 1)][..],
+            &[(0, 1), (1, 0)],
+            &[(2, 3), (3, 2)],
+            &all[..],
+        ] {
+            for (own, room) in rooms.iter().enumerate() {
+                room.view(0, bytes).unwrap().fill(0).unwrap();
+                let region = room.view(own * REGION, REGION).unwrap();
+                region.write(&texts[own]).unwrap();
+                cards[own].synchronize().unwrap();
+            }
+            let stream = |&(from, _): &(usize, usize)| wide::exchange_stream(&cards[from]).unwrap();
+            let streams: Vec<_> = ways.iter().map(stream).collect();
+            let began = Instant::now();
+            for _ in 0..ROUNDS {
+                for (&(from, to), stream) in ways.iter().zip(&streams) {
+                    let part = |room: &DeviceBuffer| room.alias(from * REGION, REGION).unwrap();
+                    let (source, target) = (part(&rooms[from]), part(&rooms[to]));
+                    target.copy_from_async(&source, REGION, stream).unwrap();
+                }
+            }
+            let grows = name == "range" && ways.len() == all.len();
+            if grows {
+                for map in &mut maps {
+                    map.map(bytes, PIECE).unwrap();
+                }
+            }
+            for stream in &streams {
+                stream.synchronize().unwrap();
+            }
+            let rate = (ROUNDS * ways.len() * REGION) as f64 / began.elapsed().as_secs_f64() / 1e9;
+            let grew = if grows { ", growing" } else { "" };
+            eprintln!("{name}, {} ways{grew}: {rate:.1} GB/s together", ways.len());
+            for &(from, to) in ways {
+                let mut own = vec![0; REGION];
+                let region = rooms[to].view(from * REGION, REGION).unwrap();
+                region.read(&mut own).unwrap();
+                assert!(own == texts[from], "{name}, card {from} to {to}");
+            }
+        }
+    }
+}
+
+/// A slot gets memory on every card or on none, whichever card has no room for it, and a slot that went and came back leaves its
+/// neighbours as they were.
+#[test]
+#[ignore = "opens the first four cards"]
+fn a_slot_has_memory_on_every_card_or_on_none() {
+    use tenta_pool_runtime::state_slots::SlotMemory;
+    const SLOTS: usize = 6;
+    let driver = Driver::load().unwrap();
+    for count in [1, 2, 4] {
+        let cards: Vec<_> = (0..count).map(|n| driver.open(n).unwrap()).collect();
+        for short in 0..cards.len() {
+            let mut records = records::SlotRanges::open(&cards, SLOTS).unwrap();
+            let slot = records.slot();
+            let ledgers = cards
+                .iter()
+                .map(|_| tenta_cache::device_ledger::DeviceLedger::new());
+            let ledgers: Vec<_> = ledgers.collect();
+            let accounts = ledgers.iter().enumerate().map(|(card, ledger)| {
+                let slots = if card == short { 3 } else { SLOTS };
+                let granule = cards[card].growable_granule().unwrap();
+                Arc::new(
+                    ledger
+                        .account((slots * slot) as u64, granule as u64)
+                        .unwrap(),
+                )
+            });
+            records.attach(&accounts.collect::<Vec<_>>()).unwrap();
+            let maps = |records: &mut records::SlotRanges, own| records.map_slot(own).unwrap();
+            assert!([0, 2, 5].into_iter().all(|own| maps(&mut records, own)));
+            assert!(
+                !maps(&mut records, 1),
+                "{count} cards, card {short} is full"
+            );
+            for ledger in &ledgers {
+                assert_eq!(ledger.backed(), 3 * slot as u64);
+            }
+            let write = |records: &records::SlotRanges, own: usize, byte| {
+                for rank in 0..cards.len() {
+                    let all = records.buffer(rank).unwrap();
+                    all.view(own * slot, slot).unwrap().fill(byte).unwrap();
+                }
+            };
+            for (own, byte) in [(0, 1), (2, 2), (5, 5)] {
+                write(&records, own, byte);
+            }
+            records.unmap_slot(2).unwrap();
+            assert!(maps(&mut records, 1));
+            write(&records, 1, 9);
+            for rank in 0..cards.len() {
+                let all = records.buffer(rank).unwrap();
+                for (own, byte) in [(0, 1), (1, 9), (5, 5)] {
+                    let mut bytes = vec![0; slot];
+                    all.view(own * slot, slot)
+                        .unwrap()
+                        .read(&mut bytes)
+                        .unwrap();
+                    assert!(bytes.iter().all(|&own| own == byte), "slot {own}");
+                }
+            }
+        }
+    }
+}
+
+/// A seat that loses blocks while its own wide pass stands leaves the call, whose layers have gathered what lay in them: with the
+/// blocks back the prompt begins anew and has the picks of one that never stopped.
+fn a_cut_seat_leaves_its_prompt(group: &mut NanoGroup, blocks: &[u32], words: &[u32]) {
+    let ids = words.iter().cycle().take(3 * block_positions(4));
+    let ids: Vec<_> = ids.map(|&word| RowToken::Id(word)).collect();
+    let whole = read(group, 0, &[&ids], None);
+    group.reset(0).unwrap();
+    let call = [SeatRows {
+        seat: 0,
+        tokens: &ids,
+    }];
+    let budget = std::time::Duration::from_nanos(1);
+    assert!(group.wide.is_some() && group.prompt(&call, &[0], Some(budget)).unwrap());
+    group.place_seat(0, blocks).unwrap();
+    assert!(group.reads(0), "the same blocks ended the call");
+    group.place_seat(0, &blocks[..1]).unwrap();
+    assert!(
+        !group.reads(0),
+        "the call went on over blocks that are gone"
+    );
+    group.place_seat(0, blocks).unwrap();
+    assert_eq!(whole, read(group, 0, &[&ids], Some(budget)));
+}
+
 /// A pass that fails ends the group: nobody goes on with its prompt, its round or a page of its states, no card has work on its way
 /// then, and what waits for the host's word got it.
 #[test]
 #[ignore = "opens the first four cards and reads the whole MXFP4 model"]
 fn a_pass_that_fails_ends_the_group() {
     let (words, _) = text();
-    let places = seats_of(3, 4 * BLOCK_POSITIONS);
-    let mut group = group(4, 3, 4 * BLOCK_POSITIONS);
+    let places = seats_of(4, 3, 4 * block_positions(4));
+    let mut group = group(4, 3, 4 * block_positions(4));
     // a wide pass with layers of it on their way
     let tokens: Vec<_> = words[..40].iter().map(|&word| RowToken::Id(word)).collect();
     let call = [SeatRows {
@@ -2454,7 +2990,7 @@ fn a_pass_that_fails_ends_the_group() {
         again(&mut group);
         group.place_seat(1, &own).unwrap();
         // a seat that only some cards brought back is no seat
-        let bytes = group.page_bytes() + own.len() * BLOCK;
+        let bytes = group.page_bytes() + own.len() * group.ranks.len() * BLOCK;
         let store = Arc::new(group.card(0).unwrap().alloc_pinned(bytes).unwrap());
         for way in [CopyDirection::Out, CopyDirection::In] {
             group.ranks[card].refused.set(true);
@@ -2479,7 +3015,7 @@ fn a_wide_pass_that_fails_is_told_as_a_lost_group() {
     let ids: Vec<_> = ids.iter().copied().cycle().take(5000).collect();
     let mut group = group(4, 2, 2 * 4096);
     let whole = read(&mut group, 0, &[&ids], None);
-    for layer in [0, 1, 17, places::LAYERS - 1] {
+    for (card, layer) in [(0, 0), (1, 1), (2, 17), (3, places::LAYERS - 1)] {
         // a pass of many rows, and one whose rows are the first card's alone
         for rows in [5000, 1] {
             let call = [SeatRows {
@@ -2488,10 +3024,13 @@ fn a_wide_pass_that_fails_is_told_as_a_lost_group() {
             }];
             group.reset(0).unwrap();
             assert!(group.lost().is_none());
-            group.wide.as_mut().unwrap().refused = Some(layer);
+            group.wide.as_mut().unwrap().refused = Some([card, layer]);
             let failed = group.prompt(&call, &[], None).unwrap_err().0;
             assert!(failed.contains("a test refused"), "{failed}");
-            assert!(group.lost().is_some(), "layer {layer} rows {rows}");
+            assert!(
+                group.lost().is_some(),
+                "card {card} layer {layer} rows {rows}"
+            );
             let next = [SeatRows {
                 seat: 1,
                 tokens: &ids[..rows],

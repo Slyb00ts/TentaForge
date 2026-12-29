@@ -4,36 +4,36 @@
 // Example: let ranks = tensor_placement(&manifest, &query, &plan, target)?;
 // =============================================================================
 
-//! Every card of a group has the whole cache, all of the model's layers and its share of their matrices. The answers here and
-//! the load read one price ([`GroupPrice`]), so a host that cuts the pool beside them has cut it beside what the cards will
-//! hold.
+//! Every card of a group has its slice of the cache's positions ([`block_positions`]), all of the model's layers and its share
+//! of their matrices. The answers here and the load read one price ([`GroupPrice`]), so a host that cuts the pool beside them
+//! has cut it beside what the cards will hold.
 
-use super::{BLOCK, admit_window, codes_a_prompt};
 use super::{
-    LAYERS, NanoHolding, block_bytes, cache_pair, codes_a_turn, copies_spans, record_copies,
-    refused, resolve_plan, tables, unanswered,
+    BLOCK, FIXED_SLACK, LAYERS, NanoHolding, block_bytes, cache_pair, codes_a_turn, copies_spans,
+    record_copies, refused, resolve_entries, tables, unanswered,
 };
-use crate::nano_group::GroupPrice;
+use super::{admit_window, codes_a_prompt};
+use crate::engine::EngineLimits;
+use crate::nano_group::{GroupPrice, first_seat_bytes};
 use crate::nano_seats::{NanoSeatPlaces, granules};
 use crate::plugin::error::NvidiaResult;
 use crate::plugin::placement;
+use crate::plugin::precision::one_budget;
 use tenta_device::plugin::repr::{
     KvBlockBytesRepr, PrecisionRoleRepr as Role, TensorPlacementQueryRepr as Query,
-    TensorPlacementRepr as Rank,
+    TensorPlacementRepr as Rank, WorkspacePolicyRepr as Policy,
 };
 use tenta_execution_artifact::ExecutionManifest;
 use tenta_pool_runtime::WorkingParts;
+use tenta_tensor_parallel::nemochonk::group::block_positions;
 
 /// What a group computes of each entry of `plan`. Its decode rows read `f32` activations and its prompts INT8 ones or `f32`
 /// ones, over the file's own matrices.
 ///
 /// # Errors
-/// As [`resolve_plan`], or a required entry that one card or a span computes and a group does not.
+/// As [`super::resolve_plan`], or a required entry that one card or a span computes and a group does not.
 pub(crate) fn resolve_group_plan(plan: &[Role]) -> Result<Vec<Role>, String> {
-    if crate::plugin::precision::one_budget(plan) {
-        return Err("a Nano tensor group runs outside the one byte budget".to_owned());
-    }
-    let answers = resolve_plan(plan, None)?;
+    let answers = resolve_entries(plan, None, true)?;
     plan.iter()
         .zip(answers)
         .map(|(entry, answer)| {
@@ -56,14 +56,43 @@ pub(crate) fn resolve_group_plan(plan: &[Role]) -> Result<Vec<Role>, String> {
         .collect()
 }
 
-/// The seats of a group: their cache is whole from the start, and a call may walk copies of as many records as a span's.
-pub(super) const fn group_places(seats: usize, window: usize, blocks: usize) -> NanoSeatPlaces {
+/// The seats of a group. `grows`: the cache takes its memory as they grow, under the one byte budget. Their records always do.
+pub(super) const fn group_places(
+    seats: usize,
+    window: usize,
+    blocks: usize,
+    grows: bool,
+) -> NanoSeatPlaces {
     NanoSeatPlaces {
         seats,
         window,
         blocks,
         copies: record_copies(2),
-        grows: false,
+        grows,
+    }
+}
+
+/// **The blocks of a group's pool on `cards` cards**, of a workspace whose limits count the host's blocks. One of the group's
+/// holds the positions of as many of those as it has cards. A pool of every seat's window, also one that the host has cut to
+/// whole blocks of the group a seat, holds each window at its own ceiling. A smaller one holds no more than the host has
+/// priced, but a whole window.
+///
+/// Under the byte budget of `policy`, which is a card's, the pool is what the budget could hold beside one seat's states and the
+/// block table can name: a block of the group takes from a card what one of sixteen positions takes from a card alone.
+pub(crate) fn group_pool_blocks(limits: &EngineLimits, policy: &Policy, cards: usize) -> usize {
+    let window = limits.max_blocks.div_ceil(cards);
+    if policy.pool_kind == Policy::POOL_ONE_BUDGET {
+        let beside = FIXED_SLACK + first_seat_bytes(cards) as u64;
+        let held = policy.pool_value.saturating_sub(beside) / block_bytes(&LAYERS);
+        let table = crate::plugin::models::addressable_pool_blocks(0);
+        let held = usize::try_from(held.min(table)).unwrap_or(usize::MAX);
+        return held.min(limits.seats * window).max(1);
+    }
+    let whole = limits.seats * (limits.max_blocks / cards) * cards;
+    if limits.pool_blocks >= whole {
+        limits.seats * window
+    } else {
+        (limits.pool_blocks / cards).max(window)
     }
 }
 
@@ -111,11 +140,13 @@ impl NanoHolding {
         let price = price(manifest, places, cards)?;
         let (ranks, _) = cards;
         let pinned: u64 = price.pinned.iter().sum();
+        // under the byte budget these are its own, mapped as the seats come
+        let beside = |buffers: &[u64]| if places.grows { 0 } else { held(buffers) };
         let every = Self {
             weights: held(&price.weights),
-            cache: held(&[places.blocks as u64 * block_bytes(&LAYERS)]),
-            state: held(&price.seats),
-            scratch: held(&price.passes),
+            cache: beside(&[places.blocks as u64 * block_bytes(&LAYERS)]),
+            state: beside(&[price.states]),
+            scratch: held(&price.passes) + held(&[price.names]) + beside(&[price.room]),
             host: 0,
             coded_prompt: answers.iter().any(codes_a_prompt),
             coded_turns: false,
@@ -155,9 +186,11 @@ pub(crate) fn tensor_placement(
             "a tensor group of {ranks} cards, and this one runs over 2 or 4 equal shares"
         )));
     }
-    let window = whole(query.positions)?.div_ceil(BLOCK);
+    let positions = whole(query.positions)?;
+    let window = positions.div_ceil(block_positions(ranks));
     // the pool is no part of the answer
-    let places = group_places(seats, window, seats * window);
+    let grows = one_budget(plan);
+    let places = group_places(seats, window, seats * window, grows);
     let price = price(manifest, &places, (ranks, capability))?;
     let (exchange, passes) = price
         .passes
@@ -167,25 +200,37 @@ pub(crate) fn tensor_placement(
     let parts = WorkingParts {
         code: driver_bytes(capability),
         pass_scratch: allocations(passes),
-        unattributed: allocations(&price.seats),
+        unattributed: if grows {
+            allocations(&[price.names])
+        } else {
+            allocations(&[price.names, price.states, price.room])
+        },
         host_held: price.embeddings + ranks as u64 * pinned,
         // a card maps the page-locked memory of all of them
         tables: tables(vec![pinned; ranks], plan, capability),
         ..WorkingParts::default()
     };
     let working = tenta_pool_runtime::price(&parts, placement::nvidia_charge()).map_err(refused)?;
-    // the cache is one buffer, whatever the host cuts it to
-    let rounding = granules(1);
+    // the cache is one buffer, whatever the host cuts it to, and [`group_pool_blocks`] may hold a block more of every seat's window
+    // than the host counts; under the byte budget it grows by whole granules
+    let ragged = window - positions.div_ceil(BLOCK) / ranks;
+    let rounding = if grows {
+        0
+    } else {
+        granules(1 + seats * ragged * block_bytes(&LAYERS) as usize)
+    };
     let shape = tenta_core_types::ModelShape::nemochonk_nano();
     let rank = |rank: usize| Rank {
         struct_size: std::mem::size_of::<Rank>(),
         rank: rank as u32,
-        layout: Rank::LAYOUT_WHOLE,
-        whole_reason: Rank::WHOLE_SHAPE,
+        layout: Rank::LAYOUT_GRID,
+        whole_reason: 0,
         cached_key_heads: shape.kv_heads as u32,
         key_groups: 1,
-        slices: 1,
-        cache_bytes_per_block: block_bytes(&LAYERS) / shape.attention_layers() as u64,
+        // each has the key head's rows of its own positions, an equal part of a block of sixteen
+        slices: ranks as u32,
+        cache_bytes_per_block: (block_bytes(&LAYERS) / shape.attention_layers() as u64)
+            .div_ceil(ranks as u64),
         weight_bytes: held(&price.weights),
         // where the parts of a pass's sums arrive
         exchange_bytes: granules(*exchange as usize),

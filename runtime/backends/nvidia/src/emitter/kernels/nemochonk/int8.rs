@@ -60,6 +60,7 @@ pub use ring::{
 };
 pub use spans::{int8_spans, int8_spans_grid};
 use std::cell::Cell;
+pub use threads::{int8_threads, int8_threads_grid};
 pub use walk::coarse::{
     COARSE_HUSHED, SHARES_TURN, coarse_bands, coarse_bands_grid, coarse_picks, coarse_picks_grid,
     coarse_planes, coarse_planes_bytes, coarse_planes_grid, coarse_scan, coarse_scan_grid,
@@ -75,6 +76,7 @@ mod nibbles;
 mod ring;
 mod six;
 mod spans;
+mod threads;
 mod tiles;
 mod walk;
 mod weights;
@@ -430,8 +432,7 @@ pub const fn int8_dense_tokens(matrix: Int8Matrix, tokens: usize) -> usize {
 }
 
 /// The launch of a dense program over `rows` and `tokens`. `None` for a matrix of fewer than sixteen rows, or 128 where the
-/// stages are boxes, or for one
-/// whose activations do not fill a row of codes.
+/// stages are boxes, for one whose activations do not fill a row of codes, or for lanes' weights that are not whole warps' rows.
 #[must_use]
 pub fn int8_dense_grid(
     matrix: Int8Matrix,
@@ -444,6 +445,9 @@ pub fn int8_dense_grid(
         _ => return None,
     };
     if !out.holds(rows) {
+        return None;
+    }
+    if matrix.weights == Int8Weights::Threads && !rows.is_multiple_of(ROWS) {
         return None;
     }
     let grid = [
@@ -1464,6 +1468,7 @@ enum Reader {
     Columns(columns::TurnedReader),
     Tiles(tiles::TileReader),
     Spans(spans::SpanReader),
+    Threads(threads::ThreadReader),
 }
 
 /// What a lane keeps of the stage that it multiplies.
@@ -1659,6 +1664,7 @@ impl Tile {
                 Reader::Words(tables) => Ok(whole_words(k, *tables, [rows[0], own], down, b)),
                 Reader::Columns(columns) => Ok(columns.block(k, buffer, b)),
                 Reader::Tiles(tiles) => Ok(tiles.block(k, buffer, b)),
+                Reader::Threads(threads) => Ok(threads.block(k, b)),
                 _ => Err(EmitError::BadOperand(
                     "a span of blocks under several scales",
                 )),
@@ -1883,6 +1889,9 @@ impl Tile {
                 k.line("cp.async.commit_group;");
             }
         }
+        if let Reader::Threads(threads) = &self.reader {
+            threads.start(k, count);
+        }
         self.burst(k, None, count);
         if let Some((far, _)) = self.far
             && self.burst_stages(count) == count
@@ -1981,7 +1990,15 @@ impl Tile {
                 ));
             }
         }
+        // the lanes' own next weights are asked for before the products of these
+        let threads = match &self.reader {
+            Reader::Threads(threads) => Some((threads, threads.next(k, left))),
+            _ => None,
+        };
         self.add(k, now, bits, wide)?;
+        if let Some((threads, last)) = threads {
+            threads.turn(k, &last);
+        }
         for at in [now, next] {
             k.line(format!("add.u32 {at}, {at}, {size};"));
             k.line(format!("setp.ge.u32 {wrap}, {at}, {end};"));
@@ -2050,6 +2067,11 @@ pub fn int8_product(
     if own == Int8Weights::Spans && (halved || !matches!(form, Int8Form::Dense { .. })) {
         return Err(EmitError::BadOperand(
             "a copy of one scale a span outside a prompt's dense product",
+        ));
+    }
+    if own == Int8Weights::Threads && (halved || !matches!(form, Int8Form::Dense { .. })) {
+        return Err(EmitError::BadOperand(
+            "lanes' weights outside a prompt's dense product",
         ));
     }
     let stage = own.stage();
@@ -2506,6 +2528,10 @@ pub fn int8_product(
             ))
         }
         Int8Weights::Spans => Reader::Spans(spans::SpanReader::new(k, [lane, tiled], pitch)),
+        Int8Weights::Threads => {
+            let place = [lane, g, first];
+            Reader::Threads(threads::ThreadReader::new(k, weights, place, stride, ahead))
+        }
         Int8Weights::Q6K => Reader::Six,
         Int8Weights::Q5K | Int8Weights::Q4K | Int8Weights::Iq4Xs => Reader::Nibbles,
         _ => {

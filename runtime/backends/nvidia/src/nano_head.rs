@@ -188,6 +188,7 @@ const SHAPE: AttentionShape = AttentionShape {
     rows: HEAD_ROWS,
     slices: 1,
     lanes: PromptShape::HEAD.lanes,
+    most: usize::MAX,
     ring: true,
     units: false,
 };

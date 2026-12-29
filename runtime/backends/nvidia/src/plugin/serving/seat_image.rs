@@ -31,7 +31,6 @@
 use super::transfer::{IMAGE_ROWS, import_missed, missed};
 use super::transfer::{KvRead, Miss};
 use super::{SeatTaken, ServedModel, StepEngine, engine_failed, index, malformed};
-use crate::engine::CUDA_POOL_BLOCK_POSITIONS;
 use crate::plugin::error::{NvidiaRefusal, NvidiaResult};
 use tenta_device::plugin::repr::{
     PREFIX_TRANSFER_WINDOW_BYTES, SeatAcquireRepr, SeatImageAnswerRepr, SeatImageLimitsRepr,
@@ -43,9 +42,6 @@ use tenta_pool_runtime::transfer::{
     ImportWindows, SEAT_IMAGE_HEADER_BYTES, seat_image_end, seat_image_header, superseded_header,
 };
 
-/// The positions in one pool block.
-const BLOCK: usize = CUDA_POOL_BLOCK_POSITIONS as usize;
-
 /// **What a seat image of one range is made of** for one model, under the shared codec's one form (`TFSIAM01`, 192
 /// bytes): the header names the range's end (the start is the word's own, [`SeatImageRepr::start`]; a range from zero, the
 /// only one a seat that cannot rewind moves, ends at its length) and the one card's key/value bytes and state bytes, the
@@ -54,7 +50,9 @@ const BLOCK: usize = CUDA_POOL_BLOCK_POSITIONS as usize;
 struct SeatImageLayout {
     start: u64,
     end: u64,
-    /// The key/value bytes of the blocks `start / BLOCK .. end.div_ceil(BLOCK)`.
+    /// The positions of a block of the engine's table.
+    block: usize,
+    /// The key/value bytes of the blocks from `start`'s through `end`'s last.
     kv_bytes: u64,
     /// The recurrent state at `end` (zero for an engine that rewinds).
     state_bytes: u64,
@@ -68,13 +66,15 @@ impl SeatImageLayout {
     fn of<E: StepEngine>(engine: &E, start: u64, end: u64, drafter: bool) -> Option<Self> {
         let first = usize::try_from(start).ok()?;
         let last = usize::try_from(end).ok()?;
-        if last <= first || !first.is_multiple_of(BLOCK) {
+        let block = engine.table_block_positions();
+        if last <= first || !first.is_multiple_of(block) {
             return None;
         }
         Some(Self {
             start,
             end,
-            kv_bytes: engine.kv_image_bytes(last.div_ceil(BLOCK) - first / BLOCK),
+            block,
+            kv_bytes: engine.kv_image_bytes(last.div_ceil(block) - first / block),
             state_bytes: engine.snapshot_page_bytes(),
             drafter_bytes: if drafter { engine.context_bytes() } else { 0 },
         })
@@ -90,12 +90,12 @@ impl SeatImageLayout {
 
     /// The first block of the seat the range starts in.
     fn first_block(&self) -> usize {
-        self.start as usize / BLOCK
+        self.start as usize / self.block
     }
 
     /// The seat's blocks the range reaches through.
     fn end_block(&self) -> usize {
-        (self.end as usize).div_ceil(BLOCK)
+        (self.end as usize).div_ceil(self.block)
     }
 
     /// The image's parts, in order: the header, the key/value bytes, the state, the drafter's context.
@@ -301,10 +301,11 @@ impl<E: StepEngine> ServedModel<E> {
             return Ok(None);
         };
         let held = self.seats.held(seat) as u64;
+        let block = self.seats.block() as u64;
         let readable = if self.seats_rewind() {
             end <= held
-                && image.start.is_multiple_of(BLOCK as u64)
-                && (end.is_multiple_of(BLOCK as u64) || end == held)
+                && image.start.is_multiple_of(block)
+                && (end.is_multiple_of(block) || end == held)
         } else {
             image.start == 0 && end == held
         };
@@ -672,7 +673,8 @@ impl<E: StepEngine> ServedModel<E> {
             )));
         }
         let start = usize::try_from(image_start).map_err(|_| NvidiaRefusal::TooLarge)?;
-        if self.seats.held(seat) != start || self.seats.held_blocks(seat) != start.div_ceil(BLOCK) {
+        let block = self.seats.block();
+        if self.seats.held(seat) != start || self.seats.held_blocks(seat) != start.div_ceil(block) {
             return Err(malformed(
                 "a seat image is imported into a seat that does not stand at its start",
             ));

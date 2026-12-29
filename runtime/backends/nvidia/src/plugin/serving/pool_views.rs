@@ -887,11 +887,14 @@ impl<E: StepEngine> RecordDemand for ServedModel<E> {
     }
 
     /// **The drafter's spare rings** (ruling 2's hysteresis, ADR-0069 step 4b's serving part): mapped, held by no seat,
-    /// given back by [`Self::give_back_spare_records`], and **Gemma 4's drafter's context extents no block holds**. The
+    /// given back by [`Self::give_back_spare_records`], **Gemma 4's drafter's context extents no block holds**, and what the room
+    /// for prompts has past the promised ones. The
     /// spare state pages below the highest one held are not counted: no give-back frees them (the frontier's trim gives
     /// back only the pages past the highest held).
     fn spare_record_bytes(&self, _granule: u64) -> u64 {
-        self.engine.dflash_spare_ring_bytes() + self.engine.drafter_spare_context_bytes()
+        self.engine.dflash_spare_ring_bytes()
+            + self.engine.drafter_spare_context_bytes()
+            + self.prompt_room_spare()
     }
 
     /// **The state pages the promised seats (`region` among them) will still map**: the shared demand over the engine's
@@ -916,6 +919,7 @@ impl<E: StepEngine> RecordDemand for ServedModel<E> {
             + self
                 .engine
                 .drafter_contexts_wanted(&self.seats.promised_positions())
+            + self.prompt_room_wanted()
     }
 
     fn verify_records_of(&self, seat: usize) -> u64 {
@@ -947,7 +951,121 @@ impl<E: StepEngine> RecordDemand for ServedModel<E> {
         self.engine
             .give_back_drafter_contexts()
             .map_err(|error| NvidiaRefusal::NotComputed(error.0))?;
+        self.give_back_prompt_room()?;
         self.engine.trim_state_pages().map(|_| ())
+    }
+}
+
+impl<E: StepEngine> ServedModel<E> {
+    /// What the room for prompts has at least: what the promised seats need, or a pass that stands.
+    fn prompt_room_least(&self) -> u64 {
+        let promised = self.seats.promised_positions();
+        let [_, stands] = self.engine.prompt_room();
+        self.engine.prompt_room_bytes(&promised).max(stands)
+    }
+
+    /// **The bytes that the room for the promised seats' prompts still lacks** ([`StepEngine::prompt_room_bytes`]), a record of `P`
+    /// that they share; zero outside the one budget.
+    pub(crate) fn prompt_room_wanted(&self) -> u64 {
+        if self.budget.is_none() {
+            return 0;
+        }
+        let [mapped, _] = self.engine.prompt_room();
+        self.prompt_room_least().saturating_sub(mapped)
+    }
+
+    /// What this room has past the promised seats' need: lent to a pass of many seats, or left by a longer prompt.
+    pub(crate) fn prompt_room_spare(&self) -> u64 {
+        if self.budget.is_none() {
+            return 0;
+        }
+        let [mapped, _] = self.engine.prompt_room();
+        mapped.saturating_sub(self.prompt_room_least())
+    }
+
+    fn size_prompt_room(&mut self, bytes: u64) -> NvidiaResult<bool> {
+        self.engine
+            .size_prompt_room(bytes)
+            .map_err(super::engine_failed("engine-size-prompt-room"))
+    }
+
+    /// Maps what the promised seats' prompts lack (at a promise, so that a pass finds it): `false` where the budget has no place.
+    pub(crate) fn back_prompt_room(&mut self) -> NvidiaResult<bool> {
+        if self.prompt_room_wanted() == 0 {
+            return Ok(true);
+        }
+        self.size_prompt_room(self.prompt_room_least())
+    }
+
+    /// Gives [`Self::prompt_room_spare`] back to `P`. Answers whether there was any.
+    pub(crate) fn give_back_prompt_room(&mut self) -> NvidiaResult<bool> {
+        Ok(self.prompt_room_spare() > 0 && self.size_prompt_room(self.prompt_room_least())?)
+    }
+
+    /// One Nano request needs its own record, whole cache extents and its
+    /// gathering room. Idle and lent slots can go back, so they cannot lower the
+    /// permanent limit. Other engines have no gathering room.
+    pub(crate) fn blocks_beside_prompt_room(&self, blocks: usize) -> usize {
+        let pool = self.seats.shared();
+        let Some((extents, account)) = pool.extents.zip(self.account()) else {
+            return blocks;
+        };
+        let positions = self.seats.block();
+        if self.engine.prompt_room_bytes(&[positions]) == 0 {
+            return blocks;
+        }
+        let blocks = self.seats.pool_blocks();
+        let all = account
+            .reach()
+            .saturating_sub(self.engine.state_page_bytes());
+        let charge = pool.extent_charge(Some(account));
+        let fits = |own: usize| {
+            let room = self.engine.prompt_room_bytes(&[own * positions]);
+            let cache = (extents.extents_for(own) as u64).saturating_mul(charge);
+            cache.saturating_add(room) <= all
+        };
+        if fits(blocks) {
+            return blocks;
+        }
+        let (mut most, mut past) = (0, blocks);
+        while past - most > 1 {
+            let own = most.midpoint(past);
+            if fits(own) {
+                most = own;
+            } else {
+                past = own;
+            }
+        }
+        most
+    }
+
+    /// **Tells the engine what of the one budget nobody was promised** ([`StepEngine::lend_spare_room`]): what the account has
+    /// free beside every hold ahead (the records that the promised seats still map), less the blocks that were promised and
+    /// have no memory yet. So a state that only saves work never takes the block of a promise, and what it does take goes
+    /// back where a promise falls short (`trim_state_pages`).
+    pub(crate) fn lend_spare_room(&mut self) {
+        let Some(account) = self.account() else {
+            return;
+        };
+        let pool = self.seats.shared();
+        let asked = self
+            .seats
+            .held_anywhere()
+            .saturating_add(self.seats.promised_unheld());
+        let blocks = if let Some(extents) = pool.extents {
+            let more = extents.extents_for(asked).saturating_sub(extents.backed);
+            pool.more_extents_charge(Some(account), more)
+        } else {
+            let backed = self.engine.pool_mapped_blocks();
+            asked.saturating_sub(backed) as u64 * self.seats.block_bytes()
+        };
+        // Any grant can draw down our own hold. Count the promises that still
+        // stand even if an earlier loan has drawn from it since the last reserve.
+        let records = pool.with_stored_hold(self.records_still_wanted(None, false));
+        let free = tenta_pool_runtime::budget_free(Some(account))
+            .saturating_sub(records)
+            .min(account.free());
+        self.engine.lend_spare_room(free.saturating_sub(blocks));
     }
 }
 

@@ -4,7 +4,8 @@
 // Example: let layout = NanoRankLayout::new(target.manifest(), &[limit; 4])?;
 // =============================================================================
 use super::group::{
-    NanoSplit, group_parts, nano_head_planes, nano_head_split, nano_split, part_columns,
+    NanoSplit, group_parts, nano_head_inputs, nano_head_planes, nano_head_split, nano_shared_whole,
+    nano_split, part_columns,
 };
 use super::pass::{NanoPassShare, NanoPassShares, PASS_HEADS, PASS_UNITS, UNIT_SPAN};
 use super::{ExpertShares, refuse};
@@ -98,7 +99,7 @@ enum Holder {
     Nobody,
     /// Every rank of a group its share by [`nano_split`].
     Group,
-    /// Every rank its run of the experts' hidden units, which [`NanoRankLayout::of_units`] gives.
+    /// Every rank its run of the experts' hidden units or its heads of the recurrence, which [`NanoRankLayout::of_units`] gives.
     Units,
     /// The load where the split of a group says so ([`NanoSplit::Load`]), else nobody.
     Numbers,
@@ -210,7 +211,8 @@ impl NanoRankLayout {
 
     /// The layout of a tensor group: every rank runs every layer over its share of the matrices ([`nano_split`]). The token
     /// embeddings lie in the arena beside the ranks', as [`Self::with_shares`] has them. What the load makes constants of
-    /// ([`NanoSplit::Load`]) lies on no rank: it goes into an arena of [`Self::loading_bytes`] by the number behind that one.
+    /// ([`NanoSplit::Load`]) lies on no rank: it goes into an arena of [`Self::loading_bytes`] by the number behind that one. Nor does
+    /// this layout have what every rank holds whole beside it ([`Self::of_rows`], [`nano_shared_whole`]).
     ///
     /// # Errors
     /// A number of ranks that [`group_parts`] refuses, or as [`Self::new`].
@@ -220,29 +222,34 @@ impl NanoRankLayout {
         Self::place(manifest, limits, &shares, Some(0), |name| {
             Ok(match name {
                 TOKEN_ROWS => Holder::One(limits.len()),
+                _ if nano_shared_whole(name)? => Holder::Nobody,
                 _ => Holder::Group,
             })
         })
     }
 
     /// The layout of what every rank of a group holds whole for the rows of a prompt that are its own ([`super::pass`]): all but
-    /// the experts, the token embeddings and the output matrix, which the rank's share by [`Self::of_group`] serves.
+    /// the experts, the recurrence's queries, keys and values, the token embeddings and the output matrix, which the rank's share
+    /// by [`Self::of_group`] serves.
     ///
     /// # Errors
     /// As [`Self::new`].
     pub fn of_rows(manifest: &ExecutionManifest, limit: u64) -> TensorParallelResult<Self> {
         Self::place(manifest, &[limit], &ExpertShares::equal(1)?, None, |name| {
             let elsewhere = [TOKEN_ROWS, "output.weight"].contains(&name);
-            Ok(if elsewhere || name.ends_with("_exps.weight") {
-                Holder::Nobody
-            } else {
-                Holder::One(0)
-            })
+            Ok(
+                if elsewhere || name.ends_with("_exps.weight") || nano_head_inputs(name)? {
+                    Holder::Nobody
+                } else {
+                    Holder::One(0)
+                },
+            )
         })
     }
 
-    /// The layout of the experts alone, whose hidden units the ranks have by `shares`, which need not be equal. The token
-    /// embeddings lie in the arena beside the ranks', and what a load makes constants of as [`Self::of_group`] has it.
+    /// The layout of the experts and of the recurrence's queries, keys and values alone, whose hidden units and heads the ranks
+    /// have by `shares`, which need not be equal. The token embeddings lie in the arena beside the ranks', and what a load makes
+    /// constants of as [`Self::of_group`] has it.
     ///
     /// # Errors
     /// Shares of other ranks, or as [`Self::new`].
@@ -255,16 +262,23 @@ impl NanoRankLayout {
         let mut layout = Self::place(manifest, limits, &experts, Some(0), |name| {
             Ok(match name {
                 TOKEN_ROWS => Holder::One(limits.len()),
-                _ if name.ends_with("_exps.weight") => Holder::Units,
+                _ if name.ends_with("_exps.weight") || nano_head_inputs(name)? => Holder::Units,
                 _ => Holder::Numbers,
             })
         })?;
         for tensor in &manifest.tensors {
-            if tensor.name.ends_with("_exps.weight") {
+            let (name, address) = (&tensor.name, (tensor.span, tensor.offset));
+            let shape = || {
                 let shape = tensor.nano_row_geometry();
-                let shape = shape.map_err(|e| refuse(&e.to_string()))?;
-                let columns = tensor.name.ends_with("ffn_down_exps.weight");
-                layout.divide_units((tensor.span, tensor.offset), shape, columns, shares)?;
+                shape.map_err(|e| refuse(&e.to_string()))
+            };
+            if name.ends_with("_exps.weight") {
+                let columns = name.ends_with("ffn_down_exps.weight");
+                layout.divide_units(address, shape()?, columns, shares)?;
+            } else if nano_head_inputs(name)?
+                && let Some(&[(bands, width)]) = nano_head_planes(name)?
+            {
+                layout.divide_heads(address, shape()?, [bands, width], shares)?;
             }
         }
         let mut arenas = layout.totals.iter().zip(limits);
@@ -362,6 +376,28 @@ impl NanoRankLayout {
         };
         let runs = shares.ranks().iter().map(own).collect();
         self.lay(address, shape, (bytes, columns), runs)
+    }
+
+    /// Give the ranks of `shares` the rows of their heads of the recurrence in every of the `bands` of the tensor at `address`, which
+    /// has `width` rows for a head in each: a rank's band behind another.
+    fn divide_heads(
+        &mut self,
+        address: (u32, u64),
+        shape: NanoRowGeometry,
+        [bands, width]: [u64; 2],
+        shares: &NanoPassShares,
+    ) -> TensorParallelResult<()> {
+        let all = PASS_HEADS as u64;
+        if shape.rows != bands * width * all || shares.ranks().len() != self.totals.len() {
+            return Err(refuse("a Nano tensor that its group cannot divide"));
+        }
+        let head = width * shape.stride;
+        let own = |share: &NanoPassShare| {
+            let [start, end] = [share.heads.start, share.heads.end].map(|n| n as u64 * head);
+            std::iter::once(start..end).collect()
+        };
+        let runs = shares.ranks().iter().map(own).collect();
+        self.lay(address, shape, (all * head, false), runs)
     }
 
     /// Give every rank its `runs` of each `period` bytes of a tensor. The runs of a rank are equally long.
@@ -837,6 +873,58 @@ fn shared_by(ranks: usize, stepping: usize, halves: bool) -> TensorParallelResul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Ranks with unequal heads have every row of a matrix of three bands once, each rank's heads side by side in every band.
+    #[test]
+    fn unequal_ranks_divide_the_heads_of_the_recurrence() {
+        let shape = |rows: u64| NanoRowGeometry {
+            ggml_type: 0,
+            columns: 2,
+            rows,
+            stride: 8,
+        };
+        for heads in [&[6, 6, 6, 6][..], &[7, 7, 7, 3], &[8, 8, 8], &[24]] {
+            let ranks = heads.len();
+            let units = [128, 128, 128].iter().copied().take(ranks - 1);
+            let mut units: Vec<_> = units.collect();
+            units.push(4096 - units.iter().sum::<usize>());
+            let shares = NanoPassShares::of(heads, &units).unwrap();
+            for (bands, width) in [(1, 128), (3, 64)] {
+                let rows = bands * width * PASS_HEADS;
+                let source: Vec<_> = (0..rows as u64).flat_map(u64::to_le_bytes).collect();
+                let mut layout = NanoRankLayout::empty(ranks);
+                let of = [bands as u64, width as u64];
+                layout
+                    .divide_heads((0, 0), shape(rows as u64), of, &shares)
+                    .unwrap();
+                let other = shape(rows as u64 - 1);
+                assert!(layout.divide_heads((1, 0), other, of, &shares).is_err());
+                let arenas = layout.arena_bytes().iter();
+                let mut cards: Vec<_> = arenas.map(|&n| vec![0_u8; n as usize]).collect();
+                let put = |rank: usize, at: u64, part: &[u8]| {
+                    cards[rank][at as usize..][..part.len()].copy_from_slice(part);
+                    Ok(())
+                };
+                layout.write_verified(0, 0, &source, put).unwrap();
+                let mut first = 0;
+                for (rank, &own) in heads.iter().enumerate() {
+                    let share = layout.share(rank, 0, 0).unwrap();
+                    assert_eq!(
+                        (share.shape.rows, share.blocks),
+                        ((bands * own * width) as u64, 1)
+                    );
+                    let held = cards[rank].as_chunks().0.iter().copied();
+                    let held: Vec<_> = held.map(u64::from_le_bytes).collect();
+                    let band = |band: usize| {
+                        let start = (band * PASS_HEADS + first) * width;
+                        (start..start + own * width).map(|row| row as u64)
+                    };
+                    assert_eq!(held, (0..bands).flat_map(band).collect::<Vec<_>>());
+                    first += own;
+                }
+            }
+        }
+    }
 
     /// Ranks with unequal runs of the hidden units have every byte of a pair of banks once, each rank's units side by side.
     #[test]

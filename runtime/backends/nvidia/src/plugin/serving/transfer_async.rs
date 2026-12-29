@@ -8,9 +8,9 @@
 // Example: let id = unsafe { served.register_region(address, bytes) }?; served.enqueue_export_prefix(&t, &segs, 7)?;
 // =============================================================================
 
-//! **One card a model** (a tensor group refuses `register_region` by name until its ranks supply their device side):
-//! the model is its own one card of the shared traits, and the card's jobs live on its engine
-//! ([`crate::engine::transfer::TransferJobs`], lent per word by [`StepEngine::card_transfer`]).
+//! **One card a model, or a tensor group whose cards divide the cache** (NemoChonk Nano's; every other group refuses
+//! `register_region` by name): the model is its own one card of the shared traits, and the cards' jobs live on its engine
+//! ([`crate::engine::transfer::TransferJobs`], lent per word by [`StepEngine::card_transfers`]).
 //!
 //! **A card part** is the image's key/value bytes (every cached layer's keys of the blocks, then its values: the
 //! codec's `image_pieces` over the engine's resolve) and then its state part. The state part is a handle's page (one
@@ -26,8 +26,7 @@
 
 use super::transfer::IMAGE_ROWS;
 use super::{SeatTaken as Taken, ServedModel, StepEngine};
-use crate::engine::CUDA_POOL_BLOCK_POSITIONS;
-use crate::engine::pool_device::{NvidiaResolve, SNAPSHOT_PAGES};
+use crate::engine::transfer_ranks::CardLenders;
 use crate::plugin::error::{NvidiaRefusal, NvidiaResult};
 use std::collections::BTreeMap;
 use tenta_device::plugin::repr::{
@@ -36,14 +35,11 @@ use tenta_device::plugin::repr::{
 };
 use tenta_pool_runtime::transfer::{
     Began, Book, BookLimits, BookRefusal, CardPart, CopyDirection, HeaderIo, HostSpan, ImageLayout,
-    ImagePiece, ImportChain, MoveKind, PrefixHeld, SeatImageRange, SeatTaken, Sharing, clip_pieces,
-    part_spans, read_regions, seat_image_end, seat_image_header, span_copies, write_header_window,
+    ImportChain, MoveKind, PrefixHeld, SeatImageRange, SeatTaken, Sharing, abandon_and_hold,
+    part_spans, read_regions, seat_image_end, seat_image_header, write_header_window,
     write_regions,
 };
-use tenta_pool_runtime::{DeviceAddr, HostRegionId, HostRegions, Loc, Resolve};
-
-/// The positions in one pool block.
-const BLOCK: usize = CUDA_POOL_BLOCK_POSITIONS as usize;
+use tenta_pool_runtime::{HostRegionId, HostRegions};
 
 /// **NVIDIA's figures for the shared book** (the group 44 note §2.7): eight moves in flight (the card's one batch in the
 /// driver bounds the copies, not this), one window of an import a seat in flight, regions of whole host pages, and no
@@ -75,10 +71,6 @@ fn header_refusal(error: HeaderIo<NvidiaRefusal>) -> NvidiaRefusal {
         HeaderIo::PastSpans => NvidiaRefusal::InvalidCall("a header past its spans"),
         HeaderIo::PastHeader => NvidiaRefusal::InvalidCall("a header window past the header"),
     }
-}
-
-fn codec_refusal(_: tenta_pool_runtime::transfer::CodecError) -> NvidiaRefusal {
-    NvidiaRefusal::InvalidCall("an image's pieces that do not match its spans")
 }
 
 fn no_transfer() -> NvidiaRefusal {
@@ -189,34 +181,6 @@ pub(crate) struct NvidiaSeatPart {
     section: u64,
 }
 
-/// **The pieces of a card part**: the key/value bytes of `blocks` over the engine's resolve
-/// ([`crate::engine::transfer::kv_pieces`]), then each state range `(slot, bytes)` named in `SNAPSHOT_PAGES`.
-fn part_pieces(
-    resolve: &NvidiaResolve,
-    layers: usize,
-    kv: (u64, u64),
-    blocks: &[u32],
-    state: &[(u32, u64)],
-) -> NvidiaResult<Vec<ImagePiece>> {
-    let mut pieces = crate::engine::transfer::kv_pieces(resolve, layers, kv, blocks)
-        .map_err(|_| NvidiaRefusal::InvalidCall("an image's pieces that do not match its spans"))?;
-    let mut at = pieces.last().map_or(0, |piece| piece.image + piece.bytes);
-    for (slot, bytes) in state {
-        let bytes = usize::try_from(*bytes).map_err(|_| NvidiaRefusal::TooLarge)?;
-        pieces.push(ImagePiece {
-            image: at,
-            place: Loc::Record {
-                arena: SNAPSHOT_PAGES,
-                slot: *slot,
-                offset: 0,
-            },
-            bytes,
-        });
-        at += bytes;
-    }
-    Ok(pieces)
-}
-
 impl<E: StepEngine> ServedModel<E> {
     /// Whether this model's engine moves images at all: a pool of exported blocks, with no region beside it.
     fn moves_images(&self) -> bool {
@@ -225,66 +189,30 @@ impl<E: StepEngine> ServedModel<E> {
             && self.engine.export_blocks(&[], 0, &mut []).is_ok()
     }
 
+    /// Whether its cached prefixes move: with its seats, or alone.
+    fn moves_prefixes(&self) -> bool {
+        self.moves_images() || self.engine.moves_prefixes_alone()
+    }
+
     /// **Every transfer of this model moved on without waiting** (each completion read once, what the card's slot
     /// takes submitted): what every group 44 word does first.
     pub(crate) fn advance_transfers(&mut self) {
         tenta_pool_runtime::transfer::advance(self);
     }
 
-    /// **Enqueues `ticket`'s job of one card part** going `toward` the card or the host: the part's pieces (the blocks'
-    /// key/value bytes, then the state ranges `state`) cut to `within`, the window's share of the part, and laid into
-    /// `spans`. Bytes of the part past its pieces (a drafter section) are no copy's.
+    /// **Enqueues `ticket`'s job of the image's part** going `toward` the cards or the host, on every card that has a share of
+    /// it ([`CardLenders::enqueue_part`]).
     fn enqueue_part(
         &mut self,
         ticket: u64,
         toward: CopyDirection,
-        (blocks, state): (&[u32], &[(u64, u64)]),
-        (spans, (from, to)): (&[HostSpan], (usize, usize)),
-    ) -> NvidiaResult<usize> {
-        let layers = self.engine.cached_layers();
-        let kv = self.engine.kv_block_bytes();
-        let mut lender = self.engine.card_transfer().ok_or_else(no_transfer)?;
-        let slots = lender.name_pages(ticket, state);
-        let named: Vec<(u32, u64)> = slots
-            .into_iter()
-            .zip(state.iter().map(|(_, bytes)| *bytes))
-            .collect();
-        let built = (|| {
-            let pieces = part_pieces(&lender.resolve, layers, kv, blocks, &named)?;
-            let dma: usize = pieces.iter().map(|piece| piece.bytes).sum();
-            let upto = to.min(dma);
-            let mut touches = Vec::new();
-            let copies = if from < upto {
-                let clipped = clip_pieces(&pieces, (from, upto)).map_err(codec_refusal)?;
-                for piece in &clipped {
-                    if let Loc::Block { .. } = piece.place
-                        && let Some(first) = lender.resolve.resolve(piece.place)
-                    {
-                        touches.push((first, DeviceAddr(first.0 + piece.bytes as u64)));
-                    }
-                }
-                span_copies(
-                    &clipped,
-                    &part_spans(spans, 0, upto - from),
-                    toward,
-                    lender.copy_cut(),
-                )
-                .map_err(codec_refusal)?
-            } else {
-                Vec::new()
-            };
-            Ok::<_, NvidiaRefusal>((dma, copies, touches))
-        })();
-        match built {
-            Ok((dma, copies, touches)) => {
-                lender.enqueue(ticket, toward, copies, touches)?;
-                Ok(dma)
-            }
-            Err(refusal) => {
-                lender.forget_pages(ticket);
-                Err(refusal)
-            }
-        }
+        parts: (&[u32], &[(u64, u64)]),
+        window: (&[HostSpan], (usize, usize)),
+    ) -> Result<(), (bool, NvidiaRefusal)> {
+        let blocks = (self.engine.cached_layers(), self.engine.kv_block_bytes());
+        let cards = self.engine.card_transfers();
+        let mut cards = cards.ok_or_else(|| (false, no_transfer()))?;
+        cards.enqueue_part((ticket, toward), blocks, parts, window)
     }
 
     /// **Reads the drafter's section bytes a window carries into `slot`'s plan** (`spans` the window's share of the
@@ -299,14 +227,10 @@ impl<E: StepEngine> ServedModel<E> {
             return;
         }
         let mut bytes = vec![0_u8; b - a];
-        let read = match self
-            .engine
-            .card_transfer()
-            .as_mut()
-            .map(|lender| lender.regions())
-        {
-            Some(regions) => read_regions(
-                regions,
+        let mut cards = self.engine.card_transfers();
+        let read = match cards.as_mut().and_then(CardLenders::regions) {
+            Some(mut regions) => read_regions(
+                &mut regions,
                 &part_spans(spans, a - from, b - from),
                 0,
                 &mut bytes,
@@ -343,9 +267,9 @@ impl<E: StepEngine> ServedModel<E> {
                 call: "engine-export-seat",
                 code: -1,
             })?;
-        let mut lender = self.engine.card_transfer().ok_or_else(no_transfer)?;
-        let regions = lender.regions();
-        write_regions(regions, spans, a - from, &bytes).map_err(header_refusal)
+        let mut cards = self.engine.card_transfers().ok_or_else(no_transfer)?;
+        let mut regions = cards.regions().ok_or_else(no_transfer)?;
+        write_regions(&mut regions, spans, a - from, &bytes).map_err(header_refusal)
     }
 
     /// **The seat's room, blocks, row and state page for an image reaching `end` from `start`**, nothing written to the
@@ -375,12 +299,13 @@ impl<E: StepEngine> ServedModel<E> {
         }
         // an image of the whole range claims the empty seat (a ring's lanes from the heads its end begins them at); a seat
         // image past its start continues a seat of one lane's row
+        let block = self.seats.block();
         let claimed = if start == 0 {
             self.seats.claim_image(seat, end)
         } else {
             self.seats.map_and_row(seat, end).map(|row| {
                 let blocks = row
-                    .get(start / BLOCK..end.div_ceil(BLOCK))
+                    .get(start / block..end.div_ceil(block))
                     .map(<[u32]>::to_vec)
                     .unwrap_or_default();
                 (
@@ -462,6 +387,14 @@ impl<E: StepEngine> ServedModel<E> {
             let _ = self.seats.release(seat);
             self.engine.dflash_admitted(self.seats.admitted());
             self.engine.dflash_release(seat);
+            if self.engine.state_pages_missing(&[seat]) == 0
+                && let Err(error) = self.engine.discard_imported_state(seat)
+            {
+                let _ = tenta_pool_runtime::transfer::TransferModel::fence(
+                    self,
+                    format!("failed to discard imported state on seat {seat}: {error}"),
+                );
+            }
         } else {
             let _ = self.seats.truncate(seat, start);
         }
@@ -478,6 +411,11 @@ impl<E: StepEngine> ServedModel<E> {
         let (seat, end) = (plan.seat, plan.end);
         let _ = self.seats.pin(seat, false);
         self.seats.set_held(seat, end);
+        // an engine that knows by itself where its seats stand is told, before the drafter is asked for the seat
+        if self.engine.stands_on_page(seat, end).is_err() {
+            self.give_seat_back(seat, plan.start);
+            return false;
+        }
         let carried =
             !plan.section.is_empty() && plan.section.len() as u64 == self.engine.context_bytes();
         let ring = self.make_ring_room([seat]).is_ok();
@@ -622,42 +560,37 @@ impl<E: StepEngine> ServedModel<E> {
 
 // ---- the shared traits ---------------------------------------------------------------------------------------------
 
-/// **The model is its own one card**: its engine's job table, lent per call.
+/// **The model is its own one card**, whose jobs are its engine's cards' together ([`CardLenders`]), lent per call.
 impl<E: StepEngine> tenta_pool_runtime::transfer::TransferCards for ServedModel<E> {
     fn advance(&mut self) {
-        if let Some(mut lender) = self.engine.card_transfer() {
-            lender.advance();
+        if let Some(mut cards) = self.engine.card_transfers() {
+            cards.advance();
         }
     }
 
     fn progress(&mut self, ticket: u64) -> Option<tenta_pool_runtime::JobProgress> {
-        self.engine
-            .card_transfer()
-            .and_then(|lender| lender.transfer.job(ticket))
+        self.engine.card_transfers()?.progress(ticket)
     }
 
     fn cancel(&mut self, ticket: u64) {
-        if let Some(lender) = self.engine.card_transfer() {
-            lender.transfer.cancel(ticket);
+        if let Some(mut cards) = self.engine.card_transfers() {
+            cards.cancel(ticket);
         }
     }
 
     fn retire(&mut self, ticket: u64) -> Option<tenta_pool_runtime::JobProgress> {
-        self.engine
-            .card_transfer()
-            .and_then(|mut lender| lender.retire(ticket))
+        self.engine.card_transfers()?.retire(ticket)
     }
 
     fn abandon(&mut self, ticket: u64) {
-        if let Some(mut lender) = self.engine.card_transfer() {
-            lender.abandon(ticket);
+        if let Some(mut cards) = self.engine.card_transfers() {
+            cards.abandon(ticket);
         }
     }
 
     fn uncertain(&mut self) -> bool {
-        self.engine
-            .card_transfer()
-            .is_some_and(|lender| lender.transfer.uncertain())
+        let cards = self.engine.card_transfers();
+        cards.is_some_and(|mut cards| cards.uncertain())
     }
 }
 
@@ -786,7 +719,7 @@ impl<E: StepEngine> tenta_pool_runtime::transfer::TransferWords for ServedModel<
     }
 
     fn layout(&self, positions: usize) -> NvidiaResult<Option<ImageLayout>> {
-        if !self.moves_images() {
+        if !self.moves_prefixes() {
             return Ok(None);
         }
         Ok(super::transfer::image_layout(
@@ -798,7 +731,7 @@ impl<E: StepEngine> tenta_pool_runtime::transfer::TransferWords for ServedModel<
     }
 
     fn sharing(&self) -> Option<Sharing> {
-        if !self.moves_images() {
+        if !self.moves_prefixes() {
             None
         } else if self.engine.snapshot_page_bytes() == 0 {
             Some(Sharing::Blocks)
@@ -838,8 +771,8 @@ impl<E: StepEngine> tenta_pool_runtime::transfer::TransferWords for ServedModel<
             (&held.blocks, &state),
             (spans, *within),
         ) {
-            Ok(_) => Ok((1, None)),
-            Err(refusal) => Ok((0, Some(refusal))),
+            Ok(()) => Ok((1, None)),
+            Err((begun, refusal)) => Ok((usize::from(begun), Some(refusal))),
         }
     }
 
@@ -849,9 +782,9 @@ impl<E: StepEngine> tenta_pool_runtime::transfer::TransferWords for ServedModel<
         header: &[u8],
         window: (usize, usize),
     ) -> NvidiaResult<u64> {
-        let mut lender = self.engine.card_transfer().ok_or_else(no_transfer)?;
-        let regions = lender.regions();
-        write_header_window(regions, spans, header, window).map_err(header_refusal)
+        let mut cards = self.engine.card_transfers().ok_or_else(no_transfer)?;
+        let mut regions = cards.regions().ok_or_else(no_transfer)?;
+        write_header_window(&mut regions, spans, header, window).map_err(header_refusal)
     }
 }
 
@@ -886,7 +819,7 @@ impl<E: StepEngine> tenta_pool_runtime::transfer::PrefixImport for ServedModel<E
 
     /// The hybrid engine's imports come in windows; the dense engine's are whole.
     fn imports_in_windows(&self) -> bool {
-        self.moves_images() && self.engine.snapshot_page_bytes() > 0
+        self.moves_prefixes() && self.engine.snapshot_page_bytes() > 0
     }
 
     /// A seat of group 30's and 44's prefix imports need not be acquired first.
@@ -897,13 +830,9 @@ impl<E: StepEngine> tenta_pool_runtime::transfer::PrefixImport for ServedModel<E
     fn give_made_seat_back(&mut self, _slot: u32) {}
 
     fn read_header(&mut self, spans: &[HostSpan], into: &mut [u8]) -> usize {
-        match self
-            .engine
-            .card_transfer()
-            .as_mut()
-            .map(|lender| lender.regions())
-        {
-            Some(regions) => read_regions(regions, spans, 0, into),
+        let mut cards = self.engine.card_transfers();
+        match cards.as_mut().and_then(CardLenders::regions) {
+            Some(mut regions) => read_regions(&mut regions, spans, 0, into),
             None => 0,
         }
     }
@@ -945,12 +874,14 @@ impl<E: StepEngine> tenta_pool_runtime::transfer::PrefixImport for ServedModel<E
         };
         let (blocks, state, dma) = (plan.blocks.clone(), plan.state.clone(), plan.dma);
         let spans = parts.first().map_or(&[][..], Vec::as_slice);
-        if let Err(refusal) = self.enqueue_part(
+        if let Err((begun, refusal)) = self.enqueue_part(
             ticket,
             CopyDirection::In,
             (&blocks, &state),
             (spans, (0, dma)),
         ) {
+            let regions: Vec<_> = spans.iter().map(|span| span.region.0).collect();
+            abandon_and_hold(self, ticket, usize::from(begun), &regions);
             let _ = self.give_import_back(slot);
             return Err(refusal);
         }
@@ -1010,8 +941,8 @@ impl<E: StepEngine> tenta_pool_runtime::transfer::PrefixImport for ServedModel<E
             (&blocks, &state),
             (spans, *within),
         ) {
-            Ok(_) => (1, None),
-            Err(refusal) => (0, Some(refusal)),
+            Ok(()) => (1, None),
+            Err((begun, refusal)) => (usize::from(begun), Some(refusal)),
         }
     }
 }
@@ -1038,10 +969,11 @@ impl<E: StepEngine> tenta_pool_runtime::transfer::SeatWords for ServedModel<E> {
             return Ok(None);
         }
         let held = self.seats.held(seat);
-        if held == 0 || self.seats.held_blocks(seat) < held.div_ceil(BLOCK) {
+        let count = held.div_ceil(self.seats.block());
+        if held == 0 || self.seats.held_blocks(seat) < count {
             return Ok(None);
         }
-        let blocks = self.seats.blocks_of(seat, held.div_ceil(BLOCK))?;
+        let blocks = self.seats.blocks_of(seat, count)?;
         if let Some(base) = self.seats.store_base()
             && blocks.iter().any(|block| *block >= base)
         {
@@ -1093,8 +1025,8 @@ impl<E: StepEngine> tenta_pool_runtime::transfer::SeatWords for ServedModel<E> {
             (&blocks, &state),
             (spans, *within),
         ) {
-            Ok(_) => (1, None),
-            Err(refusal) => (0, Some(refusal)),
+            Ok(()) => (1, None),
+            Err((begun, refusal)) => (usize::from(begun), Some(refusal)),
         }
     }
 
@@ -1119,7 +1051,8 @@ impl<E: StepEngine> tenta_pool_runtime::transfer::SeatWords for ServedModel<E> {
             )));
         }
         let start = usize::try_from(image.start).map_err(|_| NvidiaRefusal::TooLarge)?;
-        if self.seats.held(seat) != start || self.seats.held_blocks(seat) != start.div_ceil(BLOCK) {
+        let block = self.seats.block();
+        if self.seats.held(seat) != start || self.seats.held_blocks(seat) != start.div_ceil(block) {
             return Err(NvidiaRefusal::InvalidCall(
                 "a seat image is imported into a seat that does not stand at its start",
             ));
@@ -1137,7 +1070,7 @@ impl<E: StepEngine> tenta_pool_runtime::transfer::SeatWords for ServedModel<E> {
         }
         let kv_bytes = self
             .engine
-            .kv_image_bytes(end_at.div_ceil(BLOCK) - start / BLOCK);
+            .kv_image_bytes(end_at.div_ceil(block) - start / block);
         let snapshot = self.engine.snapshot_page_bytes();
         let drafter = self.engine.context_bytes();
         let Some(state_bytes) = [snapshot, snapshot + drafter]
@@ -1215,12 +1148,12 @@ impl<E: StepEngine> tenta_pool_runtime::transfer::RegionWords for ServedModel<E>
     }
 
     fn register_cards(&mut self, grant: &NvidiaRegionGrant) -> NvidiaResult<HostRegionId> {
-        let mut lender = self.engine.card_transfer().ok_or_else(no_transfer)?;
+        let mut cards = self.engine.card_transfers().ok_or_else(no_transfer)?;
         let range = grant
             .range
             .take()
             .ok_or(NvidiaRefusal::InvalidCall("a region registered twice"))?;
-        lender.regions().register(range)
+        cards.regions().ok_or_else(no_transfer)?.register(range)
     }
 
     /// **The card's registration is numbered as the book numbers the region** (both count successful registrations
@@ -1235,8 +1168,9 @@ impl<E: StepEngine> tenta_pool_runtime::transfer::RegionWords for ServedModel<E>
     }
 
     fn give_back_cards(&mut self, id: u64) -> NvidiaResult<()> {
-        let mut lender = self.engine.card_transfer().ok_or_else(no_transfer)?;
-        lender.regions().unregister(HostRegionId(id))
+        let mut cards = self.engine.card_transfers().ok_or_else(no_transfer)?;
+        let mut regions = cards.regions().ok_or_else(no_transfer)?;
+        regions.unregister(HostRegionId(id))
     }
 
     fn registrable(&self) -> Option<u64> {
@@ -1250,5 +1184,7 @@ impl<E: StepEngine> tenta_pool_runtime::transfer::RegionWords for ServedModel<E>
 
 #[cfg(test)]
 mod card_tests;
+#[cfg(test)]
+mod nano_card_tests;
 #[cfg(test)]
 mod stream_card_tests;
