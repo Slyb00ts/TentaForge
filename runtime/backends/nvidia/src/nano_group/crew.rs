@@ -103,7 +103,7 @@ pub(super) struct QueueCrew<T, O>(Vec<Hand<T, O>>);
 impl<T: Send + 'static, O: Send + 'static> QueueCrew<T, O> {
     /// # Errors
     /// A system without another thread.
-    pub fn new(threads: usize) -> Result<Self, EngineError> {
+    pub(super) fn new(threads: usize) -> Result<Self, EngineError> {
         let hand = |index: usize| {
             let (asked, work) = channel::<Asked<T, O>>();
             let (answer, done) = channel();
@@ -141,7 +141,7 @@ impl<T: Send + 'static, O: Send + 'static> QueueCrew<T, O> {
 
     /// Let every thread do `work` with its own of `all`, and give those back behind the last one. The answer is what each left, or
     /// why the first one stopped.
-    pub fn run(
+    pub(super) fn run(
         &self,
         all: Vec<T>,
         work: impl Fn(usize, &mut T, &Steps) -> Result<O, EngineError> + Send + Sync + 'static,
