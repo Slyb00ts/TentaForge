@@ -30,9 +30,9 @@ mod serve;
 mod table;
 mod wide;
 
-pub use head::nano_group_head_bytes;
+pub use head::{RINGS as NANO_GROUP_HEAD_RINGS, nano_group_head_bytes};
 pub use load::GroupLoad;
-pub(crate) use places::SCORE_ROOM;
+pub(crate) use places::{BLOCK as RANK_BLOCK_BYTES, SCORE_ROOM};
 pub(crate) use price::GroupPrice;
 pub(crate) use records::first_seat_bytes;
 
@@ -41,7 +41,8 @@ use crate::driver::{
     Stream, StreamKind,
 };
 use crate::emitter::kernels::nano_chain::{
-    ANSWER, BLOCK_POSITIONS, CUTS, MOST_ROWS, ROW, RUN, SEEN, nano_chain, nano_chain_grid, row, run,
+    ANSWER, BLOCK_POSITIONS, CUTS, GROUP, MOST_ROWS, ROW, RUN, SEEN, nano_chain, nano_chain_few,
+    nano_chain_grid, row, run,
 };
 use crate::engine::{EngineError, target_of};
 use crate::nano_seats::NanoSeatPlaces;
@@ -142,6 +143,7 @@ struct Rank {
     /// The names of blocks on their way to the card. A region of it has those that came between two passes.
     names: RowStaging,
     chain: Arc<LoadedKernel>,
+    few: Arc<LoadedKernel>,
     stream: Stream,
     /// What the host writes and reads: the header and the embeddings, then the word of a lost pass and the answers.
     host: PinnedBuffer,
@@ -281,8 +283,13 @@ impl NanoGroup {
         let mut ranks = Vec::with_capacity(count);
         let mut caches = Vec::new();
         for (index, (card, held, work, blocks, passes)) in laid.into_iter().enumerate() {
+            let target = target_of(&card)?;
             let kernel =
-                nano_chain(target_of(&card)?).map_err(|e| EngineError(format!("{e:?}")))?;
+                nano_chain_few(target, false).map_err(|e| EngineError(format!("{e:?}")))?;
+            let few = modules
+                .load(&card, &kernel.descriptor, &kernel.image)
+                .map_err(error)?;
+            let kernel = nano_chain(target).map_err(|e| EngineError(format!("{e:?}")))?;
             let chain = modules
                 .load(&card, &kernel.descriptor, &kernel.image)
                 .map_err(error)?;
@@ -302,6 +309,7 @@ impl NanoGroup {
                 names: RowStaging::new(&card, NAMES)?,
                 passes,
                 chain,
+                few,
                 held,
                 wide: wide_layers.next().unwrap_or_default().into(),
                 work,
@@ -627,15 +635,20 @@ impl NanoGroup {
             ];
             // the kernel counts in jobs of the list, so every cut stands where it does there
             args.extend(pass.cuts.map(number));
+            let chosen = if rows <= GROUP / 2 {
+                &rank.few
+            } else {
+                &rank.chain
+            };
             #[cfg(test)]
             if let Some((chain, times)) = &rank.timed {
                 args.push(Arg::Ptr(times));
                 chain.launch(&grid, &args, stream).map_err(error)?;
             } else {
-                rank.chain.launch(&grid, &args, stream).map_err(error)?;
+                chosen.launch(&grid, &args, stream).map_err(error)?;
             }
             #[cfg(not(test))]
-            rank.chain.launch(&grid, &args, stream).map_err(error)?;
+            chosen.launch(&grid, &args, stream).map_err(error)?;
             let back = places.best + ANSWER * rows - places.lost;
             let (host, at) = side.back;
             rank.work

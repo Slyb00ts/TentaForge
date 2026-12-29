@@ -94,7 +94,10 @@ pub fn stage_split(
             device,
             at(&weight_prefix, to)? - at(&weight_prefix, from)?,
             tail.bytes(stage == 0, stage + 1 == stages),
-            at(&cached_prefix, to)? - at(&cached_prefix, from)?,
+            tail.cache_rows(
+                at(&cached_prefix, to)? - at(&cached_prefix, from)?,
+                stage + 1 == stages,
+            ),
             (per_block, granule),
         ))
     };
@@ -1443,6 +1446,33 @@ mod tests {
         assert_eq!(layers.iter().filter(|layer| layer.cached).count(), 8);
         assert!(layers[36].cached && !layers[39].cached);
         assert_eq!(stage_weights(&layers, &tail, &(0..10)), (10 * 512, 2));
+        // A whole-prompt prediction head contributes a cache plane but no target layer.
+        let with_head = StageTail {
+            last_cache_rows: 1,
+            ..tail
+        };
+        for (split, left, right) in [(20, 4, 5), (34, 7, 2)] {
+            assert_eq!(stage_weights(&layers, &with_head, &(0..split)).1, left);
+            assert_eq!(stage_weights(&layers, &with_head, &(split..40)).1, right);
+            assert_eq!(stage_weights(&layers, &tail, &(split..40)).1, right - 1);
+            let block = (10_240, 0);
+            let devices = [(0..split, left), (split..40, right)].map(|(range, rows)| StageDevice {
+                free: stage_weights(&layers, &with_head, &range).0
+                    + rows * block.0 * if range.start == 0 { 11 } else { 10 },
+                fixed: 0,
+            });
+            let ends = [split as u32, 40];
+            assert_eq!(
+                stage_pool(&layers, &with_head, block, &devices, &ends).unwrap(),
+                10
+            );
+            let (cuts, blocks) = stage_split(&layers, &with_head, block, &devices).unwrap();
+            assert_eq!(blocks, 10);
+            assert_eq!(
+                stage_pool(&layers, &with_head, block, &devices, &cuts).unwrap(),
+                blocks
+            );
+        }
         assert_eq!(plan(&shape, &[]).unwrap().served_degree, 1);
         assert!(plan(&shape, &[GroupFigures::UNSPLIT_DEGREE]).is_err());
         assert!(plan(&shape, &[pair, pair]).is_err());
@@ -2551,6 +2581,7 @@ mod tests {
             head: 600 * MIB,
             embedding: 600 * MIB,
             embedding_on_last: true,
+            last_cache_rows: 0,
         };
         let devices = [StageDevice {
             free: 30 * GIB,
@@ -2693,6 +2724,7 @@ mod tests {
             head: 4 * GIB,
             embedding: GIB,
             embedding_on_last: false,
+            last_cache_rows: 0,
         };
         assert_eq!(
             (

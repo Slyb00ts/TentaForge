@@ -84,8 +84,9 @@ fn a_byte_budget_is_the_state_and_the_blocks_it_has_left() {
     let window = WINDOW / BLOCK as u64;
     let beside = state_bytes(&LAYERS).unwrap() + FIXED_SLACK;
     let block = block_bytes(&LAYERS);
-    // 64 bytes of keys, 512 of values and 64 of index a position, over eight sparse layers
-    assert_eq!(block, 5_120 * BLOCK as u64);
+    // 256 bytes each of keys and values and 128 of index per position, over the eight sparse layers and the head
+    assert_eq!(block, 5_760 * BLOCK as u64);
+    assert_eq!(crate::nano_group::RANK_BLOCK_BYTES, 5_120 * BLOCK);
     let blocks = |bytes| {
         limits(&policy(Policy::POOL_ONE_BUDGET, bytes)).map(|limits| {
             assert_eq!(limits.max_blocks as u64, window);
@@ -234,6 +235,11 @@ fn stages_divide_the_seat() {
         assert!(stages.iter().map(state).sum::<u64>() >= state(&LAYERS));
     }
     assert_eq!(stage_layers(None), [LAYERS]);
+    assert_eq!(block_bytes(&(34..40)), 2 * 10_240);
+    check_stage(&(34..40)).unwrap();
+    // The last target sparse layer is 36. The head alone cannot make this a valid stage.
+    assert_eq!(block_bytes(&(37..40)), 10_240);
+    assert!(check_stage(&(37..40)).is_err());
 }
 
 /// The price of a block is the cache's own planes, and only the FP8 pair has one.
@@ -245,9 +251,9 @@ fn a_block_is_priced_as_the_cache_is_cut() {
     assert_eq!(layer * price.cache_layers, block_bytes(&LAYERS));
     // The blocks that the block table names.
     assert_eq!(price.most_pool_bytes, 131_072 * block_bytes(&LAYERS));
-    // Keys of 256 bytes a position with index rows of 128, and values of 256.
-    assert_eq!(price.key_bytes_per_block, 384 * BLOCK as u64);
-    assert_eq!(price.value_bytes_per_block, 256 * BLOCK as u64);
+    // Keys of 256 bytes a position with index rows of 128, and values of 256, of nine layers over the shape's eight.
+    assert_eq!(price.key_bytes_per_block, 432 * BLOCK as u64);
+    assert_eq!(price.value_bytes_per_block, 288 * BLOCK as u64);
     for pair in [(FP8, 1), (1, FP8), (1, 1), (0, 0)] {
         kv_block_bytes(pair.0, pair.1).unwrap_err();
     }

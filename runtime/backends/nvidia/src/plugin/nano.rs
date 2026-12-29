@@ -473,6 +473,15 @@ fn asked_places(
     })
 }
 
+/// Each stage needs a recurrent and a sparse target layer. The head has a plane of its own.
+fn check_stage(layers: &Range<usize>) -> NvidiaResult<()> {
+    state_bytes(layers)?;
+    if nano_seats::sparse_layers(layers) == 0 {
+        return Err(unanswered("a stage of a span without a sparse layer"));
+    }
+    Ok(())
+}
+
 /// The layers of each stage that ends at one of `ends`, or of the one card.
 fn stage_layers(ends: Option<&[usize]>) -> Vec<Range<usize>> {
     let ends = ends.unwrap_or(&[LAYERS.end]);
@@ -949,10 +958,7 @@ impl CudaNanoLoad {
             return Err(unanswered("the stages of a span do not cover its layers"));
         }
         for layers in stage_layers(Some(&ends)) {
-            state_bytes(&layers)?;
-            if block_bytes(&layers) == 0 {
-                return Err(unanswered("a stage of a span without a sparse layer"));
-            }
+            check_stage(&layers)?;
         }
         let cards = stages.iter().map(|(card, _)| Arc::clone(card));
         self.span = Some(cards.zip(ends).collect());
@@ -1428,7 +1434,7 @@ impl CudaNanoEngine {
         budget: Option<Duration>,
     ) -> Result<PromptReturn, EngineError> {
         if !self.resumes_prompts(runs, scored) {
-            self.opens_call(runs, scored);
+            self.opens_call(runs, scored)?;
         }
         let call = with_chunks(&self.placed, runs, |chunks| {
             self.span.prompt(chunks, scored, budget)
@@ -1497,8 +1503,12 @@ impl PoolEngine for CudaNanoEngine {
         grown.map_or(&mut [], |grown| &mut grown.others)
     }
 
+    /// One rank of a tensor group holds the sparse layers alone. The head of a span also has a plane in the pool.
     fn pool_block_size(&self) -> usize {
-        nano_seats::block_bytes(&LAYERS)
+        match self.group_ranks() {
+            Some(_) => crate::nano_group::RANK_BLOCK_BYTES,
+            None => nano_seats::block_bytes(&LAYERS),
+        }
     }
 
     fn arena_buffers(&self) -> Vec<&DeviceBuffer> {
@@ -1883,7 +1893,7 @@ impl StepEngine for CudaNanoEngine {
     /// the same.
     fn pool_block_bytes(&self) -> Option<u64> {
         let cards = self.group_ranks().filter(|_| self.grown.is_none());
-        Some(block_bytes(&LAYERS) * cards.unwrap_or(1) as u64)
+        Some(self.pool_block_size() as u64 * cards.unwrap_or(1) as u64)
     }
 
     fn pool_mapped_blocks(&self) -> usize {
@@ -1929,8 +1939,9 @@ impl StepEngine for CudaNanoEngine {
         self.span.page_bytes() as u64
     }
 
-    /// The seat's state behind its last row. What the prediction head knows of the seat is no part of it.
+    /// The seat's state behind its last row. The prediction head's rows are in the seat's blocks.
     fn snapshot_slot(&self, slot: usize) -> Result<Vec<u8>, EngineError> {
+        self.fills_head(slot, self.span.position(slot))?;
         self.span.page(slot)
     }
 
@@ -1940,6 +1951,7 @@ impl StepEngine for CudaNanoEngine {
         offset: usize,
         window: &mut [u8],
     ) -> Result<(), EngineError> {
+        self.fills_head(slot, self.span.position(slot))?;
         let page = self.span.page(slot)?;
         let part = offset
             .checked_add(window.len())
@@ -1962,6 +1974,8 @@ impl StepEngine for CudaNanoEngine {
         slot: usize,
         into: &Arc<PinnedBuffer>,
     ) -> Result<Option<SnapshotCopy>, EngineError> {
+        // whoever takes the seat's blocks takes no row of an earlier holder with them
+        self.fills_head(slot, self.span.position(slot))?;
         let copy = self.span.read_page(slot, into)?;
         Ok(Some(SnapshotCopy::Nano(copy)))
     }
@@ -2009,9 +2023,9 @@ impl StepEngine for CudaNanoEngine {
         Ok(Some(SnapshotCopy::Nano(copy)))
     }
 
-    /// The head starts with nothing of the seat.
     fn stands_on_page(&mut self, slot: usize, positions: usize) -> Result<(), EngineError> {
         self.dflash_release(slot);
+        self.starts_at(slot, positions);
         took_record(self.span.start_at(slot, positions)?)
     }
 
@@ -2139,12 +2153,12 @@ impl StepEngine for CudaNanoEngine {
 
     /// The pieces of a block of all cards.
     fn kv_image_bytes(&self, blocks: usize) -> u64 {
-        blocks as u64 * block_bytes(&LAYERS) * self.group_ranks().unwrap_or(1) as u64
+        blocks as u64 * self.pool_block_size() as u64 * self.group_ranks().unwrap_or(1) as u64
     }
 
     /// The cache is one arena of whole blocks, and no layer has one of its own ([`StepEngine::cached_layers`]).
     fn kv_block_bytes(&self) -> (u64, u64) {
-        (block_bytes(&LAYERS), 0)
+        (self.pool_block_size() as u64, 0)
     }
 
     fn moves_prefixes_alone(&self) -> bool {
@@ -2164,6 +2178,7 @@ impl StepEngine for CudaNanoEngine {
 
     fn card_transfers(&mut self) -> Option<CardLenders<'_>> {
         let blocks = u32::try_from(self.limits.pool_blocks).ok()?;
+        let block_bytes = self.pool_block_size() as u64;
         let cards = self.images.iter_mut().zip(self.span.image_cards());
         let lend = |(transfer, (card, compute, cache))| CardLender {
             transfer,
@@ -2171,7 +2186,7 @@ impl StepEngine for CudaNanoEngine {
             compute,
             resolve: NvidiaResolve {
                 pools: vec![cache],
-                block_bytes: block_bytes(&LAYERS),
+                block_bytes,
                 arena_block_bytes: Vec::new(),
                 resident: blocks,
                 store: None,
@@ -2272,9 +2287,9 @@ impl StepEngine for CudaNanoEngine {
         }
     }
 
-    /// A seat that did not see its own positions has nothing for the head.
-    fn dflash_start_at(&mut self, slot: usize, _position: usize) {
-        self.forgets_seat(slot);
+    /// The seat's blocks have the head's rows of its positions. The readout of the last one is not known.
+    fn dflash_start_at(&mut self, slot: usize, position: usize) {
+        self.starts_at(slot, position);
     }
 
     fn dflash_release(&mut self, slot: usize) {

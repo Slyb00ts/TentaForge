@@ -32,7 +32,7 @@ pub(super) const CHANNELS: usize = 256;
 /// The sparse layers, and the bytes that a card keeps of a block of the cache over all of them.
 pub(super) const SPARSE: usize = 8;
 const _: () = assert!(LAYERS == 32 + SPARSE && SPARSE == CUTS);
-pub(super) const BLOCK: usize = SPARSE * LAYER_BLOCK;
+pub(crate) const BLOCK: usize = SPARSE * LAYER_BLOCK;
 /// The rows whose sums a card keeps for the host, those of all passes of a call.
 pub(super) const KEPT_ROWS: usize = 128;
 /// The positions that a row attends to, all that it sees or its choice of them, and the runs that all of them may be in one slice.

@@ -530,7 +530,13 @@ pub fn nano_chain_grid(jobs: usize) -> Option<LaunchConfig> {
 /// # Errors
 /// Invalid PTX program.
 pub fn nano_chain(target: Target) -> Result<PtxKernel, EmitError> {
-    chain(target, false)
+    chain(target, false, false)
+}
+
+/// A pass of at most four rows. A pair of columns holds each input row's two byte planes.
+#[cfg(any(test, target_os = "linux", target_os = "windows"))]
+pub(crate) fn nano_chain_few(target: Target, timed: bool) -> Result<PtxKernel, EmitError> {
+    chain(target, timed, true)
 }
 
 /// The bytes of a job's times: when its block began, when what it waited for was there and when it ended, in nanoseconds.
@@ -540,18 +546,17 @@ pub const TIMES: usize = 32;
 /// [`nano_chain`] that leaves the times of every job, [`TIMES`] bytes each, behind one more address: a diagnostic.
 #[cfg(test)]
 pub fn nano_chain_timed(target: Target) -> Result<PtxKernel, EmitError> {
-    chain(target, true)
+    chain(target, true, false)
 }
 
-fn chain(target: Target, timed: bool) -> Result<PtxKernel, EmitError> {
-    let mut builder = KernelBuilder::new(
-        target,
-        if timed {
-            "nano_chain_timed"
-        } else {
-            "nano_chain"
-        },
-    )?;
+fn chain(target: Target, timed: bool, few: bool) -> Result<PtxKernel, EmitError> {
+    let name = match (timed, few) {
+        (false, false) => "nano_chain",
+        (true, false) => "nano_chain_timed",
+        (false, true) => "nano_chain_few",
+        (true, true) => "nano_chain_few_timed",
+    };
+    let mut builder = KernelBuilder::new(target, name)?;
     let k = &mut builder;
     k.exact_block([THREADS, 1, 1])?;
     k.shared(SHARED, 0);
@@ -652,8 +657,8 @@ fn chain(target: Target, timed: bool) -> Result<PtxKernel, EmitError> {
         k.label(&format!("op_{}", kind as u32))?;
         match kind {
             Op::Turn => turn::turn(k, &at)?,
-            Op::ProductQ8 => product::product(k, &at, false)?,
-            Op::ProductFp4 => product::product(k, &at, true)?,
+            Op::ProductQ8 => product::product(k, &at, false, few)?,
+            Op::ProductFp4 => product::product(k, &at, true, few)?,
             Op::Activate => turn::activate(k, &at)?,
             Op::Head => heads::head(k, &at)?,
             Op::Route => experts::route(k, &at)?,

@@ -33,7 +33,12 @@ struct Tile {
     scales: [Reg; 2],
 }
 
-pub(super) fn product(k: &mut KernelBuilder, at: &Frame, fp4: bool) -> Result<(), EmitError> {
+pub(super) fn product(
+    k: &mut KernelBuilder,
+    at: &Frame,
+    fp4: bool,
+    few: bool,
+) -> Result<(), EmitError> {
     let name = if fp4 { "fp4" } else { "q8" };
     let tile_bytes = if fp4 { TILE_FP4 } else { TILE_Q8 };
     let [weights, codes, scales, pick] = [0, 1, 2, 4].map(|i| at.address(k, field::A[i]));
@@ -63,25 +68,45 @@ pub(super) fn product(k: &mut KernelBuilder, at: &Frame, fp4: bool) -> Result<()
     let tile = step(k, weights, at.warp, unit);
     let own = place(k, tile, at.lane, if fp4 { 8 } else { 16 });
     let row_scales = place(k, tile, side, if fp4 { 1 } else { 16 });
-    let first_codes = {
-        let row = place(k, codes, side, CELL as usize);
-        place(k, row, quarter, 16)
-    };
-    // a pair of scales is read from where the pair lies: the one row of a job may be its second
-    let second_of = k.reg(RegClass::Pred);
-    put!(k, "cvt.u32.u64 {tmp}, {scales};");
-    put!(k, "and.b32 {tmp}, {tmp}, 4;");
-    put!(k, "setp.ne.u32 {second_of}, {tmp}, 0;");
-    put!(k, "and.b64 {scales}, {scales}, -8;");
-    let first_scales = place(k, scales, quarter, 8);
+    // With at most four input rows, the two byte planes fill adjacent columns in the
+    // same matrix product. A lane then owns both integer sums for its row.
+    let pair_row = k.reg(RegClass::B32);
+    let scale_live = k.reg(RegClass::Pred);
+    let (first_codes, first_scales, second_of) = if few {
+        let low = k.reg(RegClass::B32);
+        put!(k, "shr.u32 {pair_row}, {side}, 1;");
+        put!(k, "and.b32 {low}, {side}, 1;");
+        put!(k, "setp.lt.u32 {scale_live}, {quarter}, {rows};");
+        let row = place(k, codes, pair_row, CELL as usize);
+        let half = place(k, row, low, 8);
+        (
+            place(k, half, quarter, 16),
+            place(k, scales, quarter, 4),
+            None,
+        )
+    } else {
+        let first_codes = {
+            let row = place(k, codes, side, CELL as usize);
+            place(k, row, quarter, 16)
+        };
+        // a pair of scales is read from where the pair lies: the one row of a job may be its second
+        let second_of = k.reg(RegClass::Pred);
+        put!(k, "cvt.u32.u64 {tmp}, {scales};");
+        put!(k, "and.b32 {tmp}, {tmp}, 4;");
+        put!(k, "setp.ne.u32 {second_of}, {tmp}, 0;");
+        put!(k, "and.b64 {scales}, {scales}, -8;");
+        let first_scales = place(k, scales, quarter, 8);
 
-    let groups = MOST_ROWS / GROUP;
+        (first_codes, first_scales, Some(second_of))
+    };
+    let groups = if few { 1 } else { MOST_ROWS / GROUP };
     // whether the pass has a group, and the lane's row of it
     let has: Vec<[Reg; 2]> = (0..groups)
         .map(|group| {
             let [any, own] = regs(k, RegClass::Pred);
             put!(k, "setp.gt.u32 {any}, {rows}, {};", group * GROUP);
-            put!(k, "add.u32 {tmp}, {side}, {};", group * GROUP);
+            let column = if few { pair_row } else { side };
+            put!(k, "add.u32 {tmp}, {column}, {};", group * GROUP);
             put!(k, "setp.lt.u32 {own}, {tmp}, {rows};");
             [any, own]
         })
@@ -122,19 +147,36 @@ pub(super) fn product(k: &mut KernelBuilder, at: &Frame, fp4: bool) -> Result<()
                 list.len(),
                 list.join(", ")
             );
-            let [a, b, c, d] = tile.codes;
-            put!(
-                k,
-                "@{} ld.global.v4.b32 {{{a}, {b}, {c}, {d}}}, [{first_codes}+{}];",
-                has[0][1],
-                i * TILE_CODES
-            );
-            let [a, b] = tile.scales;
-            put!(
-                k,
-                "ld.global.v2.f32 {{{a}, {b}}}, [{first_scales}+{}];",
-                i * TILE_SCALES
-            );
+            if few {
+                let [a, b, _, _] = tile.codes;
+                let scale = tile.scales[0];
+                put!(
+                    k,
+                    "@{} ld.global.v2.b32 {{{a}, {b}}}, [{first_codes}+{}];",
+                    has[0][1],
+                    i * TILE_CODES
+                );
+                put!(k, "mov.f32 {scale}, 0f00000000;");
+                put!(
+                    k,
+                    "@{scale_live} ld.global.f32 {scale}, [{first_scales}+{}];",
+                    i * TILE_SCALES
+                );
+            } else {
+                let [a, b, c, d] = tile.codes;
+                put!(
+                    k,
+                    "@{} ld.global.v4.b32 {{{a}, {b}, {c}, {d}}}, [{first_codes}+{}];",
+                    has[0][1],
+                    i * TILE_CODES
+                );
+                let [a, b] = tile.scales;
+                put!(
+                    k,
+                    "ld.global.v2.f32 {{{a}, {b}}}, [{first_scales}+{}];",
+                    i * TILE_SCALES
+                );
+            }
         }
         if fp4 {
             for (i, tile) in set.iter().enumerate() {
@@ -213,7 +255,9 @@ pub(super) fn product(k: &mut KernelBuilder, at: &Frame, fp4: bool) -> Result<()
                 let own: Vec<([Reg; 4], [Reg; 2])> = if group == 0 {
                     let of_row = |tile: &Tile| {
                         let [a, b] = tile.scales;
-                        put!(k, "selp.f32 {a}, {b}, {a}, {second_of};");
+                        if let Some(second) = second_of {
+                            put!(k, "selp.f32 {a}, {b}, {a}, {second};");
+                        }
                         (tile.codes, tile.scales)
                     };
                     set.iter().map(of_row).collect()
@@ -255,19 +299,35 @@ pub(super) fn product(k: &mut KernelBuilder, at: &Frame, fp4: bool) -> Result<()
                         .collect()
                 };
                 for ((rows, a), (codes, scales)) in factors.iter().zip(&decoded).zip(own) {
-                    let [high, low]: [[Reg; 4]; 2] =
-                        [regs(k, RegClass::B32), regs(k, RegClass::B32)];
-                    k.mma_s8_m16n8k32_to(high, *a, [codes[0], codes[1]], [addend; 4])?;
-                    k.mma_s8_m16n8k32_to(low, *a, [codes[2], codes[3]], [addend; 4])?;
-                    for (i, sum) in sums.iter().enumerate() {
-                        let [whole, rest, by] = regs(k, RegClass::F32);
-                        put!(k, "mov.b32 {whole}, {};", high[i]);
-                        put!(k, "mov.b32 {rest}, {};", low[i]);
-                        put!(k, "sub.rn.f32 {whole}, {whole}, 0f{ADDEND:08X};");
-                        put!(k, "sub.rn.f32 {rest}, {rest}, 0f{ADDEND:08X};");
-                        put!(k, "fma.rn.f32 {whole}, {whole}, 0f43800000, {rest};");
-                        put!(k, "mul.rn.f32 {by}, {}, {};", rows[i / 2], scales[i % 2]);
-                        put!(k, "fma.rn.f32 {sum}, {whole}, {by}, {sum};");
+                    if few {
+                        let pair: [Reg; 4] = regs(k, RegClass::B32);
+                        k.mma_s8_m16n8k32_to(pair, *a, [codes[0], codes[1]], [addend; 4])?;
+                        for i in [0, 2] {
+                            let [whole, rest, by] = regs(k, RegClass::F32);
+                            let sum = sums[i];
+                            put!(k, "mov.b32 {whole}, {};", pair[i]);
+                            put!(k, "mov.b32 {rest}, {};", pair[i + 1]);
+                            put!(k, "sub.rn.f32 {whole}, {whole}, 0f{ADDEND:08X};");
+                            put!(k, "sub.rn.f32 {rest}, {rest}, 0f{ADDEND:08X};");
+                            put!(k, "fma.rn.f32 {whole}, {whole}, 0f43800000, {rest};");
+                            put!(k, "mul.rn.f32 {by}, {}, {};", rows[i / 2], scales[0]);
+                            put!(k, "fma.rn.f32 {sum}, {whole}, {by}, {sum};");
+                        }
+                    } else {
+                        let [high, low]: [[Reg; 4]; 2] =
+                            [regs(k, RegClass::B32), regs(k, RegClass::B32)];
+                        k.mma_s8_m16n8k32_to(high, *a, [codes[0], codes[1]], [addend; 4])?;
+                        k.mma_s8_m16n8k32_to(low, *a, [codes[2], codes[3]], [addend; 4])?;
+                        for (i, sum) in sums.iter().enumerate() {
+                            let [whole, rest, by] = regs(k, RegClass::F32);
+                            put!(k, "mov.b32 {whole}, {};", high[i]);
+                            put!(k, "mov.b32 {rest}, {};", low[i]);
+                            put!(k, "sub.rn.f32 {whole}, {whole}, 0f{ADDEND:08X};");
+                            put!(k, "sub.rn.f32 {rest}, {rest}, 0f{ADDEND:08X};");
+                            put!(k, "fma.rn.f32 {whole}, {whole}, 0f43800000, {rest};");
+                            put!(k, "mul.rn.f32 {by}, {}, {};", rows[i / 2], scales[i % 2]);
+                            put!(k, "fma.rn.f32 {sum}, {whole}, {by}, {sum};");
+                        }
                     }
                 }
                 if group > 0 {
@@ -306,16 +366,17 @@ pub(super) fn product(k: &mut KernelBuilder, at: &Frame, fp4: bool) -> Result<()
         put!(k, "setp.eq.u32 {test}, {mode}, {how};");
         put!(k, "@{test} bra.uni leave_{name}_{how};");
     }
-    // Rows of numbers. The lane has two rows of the pass and two of the matrix.
+    // A lane owns one or two consecutive input rows and two output channels.
+    let active = if few { 1 } else { 2 };
     let store = |k: &mut KernelBuilder, out: Reg| {
         let from = place(k, out, line, 4);
         for (group, sums) in sums.iter().enumerate() {
-            for (i, side) in [0, 1].into_iter().enumerate() {
+            for (i, side) in (0..active).enumerate() {
                 let index = k.reg(RegClass::B32);
                 let own = k.reg(RegClass::Pred);
                 put!(
                     k,
-                    "mad.lo.u32 {index}, {quarter}, 2, {};",
+                    "mad.lo.u32 {index}, {quarter}, {active}, {};",
                     group * GROUP + side
                 );
                 put!(k, "setp.lt.u32 {own}, {index}, {rows};");
@@ -333,7 +394,7 @@ pub(super) fn product(k: &mut KernelBuilder, at: &Frame, fp4: bool) -> Result<()
         let word = k.reg(RegClass::B32);
         put!(k, "add.u32 {word}, {base}, {line};");
         for (group, sums) in sums.iter().enumerate() {
-            for side in 0..2 {
+            for side in 0..active {
                 let [value, other] = regs(k, RegClass::F32);
                 let [own, theirs] = regs(k, RegClass::B32);
                 let [above, equal] = regs(k, RegClass::Pred);
@@ -367,7 +428,7 @@ pub(super) fn product(k: &mut KernelBuilder, at: &Frame, fp4: bool) -> Result<()
                 let index = k.reg(RegClass::B32);
                 put!(
                     k,
-                    "mad.lo.u32 {index}, {quarter}, 2, {};",
+                    "mad.lo.u32 {index}, {quarter}, {active}, {};",
                     group * GROUP + side
                 );
                 put!(k, "setp.lt.u32 {slot_pred}, {index}, {rows};");

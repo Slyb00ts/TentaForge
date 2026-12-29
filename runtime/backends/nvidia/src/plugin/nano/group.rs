@@ -9,12 +9,12 @@
 //! has cut it beside what the cards will hold.
 
 use super::{
-    BLOCK, FIXED_SLACK, LAYERS, NanoHolding, block_bytes, cache_pair, codes_a_turn, copies_spans,
-    record_copies, refused, resolve_entries, tables, unanswered,
+    BLOCK, FIXED_SLACK, NanoHolding, cache_pair, codes_a_turn, copies_spans, record_copies,
+    refused, resolve_entries, tables, unanswered,
 };
 use super::{admit_window, codes_a_prompt};
 use crate::engine::EngineLimits;
-use crate::nano_group::{GroupPrice, first_seat_bytes};
+use crate::nano_group::{GroupPrice, RANK_BLOCK_BYTES, first_seat_bytes};
 use crate::nano_seats::{NanoSeatPlaces, granules};
 use crate::plugin::error::NvidiaResult;
 use crate::plugin::placement;
@@ -83,7 +83,7 @@ pub(crate) fn group_pool_blocks(limits: &EngineLimits, policy: &Policy, cards: u
     let window = limits.max_blocks.div_ceil(cards);
     if policy.pool_kind == Policy::POOL_ONE_BUDGET {
         let beside = FIXED_SLACK + first_seat_bytes(cards) as u64;
-        let held = policy.pool_value.saturating_sub(beside) / block_bytes(&LAYERS);
+        let held = policy.pool_value.saturating_sub(beside) / RANK_BLOCK_BYTES as u64;
         let table = crate::plugin::models::addressable_pool_blocks(0);
         let held = usize::try_from(held.min(table)).unwrap_or(usize::MAX);
         return held.min(limits.seats * window).max(1);
@@ -144,7 +144,7 @@ impl NanoHolding {
         let beside = |buffers: &[u64]| if places.grows { 0 } else { held(buffers) };
         let every = Self {
             weights: held(&price.weights),
-            cache: beside(&[places.blocks as u64 * block_bytes(&LAYERS)]),
+            cache: beside(&[places.blocks as u64 * RANK_BLOCK_BYTES as u64]),
             state: beside(&[price.states]),
             scratch: held(&price.passes) + held(&[price.names]) + beside(&[price.room]),
             host: 0,
@@ -217,7 +217,7 @@ pub(crate) fn tensor_placement(
     let rounding = if grows {
         0
     } else {
-        granules(1 + seats * ragged * block_bytes(&LAYERS) as usize)
+        granules(1 + seats * ragged * RANK_BLOCK_BYTES)
     };
     let shape = tenta_core_types::ModelShape::nemochonk_nano();
     let rank = |rank: usize| Rank {
@@ -229,7 +229,7 @@ pub(crate) fn tensor_placement(
         key_groups: 1,
         // each has the key head's rows of its own positions, an equal part of a block of sixteen
         slices: ranks as u32,
-        cache_bytes_per_block: (block_bytes(&LAYERS) / shape.attention_layers() as u64)
+        cache_bytes_per_block: (RANK_BLOCK_BYTES as u64 / shape.attention_layers() as u64)
             .div_ceil(ranks as u64),
         weight_bytes: held(&price.weights),
         // where the parts of a pass's sums arrive

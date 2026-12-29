@@ -22,7 +22,7 @@
 use super::super::STREAMS;
 use super::super::products::PromptShape;
 use super::passes::{Piece, packed};
-use super::session::{PassEnd, StateKept, slices};
+use super::session::{Leaves, PassEnd, PromptRead, StateKept, slices};
 use super::{Answers, MODEL, NanoSession, NanoTurn, RowToken, SeatRows, UNSURE_ROWS};
 use crate::driver::{Card, DeviceBuffer, Event, PinnedBuffer, Stream, StreamKind};
 use crate::emitter::kernels::nemochonk::int8::INT8_RING_FAULT;
@@ -36,7 +36,7 @@ use crate::nano_seats::{NanoSeatPlaces, SeatMaps};
 use crate::sampled_picker::SampledPicker;
 use crate::span_queue::{Idle, PassRoad, PassTimes, Passes, Queued, RoundTimes, StageQueues, deal};
 use crate::span_wave::{SPAN_HANDOFF_SLOTS, SpanLane};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -396,12 +396,16 @@ impl RoundEnds {
 #[derive(Clone)]
 struct Run {
     life: Life,
+    /// The position of the chunk's first token.
+    start: usize,
     tokens: Arc<[RowToken]>,
     rows: Range<usize>,
     /// The place of the last row's scores and record, where they are asked for.
     scores: Option<usize>,
     /// The rows of the run whose readouts stay for the prediction head.
     left: drafts::LeftReadouts,
+    /// The readout of the position before the run, where the head reads its rows: `Some(None)` where nobody knows that one.
+    read: Option<Option<Readout>>,
     /// The run is the first of a chunk that may be given up, so it leaves the seat's record alone and walks it in this copy.
     walks: Option<usize>,
     /// The state behind so many rows of the run is kept in this copy.
@@ -415,6 +419,34 @@ struct Run {
 /// Prompt rows of one or several seats that cross the stages together. Where they are more than a block has, they are one
 /// run on a target of one stage, whose slices read the experts together ([`NanoSession::walk_slices`]).
 type Pass = Vec<Run>;
+
+/// Where a readout lies, zero for none.
+fn address_of(readout: &Option<Readout>) -> u64 {
+    readout.as_ref().map_or(0, Readout::at)
+}
+
+/// The runs of a pass that the prediction head reads.
+fn reads_of(pass: &[Run]) -> Vec<PromptRead<'_>> {
+    let mut end = 0;
+    let read = |run: &'_ Run| {
+        let row = end;
+        end += run.rows.len();
+        Some((row, address_of(run.read.as_ref()?)))
+    };
+    let own: Vec<_> = pass.iter().map(read).collect();
+    let runs = pass.iter().zip(own);
+    let runs = runs.filter_map(|(run, own)| {
+        let (row, before) = own?;
+        Some(PromptRead {
+            seat: run.life.seat,
+            first: run.start + run.rows.start,
+            row,
+            tokens: &run.tokens[run.rows.clone()],
+            before,
+        })
+    });
+    runs.collect()
+}
 
 fn rows_of(pass: &[Run]) -> usize {
     pass.iter().map(|run| run.rows.len()).sum()
@@ -799,11 +831,13 @@ impl PassRoad<Pass> for StageCard {
         if let ([run], &[rows]) = (&pass[..], &runs[..])
             && run.wide
         {
-            let left = drafts::places(&run.left);
+            let leaves = Leaves {
+                left: &drafts::places(&run.left),
+                read: run.read.as_ref().map(address_of),
+                keeps: run.keeps,
+            };
             let scores = run.scores.is_some();
-            return self
-                .session
-                .walk_slices(rows, scores, (&left, run.keeps), until);
+            return self.session.walk_slices(rows, scores, leaves, until);
         }
         let scored = (0..pass.len()).filter(|&run| pass[run].scores.is_some());
         let scored: Vec<_> = scored.collect();
@@ -831,10 +865,11 @@ impl PassRoad<Pass> for StageCard {
                 let own = drafts::places(&run.left).into_iter();
                 Some(own.map(move |(row, to)| (first + row, to)))
             });
-            // the slices of a wide pass have left theirs
+            // the slices of a wide pass have left theirs, and the head has read them
             if !pass.iter().any(|run| run.wide) {
                 let left: Vec<_> = left.flatten().collect();
                 self.session.leave_readouts(turn, &left)?;
+                self.session.head_reads(turn, &reads_of(pass))?;
             }
             if let Some(records) = &end.picks {
                 let places = pass.iter().filter_map(|run| run.scores);
@@ -898,6 +933,8 @@ struct Chunk {
     scores: bool,
     /// The rows whose readouts stay.
     left: drafts::LeftReadouts,
+    /// The readout of the position before it, where the head reads its rows: `Some(None)` where nobody knows that one.
+    read: Option<Option<Readout>>,
     /// The numbers of the first and the last pass that have rows of it.
     passes: [usize; 2],
     /// The copies that its passes walk and keep a state in.
@@ -992,6 +1029,8 @@ pub struct NanoSpan {
     /// The most blocks of a lone prompt that read the experts together, one on several stages.
     slices: usize,
     window: usize,
+    /// The positions of each seat that have their blocks.
+    placed: BTreeMap<usize, usize>,
     /// The room that the rows of a pass share on each stage.
     rooms: Vec<AnswerRoom>,
     rounds: [Option<Round>; ROUNDS],
@@ -1127,6 +1166,7 @@ impl NanoSpan {
             block_rows,
             slices,
             window: places.window * POSITIONS,
+            placed: BTreeMap::new(),
             rooms,
             rounds: [None, None],
             times: PassTimes::default(),
@@ -1159,6 +1199,7 @@ impl NanoSpan {
             block_rows,
             slices,
             window: 0,
+            placed: BTreeMap::new(),
             rooms: vec![AnswerRoom::NONE],
             rounds: [None, None],
             times: PassTimes::default(),
@@ -1349,9 +1390,15 @@ impl NanoSpan {
     /// The failure of a stage.
     pub fn place_seat(&mut self, seat: usize, blocks: &[u32]) -> Result<(), EngineError> {
         let blocks: Arc<[u32]> = blocks.into();
+        self.placed.insert(seat, blocks.len() * POSITIONS);
         self.queues
             .push_all(move |stage| stage.card.session.place_seat(seat, &blocks))?;
         Ok(())
+    }
+
+    /// The positions of the seat that have their blocks.
+    pub(crate) fn placed(&self, seat: usize) -> usize {
+        self.placed.get(&seat).copied().unwrap_or(0)
     }
 
     /// Start the seat again at position zero.
@@ -2043,6 +2090,7 @@ impl NanoSpan {
                 tokens: chunk.tokens.into(),
                 scores: scored.contains(&index),
                 left: Vec::new(),
+                read: None,
                 passes: [0; 2],
                 copies: pages::ChunkCopies::default(),
             });
@@ -2050,10 +2098,6 @@ impl NanoSpan {
         let held = self.held.iter().flat_map(|held| &held.call.chunks);
         let held = held.flat_map(|chunk| chunk.copies.all()).collect();
         self.copies.hand_out(&mut open, walks, held);
-        for chunk in &mut open {
-            let rows = chunk.tokens.len();
-            chunk.left = self.drafts.left(chunk.life.seat, rows);
-        }
         let spans: Vec<_> = open
             .iter()
             .map(|chunk| chunk.start..chunk.start + chunk.tokens.len())
@@ -2084,6 +2128,14 @@ impl NanoSpan {
             let blocks = packed(&spans, width).into_iter();
             blocks.map(|pass| (pass, false)).collect::<Vec<_>>()
         };
+        let ends = |(own, _): &(Vec<Piece>, bool)| {
+            let end = |piece: &Piece| (piece.chunk, piece.rows.end);
+            own.iter().map(end).collect::<Vec<_>>()
+        };
+        let slices = wide.iter().filter(|_| several);
+        let slices = slices.map(|cut| (0, cut.end - spans[0].start));
+        let ends: Vec<_> = pieces.iter().flat_map(ends).chain(slices).collect();
+        self.head_follows(&mut open, &ends);
         let first = self.passes;
         let mut passes: Vec<Pass> = Vec::new();
         for (pieces, wide) in pieces {
@@ -2101,7 +2153,18 @@ impl NanoSpan {
                     .iter()
                     .filter(|(row, _)| piece.rows.contains(row));
                 let left = left.map(|(row, own)| (row - piece.rows.start, own.clone()));
+                let before = |start: usize| {
+                    let row = start.checked_sub(1)?;
+                    let left = chunk.left.iter().find(|(own, _)| *own == row);
+                    left.map(|(_, own)| own.clone())
+                };
+                let read = chunk.read.as_ref().map(|read| match piece.rows.start {
+                    0 => read.clone(),
+                    start => before(start),
+                });
                 Run {
+                    read,
+                    start: chunk.start,
                     walks: chunk.copies.walks.filter(|_| opens),
                     keeps: chunk.copies.keeps_in(&piece.rows, number),
                     life: chunk.life,
@@ -2127,6 +2190,25 @@ impl NanoSpan {
             Ok(())
         })?;
         Ok(())
+    }
+
+    /// Let the head read the chunks that ask for it: the last row of each cut that ends at one of the `ends`, each of a chunk and
+    /// behind so many of its rows, leaves its readout for the first row of the next.
+    fn head_follows(&mut self, open: &mut [Chunk], ends: &[(usize, usize)]) {
+        for (index, chunk) in open.iter_mut().enumerate() {
+            let rows = chunk.tokens.len();
+            let seat = chunk.life.seat;
+            chunk.left = self.drafts.left(seat, rows);
+            chunk.read = self.drafts.reads.remove(&seat);
+            if chunk.read.is_none() {
+                continue;
+            }
+            let own = ends.iter().filter(|(of, end)| *of == index && *end < rows);
+            let own: BTreeSet<_> = own.map(|(_, end)| end - 1).collect();
+            // a cut without a place has its next row beside zeros
+            let places = self.readouts(own.len(), 0);
+            chunk.left.extend(own.into_iter().zip(places));
+        }
     }
 
     /// The seats of the open call stand behind its rows.

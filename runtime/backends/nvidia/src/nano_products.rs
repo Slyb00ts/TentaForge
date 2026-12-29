@@ -948,11 +948,11 @@ impl NanoFeedForward {
                         None => format!("{name}.weight"),
                         Some(id) => format!("blk.{id}.{name}.weight"),
                     };
-                    // The codes of a joined row would not fit where those of any other row lie.
-                    let coded = role != Projection::Join;
+                    // The join reads codes in a prompt's blocks alone: a draft goes on from every row of its other passes.
+                    let join = role == Projection::Join;
                     let codes = [
-                        prompt.codes.is_some() && block::codes(name),
-                        turns.is_some() && coded,
+                        prompt.codes.is_some() && (block::codes(name) || join),
+                        turns.is_some() && !join,
                     ];
                     let out = if halved && planes.contains(name) {
                         Int8Out::Halves

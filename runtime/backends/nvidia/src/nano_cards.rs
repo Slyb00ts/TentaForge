@@ -15,6 +15,7 @@ use crate::nano_arena::{
 };
 use crate::nano_group::NanoGroup;
 use crate::nano_seats::block_bytes;
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 use tenta_cache::device_ledger::Account;
@@ -379,16 +380,23 @@ impl NanoCards {
         }
     }
 
+    /// Whether the head has a row for every position of a seat, in the seat's own blocks, and reads prompts as their passes
+    /// end. A tensor group keeps the last rows of a seat in a ring.
+    pub(crate) const fn heads_every_row(&self) -> bool {
+        matches!(self, Layers(_))
+    }
+
+    /// Whether the head has room for rows of the seat.
     pub(crate) fn has_ring(&self, seat: usize) -> bool {
         match self {
-            Layers(cards) => cards.has_ring(seat),
+            Layers(cards) => cards.has_head(),
             Tensors(cards) => cards.drafts().is_some_and(|own| own.ring(seat).is_some()),
         }
     }
 
     pub(crate) fn give_ring(&mut self, seat: usize) {
         match self {
-            Layers(cards) => cards.give_ring(seat),
+            Layers(_) => {}
             Tensors(cards) => {
                 if let Some(drafts) = cards.drafts_mut() {
                     drafts.give_ring(seat);
@@ -399,10 +407,37 @@ impl NanoCards {
 
     pub(crate) fn joins_head(&mut self, seat: usize, own: &mut HeadSeat<Readout>) -> bool {
         match self {
-            Layers(cards) => cards.joins_head(seat, own),
+            Layers(cards) => cards.has_head(),
             Tensors(cards) => cards
                 .drafts_mut()
                 .is_some_and(|drafts| drafts.joins(seat, own)),
+        }
+    }
+
+    /// The positions of the seat that the head has room for.
+    pub(crate) fn placed(&self, seat: usize) -> usize {
+        match self {
+            Layers(cards) => cards.placed(seat),
+            Tensors(_) => usize::MAX,
+        }
+    }
+
+    /// Let the head read the seat's next prompt chunk as its passes end ([`Self::heads_every_row`]).
+    pub(crate) fn reads_next(&mut self, seat: usize, before: Option<Readout>) {
+        if let Layers(cards) = self {
+            cards.reads_next(seat, before);
+        }
+    }
+
+    /// Make zeros of the head's rows of some positions of the seat.
+    pub(crate) fn clear_head(
+        &self,
+        seat: usize,
+        positions: Range<usize>,
+    ) -> Result<(), EngineError> {
+        match self {
+            Layers(cards) => cards.clear_head(seat, positions),
+            Tensors(_) => Ok(()),
         }
     }
 

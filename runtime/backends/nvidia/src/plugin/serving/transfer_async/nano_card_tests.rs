@@ -10,7 +10,7 @@
 use super::ServedModel;
 use super::card_tests::{Region, collect_landed, share_of, transfer_of};
 use crate::engine::EngineLimits;
-use crate::engine::pool_device::NvidiaResolve;
+use crate::engine::pool_device::{NvidiaResolve, PoolEngine};
 use crate::engine::transfer::{CardLender, TransferJobs};
 use crate::engine::transfer_ranks::CardLenders;
 use crate::nano_group::tests::{sealed, seats_of, text};
@@ -46,6 +46,7 @@ fn served() -> Served {
         attention_accumulate: None,
     };
     let engine = CudaNanoEngine::of_group(sealed(RANKS, places), limits);
+    assert_eq!(engine.pool_block_size() as u64, BLOCK);
     let shape = engine_shape(&ModelShapeRepr::nemochonk_nano()).expect("the shape");
     let mut served = ServedModel::new(engine, &shape, &limits).expect("served");
     served

@@ -75,6 +75,11 @@ impl SparseContext {
         self.attention.room()
     }
 
+    /// The blocks of a seat, in the order of its positions.
+    pub(super) fn blocks(&self, seat: usize) -> &[u32] {
+        self.attention.blocks(seat)
+    }
+
     /// The positions of a seat that have their blocks.
     pub(super) fn placed(&self, seat: usize) -> usize {
         self.attention.placed(seat)
@@ -98,7 +103,7 @@ impl SparseContext {
         pass: NanoTurn,
     ) -> Result<(), EngineError> {
         let raised = self.attention.faults(0..pass.tokens())?;
-        // no row of the head's rings picks
+        // nothing reads the index of a window whose rows see all of it
         let picks = self.attention.room().picks();
         if picks {
             ops.products.fork_index_means(id, pass)?;
@@ -145,15 +150,21 @@ impl SparseContext {
         attention.run([&queries, &merged], index, cache)
     }
 
-    /// Store the rows of the pass in the cache of their seats, and answer nothing of them.
+    /// Store the rows of the pass in the cache of their seats, and answer nothing of them. [`Self::project`] has queued the
+    /// products of decode rows.
     pub(super) fn store(
         &self,
-        ops: &NanoOperators,
+        ops: &mut NanoOperators,
+        id: usize,
         cache: &CachePlanes<'_>,
         pass: NanoTurn,
     ) -> Result<(), EngineError> {
         if self.attention.rows() != pass.tokens() {
             return Err(invalid());
+        }
+        if matches!(pass, NanoTurn::Block(_)) {
+            let raised = self.attention.faults(0..pass.tokens())?;
+            ops.products.queue_sparse(id, pass, false, &raised)?;
         }
         self.attention
             .store(&ops.products.cache_planes(pass)?, cache)

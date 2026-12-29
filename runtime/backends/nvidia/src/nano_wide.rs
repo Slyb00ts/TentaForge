@@ -15,7 +15,7 @@
 //! while the prompt of another seat runs as a block of its own.
 
 use super::super::residual::AsideRows;
-use super::{NanoSession, NanoTurn, SeatRows, SeatRun, StateKept, branches, invalid};
+use super::{NanoSession, NanoTurn, PromptRead, SeatRows, SeatRun, StateKept, branches, invalid};
 use crate::engine::EngineError;
 use crate::nano_arena::products::{GateRoute, MOST_SLICES};
 use std::collections::VecDeque;
@@ -65,9 +65,16 @@ type Timed = (usize, Duration);
 #[derive(Default)]
 struct Paces(Vec<Option<Timed>>);
 
-/// The rows whose readouts a pass leaves and their places, and how many rows lie before the state that it keeps, with its
-/// copy.
-type Leaves<'a> = (&'a [(usize, u64)], Option<(usize, usize)>);
+/// What stays of the rows of a wide pass.
+#[derive(Clone, Copy, Default)]
+pub(in super::super) struct Leaves<'a> {
+    /// The rows whose readouts stay, and their places. The last row of a slice is among them where the head reads the pass.
+    pub(in super::super) left: &'a [(usize, u64)],
+    /// The address of the readout of the position before the pass, zero for none, where the head reads its rows.
+    pub(in super::super) read: Option<u64>,
+    /// How many rows lie before the state that the pass keeps, and its copy.
+    pub(in super::super) keeps: Option<(usize, usize)>,
+}
 
 impl Paces {
     fn scaled((timed, took): Timed, rows: usize) -> Duration {
@@ -147,8 +154,9 @@ struct Rows<'a> {
     cuts: &'a [Range<usize>],
     /// The last row leaves its scores.
     scores: bool,
-    /// The rows whose readouts go to places.
+    /// The rows whose readouts go to places, and what lies before the first row that the head reads.
     left: &'a [(usize, u64)],
+    read: Option<u64>,
     /// The state that the pass keeps: the slice that it lies behind some rows of, how many these are, and its copy.
     keeps: Option<(usize, StateKept)>,
 }
@@ -182,9 +190,8 @@ impl NanoSession {
     /// While a prompt block of another seat stands between two operators, the wide pass does nothing: both would need the
     /// same room.
     ///
-    /// With `scores` the last row leaves those that [`Self::pass_end`] has. The readouts of the rows in `left` go to their
-    /// places, a slice's before the next one writes over them. `keeps` names the rows before the state that the pass keeps, and
-    /// its copy.
+    /// With `scores` the last row leaves those that [`Self::pass_end`] has. What [`Leaves`] names of a slice's rows stays before
+    /// the next slice writes over them.
     ///
     /// # Errors
     /// Rows that [`Self::accepts`] refuses, no two slices or more than a pass has, or others than those that stand, before any
@@ -193,7 +200,7 @@ impl NanoSession {
         &mut self,
         rows: SeatRows<'_>,
         scores: bool,
-        (left, keeps): Leaves<'_>,
+        Leaves { left, read, keeps }: Leaves<'_>,
         until: Option<Instant>,
     ) -> Result<bool, EngineError> {
         let start = self.position(rows.seat);
@@ -232,6 +239,7 @@ impl NanoSession {
                 cuts: &cuts,
                 scores,
                 left,
+                read,
                 keeps,
             };
             session.walk_steps(&rows, run, until)
@@ -387,7 +395,23 @@ impl NanoSession {
             (row < cut.len()).then_some((row, to))
         });
         let inside: Vec<_> = inside.collect();
-        self.leave_readouts(NanoTurn::Block(cut.len()), &inside)
+        let pass = NanoTurn::Block(cut.len());
+        self.leave_readouts(pass, &inside)?;
+        let Some(read) = rows.read else {
+            return Ok(());
+        };
+        let before = first.checked_sub(1).map_or(read, |row| {
+            let left = rows.left.iter().find(|(own, _)| *own == row);
+            left.map_or(0, |(_, at)| *at)
+        });
+        let read = PromptRead {
+            seat,
+            first: cut.start,
+            row: 0,
+            tokens,
+            before,
+        };
+        self.head_reads(pass, &[read])
     }
 }
 

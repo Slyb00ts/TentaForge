@@ -243,7 +243,6 @@ impl NanoOwner {
             slices: LANES * ranks,
             lanes: shape.lanes,
             most: SCORE_ROOM,
-            ring: false,
             units: true,
             collect: false,
         }

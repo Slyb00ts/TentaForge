@@ -10697,8 +10697,10 @@ struct SpanCards {
     groups: Vec<tenta_serving::stages::GroupFigures>,
     declared_group: Option<Vec<tenta_serving::plugin::TensorPlacementRepr>>,
     held_weights: Vec<u64>,
-    /// Each stage's cached layers, a span of stages (empty for a tensor group).
+    /// Each stage's cache rows, including the tail. Empty for a tensor group.
     stage_cached: Vec<u64>,
+    /// The cache rows attached to the last stage independently of the layer schedule.
+    last_cache_rows: u64,
     ends: Vec<u32>,
     blocks: u64,
     /// **Each stage's own working set** (ABI 56), where the backend prices its stages; empty otherwise.
@@ -10791,6 +10793,8 @@ fn span_cards(
         }
         _ => {}
     }
+    // Reach is expressed in whole blocks, even when the last stage alone carries a head plane.
+    let reported_per_block = per_block;
     // A tensor group runs every layer. Nano's GDP order is validated
     // by the backend against the declared cards, never by a pipeline cut.
     let stages = if arguments.tensor_span && shape.gdp != [0; 4] {
@@ -10808,7 +10812,17 @@ fn span_cards(
             "NemoChonk Nano spans several cards by its layers on NVIDIA alone; AMD's pair is --span tensor",
         ));
     } else {
-        Some(stage_layers_of_manifest(manifest, &shape)?)
+        let (layers, mut tail) = stage_layers_of_manifest(manifest, &shape)?;
+        if !arguments.tensor_span
+            && shape == tenta_serving::plugin::ModelShapeRepr::nemochonk_nano()
+        {
+            let (block, _) = first_reports
+                .as_ref()
+                .and_then(|reports| reports.models.first())
+                .ok_or_else(|| io::Error::other("a Nano span read no card"))?;
+            per_block = nano_stage_row(block, &layers, &mut tail)?;
+        }
+        Some((layers, tail))
     };
     let pipeline = || {
         stages
@@ -10822,7 +10836,7 @@ fn span_cards(
         .and_then(|reports| reports.models.first())
         .map(|(block, _)| (block.most_pool_bytes, block.cache_layers))
         .filter(|(reach, _)| *reach > 0)
-        .map(|(reach, cached)| reach / cached.saturating_mul(per_block).max(1));
+        .map(|(reach, cached)| reach / cached.saturating_mul(reported_per_block).max(1));
     // ... nor past the whole windows of its seats, which is all a start serves: a balanced split keeps those
     let served_blocks = first_reports
         .as_ref()
@@ -11131,7 +11145,7 @@ fn span_cards(
         .map(|(block, _)| (block.most_pool_bytes, block.cache_layers))
     {
         Some((reach, cached)) if reach > 0 && !arguments.tensor_span && !ends.is_empty() => {
-            let within = reach / cached.saturating_mul(per_block).max(1);
+            let within = reach / cached.saturating_mul(reported_per_block).max(1);
             if within < blocks {
                 println!(
                     "tenta serve span p_cap=pool-reach reach={reach} blocks={within} blocks_were={blocks}"
@@ -11142,6 +11156,7 @@ fn span_cards(
         _ => blocks,
     };
     Ok(SpanCards {
+        last_cache_rows: stages.as_ref().map_or(0, |(_, tail)| tail.last_cache_rows),
         ordinals,
         devices,
         per_block,
@@ -11172,6 +11187,31 @@ fn stage_held_weights(
             tenta_serving::stages::stage_weights(layers, tail, &range)
         })
         .collect()
+}
+
+/// A CUDA Nano block is reported as an average over the target's sparse layers.
+/// For a split, recover the physical row size and charge the head to the last stage.
+fn nano_stage_row(
+    block: &tenta_serving::plugin::KvBlockBytesRepr,
+    layers: &[tenta_serving::stages::StageLayer],
+    tail: &mut tenta_serving::stages::StageTail,
+) -> io::Result<u64> {
+    let bad = || io::Error::other("Nano cache planes disagree with the sparse layer schedule");
+    let target = layers.iter().filter(|layer| layer.cached).count() as u64;
+    if target == 0 || target != block.cache_layers {
+        return Err(bad());
+    }
+    let bytes = block
+        .key_bytes_per_block
+        .checked_add(block.value_bytes_per_block)
+        .and_then(|bytes| bytes.checked_mul(target))
+        .ok_or_else(bad)?;
+    let planes = target + 1;
+    if bytes == 0 || !bytes.is_multiple_of(planes) {
+        return Err(bad());
+    }
+    tail.last_cache_rows = 1;
+    Ok(bytes / planes)
 }
 
 /// **The key/value rows a tensor group's pool block is priced over**: the block answer's `cache_layers`, what a rank's
@@ -11393,6 +11433,7 @@ fn span_plan(
     // the cards' figures and the pool they hold beside `seats` slots; the reports of the
     // drafter's card already count a planned drafter, so nothing more is held here
     let SpanCards {
+        last_cache_rows,
         ordinals,
         devices,
         per_block,
@@ -11633,7 +11674,7 @@ fn span_plan(
         .ok_or_else(|| io::Error::other("a span read no card"))?
         .window()?
         .block_positions() as u64;
-    let model = tenta_serving::stages::span_model(
+    let mut model = tenta_serving::stages::span_model(
         manifest,
         &shape,
         per_block,
@@ -11641,6 +11682,9 @@ fn span_plan(
         devices.iter().map(|device| device.fixed).max().unwrap_or(0),
         &groups,
     )?;
+    if let Some(profile) = model.profile.as_mut() {
+        profile.tail.last_cache_rows = last_cache_rows;
+    }
     // the context the plan holds: the span's seats, each its share of the pool (a pool the
     // operator did not size is every seat's whole window)
     let planned_seats = (seats as u64).max(1);
@@ -11768,20 +11812,15 @@ fn span_plan(
         )?;
     } else if let Some(reports) = first_reports.as_ref() {
         // **Each card of a span of stages**: its stage's layers' weights and cache share of the pool
-        let (layers, tail) = stage_layers_of_manifest(manifest, &shape)?;
+        let profile = model
+            .profile
+            .as_ref()
+            .ok_or_else(|| io::Error::other("a span has no layer profile"))?;
         let pool_blocks = match span_pool {
             KvPoolSize::Positions(positions) => (positions as u64).div_ceil(block_positions.max(1)),
             _ => blocks,
         };
-        let mut start = 0_usize;
-        let stages = ends
-            .iter()
-            .map(|end| {
-                let range = start..*end as usize;
-                start = *end as usize;
-                tenta_serving::stages::stage_weights(&layers, &tail, &range)
-            })
-            .collect::<Vec<_>>();
+        let stages = stage_held_weights(&profile.layers, &profile.tail, &ends);
         stage_cards_under_the_ceiling(
             host,
             &arguments.models[0].name,
@@ -13427,10 +13466,11 @@ fn server_seats(
                 .unwrap_or(false);
             if at_one > 0 {
                 let embedding = if embedding { "host" } else { "device" };
-                let rings = backend::drafter_rings(
+                let rings = backend::attached_drafter_rings(
                     arguments.backend,
                     host.drafter_kind_for(declared),
                     bound,
+                    in_process_tensor_group(arguments),
                 );
                 plugin_session::record_drafter_room(
                     &declared.name,
@@ -13893,10 +13933,11 @@ fn counted_slots(
                     DrafterWeight::Kept { without, .. } => format!(" slots_without_it={without}"),
                     _ => String::new(),
                 };
-                let rings = backend::drafter_rings(
+                let rings = backend::attached_drafter_rings(
                     arguments.backend,
                     host.drafter_kind_for(declared),
                     fit.slots,
+                    in_process_tensor_group(arguments),
                 );
                 // the room `GET /v1/stats` answers is the one this line printed; the embedding is the card's
                 plugin_session::record_drafter_room(
@@ -23759,6 +23800,39 @@ fn gate_client(arguments: &Arguments) -> Option<io::Result<()>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn nano_stage_rows_charge_the_last_stage_for_the_head() {
+        use tenta_serving::stages::{StageLayer, StageTail};
+        let layers = (0..40)
+            .map(|id| StageLayer {
+                weight_bytes: 0,
+                cached: [3, 7, 12, 17, 22, 27, 32, 36].contains(&id),
+            })
+            .collect::<Vec<_>>();
+        let mut block = tenta_serving::plugin::KvBlockBytesRepr::UNWRITTEN;
+        block.cache_layers = 8;
+        block.key_bytes_per_block = 6_912;
+        block.value_bytes_per_block = 4_608;
+        let mut tail = StageTail::default();
+        let row = super::nano_stage_row(&block, &layers, &mut tail).unwrap();
+        assert_eq!(row, 10_240);
+        assert_eq!(
+            super::stage_held_weights(&layers, &tail, &[20, 40]),
+            [(0, 4), (0, 5)]
+        );
+        assert_eq!(
+            super::stage_held_weights(&layers, &tail, &[34, 40]),
+            [(0, 7), (0, 2)]
+        );
+        block.cache_layers = 7;
+        assert!(super::nano_stage_row(&block, &layers, &mut tail).is_err());
+        block.cache_layers = 8;
+        block.key_bytes_per_block += 1;
+        assert!(super::nano_stage_row(&block, &layers, &mut tail).is_err());
+        block.key_bytes_per_block = u64::MAX;
+        assert!(super::nano_stage_row(&block, &layers, &mut tail).is_err());
+    }
+
     /// **A tensor group's pool is priced over its block's key/value rows, not over its cached layers**: Gemma 4 E2B's
     /// block answers 9 rows (35 cached layers, the full layers packed into rows of the widest kind), and the pool the
     /// cards fit is the one 9 rows of the rank's block cost leave, 35 / 9 times the blocks 35 rows would; a block
@@ -37616,6 +37690,7 @@ mod ",
             head: 100,
             embedding: 1_000,
             embedding_on_last: false,
+            last_cache_rows: 0,
         };
         assert_eq!(
             stage_held_weights(&layers, &tail, &[2, 4]),

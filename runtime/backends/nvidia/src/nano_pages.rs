@@ -501,6 +501,7 @@ mod tests {
             tokens: vec![RowToken::Id(1); rows].into(),
             scores: false,
             left: Vec::new(),
+            read: None,
             passes: [0; 2],
             copies: ChunkCopies::default(),
         };

@@ -108,10 +108,11 @@ impl PromptShape {
         codes: Some(Int8Codes::Sixteen),
     };
 
-    /// The passes of the prediction head, which are decode rows alone.
+    /// The blocks in which the prediction head reads a prompt. It takes the keys and values of a row alone, so a wider block
+    /// would save no more than a few launches and cost the card its scratch.
     pub(in crate::nano_arena) const HEAD: Self = Self {
-        codes: None,
-        ..Self::ROWS
+        codes: Some(Int8Codes::Eight),
+        ..Self::EXACT
     };
 
     /// The blocks of a whole target or of one whose experts are `cached`. An expert crosses the bus at most once a
@@ -433,8 +434,8 @@ pub(in crate::nano_arena) struct CodedTurn<'a> {
 // Behind the rows of one token: both dense planes, and the sparse planes up to the update.
 const _: () = assert!(2 * ROW_BYTES + 4 * WIDEST <= KEPT_AT);
 const _: () = assert!(MEANS_AT + index::SPREAD <= KEPT_AT);
-// A joined row lies behind the row that it is projected to.
-const _: () = assert!(ROW_BYTES + NANO_JOINED <= KEPT_AT);
+// A joined row lies behind the row that it is projected to, and its codes behind it.
+const _: () = assert!(ROW_BYTES + NANO_JOINED + Int8Codes::Eight.row_bytes(2 * WIDTH) <= KEPT_AT);
 
 /// Load the block programs of one matrix class. A program keeps its row count out of the text, so
 /// matrices that differ only there share it.
@@ -990,6 +991,8 @@ enum Input {
     Some(usize, usize),
     /// Those of the experts' branch of a pass of decode rows, whose codes have a place of their own.
     Beside(usize),
+    /// The joined rows of a pass of so many, whose codes lie right behind them: they are wider than the room of any others.
+    Joined(usize),
     /// FP32 rows whose codes the turn or the group before left behind.
     Coded(usize),
     /// Rows in FP16 with their codes behind them.
@@ -1066,6 +1069,10 @@ impl<'a> Planes<'a> {
             Input::Rows(at) => (Some(at), Block::coded_at(tokens), block.coding.as_ref()),
             Input::Some(at, pass) => (Some(at), Block::coded_at(pass), block.coding.as_ref()),
             Input::Beside(at) => (Some(at), BESIDE_CODES_AT, block.coding.as_ref()),
+            Input::Joined(at) => {
+                let codes = at + tokens * NANO_JOINED;
+                (Some(at), codes, block.coding.as_ref())
+            }
             Input::Coded(at) => (Some(at), Block::coded_at(tokens), None),
             Input::Halved(at) => (None, at + tokens * HALF_ROW, None),
             Input::Activated(at) => (None, at, None),
@@ -1762,7 +1769,7 @@ impl NanoFeedForward {
         let arena = &self.arenas.buffers[0];
         let block = &self.several[pass.place()];
         let tokens = pass.tokens();
-        let input = Input::Rows(tokens * ROW_BYTES);
+        let input = Input::Joined(tokens * ROW_BYTES);
         let planes = Planes::resolve(matrices, arena, block, input, ROW_AT, tokens)?;
         self.failed = true;
         planes.submit()?;

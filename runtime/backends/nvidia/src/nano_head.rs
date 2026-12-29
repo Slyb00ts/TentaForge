@@ -1,7 +1,7 @@
 // =============================================================================
 // File: nano_head.rs
-// Description: The model's own prediction head on the last card of a Nano target: rows that it reads into the ring of their seat,
-//              and the token that it proposes behind the last of them.
+// Description: The model's own prediction head on the last card of a Nano target: rows that it reads into the cache of their
+//              seat, and the token that it proposes behind the last of them.
 // Example: session.attach_head(weights, &tensors, tokens)?; let picks = session.run_head(&runs, &places)?;
 // =============================================================================
 
@@ -10,15 +10,17 @@
 //! alone, which adds nothing to a bit. In front of the layer lies the join of a token's embedding with the target's readout of
 //! the row before it, and behind it the target's output matrix.
 //!
-//! Its attention knows no positions, so a seat's rows lie in a ring of as many as a row may see. What it answers is a proposal
-//! that the target checks, and no token of a text.
+//! Its keys, values and index rows lie in the blocks of the seat, behind those of the target's sparse layers, so a cut, a cached
+//! prefix and a parked seat carry them as they carry the target's. It reads a prompt as the target's passes end. What it answers
+//! is a proposal that the target checks, and no token of a text.
 
 use super::super::context::SparseContext;
 use super::super::{
-    Answers, Gains, Lookup, MODEL, NanoOperators, RowToken, debit, picks, recurrence, vector,
+    Answers, Gains, Lookup, MODEL, NanoOperators, ROUND_ROWS, RowToken, debit, picks, recurrence,
+    vector,
 };
 use super::recorded::{self, RowPart};
-use super::{EngineError, NanoSession, NanoTurn, PromptShape, error};
+use super::{EngineError, NanoSession, NanoTurn, PromptShape, error, invalid};
 use crate::driver::{
     Arg, DeviceBuffer, DeviceView, Event, LoadedKernel, ModuleMap, PinnedBuffer, Stream, StreamKind,
 };
@@ -29,12 +31,12 @@ use crate::emitter::kernels::nemochonk::join::{
 use crate::engine::target_of;
 use crate::nano_arena::products::{ROW_AT, ROWS_WORK, block_work};
 use crate::nano_arena::{HEAD_LAYER, NanoArenas, STREAMS, routed, tables};
-use crate::nano_attention::{
-    self, AttentionShape, CachePlanes, LAYER_BLOCK, PICKS, POSITIONS, RowOrder, SeatRun,
-};
+use crate::nano_attention::{self, AttentionShape, POSITIONS, RowOrder, SeatRun};
+use crate::nano_seats::NanoSeats;
 use crate::row_staging::{RowStaging, Uploads};
 use proposals::Proposals;
 use std::collections::BTreeSet;
+use std::ops::Range;
 use std::sync::Arc;
 use tenta_execution_artifact::ManifestTensorDescriptor;
 use tenta_pool_runtime::head_drafts::SEAT_READOUTS;
@@ -46,20 +48,18 @@ const ROW: usize = 4 * MODEL.hidden;
 const _: () = assert!(STREAMS == 3 * ROW);
 /// The most rows of a pass, as many as the target's own decode passes have.
 pub const HEAD_ROWS: usize = PromptShape::ROWS.rows;
-/// The seats that draft at once, each with a ring.
-pub(in crate::nano_arena) const RINGS: usize = 32;
-/// The readouts that wait on the card for the head, of all seats together: the last rows of prompts, and the few that a pass on
-/// the cards still writes.
-pub(in crate::nano_arena) const READOUTS: usize = RINGS * SEAT_READOUTS;
-/// The blocks of a ring: a row reads no more positions than one holds, so none of them is picked by the index.
-const RING_BLOCKS: usize = PICKS / POSITIONS;
-const RING_BYTES: usize = RINGS * RING_BLOCKS * LAYER_BLOCK;
-/// Bytes of a region of staged uploads: a pass's own, and the table of the readouts that a prompt pass leaves.
-const REGION: usize = 64 << 10;
+/// The most rows of a prompt that a pass reads, which only join the cache of their seats.
+const READ_ROWS: usize = PromptShape::HEAD.rows;
+/// The readouts that wait on the card for the head, of all seats together: those of decode rows, enough for 32 seats that nobody
+/// asks for a while, the last rows of prompt blocks, and the few that a pass on the cards still writes.
+pub(in crate::nano_arena) const READOUTS: usize = 32 * SEAT_READOUTS;
+/// Bytes of a region of staged uploads: a pass's own, the table of the readouts that a prompt pass leaves and the blocks that
+/// a seat gained.
+const REGION: usize = 256 << 10;
 /// Where each part of the head's own small memory starts: a pass's embeddings, the addresses of its readouts, the two gains of
 /// the join and the table of the copies.
-const PLACES_AT: usize = HEAD_ROWS * ROW;
-const GAINS_AT: usize = (PLACES_AT + 8 * HEAD_ROWS).next_multiple_of(256);
+const PLACES_AT: usize = READ_ROWS * ROW;
+const GAINS_AT: usize = (PLACES_AT + 8 * READ_ROWS).next_multiple_of(256);
 const COPIES_AT: usize = GAINS_AT + 2 * ROW;
 /// The most readouts that one pass of the target leaves.
 pub(in crate::nano_arena) const MOST_LEFT: usize = 1024;
@@ -90,13 +90,24 @@ pub(in crate::nano_arena) struct NanoHeadRow {
     pub(in crate::nano_arena) before: u64,
 }
 
-/// Consecutive rows of one seat's ring.
+/// Consecutive rows of one seat.
 #[derive(Clone, Debug)]
 pub(in crate::nano_arena) struct NanoHeadRun {
-    pub(in crate::nano_arena) ring: usize,
-    /// The rows that the ring has taken before.
-    pub(in crate::nano_arena) taken: usize,
+    pub(in crate::nano_arena) seat: usize,
+    /// The position of the first.
+    pub(in crate::nano_arena) first: usize,
     pub(in crate::nano_arena) rows: Vec<NanoHeadRow>,
+}
+
+/// Consecutive rows of a seat in a prompt pass of the target, which the head reads once the pass has left them.
+pub(in crate::nano_arena) struct PromptRead<'a> {
+    pub(in crate::nano_arena) seat: usize,
+    /// The position of the first, and its row of the pass.
+    pub(in crate::nano_arena) first: usize,
+    pub(in crate::nano_arena) row: usize,
+    pub(in crate::nano_arena) tokens: &'a [RowToken],
+    /// The address of the readout of the position before the first. Zero for none.
+    pub(in crate::nano_arena) before: u64,
 }
 
 /// The embeddings of the head's rows, which come from the card of the target's first layer.
@@ -115,10 +126,10 @@ pub(in crate::nano_arena) struct HeadEmbeddings {
 
 /// The bytes that the head's embeddings take of the target's first card.
 pub(in crate::nano_arena) const HEAD_TOKENS: [usize; 2] =
-    [Lookup::work(HEAD_ROWS), HEAD_ROWS * ROW];
+    [Lookup::work(READ_ROWS), READ_ROWS * ROW];
 
-/// The bytes that the model's prediction head takes of the target's last card beside its image: its programs' memory, the
-/// rings of its sparse attention and the readouts that wait for it.
+/// The bytes that the model's prediction head takes of the target's last card beside its image: its programs' memory and the
+/// readouts that wait for it. Its cache lies in the blocks of the seats.
 ///
 /// # Errors
 /// More bytes than an address reaches.
@@ -165,8 +176,6 @@ pub(super) struct NanoPredictionHead {
     passes: [Option<Vec<RowPart>>; HEAD_ROWS],
     tokens: HeadEmbeddings,
     uploads: Uploads,
-    /// The cache of the rings.
-    rings: DeviceBuffer,
     readouts: DeviceBuffer,
     own: DeviceBuffer,
     join: Arc<LoadedKernel>,
@@ -182,14 +191,14 @@ pub(super) struct NanoPredictionHead {
     taken: Event,
 }
 
+/// Any seats of a target in any window, so that the head's price names no server's.
 const SHAPE: AttentionShape = AttentionShape {
-    seats: RINGS,
-    window: PICKS,
-    rows: HEAD_ROWS,
+    seats: ROUND_ROWS,
+    window: MODEL.context,
+    rows: READ_ROWS,
     slices: 1,
     lanes: PromptShape::HEAD.lanes,
     most: usize::MAX,
-    ring: true,
     units: false,
     collect: false,
 };
@@ -231,7 +240,6 @@ impl NanoPredictionHead {
             ROWS_WORK,
             nano_attention::work(SHAPE),
             recorded::WORK,
-            RING_BYTES,
             READOUTS * ROW,
             OWN,
             picks::WORK,
@@ -251,14 +259,8 @@ impl NanoPredictionHead {
     ) -> Result<Self, EngineError> {
         let card = Arc::clone(weights.buffers[0].card());
         let (mut ops, _, _) = NanoOperators::bind(weights, tensors, &[u64::MAX], u64::MAX)?;
-        let mut sparse = SparseContext::bind(&ops, SHAPE, &mut { u64::MAX })?;
-        ops.products.raise_into(sparse.faults(HEAD_ROWS)?);
-        let mut uploads = Uploads::new(&card, REGION)?;
-        for ring in 0..RINGS {
-            uploads.begin()?;
-            let blocks = (ring * RING_BLOCKS) as u32..((ring + 1) * RING_BLOCKS) as u32;
-            sparse.place_seat(ring, &blocks.collect::<Vec<_>>(), &mut uploads)?;
-        }
+        let sparse = SparseContext::bind(&ops, SHAPE, &mut { u64::MAX })?;
+        ops.products.raise_into(sparse.faults(READ_ROWS)?);
         let modules = ModuleMap::new();
         let target = target_of(&card)?;
         let load = |kernel: Result<crate::emitter::PtxKernel, crate::emitter::EmitError>| {
@@ -281,8 +283,7 @@ impl NanoPredictionHead {
             sparse,
             passes: [const { None }; HEAD_ROWS],
             tokens,
-            uploads,
-            rings: card.alloc(RING_BYTES)?,
+            uploads: Uploads::new(&card, REGION)?,
             readouts: card.alloc(READOUTS * ROW)?,
             own,
             join: load(nano_join(target))?,
@@ -295,40 +296,45 @@ impl NanoPredictionHead {
         })
     }
 
-    /// Queue a pass over the rows of some seats, which join their rings. With `copies` the rows go through the whole layer, a row
-    /// a seat, lie at the start of the pass's scratch and are copied as [`Self::leave`] says.
-    fn pass(&mut self, runs: &[NanoHeadRun], copies: &[[u64; 2]]) -> Result<NanoTurn, EngineError> {
+    /// Queue a pass over the rows of some seats, which join their cache in `seats`. With `copies` the rows go through the whole
+    /// layer, a row a seat, lie at the start of the pass's scratch and are copied as [`Self::leave`] says. A prompt's rows are a
+    /// block, whose products read codes as the target's do; a row that the target decoded is a decode row here too.
+    fn pass(
+        &mut self,
+        seats: &NanoSeats,
+        runs: &[NanoHeadRun],
+        (prompt, copies): (bool, &[[u64; 2]]),
+    ) -> Result<(), EngineError> {
         let answers = !copies.is_empty();
         let invalid = || EngineError::from("invalid Nano head rows");
         let rows: Vec<_> = runs.iter().flat_map(|run| &run.rows).copied().collect();
         let count = rows.len();
-        let whole = |run: &NanoHeadRun| run.ring < RINGS && !run.rows.is_empty();
-        if !(1..=HEAD_ROWS).contains(&count)
-            || !runs.iter().all(whole)
+        if !(1..=if prompt { READ_ROWS } else { HEAD_ROWS }).contains(&count)
+            || prompt && answers
+            || runs.iter().any(|run| run.rows.is_empty())
             || answers && count != runs.len()
         {
             return Err(invalid());
         }
-        let pass = NanoTurn::Rows(count);
+        let pass = if prompt {
+            NanoTurn::Block(count)
+        } else {
+            NanoTurn::Rows(count)
+        };
         let ids: Vec<_> = rows.iter().map(|row| RowToken::Id(row.token)).collect();
         self.tokens
             .queue(&ids, &self.own, (&self.link, &self.taken))?;
         self.uploads.begin()?;
-        self.sparse.faults(HEAD_ROWS)?.fill(0)?;
-        let seats: Vec<_> = runs
-            .iter()
-            .map(|run| SeatRun {
-                seat: run.ring,
-                first: run.taken,
-                rows: run.rows.len(),
-            })
-            .collect();
-        self.sparse.open(
-            &[seats],
-            RowOrder::Tiles,
-            RINGS * RING_BLOCKS,
-            &mut self.uploads,
-        )?;
+        self.sparse.faults(READ_ROWS)?.fill(0)?;
+        let own = runs.iter().map(|run| SeatRun {
+            seat: run.seat,
+            first: run.first,
+            rows: run.rows.len(),
+        });
+        let blocks = seats.places().blocks;
+        let tiles = RowOrder::Tiles;
+        self.sparse
+            .open(&[own.collect()], tiles, blocks, &mut self.uploads)?;
         let before: Vec<_> = rows
             .iter()
             .flat_map(|row| row.before.to_le_bytes())
@@ -346,6 +352,13 @@ impl NanoPredictionHead {
             launched.map_err(error)?;
         }
         self.ops.products.queue_join(pass)?;
+        let cache = seats.head_planes()?;
+        if prompt {
+            self.ops.open_embedded(count)?;
+            self.sparse.store(&mut self.ops, HEAD_LAYER, &cache, pass)?;
+            // the block ends in front of its attention
+            return self.ops.put_aside().map(drop);
+        }
         let known = &mut self.passes[count - 1];
         if known.is_none() {
             let layer = HEAD_LAYER..HEAD_LAYER + 1;
@@ -354,18 +367,21 @@ impl NanoPredictionHead {
         let Some([first, last]) = known.as_deref() else {
             return Err(invalid());
         };
-        let cache = CachePlanes::of(&self.rings, [0, 1])?;
         first.run(&mut self.ops, &self.sparse)?;
         if answers {
             self.sparse
                 .attend(&mut self.ops, HEAD_LAYER, &cache, pass)?;
             last.run(&mut self.ops, &self.sparse)?;
         } else {
-            self.sparse.store(&self.ops, &cache, pass)?;
+            self.sparse.store(&mut self.ops, HEAD_LAYER, &cache, pass)?;
         }
         self.ops.close(pass, Answers::Nothing)?;
-        self.leave(copies.len())?;
-        Ok(pass)
+        self.leave(copies.len())
+    }
+
+    /// Name the blocks of a seat, as its target does.
+    pub(super) fn place_seat(&mut self, seat: usize, blocks: &[u32]) -> Result<(), EngineError> {
+        self.sparse.place_seat(seat, blocks, &mut self.uploads)
     }
 
     /// Answer the token that each readout of a pass proposes.
@@ -460,9 +476,9 @@ impl NanoSession {
         Ok(Some(HeadEmbeddings {
             arena: weights.buffers[0].alias(0, weights.buffers[0].len())?,
             _weights: weights,
-            lookup: lookup.beside(HEAD_ROWS)?,
-            out: card.alloc(HEAD_ROWS * ROW)?,
-            staging: RowStaging::new(&card, HEAD_ROWS * 16)?,
+            lookup: lookup.beside(READ_ROWS)?,
+            out: card.alloc(READ_ROWS * ROW)?,
+            staging: RowStaging::new(&card, READ_ROWS * 16)?,
             stream: card.create_stream(StreamKind::non_blocking())?,
             done: card.create_event()?,
         }))
@@ -487,7 +503,10 @@ impl NanoSession {
             self.ops.products.vocabulary()?,
             &self.ops.picks()?.suppressed,
         )?;
-        let head = NanoPredictionHead::bind(weights, tensors, tokens, proposals)?;
+        let mut head = NanoPredictionHead::bind(weights, tensors, tokens, proposals)?;
+        for seat in 0..self.seats.places().seats {
+            head.place_seat(seat, self.sparse.blocks(seat))?;
+        }
         let at = head.readouts.view(0, ROW)?.address();
         *self.own_head()? = Some(Box::new(head));
         Ok(at)
@@ -583,16 +602,93 @@ impl NanoSession {
         })
     }
 
-    /// Run the head over the rows of some seats, and answer its greedy pick behind the last row of each, whose own readouts go to
-    /// `places`. Without places the rows only join their rings.
+    /// Let the head read the rows of a prompt pass that has ended. A picture's row has no token, so its place holds zeros.
+    pub(in crate::nano_arena) fn head_reads(
+        &mut self,
+        pass: NanoTurn,
+        reads: &[PromptRead<'_>],
+    ) -> Result<(), EngineError> {
+        if reads.is_empty() {
+            return Ok(());
+        }
+        let began = self.reading_begins()?;
+        let from = self.ops.products.rows(ROW_AT, pass)?.address();
+        let mut runs: Vec<NanoHeadRun> = Vec::new();
+        let mut holes = Vec::new();
+        for read in reads {
+            let mut open = false;
+            for (at, token) in read.tokens.iter().enumerate() {
+                let position = read.first + at;
+                let RowToken::Id(token) = *token else {
+                    holes.push((read.seat, position..position + 1));
+                    open = false;
+                    continue;
+                };
+                let before = match at {
+                    0 => read.before,
+                    _ => from + ((read.row + at - 1) * ROW) as u64,
+                };
+                if !open {
+                    runs.push(NanoHeadRun {
+                        seat: read.seat,
+                        first: position,
+                        rows: Vec::new(),
+                    });
+                    open = true;
+                }
+                let run = runs.last_mut().ok_or_else(invalid)?;
+                run.rows.push(NanoHeadRow { token, before });
+            }
+        }
+        for (seat, hole) in holes {
+            self.clear_head(seat, hole)?;
+        }
+        if runs.is_empty() {
+            return Ok(());
+        }
+        self.head_beside(&runs, &[], true)?;
+        self.reading_ends(began, reads.iter().map(|read| read.tokens.len()).sum())
+    }
+
+    /// Queue zeros over the head's rows of some positions of a seat, so that no row of an earlier holder of its blocks is read.
+    pub(in crate::nano_arena) fn clear_head(
+        &mut self,
+        seat: usize,
+        positions: Range<usize>,
+    ) -> Result<(), EngineError> {
+        self.beside_kept(|session| {
+            let cache = session.seats.head_planes()?;
+            let blocks = session.sparse.blocks(seat);
+            let mut at = positions.start;
+            while at < positions.end {
+                let end = positions.end.min((at / POSITIONS + 1) * POSITIONS);
+                let block = blocks.get(at / POSITIONS).ok_or_else(invalid)?;
+                cache.clear(*block, at % POSITIONS..at % POSITIONS + end - at)?;
+                at = end;
+            }
+            Ok(())
+        })
+    }
+
+    /// Run the head over rows of some seats that the target decoded, and answer its greedy pick behind the last row of each, whose
+    /// own readouts go to `places`. Without places the rows only join the cache of their seats.
     pub(in crate::nano_arena) fn run_head(
         &mut self,
         runs: &[NanoHeadRun],
         places: &[u64],
     ) -> Result<Vec<HeadPick>, EngineError> {
+        self.head_beside(runs, places, false)
+    }
+
+    fn head_beside(
+        &mut self,
+        runs: &[NanoHeadRun],
+        places: &[u64],
+        prompt: bool,
+    ) -> Result<Vec<HeadPick>, EngineError> {
         self.beside_kept(|session| {
             let mut head = session.own_head()?.take().ok_or("no Nano head")?;
-            let ran = session.head_over(&mut head, runs, places);
+            let ran = session.head_over(&mut head, runs, (places, prompt));
             *session.own_head()? = Some(head);
             ran
         })
@@ -602,12 +698,13 @@ impl NanoSession {
         &mut self,
         head: &mut NanoPredictionHead,
         runs: &[NanoHeadRun],
-        places: &[u64],
+        (places, prompt): (&[u64], bool),
     ) -> Result<Vec<HeadPick>, EngineError> {
         if !places.is_empty() && places.len() != runs.len() {
             return Err("invalid Nano head places".into());
         }
         // The rows before a seat's last answer nothing, so their keys and values are all that a later row needs of them.
+        let most = if prompt { READ_ROWS } else { HEAD_ROWS };
         let mut before: Vec<Vec<NanoHeadRun>> = Vec::new();
         let mut room = 0;
         let mut last = Vec::with_capacity(runs.len());
@@ -617,25 +714,25 @@ impl NanoSession {
             while done < own {
                 if room == 0 {
                     before.push(Vec::new());
-                    room = HEAD_ROWS;
+                    room = most;
                 }
                 let rows = room.min(own - done);
                 let pass = before.last_mut().ok_or("no Nano head pass")?;
                 pass.push(NanoHeadRun {
-                    ring: run.ring,
-                    taken: run.taken + done,
+                    seat: run.seat,
+                    first: run.first + done,
                     rows: run.rows[done..done + rows].to_vec(),
                 });
                 (done, room) = (done + rows, room - rows);
             }
             last.push(NanoHeadRun {
-                ring: run.ring,
-                taken: run.taken + own,
+                seat: run.seat,
+                first: run.first + own,
                 rows: run.rows[own..].to_vec(),
             });
         }
         for pass in &before {
-            head.pass(pass, &[])?;
+            head.pass(&self.seats, pass, (prompt, &[]))?;
         }
         if places.is_empty() {
             return Ok(Vec::new());
@@ -653,7 +750,7 @@ impl NanoSession {
                 let own = (!coarse).then_some([from + at, to + at]);
                 [Some([from + at, place]), own].into_iter().flatten()
             });
-            head.pass(runs, &copies.collect::<Vec<_>>())?;
+            head.pass(&self.seats, runs, (false, &copies.collect::<Vec<_>>()))?;
             if coarse {
                 answers.extend(head.propose(pass)?);
                 continue;

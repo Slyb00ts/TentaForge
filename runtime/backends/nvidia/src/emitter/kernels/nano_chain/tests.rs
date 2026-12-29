@@ -24,6 +24,30 @@ fn the_chain_is_one_kernel_of_whole_jobs() {
 }
 
 #[test]
+fn pairing_the_byte_planes_uses_fewer_matrix_instructions_with_the_same_jobs() {
+    for target in [Target::Sm86, Target::Sm89] {
+        let wide = nano_chain(target).unwrap();
+        let count = wide.image.text().matches("mma.sync.").count();
+        for timed in [false, true] {
+            let paired = nano_chain_few(target, timed).unwrap();
+            let bounds = &paired.descriptor.bounds;
+            assert_eq!(bounds.exact_block, wide.descriptor.bounds.exact_block);
+            assert_eq!(
+                bounds.static_shared_bytes,
+                wide.descriptor.bounds.static_shared_bytes
+            );
+            assert_eq!(bounds.max_local_bytes, 0);
+            let text = paired.image.text();
+            let instructions = text.matches("mma.sync.").count();
+            assert!(instructions > 0 && instructions < count);
+            for op in Op::ALL {
+                assert_eq!(text.matches(&format!("\nop_{}:", op as u32)).count(), 1);
+            }
+        }
+    }
+}
+
+#[test]
 fn a_launch_has_a_block_a_job_and_an_arrangement_every_tile() {
     assert_eq!(nano_chain_grid(7).unwrap().grid, [7, 1, 1]);
     assert!(nano_chain_grid(0).is_none());

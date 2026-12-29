@@ -6300,6 +6300,26 @@ pub(crate) fn drafter_rings(
     }
 }
 
+/// Rings kept after attachment, separately from the seat count used to plan a drafter.
+pub(crate) fn attached_drafter_rings(
+    backend: Backend,
+    kind: Option<tenta_serving::dflash::DrafterKind>,
+    seats: usize,
+    tensor_group: bool,
+) -> usize {
+    #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+    if backend.is_nvidia() && kind == Some(tenta_serving::dflash::DrafterKind::Mtp) {
+        return if tensor_group {
+            tenta_backend_nvidia::nano_group::NANO_GROUP_HEAD_RINGS
+        } else {
+            0
+        };
+    }
+    #[cfg(not(all(feature = "nvidia", any(target_os = "linux", target_os = "windows"))))]
+    let _ = tensor_group;
+    drafter_rings(backend, kind, seats)
+}
+
 /// **The device bytes a pinned drafter's attach adds on its card on `backend`** (TF-P02-026, owner decision of
 /// 2026-11-13), after the target's pool is cut: on AMD, a DFlash or DSpine drafter's
 /// - **append rows** where its target lends it none (`own_rows`: a tensor group, a pipeline stage, a member;
@@ -9578,6 +9598,17 @@ pub(crate) mod drafter_sizing_tests {
     #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
     #[test]
     fn the_nvidia_drafter_plan_is_the_backends_fixed_part_plus_its_pool_of_rings() {
+        let nano = Some(tenta_serving::dflash::DrafterKind::Mtp);
+        for seats in [1, 32, 128] {
+            assert_eq!(
+                super::attached_drafter_rings(super::Backend::Nvidia, nano, seats, false),
+                0
+            );
+            assert_eq!(
+                super::attached_drafter_rings(super::Backend::Nvidia, nano, seats, true),
+                32
+            );
+        }
         let shape = pinned_27b_drafter();
         use tenta_backend_nvidia::engine::{
             dflash_device_bytes, dflash_pool_rings, dflash_ring_bytes,

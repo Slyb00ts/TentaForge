@@ -70,10 +70,17 @@ pub(crate) fn sparse_layers(layers: &Range<usize>) -> usize {
     layers.clone().filter(sparse).count()
 }
 
+/// The layers whose planes a block of the cache holds on the card of `layers`: the sparse ones, and behind them on the last
+/// stage that of the prediction head, which reads every row of a seat.
+fn cache_layers(layers: &Range<usize>) -> usize {
+    let last = layers.end == tenta_core_types::ModelShape::nemochonk_nano().layers;
+    sparse_layers(layers) + usize::from(last)
+}
+
 /// The bytes that a stage of `layers` holds of one block of the cache.
 #[must_use]
 pub(crate) fn block_bytes(layers: &Range<usize>) -> usize {
-    sparse_layers(layers) * LAYER_BLOCK
+    cache_layers(layers) * LAYER_BLOCK
 }
 
 /// The bytes of a seat's record on the card of `layers`: the matrices, and the histories behind them.
@@ -321,9 +328,17 @@ impl NanoSeats {
         if !sparse || !self.layers.contains(&layer) {
             return Err(invalid());
         }
-        let index = sparse_layers(&(self.layers.start..layer));
+        self.planes_at(sparse_layers(&(self.layers.start..layer)))
+    }
+
+    /// The planes of the prediction head over every block, which the last stage alone has.
+    pub(crate) fn head_planes(&self) -> Result<CachePlanes<'_>, EngineError> {
+        self.planes_at(sparse_layers(&self.layers))
+    }
+
+    fn planes_at(&self, index: usize) -> Result<CachePlanes<'_>, EngineError> {
         let cache = self.cache.as_ref().ok_or_else(invalid)?;
-        CachePlanes::of(cache, [index, sparse_layers(&self.layers)])
+        CachePlanes::of(cache, [index, cache_layers(&self.layers)])
     }
 
     /// The copy that the passes of the seat walk.
@@ -472,12 +487,13 @@ mod tests {
 
     #[test]
     fn a_stage_prices_its_own_layers() {
-        assert_eq!(block_bytes(&(0..40)), 81_920);
+        // eight sparse layers and the prediction head's
+        assert_eq!(block_bytes(&(0..40)), 92_160);
         assert_eq!(record_bytes(&(0..40)).unwrap(), 31_653_888);
         let stages = [0..14, 14..27, 27..40];
         let blocks: usize = stages.iter().map(block_bytes).sum();
         let records: usize = stages.iter().map(|s| record_bytes(s).unwrap()).sum();
-        assert_eq!([blocks, records], [81_920, 31_653_888]);
+        assert_eq!([blocks, records], [92_160, 31_653_888]);
         assert_eq!(block_bytes(&(0..3)), 0);
         assert!(record_bytes(&(3..4)).is_err());
         let places = NanoSeatPlaces::alone(4096);
@@ -487,7 +503,8 @@ mod tests {
             ..places
         };
         let [whole, grown] = [places, grown].map(|p| fixed_bytes(&(0..40), &p).unwrap());
-        assert_eq!(whole, grown + (20 << 20) + (32 << 20));
+        // 22.5 MiB of blocks in whole granules
+        assert_eq!(whole, grown + (24 << 20) + (32 << 20));
     }
 
     /// Two seats walk copies at once. What is adopted is the seat's, what is given up is not, and a record that is taken again

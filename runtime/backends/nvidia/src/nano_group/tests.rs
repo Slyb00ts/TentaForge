@@ -1918,6 +1918,78 @@ fn rows_that_choose_their_positions_have_the_same_bits_alone_and_together() {
     }
 }
 
+/// A narrow pass keeps the bits of the full product, including every vocabulary score, the recurrent
+/// page and the continuation after verification keeps none, some or all of its rows.
+#[test]
+#[ignore = "opens the first four cards and reads the whole MXFP4 model"]
+fn pairs_of_byte_planes_leave_the_bits_of_separate_products() {
+    let (words, _) = text();
+    let mut group = group(4, 2, 8_192);
+    let ids: Vec<_> = words
+        .iter()
+        .copied()
+        .cycle()
+        .take(2_093)
+        .map(RowToken::Id)
+        .collect();
+    let narrow: Vec<_> = group
+        .ranks
+        .iter()
+        .map(|rank| Arc::clone(&rank.few))
+        .collect();
+    for seat in 0..2 {
+        let _ = read(&mut group, seat, &[&ids], None);
+    }
+    for (round, (rows, keep)) in [(4, 2), (1, 1), (3, 3), (2, 1), (5, 5), (4, 0), (2, 0)]
+        .into_iter()
+        .enumerate()
+    {
+        let run = &words[round..round + rows];
+        let mut results = Vec::new();
+        for seat in 0..2 {
+            for (rank, paired) in group.ranks.iter_mut().zip(&narrow) {
+                rank.few = Arc::clone(if seat == 0 { &rank.chain } else { paired });
+            }
+            let at = group.position(seat);
+            let best = group
+                .verify(&[SpanRun {
+                    seat,
+                    position: at,
+                    tokens: run,
+                }])
+                .unwrap();
+            assert_eq!(best.len(), rows);
+            let bits: Vec<_> = (0..rows)
+                .map(|row| {
+                    let scores = group.scores(row).unwrap();
+                    assert!(!scores.is_empty());
+                    scores.into_iter().map(f32::to_bits).collect::<Vec<_>>()
+                })
+                .collect();
+            if rows == 1 {
+                // A single row advances the seat immediately, without a pending run.
+                assert_eq!(keep, 1);
+            } else if keep == 0 {
+                group.drop_run(seat);
+            } else {
+                group.keep(&[(seat, keep)]).unwrap();
+            }
+            assert_eq!(group.position(seat), at + keep);
+            let next_pick = next(&mut group, seat, words[round + rows]);
+            group.idle().unwrap();
+            let page = group.page(seat).unwrap();
+            results.push((best, bits, next_pick, page));
+        }
+        let [(a, b, c, d), (e, f, g, h)] = results.as_slice() else {
+            unreachable!()
+        };
+        assert_eq!(a, e, "picks of {rows} rows");
+        assert!(b == f, "vocabulary scores of {rows} rows");
+        assert_eq!(c, g, "next pick after {keep} of {rows} rows");
+        assert!(d == h, "state after {keep} of {rows} rows");
+    }
+}
+
 /// Rows whose scores do not fit together have the same bits in passes behind one another: runs of a verify, which are cut inside,
 /// rounds that are queued and rows of a prompt that takes a decode row's jobs.
 #[test]
@@ -2077,7 +2149,12 @@ fn the_inside_of_a_pass_is_written() {
         .unwrap();
         for rank in &mut group.ranks {
             let card = Arc::clone(rank.work.card());
-            let kernel = nano_chain_timed(target_of(&card).unwrap()).unwrap();
+            let target = target_of(&card).unwrap();
+            let kernel = if rows <= GROUP / 2 {
+                nano_chain_few(target, true).unwrap()
+            } else {
+                nano_chain_timed(target).unwrap()
+            };
             let chain = modules.load(&card, &kernel.descriptor, &kernel.image);
             rank.timed = Some((chain.unwrap(), card.alloc(count * TIMES).unwrap()));
         }
@@ -2115,7 +2192,12 @@ fn time_stages(group: &mut NanoGroup, words: &[u32], seats: usize, length: usize
         let count = group.ranks[0].passes[&all].count;
         for rank in group.ranks.iter_mut().filter(|_| timed == 1) {
             let card = Arc::clone(rank.work.card());
-            let kernel = nano_chain_timed(target_of(&card).unwrap()).unwrap();
+            let target = target_of(&card).unwrap();
+            let kernel = if all <= GROUP / 2 {
+                nano_chain_few(target, true).unwrap()
+            } else {
+                nano_chain_timed(target).unwrap()
+            };
             let chain = modules.load(&card, &kernel.descriptor, &kernel.image);
             rank.timed = Some((chain.unwrap(), card.alloc(count * TIMES).unwrap()));
         }
@@ -2223,6 +2305,7 @@ fn a_card_builds_the_programs_of_a_group() {
     let modules = ModuleMap::new();
     let kernels = [
         nano_chain(target).unwrap(),
+        nano_chain_few(target, false).unwrap(),
         nano_chain_arrange(target).unwrap(),
     ];
     for kernel in &kernels {

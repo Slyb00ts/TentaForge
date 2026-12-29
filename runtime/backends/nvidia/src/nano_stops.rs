@@ -36,6 +36,11 @@ struct Stopped {
     faults: Vec<u8>,
 }
 
+/// So many rows, as a time is divided by them.
+fn each(rows: usize) -> u32 {
+    u32::try_from(rows).unwrap_or(u32::MAX)
+}
+
 /// The stopped pass of a stage, and what its operators cost.
 pub(super) struct Stops {
     stopped: Option<Stopped>,
@@ -44,6 +49,9 @@ pub(super) struct Stops {
     opening: Duration,
     /// What followed the last operator of a pass that may stop, for one whose rows leave no scores and one whose do.
     closing: [Duration; 2],
+    /// What the prediction head took last behind such a pass, a row, and whether the pass that ended last was one.
+    reading: Duration,
+    limited: bool,
     /// The ends of the operators of a call, and its start first.
     ends: Vec<Event>,
 }
@@ -62,12 +70,36 @@ impl Default for Stops {
             times: BlockTimes::over(PASS_ROWS),
             opening: Duration::ZERO,
             closing: [Duration::ZERO; 2],
+            reading: Duration::ZERO,
+            limited: false,
             ends: Vec::new(),
         }
     }
 }
 
 impl NanoSession {
+    /// The head reads the rows of a pass next: when it begins, where the pass had a limit.
+    pub(super) fn reading_begins(&mut self) -> Result<Option<Instant>, EngineError> {
+        if !std::mem::take(&mut self.stops.limited) {
+            return Ok(None);
+        }
+        self.card().synchronize()?;
+        Ok(Some(Instant::now()))
+    }
+
+    /// The head has read so many rows since then, which the next pass with a limit leaves time for.
+    pub(super) fn reading_ends(
+        &mut self,
+        from: Option<Instant>,
+        rows: usize,
+    ) -> Result<(), EngineError> {
+        if let Some(from) = from {
+            self.card().synchronize()?;
+            self.stops.reading = from.elapsed() / each(rows);
+        }
+        Ok(())
+    }
+
     /// Forget the passes that stand between two of their operators and have rows of the seat.
     pub(super) fn leave_pass(&mut self, seat: usize) {
         let named = |pass: &mut Stopped| pass.runs.iter().any(|run| run[0] == seat);
@@ -78,7 +110,7 @@ impl NanoSession {
     /// Whether a pass over `runs` that opens now ends its first operator within `left`.
     pub(in super::super) fn opens_within(&self, runs: &[SeatRows<'_>], left: Duration) -> bool {
         let rows = self.pass_rows(runs);
-        let opening = self.stops.opening * u32::try_from(rows.count).unwrap_or(u32::MAX);
+        let opening = self.stops.opening * each(rows.count);
         let left = left.saturating_sub(opening);
         self.stops
             .times
@@ -192,7 +224,7 @@ impl NanoSession {
                 self.ops.open_rows(&tokens, &mut self.uploads)?;
                 if until.is_some() {
                     self.card().synchronize()?;
-                    self.stops.opening = from.elapsed() / u32::try_from(rows).unwrap_or(u32::MAX);
+                    self.stops.opening = from.elapsed() / each(rows);
                 }
                 0
             }
@@ -214,7 +246,7 @@ impl NanoSession {
                     clock.ends(Instant::now(), Some(took));
                 }
                 if ran + 1 == operators.len() {
-                    clock.closes_in(self.stops.closing[scores]);
+                    clock.closes_in(self.stops.closing[scores] + self.stops.reading * each(rows));
                 }
                 if !clock.holds(number, ran == first || whole && own.1) {
                     break;
@@ -228,6 +260,7 @@ impl NanoSession {
             ran += 1;
         }
         let ended = ran == operators.len();
+        self.stops.limited = ended && clock.is_some();
         if ended {
             self.close_slice(runs, scored)?;
         }

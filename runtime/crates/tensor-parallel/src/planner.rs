@@ -166,6 +166,8 @@ pub struct StageTail {
     pub head: u64,
     pub embedding: u64,
     pub embedding_on_last: bool,
+    /// Extra cache rows per block owned by the last stage, outside the target layers.
+    pub last_cache_rows: u64,
 }
 
 impl StageTail {
@@ -177,6 +179,17 @@ impl StageTail {
             head: 0,
             embedding: 0,
             embedding_on_last: false,
+            last_cache_rows: 0,
+        }
+    }
+
+    /// The cache rows held by a stage, including any rows its tail needs.
+    #[must_use]
+    pub const fn cache_rows(&self, cached_layers: u64, last: bool) -> u64 {
+        if last {
+            cached_layers.saturating_add(self.last_cache_rows)
+        } else {
+            cached_layers
         }
     }
 
@@ -196,7 +209,7 @@ impl StageTail {
 
 /// **What the stage holding `range` of `layers` keeps**: its layers' weight bytes plus the part of
 /// `tail` it reads (the first stage begins at layer 0, the last ends at the last layer), and how
-/// many of its layers cache. The one per-stage rule the span's ledger and the planner share.
+/// many cache rows it owns. The span's ledger and the planner share this rule.
 #[must_use]
 pub fn stage_weights(layers: &[StageLayer], tail: &StageTail, range: &Range<usize>) -> (u64, u64) {
     let held = layers.get(range.clone()).unwrap_or_default();
@@ -204,8 +217,9 @@ pub fn stage_weights(layers: &[StageLayer], tail: &StageTail, range: &Range<usiz
         .iter()
         .fold(0_u64, |sum, layer| sum.saturating_add(layer.weight_bytes));
     let cached = held.iter().filter(|layer| layer.cached).count() as u64;
-    let kept = tail.bytes(range.start == 0, range.end >= layers.len());
-    (weights.saturating_add(kept), cached)
+    let last = range.end >= layers.len();
+    let kept = tail.bytes(range.start == 0, last);
+    (weights.saturating_add(kept), tail.cache_rows(cached, last))
 }
 
 /// **A model's layers and tail as they are**, when its manifest is at hand: the planner then counts
@@ -2015,6 +2029,7 @@ mod tests {
             head: 1_200 << 20,
             embedding: 1_300 << 20,
             embedding_on_last: false,
+            last_cache_rows: 0,
         };
         let layers: Vec<StageLayer> = (0..64)
             .map(|layer| StageLayer {

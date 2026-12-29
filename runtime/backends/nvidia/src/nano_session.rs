@@ -29,12 +29,12 @@ use crate::row_staging::Uploads;
 pub(in crate::nano_arena) use head::HEAD_TOKENS;
 pub(crate) use head::HeadPick;
 pub use head::{HEAD_ROWS, nano_head_bytes, nano_head_ends_drafts};
-pub(super) use head::{NanoHeadRow, NanoHeadRun, READOUTS, RINGS, one_stream};
+pub(super) use head::{NanoHeadRow, NanoHeadRun, PromptRead, READOUTS, one_stream};
 use recorded::RowPart;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 use tenta_execution_artifact::ExecutionManifest;
-pub(super) use wide::slices;
+pub(super) use wide::{Leaves, slices};
 
 fn invalid() -> EngineError {
     EngineError::from("invalid Nano target step")
@@ -138,7 +138,6 @@ fn attention(places: &NanoSeatPlaces, prompt: PromptShape) -> AttentionShape {
         slices: prompt.slices,
         lanes: prompt.lanes,
         most: usize::MAX,
-        ring: false,
         units: prompt.codes.is_some(),
         collect: prompt.slices > 1,
     }
@@ -367,7 +366,11 @@ impl NanoSession {
 
     /// Name the cache blocks of the seat, in the order of its positions. A pass needs every block up to its last row.
     pub fn place_seat(&mut self, seat: usize, blocks: &[u32]) -> Result<(), EngineError> {
-        self.sparse.place_seat(seat, blocks, &mut self.uploads)
+        self.sparse.place_seat(seat, blocks, &mut self.uploads)?;
+        match self.head.get_mut().map_err(error)? {
+            Some(head) => head.place_seat(seat, blocks),
+            None => Ok(()),
+        }
     }
 
     /// Start the seat again at position zero.

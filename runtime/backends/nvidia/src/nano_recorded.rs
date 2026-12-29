@@ -1060,11 +1060,8 @@ mod tests {
                             _ => unreachable!(),
                         }
                     };
-                    for seat in 0..seats {
-                        assert!(span.take_ring(seat));
-                    }
-                    let taken = if step == 0 { 0 } else { 2 + step };
-                    let parts: Vec<_> = (0..seats).map(|seat| (seat, taken, rows(seat))).collect();
+                    let first = if step == 0 { 0 } else { 2 + step };
+                    let parts: Vec<_> = (0..seats).map(|seat| (seat, first, rows(seat))).collect();
                     let answers = span.run_head(&parts, true).unwrap();
                     let wanted = &control[step * (hidden + vocabulary)..][..hidden + vocabulary];
                     let (wanted, scores) = wanted.split_at(hidden);
@@ -1101,9 +1098,6 @@ mod tests {
                             }
                         }
                     }
-                }
-                for seat in 0..seats {
-                    span.give_ring(seat);
                 }
             }
         }
@@ -1471,7 +1465,7 @@ mod tests {
         }
         println!("coded {coded}: {right} of {proposed} drafts were right");
         assert!(right > 0 && right < proposed);
-        // a seat that gets its ring in the middle of its text drafts the same tokens whoever held the ring before
+        // a seat that may draft again in the middle of its text drafts the same tokens whatever its blocks held before
         let alone = |engine: &mut CudaNanoEngine, seat: usize, text: &mut Vec<u32>| {
             let mut drafted = Vec::new();
             for _ in 0..12 {
@@ -1501,13 +1495,14 @@ mod tests {
             }
             drafted
         };
-        let behind = [0, 1].map(|former| {
-            engine.dflash_take_in(former);
-            let mut text = begin(&mut engine, &[former]);
-            alone(&mut engine, former, &mut text);
-            // the ring given back last is the next one taken
+        let behind = [0, 1].map(|turn| {
+            engine.dflash_take_in(LATE);
+            if turn > 0 {
+                // the head's rows of a longer draft lie where the next request has none
+                let mut text = begin(&mut engine, &[LATE]);
+                alone(&mut engine, LATE, &mut text);
+            }
             engine.dflash_let_go(LATE);
-            engine.dflash_let_go(former);
             let mut text = begin(&mut engine, &[LATE]);
             for at in 0..8 {
                 if at == 4 {
@@ -1519,15 +1514,111 @@ mod tests {
             let held = row(LATE, &text).position as usize;
             assert!(
                 engine.dflash_can_draft(LATE, held),
-                "no ring in the middle of a text"
+                "no draft in the middle of a text"
             );
             let drafted = alone(&mut engine, LATE, &mut text);
             let told = text.len().min(ANSWERS);
-            assert_eq!(text[..told], plain[LATE][..told], "behind seat {former}");
+            assert_eq!(text[..told], plain[LATE][..told], "turn {turn}");
             drafted
         });
         assert!(behind[0].iter().any(|own| !own.is_empty()));
-        assert_eq!(behind[0], behind[1], "a ring told of its former owner");
+        assert_eq!(behind[0], behind[1], "a block told of its former rows");
+    }
+
+    /// **The head reads a prompt the same however it is cut**: whole, whose slices read the experts together, in chunks of one
+    /// block, and in short ones beside another seat. Behind each the seats draft the same tokens, past the positions that a row
+    /// attends to too, and as sure of them.
+    #[test]
+    #[ignore = "opens card 0 and loads the whole model (53 GB)"]
+    fn the_head_reads_a_prompt_the_same_however_it_is_cut_in_mxfp4() {
+        use crate::engine::{MixedRun, SpeculativeRun};
+        use crate::plugin::nano::CudaNanoEngine;
+        use crate::plugin::serving::StepEngine;
+        const SEATS: usize = 3;
+        const PROMPT: usize = 7_000;
+        const ROUNDS: usize = 24;
+        let Some(image) = head_image() else { return };
+        let opened = session(MXFP4, Opens::Spanned, [SEATS, 8192], true);
+        let Some(span) = opened else { return };
+        let mut engine = CudaNanoEngine::of_span(span, SEATS);
+        engine.enable_verify(SEATS).unwrap();
+        engine.attach_head(&image.head, &image.bytes).unwrap();
+        // a text with something to say about the next word: a run of tokens that comes again
+        let token = |i: usize| (1000 + (i % 900 + i / 2700) * 7919 % 90_000) as u32;
+        let prompt: Vec<_> = (0..PROMPT).map(token).collect();
+        let run = |seat: usize, first: usize, end: usize| MixedRun {
+            slot: seat as u32,
+            first: first as u32,
+            tokens: &prompt[first..end],
+            decode: false,
+        };
+        let mut first = [0; SEATS];
+        for (seat, width) in [(0, PROMPT), (1, 2048)] {
+            for from in (0..PROMPT).step_by(width) {
+                let end = PROMPT.min(from + width);
+                engine
+                    .step_prompts(&[run(seat, from, end)], &[0], None)
+                    .unwrap()
+                    .whole()
+                    .unwrap();
+            }
+            first[seat] = engine.greedy_picks(1).unwrap().unwrap()[0][0];
+        }
+        // the short chunks share their calls with those of a seat that starts again and again
+        for from in (0..PROMPT).step_by(700) {
+            let end = PROMPT.min(from + 700);
+            engine.dflash_take_in(1);
+            let runs = [run(1, 0, 90), run(2, from, end)];
+            engine
+                .step_prompts(&runs, &[1], None)
+                .unwrap()
+                .whole()
+                .unwrap();
+            first[2] = engine.greedy_picks(1).unwrap().unwrap()[0][0];
+        }
+        // the second seat reads its chunks once more behind that
+        for from in (0..PROMPT).step_by(2048) {
+            let end = PROMPT.min(from + 2048);
+            engine
+                .step_prompts(&[run(1, from, end)], &[0], None)
+                .unwrap()
+                .whole()
+                .unwrap();
+        }
+        assert_eq!(first, [first[0]; SEATS]);
+        let (mut last, mut held, mut drafted) = (first[0], PROMPT, 0);
+        for round in 0..ROUNDS {
+            let drafts = [0, 1, 2].map(|seat| {
+                let mut asks = [0; SEATS];
+                asks[seat] = held;
+                engine.dflash_draft(seat as u32, last, 3, &asks).unwrap()
+            });
+            assert_eq!(
+                drafts,
+                [0; SEATS].map(|_| drafts[0].clone()),
+                "round {round}"
+            );
+            drafted += drafts[0].len();
+            let tokens = [&[last][..], &drafts[0]].concat();
+            let runs = [0, 1, 2].map(|seat| SpeculativeRun {
+                slot: seat,
+                first: held as u32,
+                tokens: tokens.clone(),
+            });
+            engine.verify_step(&runs).unwrap();
+            let picks = engine.greedy_picks(SEATS * tokens.len()).unwrap().unwrap();
+            let right = tokens[1..].iter().zip(&picks);
+            let kept = 1 + right.take_while(|(draft, pick)| **draft == pick[0]).count();
+            if tokens.len() > 1 {
+                engine
+                    .commit_verified(&[(0, kept), (1, kept), (2, kept)])
+                    .unwrap();
+            }
+            (last, held) = (picks[kept - 1][0], held + kept);
+        }
+        let told = held - PROMPT;
+        println!("{drafted} tokens drafted in {ROUNDS} rounds, {told} written");
+        assert!(drafted > 0 && told > ROUNDS);
     }
 
     /// **A seat that goes on behind its first row drafts**: from a page, and where its last request stood, whether the host let

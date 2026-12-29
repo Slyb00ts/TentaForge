@@ -1,7 +1,7 @@
 // =============================================================================
 // File: nano_drafts.rs
 // Description: The model's prediction head beside a Nano target: the readouts that the target's rows leave for it on the last
-//              card, the rings of the seats that draft, and its passes behind the rounds of the last stage.
+//              card, the prompts that it reads, and its passes behind the rounds of the last stage.
 // Example: span.leave(seat, span.readouts(1)); span.submit(&rows, &[], 0)?; let picks = span.run_head(&[(seat, 0, &rows)], true)?;
 // =============================================================================
 
@@ -14,9 +14,10 @@ mod runs;
 
 use self::runs::FreeRuns;
 use super::{EngineError, MODEL, NanoSpan, Stage, held, invalid};
-use crate::nano_arena::operators::session::{HeadPick, NanoHeadRow, NanoHeadRun, READOUTS, RINGS};
+use crate::nano_arena::operators::session::{HeadPick, NanoHeadRow, NanoHeadRun, READOUTS};
 use crate::nano_arena::{NanoArenas, head_tensors};
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::sync::{Arc, Mutex};
 use tenta_execution_artifact::NanoMtpHead;
 use tenta_pool_runtime::head_drafts::{HeadRings, HeadSeat};
@@ -72,10 +73,12 @@ pub(crate) struct Drafts {
     /// Where the readouts lie, zero without a head, and the places that nobody names.
     base: u64,
     free: Arc<Mutex<FreeRuns>>,
-    /// The rings of the seats that draft.
+    /// The rings of the seats that draft on a tensor group. A span has none: its head's rows lie in the blocks of the seats.
     rings: HeadRings,
     /// The places that the last rows of a seat's next run leave their readouts at.
     leaves: BTreeMap<usize, Vec<Readout>>,
+    /// The seats whose next prompt chunk the head reads, with the readout of the position before it.
+    pub(super) reads: BTreeMap<usize, Option<Readout>>,
 }
 
 impl Drafts {
@@ -86,6 +89,7 @@ impl Drafts {
             free: Arc::new(Mutex::new(FreeRuns::new(readouts))),
             rings: HeadRings::new(rings),
             leaves: BTreeMap::new(),
+            reads: BTreeMap::new(),
         }
     }
 
@@ -164,7 +168,7 @@ impl NanoSpan {
             session.attach_head(weights, &tensors, tokens)
         };
         let base = self.on_last(attach)?;
-        self.drafts = Drafts::new(base, READOUTS, RINGS);
+        self.drafts = Drafts::new(base, READOUTS, 0);
         Ok(())
     }
 
@@ -224,32 +228,29 @@ impl NanoSpan {
         self.drafts.leave(seat, places);
     }
 
-    /// Give the seat a ring, where it has none. `false` where other seats have them all.
-    #[cfg(test)]
-    pub(crate) fn take_ring(&mut self, seat: usize) -> bool {
-        self.drafts.rings.take(seat)
+    /// Let the head read the seat's next prompt chunk as its passes end. `before` is the readout of the position in front of it,
+    /// where somebody knows it.
+    pub(crate) fn reads_next(&mut self, seat: usize, before: Option<Readout>) {
+        self.drafts.reads.insert(seat, before);
     }
 
-    /// Whether the seat's next rows are the head's to read ([`HeadRings::joins`]).
-    pub(crate) fn joins_head(&mut self, seat: usize, own: &mut HeadSeat<Readout>) -> bool {
-        self.drafts.rings.joins(seat, own)
-    }
-
-    /// The ring of the seat goes to the next one that drafts. Its rows are nobody's.
-    pub(crate) fn give_ring(&mut self, seat: usize) {
-        self.drafts.rings.give(seat);
-    }
-
-    #[must_use]
-    pub(crate) fn has_ring(&self, seat: usize) -> bool {
-        self.drafts.rings.of(seat).is_some()
-    }
-
-    /// Run the head over rows of some seats, each of which has a ring that took `taken` rows before. With `answers` it says what
-    /// it picks behind the last row of each, and where its own readout of that row is.
+    /// Queue zeros over the head's rows of some positions of the seat, which no prompt pass on its way has.
     ///
     /// # Errors
-    /// Seats without a ring, or no place for a readout, before any work. A later failure ends the span.
+    /// The failure of the last stage.
+    pub(crate) fn clear_head(
+        &self,
+        seat: usize,
+        positions: Range<usize>,
+    ) -> Result<(), EngineError> {
+        self.on_last(move |stage| stage.card.session.clear_head(seat, positions))
+    }
+
+    /// Run the head over rows of some seats, each from its position on. With `answers` it says what it picks behind the last row
+    /// of each, and where its own readout of that row is.
+    ///
+    /// # Errors
+    /// No place for a readout, before any work. A later failure ends the span.
     pub(crate) fn run_head(
         &mut self,
         parts: &[(usize, usize, Vec<HeadInput<'_>>)],
@@ -259,16 +260,14 @@ impl NanoSpan {
         // the readouts of a prompt's last rows may still be on their way
         self.end_prompts(&seats)?;
         let mut runs = Vec::with_capacity(parts.len());
-        for (seat, taken, rows) in parts {
-            let ring = self.drafts.rings.of(*seat);
-            let ring = ring.ok_or("a draft without a ring")?;
+        for (seat, first, rows) in parts {
             let row = |&(token, before): &HeadInput<'_>| NanoHeadRow {
                 token,
                 before: before.map_or(0, Readout::at),
             };
             runs.push(NanoHeadRun {
-                ring,
-                taken: *taken,
+                seat: *seat,
+                first: *first,
                 rows: rows.iter().map(row).collect(),
             });
         }

@@ -25,7 +25,7 @@ use tenta_pool_runtime::head_drafts::{AHEAD_ROWS, READ_ROWS, SEAT_READOUTS, firs
 use tenta_tensor_parallel::nemochonk::NanoRankLayout;
 
 /// The seats that draft at once, and the readouts that wait for them all.
-const RINGS: usize = 32;
+pub const RINGS: usize = 32;
 const READOUTS: usize = RINGS * SEAT_READOUTS;
 /// The blocks of a ring.
 const RING: usize = READ_ROWS / BLOCK_POSITIONS;

@@ -8,8 +8,13 @@
 //! What the host keeps of a seat for the head, and which seats a draft carries, is the shared crate's
 //! ([`tenta_pool_runtime::head_drafts`]). A readout is a place on the last card here, and it stays there.
 //!
-//! A seat keeps readouts while it has one of the head's rings, which it takes with the first row of its prompt and gives back
-//! with its request, or when the host's gate lets it go.
+//! **On one card and on a span by layers the head has a row for every position of a seat**, in the seat's own blocks. It reads a
+//! prompt as the target's passes end, so of a prompt chunk only the last readout stays here. The rows of decode rounds wait
+//! until the seat drafts. Positions that it has not read, those of a request that was let go among them, are made zeros before
+//! a row comes behind them or a page takes the seat away: the block may still hold the rows of another request.
+//!
+//! On a tensor group a seat keeps readouts while it has one of the head's rings, which it takes with the first row of its prompt
+//! and gives back with its request, or when the host's gate lets it go.
 
 use super::{CudaNanoEngine, EngineError, MixedRun, rows_named, rows_of};
 use crate::nano_arena::{HEAD_ROWS, HeadInput, Readout, RowToken, SpanRow, SpanRun, SpanToken};
@@ -54,16 +59,30 @@ struct Noted {
     pick: Option<usize>,
 }
 
+/// A prompt chunk that the head reads with its passes.
+struct Chunk {
+    seat: usize,
+    /// The position behind its last row, and the place of that row's readout, where one was free.
+    end: usize,
+    last: Option<Readout>,
+    /// The record of the call that says what the target picked behind that row.
+    pick: Option<usize>,
+}
+
 /// What an engine keeps for the head.
 #[derive(Default)]
 pub(super) struct NanoDrafting {
     seats: Vec<HeadSeat<Readout>>,
+    /// The positions of each seat that have a row of the head or zeros, where it has one for each.
+    headed: Vec<usize>,
     /// What the head may still read of new prompts before the target's next pass.
     catching_up: CatchingUp,
     /// The places that the next pass writes to, by seat, until its rows are noted.
     taken: BTreeMap<usize, Vec<Readout>>,
     /// The chunks of the prompt call that is open.
     call: Vec<Noted>,
+    /// Those of a call that the head reads with its passes.
+    chunks: Vec<Chunk>,
     /// The rounds on the cards, and the one submitted last.
     flights: [Vec<Noted>; FLIGHTS],
     last: usize,
@@ -93,6 +112,7 @@ impl NanoDrafting {
     pub(super) fn new(seats: usize) -> Self {
         Self {
             seats: (0..seats).map(|_| HeadSeat::default()).collect(),
+            headed: vec![0; seats],
             ..Self::default()
         }
     }
@@ -172,6 +192,7 @@ impl NanoDrafting {
         self.taken.remove(&seat);
         self.unsure.remove(&seat);
         self.call.retain(|rows| rows.seat != seat);
+        self.chunks.retain(|chunk| chunk.seat != seat);
         for flight in &mut self.flights {
             flight.retain(|rows| rows.seat != seat);
         }
@@ -191,10 +212,10 @@ impl CudaNanoEngine {
     /// The seat's next pass runs these rows: let the last of them leave their readouts, as many as the head reads.
     pub(super) fn leaves(&mut self, seat: usize, first: usize, rows: usize, prompt: bool) {
         if self.span.has_head() {
-            let own = self.drafting.get_mut();
             if first == 0 {
-                own.forget(seat);
+                self.starts_at(seat, 0);
             }
+            let own = self.drafting.get_mut();
             // a request may begin behind a cached prefix, and one that found every ring taken has the next that comes back:
             // the head has read none of the seat's rows then, so it reads no row that the ring held for another
             self.span.joins_head(seat, &mut own.seats[seat]);
@@ -261,8 +282,20 @@ impl CudaNanoEngine {
     }
 
     /// A prompt call of these chunks opens, whose passes answer the picks behind those that `scored` names.
-    pub(super) fn opens_call(&mut self, chunks: &[MixedRun<'_>], scored: &[usize]) {
-        self.drafting.get_mut().call.clear();
+    ///
+    /// # Errors
+    /// The failure of the last stage.
+    pub(super) fn opens_call(
+        &mut self,
+        chunks: &[MixedRun<'_>],
+        scored: &[usize],
+    ) -> Result<(), EngineError> {
+        let own = self.drafting.get_mut();
+        own.call.clear();
+        own.chunks.clear();
+        if self.span.heads_every_row() {
+            return self.reads_call(chunks, scored);
+        }
         let named = rows_named(&self.placed, rows_of(chunks)).map(|row| match row {
             RowToken::Id(token) => Some(SpanToken::Id(token)),
             RowToken::Word(_) | RowToken::Placed(_) => None,
@@ -283,6 +316,61 @@ impl CudaNanoEngine {
                 });
             }
         }
+        Ok(())
+    }
+
+    /// The head reads every row of the chunks of a call that opens.
+    fn reads_call(&mut self, chunks: &[MixedRun<'_>], scored: &[usize]) -> Result<(), EngineError> {
+        if !self.span.has_head() {
+            return Ok(());
+        }
+        self.drafting.get_mut().catching_up = CatchingUp::default();
+        for (index, chunk) in chunks.iter().enumerate() {
+            let (seat, first) = (chunk.slot as usize, chunk.first as usize);
+            if first == 0 {
+                self.starts_at(seat, 0);
+            }
+            self.fills_head(seat, first)?;
+            let last = self.span.readouts(1, 0).pop();
+            let own = self.drafting.get_mut();
+            let before = own.seats[seat].readout_before(first).cloned();
+            self.span.reads_next(seat, before);
+            self.span.leave(seat, last.iter().cloned().collect());
+            own.chunks.push(Chunk {
+                seat,
+                end: first + chunk.tokens.len(),
+                last,
+                pick: scored.iter().position(|own| *own == index),
+            });
+        }
+        Ok(())
+    }
+
+    /// Make zeros of the positions in front of `to` that the head has not read, where it has a row for each.
+    ///
+    /// # Errors
+    /// The failure of the last stage.
+    pub(super) fn fills_head(&self, seat: usize, to: usize) -> Result<(), EngineError> {
+        if !self.span.has_head() || !self.span.heads_every_row() {
+            return Ok(());
+        }
+        let mut own = self.drafting.borrow_mut();
+        let headed = own.headed.get_mut(seat).ok_or("a draft of no seat")?;
+        if *headed < to {
+            self.span.clear_head(seat, *headed..to)?;
+            *headed = to;
+        }
+        Ok(())
+    }
+
+    /// The seat stands at `position` on rows that its blocks have, those of the head among them, and nothing else of it is
+    /// known.
+    pub(super) fn starts_at(&mut self, seat: usize, position: usize) {
+        let own = self.drafting.get_mut();
+        own.forget(seat);
+        if let Some(headed) = own.headed.get_mut(seat) {
+            *headed = position;
+        }
     }
 
     /// The prompt call has ended.
@@ -291,6 +379,14 @@ impl CudaNanoEngine {
         own.kept.clear();
         for rows in std::mem::take(&mut own.call) {
             own.saw(rows, &self.picks);
+        }
+        for chunk in std::mem::take(&mut own.chunks) {
+            let (seat, end) = (chunk.seat, chunk.end);
+            own.kept.extend(chunk.pick.map(|kept| (kept, (seat, 0))));
+            own.headed[seat] = end;
+            own.seats[seat].stored(end, chunk.last);
+            let pick = chunk.pick.and_then(|own| pick_of(*self.picks.get(own)?));
+            own.seats[seat].drew(0, pick);
         }
     }
 
@@ -365,6 +461,12 @@ impl CudaNanoEngine {
             && own.seats.get(seat).is_some_and(can)
     }
 
+    /// The positions behind the first `held` of the seat that have their blocks: a row of the head needs one, as a row of the
+    /// check does.
+    fn placed_behind(&self, seat: usize, held: usize) -> usize {
+        self.span.placed(seat).saturating_sub(held)
+    }
+
     /// The most tokens of a draft on this span's cards.
     pub(super) fn most_drafts(&self) -> usize {
         drafts_on(self.span.card(0).map(|card| card.info().compute_capability))
@@ -388,6 +490,7 @@ impl CudaNanoEngine {
         let Some(&position) = held.get(seat) else {
             return Err("a draft of no seat".into());
         };
+        let depth = depth.min(self.placed_behind(seat, position));
         if depth == 0 || !self.drafts_behind(seat, position) {
             return Ok(Vec::new());
         }
@@ -415,7 +518,10 @@ impl CudaNanoEngine {
         let able: Vec<_> = held
             .iter()
             .enumerate()
-            .map(|(seat, &held)| self.drafts_behind(seat, held).then_some(held))
+            .map(|(seat, &held)| {
+                let able = self.placed_behind(seat, held) >= most;
+                (able && self.drafts_behind(seat, held)).then_some(held)
+            })
             .collect();
         let mut asks = vec![HeadAsk {
             seat,
@@ -467,8 +573,8 @@ impl CudaNanoEngine {
         self.head_answers(parts, taken).map(|_| ())
     }
 
-    /// One pass of the head over the rows of some seats, behind the `taken` rows of each that its ring has. Answers the best
-    /// token behind the last row of each, with that row's readout, where the parts ask.
+    /// One pass of the head over the rows of some seats, each at its position, or on a tensor group behind the `taken` rows of
+    /// each that its ring has. Answers the best token behind the last row of each, with that row's readout, where the parts ask.
     fn head_answers<'a>(
         &mut self,
         parts: &'a [HeadPart<Readout>],
@@ -478,7 +584,19 @@ impl CudaNanoEngine {
         for (part, taken) in parts.iter().zip(taken) {
             let row = |row: &'a HeadRow<Readout>| (row.token, row.before.as_ref());
             let rows: Vec<HeadInput<'a>> = part.rows.iter().map(row).collect();
-            runs.push((part.seat, taken, rows));
+            let at = if self.span.heads_every_row() {
+                let first = part.rows.first().ok_or("a pass of no Nano head row")?;
+                self.fills_head(part.seat, first.position)?;
+                // the rows of a draft behind the first are no rows of the seat
+                let end = first.position + part.rows.len();
+                let end = end.min(self.span.position(part.seat) + 1);
+                let headed = &mut self.drafting.get_mut().headed[part.seat];
+                *headed = end.max(*headed);
+                first.position
+            } else {
+                taken
+            };
+            runs.push((part.seat, at, rows));
         }
         let asks = parts.iter().any(|part| part.wants > 0);
         let answers = self.span.run_head(&runs, asks)?;
