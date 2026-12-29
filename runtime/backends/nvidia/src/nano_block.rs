@@ -142,7 +142,7 @@ impl PromptShape {
         // A scan reads the index once for all rows that lie in the room of the answers. A card of a group or a span has less
         // memory, and its pool pays for the room, so it keeps the smaller one.
         let lanes = if slices > 1 {
-            2 * SPARSE_QUERY_LANES
+            8 * SPARSE_QUERY_LANES
         } else {
             self.lanes
         };

@@ -535,7 +535,7 @@ mod card {
             223_501,
             1 << 20,
         ];
-        const KINDS: usize = 10;
+        const KINDS: usize = 18;
         for (kind, n) in (0..KINDS).flat_map(|kind| seen.map(|n| (kind, n))) {
             // The scan of the row's block saw some positions more, and they are the best of all.
             let visible = (n + 37).min(1 << 20);
@@ -555,7 +555,27 @@ mod card {
                     7 => *v + f32::from(i / 512 % 9 == 0) * 20.,
                     // the last tile is the best
                     8 => v.min(4.) + f32::from(i >= n / 16 * 16) * 100.,
-                    _ => v.max(0.),
+                    9 => v.max(0.),
+                    // One bin at the floor covers 1,280 tiles. Include
+                    // just below, exactly and just above both cutoffs.
+                    10..=15 => {
+                        let j = [2047, 2048, 2049, 13295, 13296, 13297][kind - 10];
+                        let slot = (i % 16) * 1280 + i / 16;
+                        if i / 16 >= 1280 || slot >= j {
+                            -1.0
+                        } else if slot.is_multiple_of(2) {
+                            -0.0
+                        } else {
+                            0.0
+                        }
+                    }
+                    // Both clipped bins, even when scaling overflows.
+                    16 if i / 16 < 1280 => f32::MAX,
+                    16 => -f32::MAX,
+                    // The last partial tile makes up the only shortfall.
+                    _ if i >= n / 16 * 16 => 7.0,
+                    _ if i / 16 < 1280 && (i % 16) * 1280 + i / 16 < 2047 => 4.125,
+                    _ => -0.125,
                 };
                 if i >= n {
                     *v = 1e30;

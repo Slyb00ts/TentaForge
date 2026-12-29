@@ -36,6 +36,18 @@ pub(super) use residual::STREAMS;
 mod picks;
 use picks::CardPicks;
 
+#[path = "nano_short.rs"]
+mod short;
+use short::ShortPicks;
+
+/// What a decode pass leaves of its rows' scores: nothing, the greedy record of each, or all of them and that.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Answers {
+    Nothing,
+    Records,
+    Scores,
+}
+
 const MODEL: ModelShape = ModelShape::nemochonk_nano();
 const WIDTH: usize = MODEL.hidden;
 type Gains = Vec<BTreeMap<String, Vec<f32>>>;
@@ -330,9 +342,22 @@ impl NanoOperators {
         left[0] = remainder;
         let picks = if weights.scores() {
             debit(&mut left[0], picks::WORK)?;
+            let short = if weights.part.screens(weights.copies)
+                && m.iter().any(|t| {
+                    t.nano_row_geometry()
+                        .is_ok_and(|shape| short::shortens(&t.name, &shape))
+                }) {
+                for bytes in short::WORK {
+                    debit(&mut left[0], bytes)?;
+                }
+                Some(ShortPicks::bind(products.vocabulary()?)?)
+            } else {
+                None
+            };
             Some(CardPicks::bind(
                 products.scores()?,
                 products.scores_rows()?,
+                short,
             )?)
         } else {
             None

@@ -168,6 +168,12 @@ impl NanoPart {
             .collect()
     }
 
+    /// One GB10 with the whole target and the plan that permits prepared copies.
+    /// A stage may own the scores without owning the rest of the target.
+    const fn screens(&self, copies: NanoCopies) -> bool {
+        copies.turned && self.ranks == 1 && self.first() && self.last()
+    }
+
     /// Whether the part embeds the tokens.
     const fn first(&self) -> bool {
         self.layers.start == 0
@@ -637,6 +643,21 @@ impl NanoArenas {
 mod tests {
     use super::*;
     use tenta_serving::producer::{ManifestProducer, OriginalModelProduction, WeightBridges};
+
+    #[test]
+    fn only_a_complete_target_on_one_card_prepares_a_greedy_screen() {
+        let copies = NanoCopies {
+            turned: true,
+            spans: true,
+        };
+        let target = NanoPart::of(1, None);
+        assert!(target[0].screens(copies));
+        assert!(!target[0].screens(NanoCopies::default()));
+        assert!(!NanoPart::of(2, None)[0].screens(copies));
+        for stage in NanoPart::of(2, Some(&[1, every_layer().end])) {
+            assert!(!stage.screens(copies));
+        }
+    }
 
     /// The host's own reading of the target's file in the encoding of that name.
     pub(super) fn retained_target(encoding: &str) -> OriginalModelProduction {

@@ -154,6 +154,7 @@ impl NanoSpan {
         held(&self.shared()?.known.lost)[base..base + CALL_ROWS].fill(false);
         let rows: Vec<_> = runs.iter().map(|run| run.tokens.len()).collect();
         let total = rows.iter().sum::<usize>();
+        let keep = self.late.keeps(total);
         let stages = self.queues.len();
         let over = (stages, most_groups(stages));
         let count = self.times.groups((total, GROUP_ROWS), over, None);
@@ -206,7 +207,7 @@ impl NanoSpan {
                 round: 0,
                 group: index,
                 after: Vec::new(),
-                keep: true,
+                keep,
                 timed: false,
                 of: (count, None),
                 due: (0..stages)

@@ -7,7 +7,8 @@
 use super::super::error;
 use super::super::products::{CodedTurn, NanoTurn, ROW_AT, shortcut_at};
 use super::branches;
-use super::{Gains, MODEL, NanoOperators, RowToken, Update, WIDTH};
+use super::picks::CardPicks;
+use super::{Answers, Gains, MODEL, NanoOperators, RowToken, Update, WIDTH};
 use crate::driver::{Arg, DeviceBuffer, DeviceView, LoadedKernel, ModuleMap, Stream};
 use crate::emitter::kernels::nemochonk::residual::{
     EXPERT_WIDTH as LATENT, NANO_KEEP, NANO_PACKET_BYTES, NANO_READ_BYTES, NANO_WRITE_BYTES,
@@ -567,11 +568,23 @@ impl NanoOperators {
         (turn + 1 == self.residual.steps.len()).then_some(pass)
     }
 
-    /// End the rows of a decode pass behind their last part. With `scores` those of every row stay on the coordinator for
-    /// the picks, unwaited, and carry every earlier nonfinite value. A stage of a span before the last leaves the streams.
-    pub(super) fn close(&mut self, pass: NanoTurn, scores: bool) -> Result<(), EngineError> {
-        if self.residual.head && scores {
+    /// End the rows of a decode pass behind their last part. The answers stay on the coordinator, unwaited, and carry every
+    /// earlier nonfinite value. A stage of a span before the last leaves the streams. Answers what stands: scores that nobody
+    /// asked for stay behind a pass of more rows than the short codes serve.
+    pub(super) fn close(
+        &mut self,
+        pass: NanoTurn,
+        answers: Answers,
+    ) -> Result<Answers, EngineError> {
+        let mut stand = Answers::Nothing;
+        if self.residual.head && answers != Answers::Nothing {
+            stand = Answers::Scores;
             match pass {
+                _ if answers == Answers::Records && self.picks()?.shortens(pass.tokens()) => {
+                    let readouts = self.products.readouts(pass)?;
+                    self.picks()?.queue_records(&readouts, pass.tokens())?;
+                    stand = Answers::Records;
+                }
                 NanoTurn::Row => self.score()?,
                 _ => {
                     self.products.queue_scores_rows(pass)?;
@@ -580,7 +593,18 @@ impl NanoOperators {
             }
         }
         self.failed = false;
-        Ok(())
+        Ok(stand)
+    }
+
+    /// The most rows of a pass that ends with its records alone.
+    pub(super) fn short_rows(&self) -> usize {
+        self.picks().map_or(0, CardPicks::short_rows)
+    }
+
+    /// The scores of a pass that ended with its records alone. No other pass ran since.
+    pub(super) fn score_rows_late(&mut self, pass: NanoTurn) -> Result<(), EngineError> {
+        self.products.queue_scores_rows(pass)?;
+        self.picks()?.queue(true, pass.tokens())
     }
 
     /// End a prompt block and leave the scores of the rows at `ends` as `close` does.

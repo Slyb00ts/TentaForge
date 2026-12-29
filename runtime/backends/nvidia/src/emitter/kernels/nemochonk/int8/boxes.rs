@@ -20,7 +20,7 @@
 //! lane reads the one before, so its room takes the stage after.
 
 use super::{
-    Int8Codes, Int8Form, Int8Matrix, Int8Out, Int8Weights, Lane, MMA_TOKENS, PART, ROWS, SPAN,
+    Int8Codes, Int8Form, Int8Matrix, Int8Out, Int8Weights, Lane, MMA_TOKENS, ROWS, SPAN,
     dense_tokens, number, spans::UNIT, store, store_coded,
 };
 use crate::emitter::{EmitError, KernelBuilder, PtxKernel, Reg, RegClass};
@@ -99,6 +99,9 @@ pub(super) fn program(
     columns: u32,
     out: Int8Out,
 ) -> Result<PtxKernel, EmitError> {
+    const HALF: usize = TILES as usize / 2;
+    const ROW_OFFSET: u32 = SPAN / 2;
+
     let Int8Matrix {
         weights,
         form,
@@ -179,11 +182,23 @@ pub(super) fn program(
     }
 
     // where the lane reads a stage: the codes of its rows `g` and `g + 8` in the box's swizzle, then its tokens'
+    // Warps zero through three work on the first 96 tokens, four through seven on the rest.
+    // The two groups each read rows 0..15 and 64..79, then 16..31 and 80..95, etc.
+    let [row_group, token_group, first_row, first_token] = words(k);
+    k.line(format!("and.b32 {row_group}, {warp}, 3;"));
+    k.line(format!("shr.u32 {token_group}, {warp}, 2;"));
+    k.line(format!(
+        "mad.lo.u32 {first_row}, {row_group}, {ROWS}, {first};"
+    ));
+    k.line(format!(
+        "mul.lo.u32 {first_token}, {token_group}, {};",
+        TOKENS / 2
+    ));
     let [row, chunk, seven, at_row, piece] = words(k);
     k.line(format!("and.b32 {seven}, {}, 7;", place.lane));
     k.line(format!("bfe.u32 {row}, {}, 3, 1;", place.lane));
     k.line(format!("mad.lo.u32 {row}, {row}, 8, {seven};"));
-    k.line(format!("mad.lo.u32 {row}, {warp}, {ROWS}, {row};"));
+    k.line(format!("mad.lo.u32 {row}, {row_group}, {ROWS}, {row};"));
     k.line(format!("mad.lo.u32 {at_row}, {row}, {SPAN}, {CODES};"));
     let rows_at = [0, 1, 2, 3].map(|block| {
         let at = k.reg(RegClass::B32);
@@ -195,16 +210,19 @@ pub(super) fn program(
     });
     k.line(format!("shr.u32 {piece}, {}, 3;", place.lane));
     k.line(format!("xor.b32 {piece}, {piece}, {seven};"));
+    let [token_bytes] = words(k);
+    k.line(format!("mul.lo.u32 {token_bytes}, {first_token}, {SPAN};"));
     let codes_at = [0; 2].map(|_| {
         let at = k.reg(RegClass::B32);
         k.line(format!("shl.b32 {at}, {seven}, 7;"));
         k.line(format!("mad.lo.u32 {at}, {piece}, 16, {at};"));
+        k.line(format!("add.u32 {at}, {at}, {token_bytes};"));
         k.line(format!("xor.b32 {piece}, {piece}, 4;"));
         at
     });
     // and the scales of those rows, two spans' beside each other in a unit
     let by_from = k.ld_param("weights")?;
-    k.line(format!("add.u32 {tmp}, {}, {};", place.first, place.g));
+    k.line(format!("add.u32 {tmp}, {}, {};", first_row, place.g));
     k.line(format!(
         "mad.wide.u32 {by_from}, {tmp}, {stride}, {by_from};"
     ));
@@ -227,7 +245,13 @@ pub(super) fn program(
     k.line(format!("mov.u32 {never}, %ctaid.z;"));
     let more = k.reg(RegClass::Pred);
     k.label("stage")?;
-    let by = [0, ROWS / 2 * stride].map(|down| {
+    let by = [
+        0,
+        ROWS / 2 * stride,
+        ROW_OFFSET * stride,
+        (ROW_OFFSET + ROWS / 2) * stride,
+    ]
+    .map(|down| {
         let by = k.reg(RegClass::F32);
         k.line(format!("ld.global.f32 {by}, [{by_from}+{down}];"));
         by
@@ -248,17 +272,22 @@ pub(super) fn program(
         turns - 1
     ));
     k.line(format!("and.pred {more}, {more}, {issues};"));
+    // Only the issuing lane needs the next box's addresses. All lanes meet at the fragment loads.
+    k.line(format!("@!{more} bra queued;"));
     boxes.queue(k, (turn, 1), more);
+    k.label("queued")?;
     k.line(format!(
         "mad.lo.u32 {at}, {slot}, {}, {base};",
         CODES + WEIGHTS
     ));
-    let own = rows_at.map(|own| {
-        let four = [0; 4].map(|_| k.reg(RegClass::B32));
-        let from = k.reg(RegClass::B32);
-        k.line(format!("add.u32 {from}, {at}, {own};"));
-        fragments(k, four, from, 0);
-        four
+    let own = [0, ROW_OFFSET * SPAN].map(|offset| {
+        rows_at.map(|own| {
+            let four = [0; 4].map(|_| k.reg(RegClass::B32));
+            let from = k.reg(RegClass::B32);
+            k.line(format!("add.u32 {from}, {at}, {own};"));
+            fragments(k, four, from, offset);
+            four
+        })
     });
     let x = codes_at.map(|own| {
         let x = k.reg(RegClass::B32);
@@ -271,38 +300,48 @@ pub(super) fn program(
         place.t,
         2 * SCALE
     ));
-    for (j, totals) in (0..).zip(&sums) {
-        let behind = j * MMA_TOKENS * SPAN;
-        // the assembler may not carry one part's loads over into the next, which would take registers that no lane has
-        if j > 0 && (4 * j as usize).is_multiple_of(PART[1]) {
+    k.line(format!(
+        "mad.lo.u32 {steps}, {first_token}, {SCALE}, {steps};"
+    ));
+    // One 128-column input fragment serves two independent sixteen-row products.
+    // The integer dots reset every span, whose two scales enter the running sums in order.
+    for j in 0..HALF {
+        // Keep the following three inputs out of the assembler's current register window.
+        if j > 0 && j.is_multiple_of(3) {
             k.line(format!("setp.eq.u32 {p}, {never}, {j};"));
             k.line(format!("@{p} bra never;"));
         }
-        k.line("bar.warp.sync 0xffffffff;");
         let two = [0, 1].map(|token| {
             let by = k.reg(RegClass::F32);
-            let from = SCALES_AT + SCALE * (MMA_TOKENS * j + token);
+            let from = SCALES_AT + SCALE * (MMA_TOKENS * j as u32 + token);
             k.line(format!("ld.shared.f32 {by}, [{steps}+{from}];"));
             by
         });
-        let mut dots = bits;
-        for (pair, from) in own.as_chunks::<2>().0.iter().zip(x) {
-            let codes = [0; 4].map(|_| k.reg(RegClass::B32));
-            fragments(k, codes, from, behind);
-            let [a, b, c, d] = codes;
-            for (own, codes) in pair.iter().zip([[a, b], [c, d]]) {
-                let next = [0; 4].map(|_| k.reg(RegClass::B32));
-                k.mma_s8_m16n8k32_to(next, *own, codes, dots)?;
-                dots = next;
+        let mut dots = [bits; 2];
+        for (pair, from) in x.into_iter().enumerate() {
+            let input = [0; 4].map(|_| k.reg(RegClass::B32));
+            fragments(k, input, from, j as u32 * MMA_TOKENS * SPAN);
+            for (half, codes) in input.as_chunks::<2>().0.iter().enumerate() {
+                for (dot, rows) in dots.iter_mut().zip(own) {
+                    let next = [0; 4].map(|_| k.reg(RegClass::B32));
+                    k.mma_s8_m16n8k32_to(next, rows[2 * pair + half], *codes, *dot)?;
+                    *dot = next;
+                }
             }
         }
-        for (i, (dot, total)) in dots.into_iter().zip(totals).enumerate() {
-            let value = number(k, dot);
-            k.line(format!("mul.rn.f32 {value}, {value}, {};", by[i / 2]));
-            k.line(format!(
-                "fma.rn.f32 {total}, {value}, {}, {total};",
-                two[i % 2]
-            ));
+        for (r, products) in dots.into_iter().enumerate() {
+            let totals = &sums[j + HALF * r];
+            for (i, (dot, total)) in products.into_iter().zip(totals).enumerate() {
+                let value = number(k, dot);
+                k.line(format!(
+                    "mul.rn.f32 {value}, {value}, {};",
+                    by[2 * r + i / 2]
+                ));
+                k.line(format!(
+                    "fma.rn.f32 {total}, {value}, {}, {total};",
+                    two[i % 2]
+                ));
+            }
         }
     }
     // the lane's reads of the stage lie before the copies that take its room
@@ -321,9 +360,64 @@ pub(super) fn program(
     match out {
         Int8Out::Plain | Int8Out::Halves => {
             let halved = out == Int8Out::Halves;
-            store(k, (codes, to, halved), &sums, &own, tokens);
+            let [left, origin] = words(k);
+            k.line(format!("sub.s32 {left}, {}, {first_token};", tokens[0]));
+            k.line(format!("max.s32 {left}, {left}, 0;"));
+            k.line(format!("add.u32 {origin}, {}, {first_token};", tokens[1]));
+            for (group, values) in sums.as_chunks::<HALF>().0.iter().enumerate() {
+                k.line(format!(
+                    "add.u32 {}, {first_row}, {};",
+                    own.first,
+                    group as u32 * ROW_OFFSET
+                ));
+                k.line(format!("mov.u32 {tmp}, %ctaid.y;"));
+                k.line(format!("mul.lo.u32 {tmp}, {tmp}, {SPAN};"));
+                k.line(format!("max.u32 {}, {}, {tmp};", own.own, own.first));
+                store(k, (codes, to, halved), values, &own, [left, origin]);
+            }
         }
         Int8Out::Activated => {
+            // Exchange only the off-diagonal quadrants in the retired copy ring. The activation
+            // and its scale reduction see exactly their original warp, lane and token ordering.
+            const {
+                assert!(HALF * 4 * 256 * 4 < BARRIERS_AT as usize);
+            }
+            let [put, get] = words(k);
+            k.line("bar.sync 0;");
+            k.line(format!("setp.eq.u32 {p}, {token_group}, 0;"));
+            k.line(format!("mad.lo.u32 {put}, {warp}, 32, {};", place.lane));
+            k.line(format!("xor.b32 {get}, {put}, 128;"));
+            for index in [put, get] {
+                k.line(format!("mad.lo.u32 {index}, {index}, 16, {base};"));
+            }
+            for j in 0..HALF {
+                for (pred, bank) in [("", 1), ("!", 0)] {
+                    let v = &sums[j + HALF * bank];
+                    k.line(format!(
+                        "@{pred}{p} st.shared.v4.f32 [{put}+{}], {{{}, {}, {}, {}}};",
+                        j * 4096,
+                        v[0],
+                        v[1],
+                        v[2],
+                        v[3]
+                    ));
+                }
+            }
+            k.line("bar.sync 0;");
+            for j in 0..HALF {
+                for (pred, bank) in [("", 1), ("!", 0)] {
+                    let v = &sums[j + HALF * bank];
+                    k.line(format!(
+                        "@{pred}{p} ld.shared.v4.f32 {{{}, {}, {}, {}}}, [{get}+{}];",
+                        v[0],
+                        v[1],
+                        v[2],
+                        v[3],
+                        j * 4096
+                    ));
+                }
+            }
+            k.line("bar.sync 0;");
             store_coded(k, (matrix, columns), [to, base], &sums, &own, tokens);
         }
     }

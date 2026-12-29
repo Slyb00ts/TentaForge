@@ -5,6 +5,7 @@
 // Example: while !session.walk_pass(&[rows], &[0], Some(Instant::now() + budget))? { session.step_pass(&round, true)?; }
 // =============================================================================
 
+use super::super::Answers;
 use super::super::residual::{AsideRows, ResidualSource};
 use super::{NanoSession, NanoTurn, RowToken, SeatRows, StateKept, invalid, rows_of};
 use crate::driver::Event;
@@ -124,9 +125,14 @@ impl NanoSession {
             session.open(runs, session.prompt_order(pass), &inside)?;
             match pass {
                 NanoTurn::Block(_) => session.walk_layers(runs, (scored, &inside), until),
-                pass => session
-                    .decode(runs, pass, !scored.is_empty(), false)
-                    .map(|()| true),
+                pass => {
+                    let answers = if scored.is_empty() {
+                        Answers::Nothing
+                    } else {
+                        Answers::Scores
+                    };
+                    session.decode(runs, pass, answers, false).map(|()| true)
+                }
             }
         })?;
         if ended {

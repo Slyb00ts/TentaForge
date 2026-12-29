@@ -1526,6 +1526,18 @@ impl NanoFeedForward {
         ))
     }
 
+    /// The readouts of a decode pass, whose scores are the product with the output matrix.
+    pub(super) fn readouts(&self, pass: NanoTurn) -> Result<DeviceView<'_>, EngineError> {
+        if self.failed {
+            return Err("invalid Nano product input".into());
+        }
+        let scratch = match pass {
+            NanoTurn::Row => &self.scratch,
+            _ => &self.several[pass.place()].scratch,
+        };
+        Ok(scratch.view(ROW_AT, pass.tokens() * ROW_BYTES)?)
+    }
+
     /// Project the row at the scratch start to the vocabulary and leave the
     /// scores there. A nonfinite value of the row reaches every score.
     pub(super) fn queue_scores(&mut self) -> Result<(), EngineError> {

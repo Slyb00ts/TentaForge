@@ -1,7 +1,7 @@
 // =============================================================================
 // File: nano_session.rs
 // Description: The layers of one Nano stage on its card, run by passes over the rows of any of its seats.
-// Example: session.step_pass(&[SeatRows { seat, tokens: &[token] }], true)?; let picks = session.greedy()?;
+// Example: session.step_pass(&[SeatRows { seat, tokens: &[token] }], Answers::Scores)?; let picks = session.greedy()?;
 // =============================================================================
 
 use super::super::{
@@ -10,7 +10,8 @@ use super::super::{
     spanned, tables, turned_down,
 };
 use super::{
-    MODEL, NanoOperators, RowToken, UNSURE_ROWS, context::SparseContext, residual::ResidualSource,
+    Answers, MODEL, NanoOperators, RowToken, UNSURE_ROWS, context::SparseContext,
+    residual::ResidualSource,
 };
 use crate::driver::{Card, DeviceBuffer, DeviceView};
 #[path = "nano_head.rs"]
@@ -87,7 +88,7 @@ const REGION: usize = 256 << 10;
 /// What a pass leaves on its card until the next one is queued.
 pub(super) struct PassEnd {
     /// The greedy record of each scored row, as the words of `GreedyPickRepr`, and the scores, the suppressed tokens at
-    /// negative infinity. Only a stage with the head has them, behind a pass that was asked for its scores.
+    /// negative infinity. Only a stage with the head has them, behind a pass that was asked for them.
     pub(super) picks: Option<DeviceBuffer>,
     pub(super) scores: Option<DeviceBuffer>,
     /// A word for each row of the pass. One that is not zero names a row that met a value which is no number, and its seat
@@ -115,6 +116,8 @@ pub struct NanoSession {
     rows: usize,
     scored: usize,
     several: bool,
+    /// The rows have their records alone.
+    unscored: bool,
     stops: stops::Stops,
     wide: wide::Wide,
     /// The model's prediction head, on the last stage alone and where a drafter is attached.
@@ -137,6 +140,7 @@ fn attention(places: &NanoSeatPlaces, prompt: PromptShape) -> AttentionShape {
         most: usize::MAX,
         ring: false,
         units: prompt.codes.is_some(),
+        collect: prompt.slices > 1,
     }
 }
 
@@ -150,7 +154,7 @@ impl NanoSession {
         places: &NanoSeatPlaces,
         prompt: PromptShape,
     ) -> Result<(Vec<u64>, u64), EngineError> {
-        use super::{Lookup, debit, gain, picks, recurrence};
+        use super::{Lookup, debit, gain, picks, recurrence, short};
 
         let part = scope.part;
         let &[mut left] = device else {
@@ -185,6 +189,11 @@ impl NanoSession {
                 continue;
             }
             let shape = t.nano_row_geometry().map_err(error)?;
+            if part.screens(scope.copies) && short::shortens(&t.name, &shape) {
+                for bytes in short::WORK {
+                    debit(&mut left, bytes)?;
+                }
+            }
             let room = super::super::products::turned_room(t.length as usize);
             if scope.copies.turned && turned_down(&t.name, &shape) {
                 copies += room;
@@ -269,6 +278,7 @@ impl NanoSession {
                 rows: 0,
                 scored: 0,
                 several: false,
+                unscored: false,
                 stops: stops::Stops::default(),
                 wide: wide::Wide::default(),
                 head: Mutex::new(None),
@@ -457,7 +467,7 @@ impl NanoSession {
             rows => Some(self.ops.picks()?.answers(self.several, rows)?),
         };
         let [picks, scores] = match answers {
-            Some([picks, scores]) => [Some(picks), Some(scores)],
+            Some([picks, scores]) => [Some(picks), (!self.unscored).then_some(scores)],
             None => [None, None],
         };
         let faults = self.sparse.faults(self.rows)?;
@@ -520,18 +530,39 @@ impl NanoSession {
         }
     }
 
-    /// Queue one pass of decode rows. With `scores`, [`Self::pass_end`] has those of every row and its greedy pick. A row
-    /// has the bits of a pass of its own, whatever the others are.
+    /// Queue one pass of decode rows, of which [`Self::pass_end`] has the `answers`. A row has the bits of a pass of its own,
+    /// whatever the others are.
     ///
     /// # Errors
     /// Rows that [`Self::accepts`] refuses, or more than a pass takes, before any effect. A later failure fails every seat.
-    pub fn step_pass(&mut self, runs: &[SeatRows<'_>], scores: bool) -> Result<(), EngineError> {
+    pub(super) fn step_pass(
+        &mut self,
+        runs: &[SeatRows<'_>],
+        answers: Answers,
+    ) -> Result<(), EngineError> {
         let rows = rows_of(runs);
         if !(1..=PromptShape::ROWS.rows).contains(&rows) || !self.accepts(runs) {
             return Err(invalid());
         }
         self.run(runs, |session| {
-            session.decode(runs, Self::decode_pass(rows), scores, false)
+            session.decode(runs, Self::decode_pass(rows), answers, false)
+        })
+    }
+
+    /// The most rows of a pass whose records alone have a shorter road than their scores.
+    pub(super) fn short_rows(&self) -> usize {
+        self.ops.short_rows()
+    }
+
+    /// The scores of the last pass, which was of rows that may be taken back and left their records alone.
+    pub(super) fn score_late(&mut self, rows: usize) -> Result<(), EngineError> {
+        if !self.unscored || !self.several || self.scored != rows {
+            return Err(invalid());
+        }
+        self.guarded(|session| {
+            session.ops.score_rows_late(NanoTurn::Rows(rows))?;
+            session.unscored = false;
+            Ok(())
         })
     }
 
@@ -548,13 +579,18 @@ impl NanoSession {
         })
     }
 
-    /// [`Self::step_pass`] with scores for rows that may be taken back. The states of the seats stay as they are until
+    /// [`Self::step_pass`] for rows that may be taken back. The states of the seats stay as they are until
     /// [`Self::keep_rows`] names the rows that are kept, and until then no other pass may have rows of these seats. The
     /// inputs of the pass lie from row `at` of the room on, where nobody else's may.
     ///
     /// # Errors
     /// As [`Self::step_pass`].
-    pub(super) fn try_pass(&mut self, runs: &[SeatRows<'_>], at: usize) -> Result<(), EngineError> {
+    pub(super) fn try_pass(
+        &mut self,
+        runs: &[SeatRows<'_>],
+        at: usize,
+        answers: Answers,
+    ) -> Result<(), EngineError> {
         let rows = rows_of(runs);
         let fits = (1..=PromptShape::ROWS.rows).contains(&rows) && at + rows <= UNSURE_ROWS;
         if !fits || !self.accepts(runs) {
@@ -562,7 +598,7 @@ impl NanoSession {
         }
         self.run(runs, |session| {
             session.ops.unsure_from(at, &mut session.uploads)?;
-            session.decode(runs, NanoTurn::Rows(rows), true, true)
+            session.decode(runs, NanoTurn::Rows(rows), answers, true)
         })
     }
 
@@ -666,7 +702,7 @@ impl NanoSession {
         &mut self,
         runs: &[SeatRows<'_>],
         pass: NanoTurn,
-        scores: bool,
+        answers: Answers,
         unsure: bool,
     ) -> Result<(), EngineError> {
         self.ops.set_unsure(unsure)?;
@@ -691,10 +727,11 @@ impl NanoSession {
             }
         }
         self.ops.set_unsure(false)?;
-        self.ops.close(pass, scores)?;
-        if scores && self.ops.weights.part.last() {
+        let stand = self.ops.close(pass, answers)?;
+        if stand != Answers::Nothing {
             self.scored = tokens.len();
             self.several = pass != NanoTurn::Row;
+            self.unscored = stand == Answers::Records;
         }
         Ok(())
     }
@@ -782,6 +819,7 @@ impl NanoSession {
         if self.ops.weights.part.last() {
             self.scored = ends.len();
             self.several = ends.len() > 1;
+            self.unscored = false;
         }
         Ok(())
     }

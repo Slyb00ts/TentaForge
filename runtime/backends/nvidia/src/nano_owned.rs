@@ -245,6 +245,7 @@ impl NanoOwner {
             most: SCORE_ROOM,
             ring: false,
             units: true,
+            collect: false,
         }
     }
 

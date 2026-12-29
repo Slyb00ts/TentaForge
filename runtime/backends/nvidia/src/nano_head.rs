@@ -15,7 +15,7 @@
 
 use super::super::context::SparseContext;
 use super::super::{
-    Gains, Lookup, MODEL, NanoOperators, RowToken, debit, picks, recurrence, vector,
+    Answers, Gains, Lookup, MODEL, NanoOperators, RowToken, debit, picks, recurrence, vector,
 };
 use super::recorded::{self, RowPart};
 use super::{EngineError, NanoSession, NanoTurn, PromptShape, error};
@@ -191,6 +191,7 @@ const SHAPE: AttentionShape = AttentionShape {
     most: usize::MAX,
     ring: true,
     units: false,
+    collect: false,
 };
 
 /// The coefficients that let the programs of three streams carry one: a write leaves the update on the first stream alone, and
@@ -362,7 +363,7 @@ impl NanoPredictionHead {
         } else {
             self.sparse.store(&self.ops, &cache, pass)?;
         }
-        self.ops.close(pass, false)?;
+        self.ops.close(pass, Answers::Nothing)?;
         self.leave(copies.len())?;
         Ok(pass)
     }

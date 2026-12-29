@@ -336,7 +336,10 @@ mod tests {
                 seat: *seat,
                 tokens,
             });
-            session.step_pass(&rows.collect::<Vec<_>>(), true)
+            session.step_pass(
+                &rows.collect::<Vec<_>>(),
+                super::super::super::Answers::Scores,
+            )
         };
         session.ask(pass).unwrap();
     }
@@ -612,12 +615,38 @@ mod tests {
                 _ => (seat, first[seat]),
             };
             let rows: Vec<_> = seats.iter().map(token).collect();
-            let found = round(&mut span, &rows);
+            // Every other round leaves its picks alone, and the prompts that join behind it have scores again.
+            let scored = turn % 2 == 0;
+            let found: Vec<_> = if scored {
+                round(&mut span, &rows)
+                    .into_iter()
+                    .map(|(pick, scores)| (pick, Some(scores)))
+                    .collect()
+            } else {
+                let row = |&(seat, token): &(usize, u32)| SpanRow {
+                    seat,
+                    position: span.position(seat),
+                    token: SpanToken::Id(token),
+                };
+                let rows: Vec<_> = rows.iter().map(row).collect();
+                span.submit(&rows, &[], 0).unwrap();
+                span.collect(0)
+                    .unwrap()
+                    .iter()
+                    .map(|pick| (pick[0], None))
+                    .collect()
+            };
             let steps: Vec<usize> = seats.iter().map(|&s| stands[s].unwrap_or(0)).collect();
             let expected = seats.iter().zip(&steps);
             let expected: Vec<_> = expected.map(|(&seat, &step)| alone[seat][step]).collect();
             let wrong = seats.iter().zip(found.iter().zip(&expected));
-            let wrong: Vec<_> = wrong.filter(|(_, (a, b))| a != b).map(|(s, _)| s).collect();
+            let other = |(found, own): (&(u32, Option<u64>), &(u32, u64))| {
+                found.0 != own.0 || found.1.is_some_and(|scores| scores != own.1)
+            };
+            let wrong: Vec<_> = wrong
+                .filter(|&(_, (a, b))| other((a, b)))
+                .map(|(s, _)| s)
+                .collect();
             assert!(
                 wrong.is_empty(),
                 "{file}: seats {wrong:?} of the round {seats:?} have other bits than alone"
@@ -906,10 +935,14 @@ mod tests {
                                 let case =
                                     format!("coded {coded} turn {turn} seat {seat} row {behind}");
                                 assert_eq!(&picks[row], pick, "{case}");
-                                let found = span.scores(row).unwrap();
-                                let same =
-                                    found.iter().map(|v| v.to_bits()).eq(scores.iter().copied());
-                                assert!(same, "scores with other bits, {case}");
+                                if turn % 2 == 0 {
+                                    let found = span.scores(row).unwrap();
+                                    let same = found
+                                        .iter()
+                                        .map(|v| v.to_bits())
+                                        .eq(scores.iter().copied());
+                                    assert!(same, "scores with other bits, {case}");
+                                }
                             }
                             row += 1;
                         }

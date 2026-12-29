@@ -329,63 +329,78 @@ pub(super) fn copies(
 const SHARED: u32 = 256;
 const _: () = assert!(TILE_ROWS.is_multiple_of(SHARED));
 
-/// Queue a lane's share of `stage` of a block over [`SHARED`] rows, whose weights lie at `to` in shared memory: a sixteenth
-/// of the rows' codes in two columns eight apart, and the first sixteen lanes the scales. The bank's matrix begins `matrix` bytes into it,
-/// `first` is the block's first row and `thread` the lane's number.
+/// The down matrix is one complete turned tile. The first 128-byte segment
+/// of each column is for the first 256-row piece. Its scales follow the codes.
+pub(super) fn plan_columns(
+    k: &mut KernelBuilder,
+    [codes, scales, place]: [Reg; 3],
+    [matrix, first, thread]: [Reg; 3],
+    columns: u32,
+) {
+    let [column, tmp, part] = regs(k);
+
+    k.line(format!("shr.u32 {tmp}, {thread}, 6;"));
+    k.line(format!("bfe.u32 {column}, {thread}, 3, 3;"));
+    k.line(format!("mad.lo.u32 {column}, {tmp}, 16, {column};"));
+    k.line(format!("and.b32 {part}, {thread}, 7;"));
+    k.line(format!("mad.lo.u32 {codes}, {column}, {LINE}, {matrix};"));
+    k.line(format!("mad.lo.u32 {codes}, {part}, 16, {codes};"));
+    k.line(format!("shr.u32 {tmp}, {first}, 1;"));
+    k.line(format!("add.u32 {codes}, {tmp}, {codes};"));
+    k.line(format!("shr.u32 {tmp}, {thread}, 2;"));
+    k.line(format!(
+        "mad.lo.u32 {scales}, {tmp}, {TILE_ROWS}, {matrix};"
+    ));
+    k.line(format!("and.b32 {tmp}, {thread}, 3;"));
+    k.line(format!("mad.lo.u32 {scales}, {tmp}, 16, {scales};"));
+    k.line(format!("add.u32 {scales}, {scales}, {first};"));
+    k.line(format!("add.u32 {scales}, {scales}, {};", columns * LINE));
+    let position = slot_of(k, column);
+    k.line(format!("shr.u32 {tmp}, {part}, 1;"));
+    k.line(format!(
+        "mad.lo.u32 {place}, {tmp}, {GROUP_BYTES}, {position};"
+    ));
+    k.line(format!("and.b32 {tmp}, {part}, 1;"));
+    k.line(format!("mad.lo.u32 {place}, {tmp}, {RUN}, {place};"));
+}
+
+/// Reuse the initial addresses of this down piece. Only the stage and its
+/// destination advance until the next piece.
 pub(super) fn share(
     k: &mut KernelBuilder,
-    [bank, matrix, first, thread]: [Reg; 4],
-    (columns, stage): (u32, Reg),
+    bank: [Reg; 3],
+    weights: Reg,
+    thread: Reg,
+    stage: Reg,
     to: Reg,
 ) {
-    let [at, column, piece, here, tmp, part] = regs(k);
-    let [from, scales] = [0; 2].map(|_| k.reg(RegClass::B64));
-    k.line(format!("div.u32 {at}, {first}, {TILE_ROWS};"));
-    let bytes = TILE_ROWS * columns / 32 * 17;
-    k.line(format!("mad.lo.u32 {at}, {at}, {bytes}, {matrix};"));
-    k.line(format!("rem.u32 {part}, {first}, {TILE_ROWS};"));
-    // lane 8 c + i: piece i of column c, or of that one of the next sixteen columns
-    k.line(format!("shr.u32 {tmp}, {thread}, 3;"));
-    k.line(format!("and.b32 {column}, {tmp}, 7;"));
-    k.line(format!("shr.u32 {tmp}, {tmp}, 3;"));
-    k.line(format!("mad.lo.u32 {column}, {tmp}, 16, {column};"));
-    k.line(format!("and.b32 {piece}, {thread}, 7;"));
-    let place = slot_of(k, column);
-    k.line(format!("mad.lo.u32 {tmp}, {stage}, {SPAN}, {column};"));
-    k.line(format!("mad.lo.u32 {tmp}, {tmp}, {LINE}, {at};"));
-    k.line(format!("mad.lo.u32 {tmp}, {piece}, {SLOT}, {tmp};"));
-    k.line(format!("mad.wide.u32 {from}, {tmp}, 1, {bank};"));
-    // two rows a byte
-    k.line(format!("shr.u32 {tmp}, {part}, 1;"));
-    k.line(format!("mad.wide.u32 {from}, {tmp}, 1, {from};"));
-    k.line(format!("shr.u32 {tmp}, {piece}, 1;"));
-    k.line(format!("mad.lo.u32 {here}, {tmp}, {GROUP_BYTES}, {place};"));
-    k.line(format!("and.b32 {tmp}, {piece}, 1;"));
-    k.line(format!("mad.lo.u32 {here}, {tmp}, {RUN}, {here};"));
-    k.line(format!("add.u32 {here}, {here}, {to};"));
-    for eight in [0, 8] {
-        let (here_on, there) = (slot(eight) * SLOT, eight * LINE);
+    let [codes, scales, place] = bank;
+    let [at, here] = regs(k);
+    let ptr = k.reg(RegClass::B64);
+    let active = k.reg(RegClass::Pred);
+    k.line(format!(
+        "mad.lo.u32 {at}, {stage}, {}, {codes};",
+        SPAN * LINE
+    ));
+    k.line(format!("mad.wide.u32 {ptr}, {at}, 1, {weights};"));
+    k.line(format!("add.u32 {here}, {to}, {place};"));
+    for step in 0..2 {
         k.line(format!(
-            "cp.async.cg.shared.global [{here}+{here_on}], [{from}+{there}], 16;"
+            "cp.async.cg.shared.global [{here}+{}], [{ptr}+{}], 16;",
+            step * slot(8) * SLOT,
+            step * 8 * LINE
         ));
     }
-    let asks = k.reg(RegClass::Pred);
-    k.line(format!("setp.lt.u32 {asks}, {thread}, 16;"));
-    k.line(format!("shr.u32 {tmp}, {thread}, 2;"));
-    k.line(format!("mad.lo.u32 {tmp}, {tmp}, {TILE_ROWS}, {at};"));
+    k.line(format!("setp.lt.u32 {active}, {thread}, 16;"));
     k.line(format!(
-        "mad.lo.u32 {tmp}, {stage}, {}, {tmp};",
-        SPAN / 32 * TILE_ROWS
+        "mad.lo.u32 {at}, {stage}, {}, {scales};",
+        4 * TILE_ROWS
     ));
-    k.line(format!("add.u32 {tmp}, {tmp}, {};", columns * LINE));
-    k.line(format!("and.b32 {here}, {thread}, 3;"));
-    k.line(format!("mad.lo.u32 {tmp}, {here}, 16, {tmp};"));
-    k.line(format!("add.u32 {tmp}, {tmp}, {part};"));
-    k.line(format!("mad.wide.u32 {scales}, {tmp}, 1, {bank};"));
-    k.line(format!("mad.lo.u32 {here}, {thread}, 16, {to};"));
+    k.line(format!("mad.wide.u32 {ptr}, {at}, 1, {weights};"));
+    k.line(format!("mad.lo.u32 {here}, {thread}, {SLOT}, {to};"));
     for group in 0..SHARED / GROUP {
         k.line(format!(
-            "@{asks} cp.async.cg.shared.global [{here}+{}], [{scales}+{}], 16;",
+            "@{active} cp.async.cg.shared.global [{here}+{}], [{ptr}+{}], 16;",
             SPAN * PART + group * GROUP_BYTES,
             group * GROUP
         ));

@@ -4,8 +4,8 @@
 // Example: picks.queue(several, rows)?; let [records, scores] = picks.answers(several, rows)?;
 // =============================================================================
 
-use super::{MODEL, error};
-use crate::driver::{Arg, DeviceBuffer, Function, LoadedModule, Stream, StreamKind};
+use super::{MODEL, ShortPicks, error};
+use crate::driver::{Arg, DeviceBuffer, DeviceView, Function, LoadedModule, Stream, StreamKind};
 use crate::emitter::kernels::greedy_pick::{greedy_pick_f32, launch_config};
 use crate::engine::{EngineError, e, load_kernel, target_of};
 use crate::suppressed::SuppressedMask;
@@ -25,6 +25,8 @@ pub(super) struct CardPicks {
     greedy: Function,
     record: DeviceBuffer,
     mask: Option<SuppressedMask>,
+    /// What picks for a few rows without their scores.
+    short: Option<ShortPicks>,
     /// The tokens that it masks.
     pub(super) suppressed: Vec<u32>,
     /// It takes its turn after the default stream, which every projection runs on. The lock keeps the picks `Sync`.
@@ -34,7 +36,11 @@ pub(super) struct CardPicks {
 
 impl CardPicks {
     /// `scores` is an alias of the projections' scratch, whose owner outlives the picks.
-    pub(super) fn bind(scores: DeviceBuffer, rows: DeviceBuffer) -> Result<Self, EngineError> {
+    pub(super) fn bind(
+        scores: DeviceBuffer,
+        rows: DeviceBuffer,
+        short: Option<ShortPicks>,
+    ) -> Result<Self, EngineError> {
         let most = rows.len() / (4 * MODEL.vocabulary);
         if scores.len() != 4 * MODEL.vocabulary || rows.len() != most * scores.len() {
             return Err("invalid Nano score row".into());
@@ -46,6 +52,7 @@ impl CardPicks {
             greedy: load_kernel(card, e(greedy_pick_f32(target))?, &mut modules)?,
             record: card.alloc(most * RECORD)?,
             mask: None,
+            short,
             suppressed: Vec::new(),
             stream: Mutex::new(card.create_stream(StreamKind::blocking())?),
             _modules: modules,
@@ -58,7 +65,7 @@ impl CardPicks {
     pub(super) fn suppress(&mut self, tokens: &[u32]) -> Result<(), EngineError> {
         self.mask = SuppressedMask::load(self.scores.card(), tokens, (0, COLUMNS))?;
         self.suppressed = tokens.to_vec();
-        Ok(())
+        self.short.as_ref().map_or(Ok(()), |own| own.hush(tokens))
     }
 
     /// Where the scores of a pass lie, those of `several` rows or of a row alone.
@@ -78,6 +85,26 @@ impl CardPicks {
         self.greedy
             .launch(launch.grid, launch.block, 0, &args, None)
             .map_err(error)
+    }
+
+    /// Whether [`Self::queue_records`] takes a pass of so many rows.
+    pub(super) fn shortens(&self, rows: usize) -> bool {
+        self.short.as_ref().is_some_and(|own| own.takes(rows))
+    }
+
+    /// The most rows that [`Self::shortens`].
+    pub(super) fn short_rows(&self) -> usize {
+        self.short.as_ref().map_or(0, ShortPicks::most)
+    }
+
+    /// Queue the greedy pick of each of a few `readouts` without its scores.
+    pub(super) fn queue_records(
+        &self,
+        readouts: &DeviceView<'_>,
+        rows: usize,
+    ) -> Result<(), EngineError> {
+        let short = self.short.as_ref().ok_or("no short Nano codes")?;
+        short.queue(readouts, rows, &self.record)
     }
 
     /// The records of the queued picks, as the words of `GreedyPickRepr`, and the scores that they are of.

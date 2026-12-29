@@ -19,6 +19,8 @@ pub use grid_rows::product_table;
 pub(crate) mod q8_columns;
 #[cfg(any(test, target_os = "linux", target_os = "windows"))]
 mod q8_rows;
+#[cfg(any(test, target_os = "linux", target_os = "windows"))]
+pub(crate) mod q8_short;
 
 /// Physical GGUF block width in bytes, consumed by a warp per iteration.
 fn step(ggml: u32) -> Option<u32> {

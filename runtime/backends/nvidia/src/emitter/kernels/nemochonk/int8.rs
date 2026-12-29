@@ -1139,7 +1139,6 @@ fn span_sum(
     bits: [Reg; 4],
     totals: &[Reg],
 ) -> Result<(), EmitError> {
-    k.line("bar.warp.sync 0xffffffff;");
     let by = behind.map(|behind| {
         let by = k.reg(RegClass::F32);
         k.line(format!("ld.shared.f32 {by}, [{steps}+{behind}];"));
@@ -1793,6 +1792,7 @@ impl Tile {
             let at = j as u32 * MMA_TOKENS * SPAN;
             self.part_behind(k, 4 * j, 4);
             let steps = (steps, [at / 8, at / 8 + 16]);
+            k.line("bar.warp.sync 0xffffffff;");
             span_sum(k, (&blocks, addends), (x, at), steps, bits, totals)?;
         }
         Ok(())

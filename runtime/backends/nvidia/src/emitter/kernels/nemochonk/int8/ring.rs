@@ -422,118 +422,168 @@ impl Lanes {
         ));
     }
 
-    /// Queue the lane's share of a stage of `piece`, whose tile's record lies behind `record`, into the room `slot`.
+    /// The requests form one uninterrupted run for each piece even when its first
+    /// request precedes the retirement of the current piece. Keep the two token
+    /// offsets and the weight copy plan across that run. Only stage zero reads the
+    /// descriptor. None of the predicates controlling these transfers are lane
+    /// predicates of the multiply loop.
     fn share(
         &self,
         k: &mut KernelBuilder,
         piece: Piece,
         [stage, slot, record]: [Reg; 3],
     ) -> Result<(), EmitError> {
-        let [to, tokens, matrix, line, on, bar, first] = words(k);
-        let (down, from) = (k.reg(RegClass::Pred), wide(k));
-        k.line(format!("mad.lo.u32 {to}, {slot}, {STAGE}, {};", self.base));
+        const _: () = assert!(HEIGHT == 256 && WIDTH == 768 && TOKENS == 88 && LANES == 512);
+        const _: () = assert!(TOKEN == 144 && PITCH == 80 && ROW == 68 && PIECE == 16);
+        let [to, matrix, first, tokens, width, ring_at, bar] = words(k);
+        let down = k.reg(RegClass::Pred);
+        let later = k.reg(RegClass::Pred);
+        let from = wide(k);
+        let offsets: [Reg; 2] = words(k);
+        let strides: [Reg; 2] = words(k);
+        let live = [0; 2].map(|_| k.reg(RegClass::Pred));
+        let bank: [Reg; 3] = words(k);
+        k.line(format!("setp.ne.u32 {later}, {stage}, 0;"));
+        k.line(format!("@{later} bra stage_address;"));
         k.line(format!("ld.shared.b32 {matrix}, [{record}+{RECORDS}];"));
         k.line(format!(
             "ld.shared.b32 {tokens}, [{record}+{}];",
             RECORDS + 4
         ));
         k.line(format!("mul.lo.u32 {first}, {}, {HEIGHT};", piece.place));
-        // the rows of an up piece lie where the record says, those of a down piece side by side in the ring
         k.line(format!("setp.eq.u32 {down}, {}, {DOWN};", piece.kind));
-        k.line(format!("selp.b32 {on}, {INNER}, {WIDTH}, {down};"));
-        k.line(format!("rem.u32 {line}, {}, {};", piece.tile, self.ring));
+        k.line(format!("selp.b32 {width}, {INNER}, {WIDTH}, {down};"));
         k.line(format!(
-            "mul.lo.u32 {line}, {line}, {};",
+            "selp.b64 {from}, {}, {}, {down};",
+            self.activations, self.input
+        ));
+        k.line(format!("rem.u32 {ring_at}, {}, {};", piece.tile, self.ring));
+        k.line(format!(
+            "mul.lo.u32 {ring_at}, {ring_at}, {};",
             TOKENS * ACTIVATED
         ));
-        k.line(format!("mov.b64 {from}, {};", self.input));
-        k.line(format!(
-            "@{down} mad.wide.u32 {from}, {line}, 1, {};",
-            self.activations
-        ));
-        // a token's stage is eight pieces of codes and one of scales, which lie behind all of its codes
-        for round in 0..(TOKENS * TOKEN / PIECE).div_ceil(LANES) {
-            let [part, token, here, row] = words(k);
-            let (asks, scale) = (k.reg(RegClass::Pred), k.reg(RegClass::Pred));
-            let at = wide(k);
+        for (i, &offset) in offsets.iter().enumerate() {
+            let [index, token, part, ptr] = words(k);
+            let take = live[i];
+            let indirect = k.reg(RegClass::Pred);
+            let scale = k.reg(RegClass::Pred);
             k.line(format!(
-                "add.u32 {here}, {}, {};",
+                "add.u32 {index}, {}, {};",
                 self.thread,
-                round * LANES
+                i * LANES as usize
             ));
-            k.line(format!("div.u32 {token}, {here}, 9;"));
-            k.line(format!("mul.lo.u32 {part}, {token}, 9;"));
-            k.line(format!("sub.u32 {part}, {here}, {part};"));
-            // no tile has more tokens than the stage has room for
-            k.line(format!("setp.lt.u32 {asks}, {token}, {tokens};"));
-            k.line(format!("mad.lo.u32 {row}, {token}, 4, {record};"));
+            k.line(format!("div.u32 {token}, {index}, 9;"));
+            k.line(format!("mad.lo.s32 {part}, {token}, -9, {index};"));
+            k.line(format!("setp.lt.u32 {take}, {token}, {tokens};"));
             k.line(format!(
-                "@{asks} ld.shared.b32 {row}, [{row}+{}];",
+                "setp.lt.and.u32 {indirect}, {token}, {tokens}, !{down};"
+            ));
+            k.line(format!("mad.lo.u32 {ptr}, {token}, 4, {record};"));
+            k.line(format!(
+                "mad.lo.u32 {offset}, {token}, {ACTIVATED}, {ring_at};"
+            ));
+            k.line(format!(
+                "@{indirect} ld.shared.b32 {offset}, [{ptr}+{}];",
                 RECORDS + 16
             ));
-            k.line(format!("@{down} mul.lo.u32 {row}, {token}, {ACTIVATED};"));
-            k.line(format!("mad.lo.u32 {row}, {stage}, {SPAN}, {row};"));
-            k.line(format!("mad.lo.u32 {row}, {part}, {PIECE}, {row};"));
             k.line(format!("setp.eq.u32 {scale}, {part}, 8;"));
-            let back = SPAN - PIECE;
             k.line(format!(
-                "@{scale} mad.lo.s32 {row}, {stage}, -{back}, {row};"
+                "selp.u32 {}, {PIECE}, {SPAN}, {scale};",
+                strides[i]
             ));
-            k.line(format!("@{scale} add.u32 {row}, {row}, {on};"));
-            k.line(format!("@{scale} sub.u32 {row}, {row}, {SPAN};"));
-            k.line(format!("mad.wide.u32 {at}, {row}, 1, {from};"));
-            k.line(format!("mad.lo.u32 {here}, {here}, {PIECE}, {to};"));
+            k.line(format!("mad.lo.u32 {offset}, {part}, {PIECE}, {offset};"));
+            k.line(format!("@{scale} add.u32 {offset}, {offset}, {width};"));
+            k.line(format!("@{scale} sub.u32 {offset}, {offset}, {SPAN};"));
+        }
+        {
+            k.line(format!("@{down} bra plan_columns;"));
+            // Five aligned pieces cover an up row even at the last of the four alignments.
+            let [row0, tmp] = words(k);
             k.line(format!(
-                "@{asks} cp.async.cg.shared.global [{here}], [{at}], 16;"
+                "mad.lo.u32 {row0}, {}, {ROWS}, {first};",
+                self.warp
+            ));
+            k.line(format!(
+                "mad.lo.u32 {row0}, {row0}, {}, {matrix};",
+                UP_TURNS * ROW
+            ));
+            for (i, &offset) in bank.iter().enumerate() {
+                let [index, row] = words(k);
+                k.line(format!("add.u32 {index}, {}, {};", self.lane, i * 32));
+                k.line(format!("div.u32 {row}, {index}, {ROW_PIECES};"));
+                // row * 408 + (index - row * 5) * 16
+                k.line(format!("mad.lo.u32 {tmp}, {index}, {PIECE}, {row0};"));
+                k.line(format!(
+                    "mad.lo.u32 {offset}, {row}, {}, {tmp};",
+                    UP_TURNS * ROW - PITCH
+                ));
+            }
+            k.line("bra stage_address;");
+            k.label("plan_columns")?;
+            columns::plan_columns(k, bank, [matrix, first, self.thread], INNER);
+        }
+        k.label("stage_address")?;
+        k.line(format!("mad.lo.u32 {to}, {slot}, {STAGE}, {};", self.base));
+        let [dest] = words(k);
+        k.line(format!(
+            "mad.lo.u32 {dest}, {}, {PIECE}, {to};",
+            self.thread
+        ));
+        for (i, &offset) in offsets.iter().enumerate() {
+            let [address] = words(k);
+            let ptr = wide(k);
+            k.line(format!(
+                "mad.lo.u32 {address}, {stage}, {}, {offset};",
+                strides[i]
+            ));
+            k.line(format!("mad.wide.u32 {ptr}, {address}, 1, {from};"));
+            k.line(format!(
+                "@{} cp.async.cg.shared.global [{dest}+{}], [{ptr}], 16;",
+                live[i],
+                i * (LANES * PIECE) as usize
             ));
         }
         k.line(format!("add.u32 {to}, {to}, {WEIGHTS};"));
-        k.line(format!("@{down} bra turned;"));
-        self.share_rows(k, [matrix, first, stage], to);
-        k.line("bra asked;");
-        k.label("turned")?;
-        let place = [self.downs, matrix, first, self.thread];
-        columns::share(k, place, (INNER, stage), to);
-        k.label("asked")?;
+        k.line(format!("@{down} bra share_columns;"));
+        {
+            let [here] = words(k);
+            let active = k.reg(RegClass::Pred);
+            k.line(format!("setp.lt.u32 {active}, {}, 16;", self.lane));
+            k.line(format!(
+                "mad.lo.u32 {here}, {}, {}, {to};",
+                self.warp,
+                ROWS * PITCH
+            ));
+            k.line(format!(
+                "mad.lo.u32 {here}, {}, {PIECE}, {here};",
+                self.lane
+            ));
+            for (i, &offset) in bank.iter().enumerate() {
+                let [address] = words(k);
+                let ptr = wide(k);
+                let pred = if i == 2 {
+                    format!("@{active} ")
+                } else {
+                    String::new()
+                };
+                k.line(format!("mad.lo.u32 {address}, {stage}, {ROW}, {offset};"));
+                k.line(format!("and.b32 {address}, {address}, -16;"));
+                k.line(format!("mad.wide.u32 {ptr}, {address}, 1, {};", self.ups));
+                k.line(format!(
+                    "{pred}cp.async.cg.shared.global [{here}+{}], [{ptr}], 16;",
+                    512 * i
+                ));
+            }
+        }
+        k.line("bra transfer_sent;");
+        k.label("share_columns")?;
+        columns::share(k, bank, self.downs, self.thread, stage, to);
+        k.label("transfer_sent")?;
         k.line(format!("mad.lo.u32 {bar}, {slot}, 8, {};", self.base));
         k.line(format!(
             "cp.async.mbarrier.arrive.noinc.shared::cta.b64 [{bar}+{ARRIVED}];"
         ));
         Ok(())
-    }
-
-    /// The lane's pieces of its warp's rows of an up matrix as the file has them.
-    fn share_rows(&self, k: &mut KernelBuilder, [matrix, first, stage]: [Reg; 3], to: Reg) {
-        let pieces = ROWS * ROW_PIECES;
-        for round in 0..pieces.div_ceil(32) {
-            let [piece, row, at, here] = words(k);
-            let from = wide(k);
-            k.line(format!("add.u32 {piece}, {}, {};", self.lane, 32 * round));
-            let asks = (32 * (round + 1) > pieces).then(|| {
-                let asks = k.reg(RegClass::Pred);
-                k.line(format!("setp.lt.u32 {asks}, {piece}, {pieces};"));
-                asks
-            });
-            k.line(format!("div.u32 {row}, {piece}, {ROW_PIECES};"));
-            k.line(format!("mul.lo.u32 {here}, {row}, {ROW_PIECES};"));
-            k.line(format!("sub.u32 {piece}, {piece}, {here};"));
-            k.line(format!("mad.lo.u32 {row}, {}, {ROWS}, {row};", self.warp));
-            k.line(format!("add.u32 {at}, {first}, {row};"));
-            k.line(format!(
-                "mad.lo.u32 {at}, {at}, {}, {matrix};",
-                UP_TURNS * ROW
-            ));
-            k.line(format!("mad.lo.u32 {at}, {stage}, {ROW}, {at};"));
-            k.line(format!("and.b32 {at}, {at}, -{PIECE};"));
-            k.line(format!("mad.lo.u32 {at}, {piece}, {PIECE}, {at};"));
-            k.line(format!("mad.wide.u32 {from}, {at}, 1, {};", self.ups));
-            k.line(format!("mad.lo.u32 {here}, {row}, {PITCH}, {to};"));
-            k.line(format!("mad.lo.u32 {here}, {piece}, {PIECE}, {here};"));
-            let asks = asks.map_or(String::new(), |asks| format!("@{asks} "));
-            k.line(format!(
-                "{asks}cp.async.cg.shared.global [{here}], [{from}], 16;"
-            ));
-        }
     }
 
     /// Wait until the barrier `at` bytes behind the shared start, one of a stage in room `slot`, is past the phase of that
@@ -760,9 +810,11 @@ pub fn int8_ring(target: Target) -> Result<PtxKernel, EmitError> {
     k.line(format!("add.u32 {asked}, {turn}, {ahead};"));
     k.line(format!("setp.lt.u32 {p}, {asked}, {TILE_STAGES};"));
     k.line(format!("@{p} bra free;"));
-    k.line(format!("sub.u32 {parity}, {asked}, {TILE_STAGES};"));
-    k.line(format!("div.u32 {parity}, {parity}, {TILE_STAGES};"));
-    k.line(format!("and.b32 {parity}, {parity}, 1;"));
+    // The last use of the current slot or a slot just ahead was in the
+    // opposite phase. Only a slot wrapping back to zero has our phase.
+    k.line(format!("setp.lt.u32 {p}, {ask_slot}, {slot};"));
+    k.line(format!("xor.b32 {parity}, {phase}, 1;"));
+    k.line(format!("@{p} mov.u32 {parity}, {phase};"));
     own.passes(k, [ask_slot, parity], LEFT, "leaves")?;
     k.label("free")?;
     own.share(k, asks, [ask_stage, ask_slot, ask_record])?;
@@ -814,15 +866,29 @@ pub fn int8_ring(target: Target) -> Result<PtxKernel, EmitError> {
     ));
     k.line(format!("mad.lo.u32 {steps}, {t}, {}, {buffer};", 2 * TOKEN));
     let addends = addends(k, &weights);
-    for (j, totals) in (0..).zip(&sums) {
-        if j > 0 {
-            k.line(format!("setp.le.u32 {p}, {tokens}, {};", MMA_TOKENS * j));
-            k.line(format!("@{p} bra multiplied;"));
+    // A full tile needs no branch between fragments. Limit the register
+    // lifetime of the independent products by keeping one compiler boundary
+    // per group. Short tiles stop before their first unfilled fragment.
+    k.line(format!("setp.lt.u32 {p}, {tokens}, {TOKENS};"));
+    k.line(format!("@{p} bra partial_tile;"));
+    for partial in [false, true] {
+        if partial {
+            k.line("bra multiplied;");
+            k.label("partial_tile")?;
         }
-        let at = j * MMA_TOKENS * TOKEN;
-        let steps = (steps, [at + SPAN, at + TOKEN + SPAN]);
-        let codes = ([first_codes, last_codes], at);
-        span_sum(k, (&weights, addends), codes, steps, bits, totals)?;
+        for (j, totals) in (0_u32..).zip(&sums) {
+            if partial && j > 0 {
+                k.line(format!("setp.le.u32 {p}, {tokens}, {};", MMA_TOKENS * j));
+                k.line(format!("@{p} bra multiplied;"));
+            }
+            let at = j * MMA_TOKENS * TOKEN;
+            let steps = (steps, [at + SPAN, at + TOKEN + SPAN]);
+            let codes = ([first_codes, last_codes], at);
+            if partial || j.is_multiple_of(4) {
+                k.line("bar.warp.sync 0xffffffff;");
+            }
+            span_sum(k, (&weights, addends), codes, steps, bits, totals)?;
+        }
     }
     k.label("multiplied")?;
     k.line(format!("add.u32 {stage}, {stage}, 1;"));

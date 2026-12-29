@@ -23,7 +23,7 @@ use super::super::STREAMS;
 use super::super::products::PromptShape;
 use super::passes::{Piece, packed};
 use super::session::{PassEnd, StateKept, slices};
-use super::{MODEL, NanoSession, NanoTurn, RowToken, SeatRows, UNSURE_ROWS};
+use super::{Answers, MODEL, NanoSession, NanoTurn, RowToken, SeatRows, UNSURE_ROWS};
 use crate::driver::{Card, DeviceBuffer, Event, PinnedBuffer, Stream, StreamKind};
 use crate::emitter::kernels::nemochonk::int8::INT8_RING_FAULT;
 use crate::emitter::kernels::sampled_pick::{PARAMS_BYTES, SAMPLED_RECORD_BYTES};
@@ -693,9 +693,15 @@ impl StageCard {
             let left = drafts::places(&group.left);
             self.session.leaves_next(turn, &left)?;
         }
+        // a draw needs the scores of its row
+        let answers = if group.keep || !group.draws.is_empty() {
+            Answers::Scores
+        } else {
+            Answers::Records
+        };
         match group.tried {
-            Some(at) => self.session.try_pass(&rows, at)?,
-            None => self.session.step_pass(&rows, true)?,
+            Some(at) => self.session.try_pass(&rows, at, answers)?,
+            None => self.session.step_pass(&rows, answers)?,
         }
         if let Some(from) = from {
             let to = self.session.card().create_event()?;
@@ -739,6 +745,13 @@ impl StageCard {
         let faults = &self.shared.faults[self.index];
         let known = (&self.shared.known, &self.link);
         faults.send(&end.faults, rows.collect(), known)
+    }
+
+    /// Keep the scores of the rows of the last pass, which left them out, and wait for them.
+    fn score_late(&mut self, rows: usize) -> Result<(), EngineError> {
+        self.session.score_late(rows)?;
+        self.keep(&self.session.pass_end()?, 0, 0..rows)?;
+        Ok(self.link.synchronize()?)
     }
 
     /// Queue the copy of the pass's scores from row `row` on to `places`, where the driver asks for them.
@@ -913,6 +926,61 @@ struct Held {
     rest: Vec<Pass>,
 }
 
+/// The scores of a call of rows that may be taken back, where the target's last matrix has a shorter road to its picks. The
+/// call leaves them out while nobody asks for any, and they are computed late when somebody does after all. The next call has
+/// them at once then.
+#[derive(Default)]
+struct Late {
+    /// The most rows that have the shorter road.
+    short: usize,
+    /// Somebody asked for scores since the last call.
+    asked: AtomicBool,
+    /// The rows of the last call whose scores were left out, or [`Self::GONE`].
+    rows: Mutex<usize>,
+}
+
+impl Late {
+    /// Another pass ran since, so the scores that were left out cannot be had.
+    const GONE: usize = usize::MAX;
+
+    /// A pass and the first request for its scores never overlap.
+    fn pending(&mut self) -> &mut usize {
+        self.rows.get_mut().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether a call of so many rows has its scores at once.
+    fn keeps(&mut self, rows: usize) -> bool {
+        let keeps = std::mem::take(self.asked.get_mut()) || rows > self.short;
+        *self.pending() = if keeps { 0 } else { rows };
+        keeps
+    }
+
+    /// Another pass is about to run.
+    fn leave(&self) {
+        let mut rows = held(&self.rows);
+        if *rows != 0 {
+            *rows = Self::GONE;
+        }
+    }
+
+    /// A second reader must wait for the first one's scores. Invalidate the
+    /// previous values before dispatch and publish only after the stage returns.
+    fn ask(&self, score: impl FnOnce(usize) -> Result<(), EngineError>) -> Result<(), EngineError> {
+        self.asked.store(true, Ordering::Relaxed);
+        let mut rows = held(&self.rows);
+        match *rows {
+            Self::GONE => Err(invalid()),
+            0 => Ok(()),
+            count => {
+                *rows = Self::GONE;
+                score(count)?;
+                *rows = 0;
+                Ok(())
+            }
+        }
+    }
+}
+
 /// The seats of a target over its stages. A target that is no span is one stage.
 pub struct NanoSpan {
     queues: Arc<StageQueues<Stage>>,
@@ -945,6 +1013,7 @@ pub struct NanoSpan {
     tries: verify::Tries,
     drafts: drafts::Drafts,
     kept: Kept,
+    late: Late,
     sampler: Option<(SampledPicker, Mutex<Stream>)>,
 }
 
@@ -972,6 +1041,11 @@ impl NanoSpan {
         let cards: Vec<_> = sessions.iter().map(|s| Arc::clone(s.card())).collect();
         let (Some(first), Some(last)) = (cards.first(), cards.last()) else {
             return Err("a Nano span without a stage".into());
+        };
+        // the groups of several stages lie one behind another, so one stage alone can come back to its call
+        let short = match &sessions[..] {
+            [whole] => whole.short_rows(),
+            _ => 0,
         };
         let least = |of: fn(&NanoSession) -> usize| sessions.iter().map(of).min().unwrap_or(0);
         let block_rows = least(NanoSession::block_rows);
@@ -1067,6 +1141,10 @@ impl NanoSpan {
             tries: verify::Tries::default(),
             drafts: drafts::Drafts::default(),
             kept: Kept::default(),
+            late: Late {
+                short,
+                ..Late::default()
+            },
             sampler: Some((sampler, drawing)),
         })
     }
@@ -1099,6 +1177,7 @@ impl NanoSpan {
             tries: verify::Tries::default(),
             drafts: drafts::Drafts::default(),
             kept: Kept::default(),
+            late: Late::default(),
             sampler: None,
         }
     }
@@ -1458,6 +1537,7 @@ impl NanoSpan {
             return Err(invalid());
         }
         let lives = self.admit(rows, round)?;
+        self.late.leave();
         let shared = Arc::clone(self.shared()?);
         self.end_prompts(&rows.iter().map(|row| row.seat).collect::<Vec<_>>())?;
         let earlier = (round + 1) % ROUNDS;
@@ -1654,6 +1734,7 @@ impl NanoSpan {
                 rows: round.rows.clone(),
                 places: round.places.clone(),
             };
+            *self.late.pending() = 0;
         }
         self.collect(0)
     }
@@ -1666,6 +1747,7 @@ impl NanoSpan {
         &mut self,
         picks: &[(u32, SamplingParamsRepr)],
     ) -> Result<Vec<[u32; 4]>, EngineError> {
+        self.compute_late()?;
         let mut placed = Vec::with_capacity(picks.len());
         for &(row, params) in picks {
             let place = self.kept.places.get(row as usize).ok_or_else(invalid)?;
@@ -1682,11 +1764,18 @@ impl NanoSpan {
         Ok(records)
     }
 
+    /// Compute the scores that the last call left out, if it did.
+    fn compute_late(&self) -> Result<(), EngineError> {
+        self.late
+            .ask(|rows| self.queue_last(move |stage| stage.card.score_late(rows)))
+    }
+
     /// The scores of a kept row, the suppressed tokens at negative infinity. No number in a row whose seat has none.
     ///
     /// # Errors
     /// A row that was not kept, or a card's refusal.
     pub fn scores(&self, row: usize) -> Result<Vec<f32>, EngineError> {
+        self.compute_late()?;
         let place = self.kept.places.get(row).ok_or_else(invalid)?;
         if self.is_lost(self.kept.rows[row])? {
             return Ok(vec![f32::NAN; MODEL.vocabulary]);
@@ -1912,6 +2001,7 @@ impl NanoSpan {
 
     /// Let every stage walk its prompt passes behind what it has queued.
     fn walk(&mut self, budget: Option<(Duration, Instant)>) -> Result<(), EngineError> {
+        self.late.leave();
         let walks = self.queues.push_all(move |stage| stage.walk(budget))?;
         self.walks = (walks, self.groups);
         Ok(())
@@ -2064,6 +2154,7 @@ impl NanoSpan {
             places: (0..rows.len()).map(Shared::prompt_place).collect(),
             rows,
         };
+        *self.late.pending() = 0;
         Ok(())
     }
 
@@ -2090,6 +2181,38 @@ mod tests {
     use super::*;
     use crate::nano_attention::PICKS;
     use crate::nano_seats::record_layout;
+
+    /// A reader that arrives during the stage cannot observe the preceding scores or start another calculation.
+    /// Mutation: mark the rows ready and release the lock before the stage completes.
+    #[test]
+    fn late_scores_are_published_after_the_stage() {
+        let mut late = Late {
+            short: 4,
+            ..Late::default()
+        };
+        assert!(!late.keeps(4));
+        late.ask(|rows| {
+            assert_eq!(rows, 4);
+            assert!(matches!(
+                late.rows.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ));
+            Ok(())
+        })
+        .unwrap();
+        late.ask(|_| panic!("the same rows were already scored"))
+            .unwrap();
+        assert!(late.keeps(3));
+        assert!(!late.keeps(2));
+        assert!(late.ask(|_| Err(invalid())).is_err());
+        assert!(late.ask(|_| panic!("obsolete scores")).is_err());
+        assert!(late.keeps(2));
+        assert!(!late.keeps(1));
+        late.leave();
+        assert!(late.ask(|_| panic!("another pass ran")).is_err());
+        assert!(late.keeps(1));
+        assert!(late.keeps(5));
+    }
 
     /// More rows or fewer stages make wider passes, none is wider than a block, and a short prompt stays one pass.
     #[test]

@@ -34,6 +34,9 @@
 #[path = "short_codes_cases.rs"]
 pub mod cases;
 
+#[path = "short_codes_leader.rs"]
+pub mod leader;
+
 use crate::fp16_to_f32;
 
 /// Columns under one scale of a stored row.

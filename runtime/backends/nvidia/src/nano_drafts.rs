@@ -182,8 +182,18 @@ impl NanoSpan {
         self.drafts.base != 0
     }
 
-    /// What `job` answers on the last stage, behind all the work that it was given.
+    /// A head job may reuse the readouts that a deferred calculation needs.
     fn on_last<T: Send + 'static>(
+        &self,
+        job: impl FnOnce(&mut Stage) -> Result<T, EngineError> + Send + 'static,
+    ) -> Result<T, EngineError> {
+        self.late.leave();
+        self.queue_last(job)
+    }
+
+    /// What `job` answers behind the last stage's work. The caller either
+    /// invalidated the deferred scores or is computing them under their lock.
+    pub(super) fn queue_last<T: Send + 'static>(
         &self,
         job: impl FnOnce(&mut Stage) -> Result<T, EngineError> + Send + 'static,
     ) -> Result<T, EngineError> {

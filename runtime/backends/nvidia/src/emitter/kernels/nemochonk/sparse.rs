@@ -720,6 +720,18 @@ fn count_digit(
 /// Hold one digit more of the last key that the row takes, once all are counted: the digit joins `held`, and the keys above it
 /// leave `need`.
 fn find_digit(k: &mut KernelBuilder, row: &tops::PickedRow, pass: u32, need: Reg, held: Reg) {
+    let bounds = digit_bounds(k, row, need, None);
+    hold_digit(k, pass, need, held, bounds);
+}
+
+/// Find the bucket that contains the last requested item. The optional
+/// count includes the whole bucket, including any ties at its lower edge.
+fn digit_bounds(
+    k: &mut KernelBuilder,
+    row: &tops::PickedRow,
+    need: Reg,
+    through: Option<Reg>,
+) -> [Reg; 2] {
     let tops::PickedRow {
         thread,
         lane,
@@ -763,10 +775,20 @@ fn find_digit(k: &mut KernelBuilder, row: &tops::PickedRow, pass: u32, need: Reg
     k.line(format!(
         "@{found} st.shared.v2.u32 [{smem}+1056], {{{digit}, {other}}};"
     ));
+    if through.is_some() {
+        k.line(format!("@{found} st.shared.u32 [{smem}+1064], {above};"));
+    }
     k.line("bar.sync 0;");
     k.line(format!(
         "ld.shared.v2.u32 {{{digit}, {other}}}, [{smem}+1056];"
     ));
+    if let Some(through) = through {
+        k.line(format!("ld.shared.u32 {through}, [{smem}+1064];"));
+    }
+    [digit, other]
+}
+
+fn hold_digit(k: &mut KernelBuilder, pass: u32, need: Reg, held: Reg, [digit, other]: [Reg; 2]) {
     k.line(format!("sub.u32 {need}, {need}, {other};"));
     k.line(format!("shl.b32 {digit}, {digit}, {};", digit_at(pass)));
     k.line(format!("or.b32 {held}, {held}, {digit};"));

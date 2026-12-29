@@ -15,6 +15,11 @@
 //! larger, or as large and earlier. A row takes [`super::PICKS`] positions, which are no more. For the same reason the last
 //! top that was taken is a floor: no score below it is taken.
 //!
+//! On the GB10 the first walk may keep fewer tiles. It takes every tile
+//! whose top reaches a trial floor. All omitted scores are strictly lower.
+//! This is sufficient if at least as many scores reach the floor as the
+//! row needs and all fit. Otherwise the ordinary walk over tops runs.
+//!
 //! **What it holds.** The scores of those tiles that stand on or above the floor, read once, where they fit ([`HELD`]). How many
 //! do depends on the text, because the neighbours of a good position are good too: over whole prompts 44 % of the rows of
 //! 32,768 to 65,536 positions had more, and 0.5 % of those of 131,072 and more.
@@ -122,6 +127,131 @@ struct Marks {
     equal: Reg,
 }
 
+/// Independent loads of consecutive groups of tile maxima.
+fn load_tops(k: &mut KernelBuilder, tiles: Reg, at: Reg, tmp: Reg, from: Reg) -> Vec<(Reg, Reg)> {
+    (0..UNDER_WAY)
+        .map(|i| {
+            let (score, there) = (k.reg(RegClass::F32), k.reg(RegClass::Pred));
+            k.line(format!("add.u32 {tmp}, {at}, {};", i * PICK_THREADS));
+            k.line(format!("setp.lt.u32 {there}, {tmp}, {tiles};"));
+            k.line(format!("mov.f32 {score}, 0f00000000;"));
+            k.line(format!(
+                "@{there} ld.global.f32 {score}, [{from}+{}];",
+                4 * i * PICK_THREADS
+            ));
+            (score, there)
+        })
+        .collect()
+}
+
+/// A successful histogram trial has fewer tiles than the ordinary
+/// selection can keep. The last, incomplete tile always follows them.
+struct TileFloor {
+    active: Reg,
+    kept: Reg,
+    slots: Reg,
+}
+
+/// On a GB10, with clustered scores, a row of 2,048 picks typically
+/// occupies fewer than 1,000 whole tiles. Estimate a lower bound from
+/// the tops of *all* its tiles, with extra room for isolated scores.
+/// The bin width and the rank affect the amount of work only.
+fn try_floor(
+    k: &mut KernelBuilder,
+    row: &PickedRow,
+    [tiles, need, held, bad]: [Reg; 4],
+) -> Result<TileFloor, EmitError> {
+    let PickedRow { thread, smem, .. } = *row;
+    let [kept, slots, at, tmp, ignored] = regs(k, RegClass::B32);
+    let [active, test] = regs(k, RegClass::Pred);
+    let from = k.reg(RegClass::B64);
+    let floor = k.reg(RegClass::F32);
+    k.line(format!("setp.ne.u32 {bad}, {thread}, {thread};"));
+    k.line(format!("setp.lt.u32 {test}, {tiles}, {};", 2 * KEPT));
+    k.line(format!("selp.u32 {need}, 1056, 1280, {test};"));
+    // The byte counters occupy 0..1024, the warp totals 1024..1056,
+    // the boundary and counts 1056..1068, the fault word 1068..1072.
+    const _: () = assert!(DIGITS >= 1072);
+    k.line(format!("setp.eq.u32 {test}, {thread}, 0;"));
+    k.line(format!("mov.u32 {tmp}, 0;"));
+    k.line(format!("@{test} st.shared.u32 [{smem}+1068], {tmp};"));
+    clear_digits(k, thread, smem);
+    k.line(format!("mov.u32 {at}, {thread};"));
+    k.label("sample_tops")?;
+    k.line(format!("mad.wide.u32 {from}, {at}, 4, {};", row.tops));
+    for (score, there) in load_tops(k, tiles, at, tmp, from) {
+        unless_finite(k, score, bad);
+        let [bin, one, count] = regs(k, RegClass::B32);
+        // floor(8*x) clips only into the two end bins. A selected
+        // bottom bin has no representable lower edge in this scale.
+        k.line(format!("mul.rn.f32 {score}, {score}, 0f41000000;"));
+        k.line(format!("cvt.rmi.s32.f32 {bin}, {score};"));
+        k.line(format!("max.s32 {bin}, {bin}, -128;"));
+        k.line(format!("min.s32 {bin}, {bin}, 127;"));
+        k.line(format!("add.s32 {bin}, {bin}, 128;"));
+        k.line(format!("mad.lo.u32 {bin}, {bin}, 4, {smem};"));
+        k.line(format!("mov.u32 {one}, 1;"));
+        k.line(format!(
+            "@{there} atom.shared.add.u32 {count}, [{bin}], {one};"
+        ));
+    }
+    k.line(format!("add.u32 {at}, {at}, {};", UNDER_WAY * PICK_THREADS));
+    k.line(format!("setp.lt.u32 {test}, {at}, {tiles};"));
+    k.line(format!("@{test} bra sample_tops;"));
+    k.line(format!("mov.u32 {tmp}, 1;"));
+    k.line(format!(
+        "@{bad} atom.shared.or.b32 {ignored}, [{smem}+1068], {tmp};"
+    ));
+    let [bin, _] = digit_bounds(k, row, need, Some(kept));
+    k.line(format!("ld.shared.u32 {tmp}, [{smem}+1068];"));
+    k.line(format!("setp.ne.u32 {test}, {tmp}, 0;"));
+    k.line(format!("setp.gt.or.u32 {test}, {kept}, {KEPT}, {test};"));
+    k.line(format!("setp.eq.or.u32 {test}, {bin}, 0, {test};"));
+    k.line(format!("@{test} bra.uni exact_tops;"));
+    k.line(format!("add.s32 {bin}, {bin}, -128;"));
+    k.line(format!("cvt.rn.f32.s32 {floor}, {bin};"));
+    k.line(format!("mul.rn.f32 {floor}, {floor}, 0f3e000000;"));
+    ordered(k, floor, held);
+    // Keep every tie at the floor, including either sign of zero.
+    k.line(format!("mov.u32 {need}, {KEPT};"));
+    k.line(format!("setp.eq.u32 {active}, {thread}, {thread};"));
+    k.line("bra.uni mark_tops;");
+    k.label("exact_tops")?;
+    k.line(format!("mov.u32 {kept}, {KEPT};"));
+    k.line(format!("setp.ne.u32 {active}, {thread}, {thread};"));
+    Ok(TileFloor {
+        active,
+        kept,
+        slots,
+    })
+}
+
+/// If the entire boundary bucket fits exactly, its low bits cannot
+/// change membership. Include every tie and leave the order to the
+/// bit scan. A partial set of held scores still needs a precise floor.
+fn take_bucket(
+    k: &mut KernelBuilder,
+    row: &PickedRow,
+    pass: u32,
+    [need, held]: [Reg; 2],
+    overflow: Option<Reg>,
+    done: &str,
+) {
+    if k.target() != Target::Sm121a || !(1..=2).contains(&pass) {
+        find_digit(k, row, pass, need, held);
+        return;
+    }
+    let through = k.reg(RegClass::B32);
+    let exact = k.reg(RegClass::Pred);
+    let bounds = digit_bounds(k, row, need, Some(through));
+    k.line(match overflow {
+        Some(more) => format!("setp.eq.and.u32 {exact}, {through}, {need}, !{more};"),
+        None => format!("setp.eq.u32 {exact}, {through}, {need};"),
+    });
+    hold_digit(k, pass, need, held, bounds);
+    k.line(format!("@{exact} bra.uni {done};"));
+}
+
 /// The picks of `row`, and the end of the program; or a branch to `whole` with nothing left behind but what the walk there
 /// overwrites. Every thread of the block takes the same way.
 /// # Errors
@@ -140,6 +270,18 @@ pub(super) fn pick(k: &mut KernelBuilder, row: &PickedRow, whole: &str) -> Resul
     k.line(format!("setp.le.u32 {test}, {tiles}, {KEPT};"));
     k.line(format!("@{test} bra {whole};"));
 
+    let trial = if k.target() == Target::Sm121a {
+        Some(try_floor(k, row, [tiles, need, held, bad])?)
+    } else {
+        None
+    };
+    let kept = trial
+        .as_ref()
+        .map_or_else(|| KEPT.to_string(), |t| t.kept.to_string());
+    let slots = trial
+        .as_ref()
+        .map_or_else(|| SLOTS.to_string(), |t| t.slots.to_string());
+
     // The last top that the row takes, and how many of its equals.
     k.line(format!("setp.ne.u32 {bad}, {thread}, {thread};"));
     k.line(format!("mov.u32 {need}, {KEPT};"));
@@ -151,19 +293,7 @@ pub(super) fn pick(k: &mut KernelBuilder, row: &PickedRow, whole: &str) -> Resul
         k.line(format!("@{test} bra topped_{pass};"));
         k.label(&format!("top_{pass}"))?;
         k.line(format!("mad.wide.u32 {from}, {at}, 4, {};", row.tops));
-        let loaded: Vec<(Reg, Reg)> = (0..UNDER_WAY)
-            .map(|i| {
-                let (score, there) = (k.reg(RegClass::F32), k.reg(RegClass::Pred));
-                k.line(format!("add.u32 {tmp}, {at}, {};", i * PICK_THREADS));
-                k.line(format!("setp.lt.u32 {there}, {tmp}, {tiles};"));
-                k.line(format!("mov.f32 {score}, 0f00000000;"));
-                k.line(format!(
-                    "@{there} ld.global.f32 {score}, [{from}+{}];",
-                    4 * i * PICK_THREADS
-                ));
-                (score, there)
-            })
-            .collect();
+        let loaded = load_tops(k, tiles, at, tmp, from);
         for (score, there) in loaded {
             if pass == 0 {
                 unless_finite(k, score, bad);
@@ -175,7 +305,10 @@ pub(super) fn pick(k: &mut KernelBuilder, row: &PickedRow, whole: &str) -> Resul
         k.line(format!("setp.lt.u32 {again}, {at}, {tiles};"));
         k.line(format!("@{again} bra top_{pass};"));
         k.label(&format!("topped_{pass}"))?;
-        find_digit(k, row, pass, need, held);
+        take_bucket(k, row, pass, [need, held], None, "mark_tops");
+    }
+    if trial.is_some() {
+        k.label("mark_tops")?;
     }
 
     // A warp's lanes hold the tops of 32 tiles that follow each other, a word of either kind of bits.
@@ -219,8 +352,8 @@ pub(super) fn pick(k: &mut KernelBuilder, row: &PickedRow, whole: &str) -> Resul
             k.reg(RegClass::Pred),
         );
         k.line(format!("shr.u32 {at}, {slot}, {};", TILE.ilog2()));
-        k.line(format!("setp.ge.u32 {last}, {at}, {KEPT};"));
-        k.line(format!("sub.u32 {tile}, {at}, {KEPT};"));
+        k.line(format!("setp.ge.u32 {last}, {at}, {kept};"));
+        k.line(format!("sub.u32 {tile}, {at}, {kept};"));
         k.line(format!("add.u32 {tile}, {tile}, {tiles};"));
         k.line(format!("mad.lo.u32 {at}, {at}, 2, {smem};"));
         k.line(format!("mov.u16 {short}, 0;"));
@@ -260,6 +393,18 @@ pub(super) fn pick(k: &mut KernelBuilder, row: &PickedRow, whole: &str) -> Resul
     k.line("bar.sync 0;");
     k.line(format!("mov.u32 {below}, %lanemask_lt;"));
     k.line(format!("mov.u32 {slot}, {thread};"));
+    if trial.is_some() {
+        // The extra tile is the partial one. Keep the loop bounds
+        // uniform, including for the last warp's ballot.
+        k.line(format!(
+            "mad.lo.u32 {slots}, {kept}, {TILE}, {};",
+            TILE + PICK_THREADS - 1
+        ));
+        k.line(format!(
+            "and.b32 {slots}, {slots}, 0x{:08x};",
+            !(PICK_THREADS - 1)
+        ));
+    }
     k.label("hold")?;
     let mut read = Vec::new();
     for i in 0..UNDER_WAY {
@@ -319,12 +464,19 @@ pub(super) fn pick(k: &mut KernelBuilder, row: &PickedRow, whole: &str) -> Resul
         "add.u32 {slot}, {slot}, {};",
         UNDER_WAY * PICK_THREADS
     ));
-    k.line(format!("setp.lt.u32 {again}, {slot}, {SLOTS};"));
+    k.line(format!("setp.lt.u32 {again}, {slot}, {slots};"));
     k.line(format!("@{again} bra hold;"));
     raise(k, bad, row.raised);
     k.line("bar.sync 0;");
     k.line(format!("ld.shared.u32 {total}, [{smem}+{HELD_AT}];"));
     k.line(format!("setp.gt.u32 {more}, {total}, {HELD};"));
+    if let Some(trial) = &trial {
+        // Every score in an omitted tile is strictly below this
+        // floor. Accept only a complete set that contains all picks.
+        k.line(format!("setp.lt.or.u32 {test}, {total}, {PICKS}, {more};"));
+        k.line(format!("and.pred {test}, {test}, {};", trial.active));
+        k.line(format!("@{test} bra.uni exact_tops;"));
+    }
     k.line(format!("min.u32 {total}, {total}, {HELD};"));
     // The last score that the row takes, and how many of its equals, among those that it holds.
     k.line(format!("mov.u32 {need}, {PICKS};"));
@@ -342,7 +494,10 @@ pub(super) fn pick(k: &mut KernelBuilder, row: &PickedRow, whole: &str) -> Resul
         k.line(format!("setp.lt.u32 {again}, {at}, {total};"));
         k.line(format!("@{again} bra holds_{pass};"));
         k.label(&format!("held_{pass}"))?;
-        find_digit(k, row, pass, need, held);
+        take_bucket(k, row, pass, [need, held], Some(more), "held_floor");
+    }
+    if trial.is_some() {
+        k.label("held_floor")?;
     }
     // Too many: what some of them end at is a floor for all, and a higher one.
     k.line(format!("@!{more} bra all_held;"));
@@ -394,7 +549,7 @@ pub(super) fn pick(k: &mut KernelBuilder, row: &PickedRow, whole: &str) -> Resul
         let counts = slot_key(k);
         count_digit(k, (key, held), pass, smem, Some(counts));
         k.line(format!("add.u32 {slot}, {slot}, {PICK_THREADS};"));
-        k.line(format!("setp.lt.u32 {again}, {slot}, {SLOTS};"));
+        k.line(format!("setp.lt.u32 {again}, {slot}, {slots};"));
         k.line(format!("@{again} bra score_{pass};"));
         find_digit(k, row, pass, need, held);
     }
@@ -409,7 +564,7 @@ pub(super) fn pick(k: &mut KernelBuilder, row: &PickedRow, whole: &str) -> Resul
     keep_marks(k, &marks, word);
     k.line(format!("add.u32 {word}, {word}, 32;"));
     k.line(format!("add.u32 {slot}, {slot}, {PICK_THREADS};"));
-    k.line(format!("setp.lt.u32 {again}, {slot}, {SLOTS};"));
+    k.line(format!("setp.lt.u32 {again}, {slot}, {slots};"));
     k.line(format!("@{again} bra mark_slots;"));
     k.label("marks")?;
     k.line("bar.sync 0;");

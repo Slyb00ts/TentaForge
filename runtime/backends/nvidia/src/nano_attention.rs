@@ -344,6 +344,8 @@ pub(crate) struct AttentionShape {
     pub(crate) ring: bool,
     /// Whether a pass may ask for [`RowOrder::Units`].
     pub(crate) units: bool,
+    /// Keep a slice's chosen positions while the next group reuses the scores. Only the wide single-card pass pays for this.
+    pub(crate) collect: bool,
 }
 
 impl AttentionShape {
@@ -368,6 +370,10 @@ struct Places {
     table: usize,
     answers: usize,
     room: usize,
+    /// Rows whose tile records fit side by side even at the end of the window.
+    parallel: usize,
+    /// Bytes for one list per row when a single launch reads all the groups. Slices take turns in this space.
+    saved: usize,
 }
 
 impl Places {
@@ -390,6 +396,7 @@ impl Places {
         let table = 4 * window.div_ceil(POSITIONS);
         let answers = (tables + seats * table).next_multiple_of(256);
         let one = LIST + (4 * scored(window)).max(tiles(window) * RECORDS);
+        let room = (lanes * one).min(most.max(one));
         Self {
             sent,
             faults,
@@ -398,12 +405,42 @@ impl Places {
             tables,
             table,
             answers,
-            room: (lanes * one).min(most.max(one)),
+            room,
+            parallel: SIDE_BY_SIDE.min(room / one),
+            saved: if shape.collect && shape.units {
+                rows * LIST
+            } else {
+                0
+            },
         }
     }
 
     const fn bytes(&self) -> usize {
-        self.answers + self.room
+        self.answers + self.saved + self.room
+    }
+
+    fn collects(self, order: RowOrder) -> bool {
+        self.saved != 0 && order == RowOrder::Units
+    }
+
+    /// A collected group starts at its first row. Gaps left by rows that need no picks keep the offset local to the group.
+    fn lists(self, order: RowOrder, first: usize) -> usize {
+        self.answers
+            + if self.collects(order) {
+                first * LIST
+            } else {
+                0
+            }
+    }
+
+    /// A scan can overwrite the preceding scores, but never a list that a later launch will read.
+    fn scores(self, order: RowOrder, picks: usize) -> usize {
+        self.answers
+            + if self.collects(order) {
+                self.saved
+            } else {
+                picks * LIST
+            }
     }
 }
 
@@ -415,7 +452,7 @@ pub(crate) fn work(shape: AttentionShape) -> usize {
 /// The two parts of that memory: what the attention keeps from one launch to the next, and behind it the room of a launch's answers.
 pub(crate) fn work_parts(shape: AttentionShape) -> [usize; 2] {
     let at = Places::of(shape);
-    [at.answers, at.room]
+    [at.answers, at.saved + at.room]
 }
 
 struct Programs {
@@ -439,6 +476,8 @@ struct Slice {
     first: usize,
     rows: usize,
     groups: Vec<Group>,
+    /// All lanes in their original order, for one attention launch after the scans of the slice.
+    whole: Option<Group>,
     /// The runs of its rows that pick.
     picking: Vec<Range<usize>>,
 }
@@ -489,7 +528,7 @@ pub(crate) mod checked {
         let Some(compared) = compared.as_mut() else {
             return Ok(());
         };
-        let mut lists = own.at.answers;
+        let mut lists = own.at.lists(own.order, group.rows.start);
         for scan in &group.scans {
             let rows = scan.rows.len();
             let mut some = vec![0, rows / 2, rows - 1];
@@ -728,19 +767,23 @@ impl SeatAttention {
         let cap = u32::try_from(blocks * POSITIONS).map_err(error)?;
         let mut groups = Vec::new();
         let mut reach = Vec::with_capacity(rows.len());
+        let collect = self.at.collects(order);
+        // The record offset is relative to the attention launch, which may span several scan groups.
+        let mut earlier = 0;
         let mut done = 0;
         while done < rows.len() {
             let count = gathered(&seen[done..], self.at.room, self.side_by_side, order);
             let group = group_of(&rows[done..], count, self.at.room, order);
             let (count, laid) = group.ok_or_else(invalid)?;
             let mut lanes = Vec::with_capacity(count);
-            let [mut records, mut picks] = [0; 2];
+            let (mut records, mut picks) = (earlier, 0);
+            let lists = self.at.lists(order, done);
             let own = rows[done..done + count].iter().zip(&from[done..]);
             for ((&(seat, visible), first), [start, top]) in own.zip(laid.starts) {
                 let selected = visible.min(PICKS);
                 let list = if visible > PICKS {
                     picks += 1;
-                    self.at.answers + (picks - 1) * LIST
+                    lists + (picks - 1) * LIST
                 } else {
                     self.at.heads + seat * self.shape.list() + 4 * first
                 };
@@ -748,6 +791,9 @@ impl SeatAttention {
                 records += HEADS * selected.div_ceil(32);
                 let table = (self.at.tables + seat * self.at.table) / 4;
                 reach.push([visible, table, start, top].map(|n| n as u32));
+            }
+            if collect {
+                earlier = records;
             }
             groups.push(Group {
                 rows: done..done + count,
@@ -776,6 +822,12 @@ impl SeatAttention {
             first,
             rows: rows.len(),
             groups,
+            whole: collect.then_some(Group {
+                rows: 0..rows.len(),
+                lanes,
+                picks: 0,
+                scans: Vec::new(),
+            }),
             picking,
         })
     }
@@ -850,6 +902,14 @@ impl SeatAttention {
         if places.map(DeviceView::len) != [own.rows * QUERY; 2] {
             return Err(invalid());
         }
+        if let Some(all) = &own.whole {
+            for group in &own.groups {
+                if group.picks > 0 {
+                    self.pick(group, index.ok_or_else(invalid)?, cache)?;
+                }
+            }
+            return self.attend(all, places, cache);
+        }
         own.groups.iter().try_for_each(|group| {
             if group.picks > 0 {
                 self.pick(group, index.ok_or_else(invalid)?, cache)?;
@@ -857,8 +917,8 @@ impl SeatAttention {
             if self.order == RowOrder::Units {
                 return self.attend(group, places, cache);
             }
-            // The room holds the records of as many rows as the shape names.
-            if group.lanes.len() > SIDE_BY_SIDE.min(self.shape.lanes) {
+            // A cap on bytes can leave fewer rows of records than the shape has lanes.
+            if group.lanes.len() > self.at.parallel {
                 self.finish(group, places, cache)
             } else {
                 self.finish_few(group, places, cache)
@@ -868,7 +928,7 @@ impl SeatAttention {
 
     /// Bytes of the work before the scores of a group: every list lies there.
     fn listed(&self, group: &Group) -> usize {
-        self.at.answers + group.picks * LIST
+        self.at.scores(self.order, group.picks)
     }
 
     /// The lanes of a group.
@@ -1054,6 +1114,7 @@ mod tests {
             most: usize::MAX,
             ring: false,
             units: true,
+            collect: false,
         }
     }
 
@@ -1286,6 +1347,59 @@ mod tests {
 
     /// The parts of the work follow each other, and what a seat costs is its table and its first positions.
     #[test]
+    fn a_limit_on_score_bytes_also_limits_parallel_tile_records() {
+        let own = shape(3, 4160, 256);
+        let one = alone(own.window);
+        for most in [0, one, 2 * one - 1, 2 * one, 10 * one, usize::MAX] {
+            for collect in [false, true] {
+                let at = Places::of(AttentionShape {
+                    most,
+                    collect,
+                    ..own
+                });
+                assert_eq!(at.parallel, (most / one).clamp(1, SIDE_BY_SIDE));
+                assert!(at.parallel * one <= at.room);
+            }
+        }
+    }
+
+    #[test]
+    fn every_saved_list_precedes_the_next_groups_scores() {
+        let single = AttentionShape {
+            slices: 8,
+            collect: true,
+            lanes: 128,
+            ..shape(3, 262_144, 2048)
+        };
+        let group = AttentionShape {
+            collect: false,
+            ..single
+        };
+        let plain = Places::of(group);
+        let kept = Places::of(single);
+        assert_eq!(kept.saved, single.rows * LIST);
+        assert_eq!(kept.bytes(), plain.bytes() + kept.saved);
+        for plan in [group, single] {
+            assert_eq!(work_parts(plan).into_iter().sum::<usize>(), work(plan));
+        }
+        let mut last = kept.answers;
+        let mut start = 0;
+        for (rows, picks) in [(31, 5), (128, 128), (2, 0), (1887, 1887)] {
+            let at = kept.lists(RowOrder::Units, start);
+            assert!(at >= last);
+            last = at + picks * LIST;
+            assert!(last <= kept.scores(RowOrder::Units, picks));
+            for (room, order) in [(kept, RowOrder::Tiles), (plain, RowOrder::Units)] {
+                assert_eq!(room.lists(order, start), room.answers);
+                assert_eq!(room.scores(order, picks), room.answers + picks * LIST);
+            }
+            start += rows;
+        }
+        assert_eq!(start, single.rows);
+        assert_eq!(last + kept.room, kept.bytes());
+    }
+
+    #[test]
     fn a_seat_costs_its_table_and_its_first_positions() {
         let at = Places::of(shape(32, 1 << 20, 2048));
         let starts = [at.faults, at.slices, at.heads, at.tables, at.answers];
@@ -1365,6 +1479,16 @@ mod tests {
     #[test]
     #[ignore = "opens card 0"]
     fn rows_of_several_seats_have_the_bits_of_a_pass_of_their_own() {
+        compare_rows(false);
+    }
+
+    #[test]
+    #[ignore = "opens card 0"]
+    fn saved_lists_keep_the_bits_of_each_row_across_scan_groups() {
+        compare_rows(true);
+    }
+
+    fn compare_rows(collect: bool) {
         const WINDOW: usize = 4160;
         const SEATS: usize = 3;
         const ROWS: usize = 256;
@@ -1405,7 +1529,13 @@ mod tests {
             buffer
         });
         let out = card.alloc(ROWS * QUERY).unwrap();
-        let mut attention = SeatAttention::bind(&card, shape(SEATS, WINDOW, ROWS)).unwrap();
+        let mut layout = shape(SEATS, WINDOW, ROWS);
+        if collect {
+            layout.collect = true;
+            layout.slices = 2;
+            layout.most = alone(WINDOW);
+        }
+        let mut attention = SeatAttention::bind(&card, layout).unwrap();
         let mut uploads = Uploads::new(&card, 1 << 16).unwrap();
         uploads.begin().unwrap();
         let tables: [Vec<u32>; SEATS] = std::array::from_fn(|seat| {
@@ -1427,6 +1557,11 @@ mod tests {
                 .stage(&[runs.to_vec()], order, BLOCKS, &mut uploads)
                 .unwrap();
             let rows = attention.rows();
+            if collect && rows == 200 && order == RowOrder::Units {
+                let staged = &attention.staged[0];
+                assert!(staged.groups.len() > 1);
+                assert_eq!(staged.whole.as_ref().unwrap().lanes.len(), rows);
+            }
             let place = |buffer: &'_ DeviceBuffer, width: usize| {
                 buffer.alias(from * width, rows * width).unwrap()
             };
