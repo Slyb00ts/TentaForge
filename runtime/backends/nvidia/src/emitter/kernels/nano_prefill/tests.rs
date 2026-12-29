@@ -201,6 +201,7 @@ fn compute(op: &str, a: &[u64]) -> u64 {
         "setp.gt.u32" => u64::from(low(0) > low(1)),
         "setp.ge.u32" => u64::from(low(0) >= low(1)),
         "setp.ge.and.u32" => u64::from(low(0) >= low(1)) & a[2],
+        "setp.lt.and.u32" => u64::from(low(0) < low(1)) & a[2],
         "setp.lt.f32" => u64::from(float(0) < float(1)),
         _ => panic!("no such instruction form: {op}"),
     }
@@ -634,7 +635,10 @@ fn a_prompt_block_answers_the_one_token_kernels_bits() {
             (256, [33, 35], true),
             (256, [12, 8], false),
             (256, [21, 11], true),
+            (256, [17, 7], true),
+            (256, [17, 5], true),
             (512, [5, 3], true),
+            (512, [2, 3], true),
             (768, [2, 1], true),
         ] {
             let bytes = sizes(ggml, width, axes);
@@ -820,7 +824,16 @@ fn six_bit_blocks() -> Vec<u8> {
 fn a_block_asks_for_the_lines_of_a_turn_before_it() {
     let mut random = Random(388);
     for ggml in TYPES {
-        for axes in [[32, 16], [16, 8], [32, 4], [16, 2], [2, 16]] {
+        for axes in [
+            [32, 16],
+            [16, 32],
+            [16, 8],
+            [16, 5],
+            [16, 4],
+            [16, 3],
+            [16, 2],
+            [2, 16],
+        ] {
             let bytes = sizes(ggml, 768, axes);
             let (kernel, launch) =
                 prefill_product(Target::Sm121a, ggml, 768, axes, bytes, false).unwrap();
@@ -846,8 +859,7 @@ fn a_launch_needs_the_exact_block() {
     for ggml in TYPES {
         let bytes = sizes(ggml, 3072, axes);
         let launch = prefill_grid(ggml, 3072, axes, bytes).unwrap();
-        let block = if ggml == 23 { [32, 1, 8] } else { [32, 2, 4] };
-        assert_eq!((launch.grid, launch.block), ([4, 144, 1], block));
+        assert_eq!((launch.grid, launch.block), ([2, 288, 1], [32, 2, 4]));
         for (i, exact) in bytes.into_iter().enumerate() {
             for wrong in [0, exact - 1, exact + 1, u64::MAX] {
                 let mut views = bytes;
@@ -879,15 +891,16 @@ fn a_launch_needs_the_exact_block() {
     for ggml in [1, 15, 16, 18, 22, 39, u32::MAX] {
         assert!(prefill_grid(ggml, 256, [8, 8], [0; 3]).is_none());
     }
-    // Axes below a tile keep one tile a block.
+    // Axes below a tile keep one tile a block; partial decode passes stay on one token block.
     for (axes, grid, block) in [
-        ([4, 64], [1, 4, 1], [32, 2, 1]),
-        ([40, 64], [2, 4, 1], [32, 2, 4]),
-        ([64, 64], [4, 2, 1], [32, 2, 4]),
+        ([4, 64], [1, 2, 1], [32, 2, 4]),
+        ([40, 64], [3, 2, 1], [32, 2, 4]),
+        ([64, 64], [2, 4, 1], [32, 2, 4]),
+        ([32, 32], [1, 2, 1], [32, 2, 4]),
         ([24, 15], [1, 1, 1], [32, 2, 4]),
         ([24, 8], [1, 2, 1], [32, 1, 4]),
-        ([24, 5], [2, 1, 1], [32, 1, 4]),
-        ([24, 3], [2, 2, 1], [32, 1, 4]),
+        ([24, 5], [1, 2, 1], [32, 1, 4]),
+        ([24, 3], [1, 2, 1], [32, 1, 4]),
         ([9, 1], [1, 1, 1], [32, 1, 4]),
         ([262_144, 1], [1, 16_384, 1], [32, 1, 4]),
     ] {
@@ -1006,7 +1019,7 @@ fn a_warp_decodes_a_row_once_for_all_its_tokens() {
         (23, 9, 2),
         (30, 8, 4),
     ] {
-        for block in [1, 2, 4, 8, 16] {
+        for block in [1, 2, 3, 4, 5, 8, 16, 17] {
             // A lane holds half the rows of its tile.
             let cut = Cut::of(ggml, block).fit([32, block]).unwrap();
             let [held, tokens] = [cut.tile[0] / 2, cut.tile[1]];
@@ -1017,7 +1030,7 @@ fn a_warp_decodes_a_row_once_for_all_its_tokens() {
             let bounds = module.descriptor.bounds;
             assert_eq!((bounds.max_local_bytes, bounds.static_shared_bytes), (0, 0));
             let text = module.image.text();
-            let resident = if matches!(block, 4 | 16) { 1 } else { 2 };
+            let resident = if block >= 9 { 1 } else { 2 };
             assert!(text.contains(&format!(".minnctapersm {resident}")));
             let (entry, turn) = text.split_once("turn_loop:").unwrap();
             let (turn, rest) = turn.split_once("bra turn_loop;").unwrap();
@@ -1463,11 +1476,12 @@ mod card {
         let bench = Bench::open();
         let mut random = Random(142);
         let repeats = 8;
-        let cut = |tile, warps, resident| Cut {
+        let cut = |tile: [u32; 2], warps, resident| Cut {
             tile,
             warps,
             resident,
             ahead: 0,
+            min_tokens: tile[1],
         };
         let cuts = [
             CUT,

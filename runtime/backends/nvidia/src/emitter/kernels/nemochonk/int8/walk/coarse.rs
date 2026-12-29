@@ -432,10 +432,25 @@ pub fn coarse_planes(target: Target, columns: u32) -> Result<PtxKernel, EmitErro
 /// The launch of [`coarse_scan`] over so many `[rows, readouts]` on a card of `units`, and its blocks' turns.
 #[must_use]
 pub fn coarse_scan_grid([rows, readouts]: [u32; 2], units: u32) -> (LaunchConfig, u32) {
+    coarse_scan_group_grid([rows, readouts], units, 1)
+}
+
+/// Supported batch sizes of [`coarse_scan_group`], sharing one pass over the 1-bit band copy across multiple readouts.
+pub(crate) const COARSE_SCAN_GROUPS: [u32; 4] = [1, 2, 4, 8];
+
+/// The launch of [`coarse_scan_group`] for `group` readouts per block over `[rows, readouts]`.
+#[must_use]
+pub(crate) fn coarse_scan_group_grid(
+    [rows, readouts]: [u32; 2],
+    units: u32,
+    group: u32,
+) -> (LaunchConfig, u32) {
+    debug_assert!(COARSE_SCAN_GROUPS.contains(&group));
+    let resident = if group <= 2 { SCANNED } else { 1 };
     let warps = (rows / POOL as u32).div_ceil(SCANS);
-    let turns = warps.div_ceil(units * SCANNED).max(1);
+    let turns = warps.div_ceil(units * resident).max(1);
     let grid = LaunchConfig {
-        grid: [warps.div_ceil(turns), readouts, 1],
+        grid: [warps.div_ceil(turns), readouts.div_ceil(group), 1],
         block: [32, SCANS, 1],
         dynamic_shared_bytes: 0,
     };
@@ -447,59 +462,116 @@ pub fn coarse_scan_grid([rows, readouts]: [u32; 2], units: u32) -> (LaunchConfig
 /// # Errors
 /// Invalid PTX.
 pub fn coarse_scan(target: Target, columns: u32) -> Result<PtxKernel, EmitError> {
-    let mut builder = KernelBuilder::new(target, &format!("nano_coarse_scan_{columns}"))?;
+    coarse_scan_group(target, columns, 1)
+}
+
+/// Batched [`coarse_scan`] scoring up to `group` (`1`, `2`, `4`, or `8`) readouts against one pass over `bands`.
+/// For `group > 1`, bind a trailing `u32` `readouts` count parameter behind `turns`.
+///
+/// # Errors
+/// Invalid PTX or unsupported `group`.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn coarse_scan_group(
+    target: Target,
+    columns: u32,
+    group: u32,
+) -> Result<PtxKernel, EmitError> {
+    if !COARSE_SCAN_GROUPS.contains(&group) {
+        return Err(EmitError::BadOperand("invalid Nano coarse scan group"));
+    }
+    let name = if group == 1 {
+        format!("nano_coarse_scan_{columns}")
+    } else {
+        format!("nano_coarse_scan_{columns}_x{group}")
+    };
+    let mut builder = KernelBuilder::new(target, &name)?;
     let k = &mut builder;
     let words = words_of(columns);
+    let resident = if group <= 2 { SCANNED } else { 1 };
+    let read_words = if group == 1 { READ } else { 4 };
     k.exact_block([32, SCANS, 1])?;
-    k.min_ctas(SCANNED);
+    k.min_ctas(resident);
     let planes_bytes = coarse_planes_bytes(columns) as u32;
-    k.shared(planes_bytes, 0);
+    k.shared(group * planes_bytes, 0);
     for name in ["bands", "planes", "candidates"] {
         k.param(name, ArgKind::Ptr)?;
     }
     k.param("pools", ArgKind::U32)?;
     k.param("turns", ArgKind::U32)?;
+    if group > 1 {
+        k.param("readouts", ArgKind::U32)?;
+    }
     let bands = k.ld_param("bands")?;
     let planes = k.ld_param("planes")?;
     let out = k.ld_param("candidates")?;
     let pools = k.ld_param("pools")?;
     let turns = k.ld_param("turns")?;
+    let readouts = if group > 1 {
+        Some(k.ld_param("readouts")?)
+    } else {
+        None
+    };
     let [lane, warp, thread, readout, pool, base, tmp] = regs(k);
     let p = k.reg(RegClass::Pred);
     k.line(format!("mov.u32 {lane}, %tid.x;"));
     k.line(format!("mov.u32 {warp}, %tid.y;"));
     k.line(format!("mad.lo.u32 {thread}, {warp}, 32, {lane};"));
     k.line(format!("mov.u32 {readout}, %ctaid.y;"));
+    if group > 1 {
+        k.line(format!("mul.lo.u32 {readout}, {readout}, {group};"));
+    }
     k.line(format!("mov.u32 {base}, smem;"));
     k.line(format!(
         "mad.wide.u32 {planes}, {readout}, {planes_bytes}, {planes};"
     ));
     k.line(format!("mul.lo.u32 {tmp}, {readout}, {pools};"));
     k.line(format!("mad.wide.u32 {out}, {tmp}, {}, {out};", 4 * KEPT));
-    // the readout's planes, and the sum of its codes
+    let active = if let Some(total_readouts) = readouts {
+        let count = k.reg(RegClass::B32);
+        k.line(format!("sub.u32 {count}, {total_readouts}, {readout};"));
+        k.line(format!("min.u32 {count}, {count}, {group};"));
+        Some(count)
+    } else {
+        None
+    };
+    // Load each readout's planes and code sum into shared memory.
     {
         let [at, piece] = regs(k);
         let from = k.reg(RegClass::B64);
         let own = regs::<4>(k);
         let pieces = planes_bytes / 16;
-        for turn in 0..pieces.div_ceil(32 * SCANS) {
-            k.line(format!("add.u32 {piece}, {thread}, {};", turn * 32 * SCANS));
-            k.line(format!("setp.lt.u32 {p}, {piece}, {pieces};"));
-            k.line(format!("mad.wide.u32 {from}, {piece}, 16, {planes};"));
-            k.line(format!("mad.lo.u32 {at}, {piece}, 16, {base};"));
-            k.line(format!(
-                "@{p} ld.global.v4.b32 {}, [{from}];",
-                list_of(&own)
-            ));
-            k.line(format!("@{p} st.shared.v4.b32 [{at}], {};", list_of(&own)));
+        for r in 0..group {
+            let live = active.map(|active| {
+                let pr = k.reg(RegClass::Pred);
+                k.line(format!("setp.lt.u32 {pr}, {r}, {active};"));
+                pr
+            });
+            for turn in 0..pieces.div_ceil(32 * SCANS) {
+                k.line(format!("add.u32 {piece}, {thread}, {};", turn * 32 * SCANS));
+                match live {
+                    Some(live) => {
+                        k.line(format!("setp.lt.and.u32 {p}, {piece}, {pieces}, {live};"));
+                    }
+                    None => {
+                        k.line(format!("setp.lt.u32 {p}, {piece}, {pieces};"));
+                    }
+                }
+                k.line(format!("mad.wide.u32 {from}, {piece}, 16, {planes};"));
+                k.line(format!("mad.lo.u32 {at}, {piece}, 16, {base};"));
+                k.line(format!(
+                    "@{p} ld.global.v4.b32 {}, [{from}+{}];",
+                    list_of(&own),
+                    r * planes_bytes
+                ));
+                k.line(format!(
+                    "@{p} st.shared.v4.b32 [{at}+{}], {};",
+                    r * planes_bytes,
+                    list_of(&own)
+                ));
+            }
         }
         k.line("bar.sync 0;");
     }
-    let total = k.reg(RegClass::B32);
-    k.line(format!(
-        "ld.shared.b32 {total}, [{base}+{}];",
-        words as usize * PLANES * 4
-    ));
     k.line(format!("mov.u32 {pool}, %ctaid.x;"));
     k.line(format!("mad.lo.u32 {pool}, {pool}, {turns}, 0;"));
     k.line(format!("mad.lo.u32 {pool}, {pool}, {SCANS}, {warp};"));
@@ -513,9 +585,9 @@ pub fn coarse_scan(target: Target, columns: u32) -> Result<PtxKernel, EmitError>
         2 * band
     ));
     k.line(format!("mad.wide.u32 {from}, {lane}, 4, {from};"));
-    // the codes under the negative weights of either band's row, a sum for each plane
-    let counts: [[Reg; PLANES]; 2] = [regs(k), regs(k)];
-    for count in counts.iter().flatten() {
+    // The codes under the negative weights of either band's row, for every readout in the group.
+    let counts: Vec<[[Reg; PLANES]; 2]> = (0..group).map(|_| [regs(k), regs(k)]).collect();
+    for count in counts.iter().flat_map(|g| g.iter().flatten()) {
         k.line(format!("mov.b32 {count}, 0;"));
     }
     let scales = [0, 1].map(|own| {
@@ -528,9 +600,12 @@ pub fn coarse_scan(target: Target, columns: u32) -> Result<PtxKernel, EmitError>
     });
     let [at, left] = regs(k);
     k.line(format!("mov.u32 {at}, {base};"));
-    k.line(format!("mov.u32 {left}, {};", words / READ));
+    k.line(format!("mov.u32 {left}, {};", words / read_words));
     k.label("words_of_a_row")?;
-    let signs: Vec<[Reg; 2]> = (0..READ as usize)
+    if group > 1 {
+        k.line(".pragma \"nounroll\";");
+    }
+    let signs: Vec<[Reg; 2]> = (0..read_words as usize)
         .map(|word| {
             [0, 1].map(|own| {
                 let bits = k.reg(RegClass::B32);
@@ -542,79 +617,98 @@ pub fn coarse_scan(target: Target, columns: u32) -> Result<PtxKernel, EmitError>
             })
         })
         .collect();
-    for (word, signs) in signs.iter().enumerate() {
-        let own: [Reg; PLANES] = regs(k);
-        for (i, four) in own.chunks(4).enumerate() {
-            k.line(format!(
-                "ld.shared.v4.b32 {}, [{at}+{}];",
-                list_of(four),
-                word * PLANES * 4 + 16 * i
-            ));
-        }
-        for (bits, counts) in signs.iter().zip(&counts) {
-            for (plane, count) in own.iter().zip(counts) {
-                k.line(format!("and.b32 {tmp}, {bits}, {plane};"));
-                k.line(format!("popc.b32 {tmp}, {tmp};"));
-                k.line(format!("add.u32 {count}, {count}, {tmp};"));
+    for (r, r_counts) in counts.iter().enumerate() {
+        let r_off = r as u32 * planes_bytes;
+        for (word, signs) in signs.iter().enumerate() {
+            let own: [Reg; PLANES] = regs(k);
+            for (i, four) in own.chunks(4).enumerate() {
+                k.line(format!(
+                    "ld.shared.v4.b32 {}, [{at}+{}];",
+                    list_of(four),
+                    r_off as usize + word * PLANES * 4 + 16 * i
+                ));
+            }
+            for (bits, band_counts) in signs.iter().zip(r_counts) {
+                for (plane, count) in own.iter().zip(band_counts) {
+                    k.line(format!("and.b32 {tmp}, {bits}, {plane};"));
+                    k.line(format!("popc.b32 {tmp}, {tmp};"));
+                    k.line(format!("add.u32 {count}, {count}, {tmp};"));
+                }
             }
         }
     }
     k.line(format!(
         "add.u32 {at}, {at}, {};",
-        READ as usize * PLANES * 4
+        read_words as usize * PLANES * 4
     ));
     k.line(format!(
         "add.u64 {from}, {from}, {};",
-        READ as usize * 4 * BAND
+        read_words as usize * 4 * BAND
     ));
     k.line(format!("sub.u32 {left}, {left}, 1;"));
     k.line(format!("setp.ne.u32 {p}, {left}, 0;"));
     k.line(format!("@{p} bra words_of_a_row;"));
-    // a row's score in the order of floats above its complement, so that of two equal rows the lower stands
-    let keys = [0, 1].map(|own| {
-        let sum = k.reg(RegClass::B32);
-        let score = k.reg(RegClass::F32);
-        let [order, row] = regs(k);
-        let key = k.reg(RegClass::B64);
-        k.line(format!(
-            "mul.lo.s32 {sum}, {}, -128;",
-            counts[own][PLANES - 1]
-        ));
-        for (plane, count) in counts[own][..PLANES - 1].iter().enumerate() {
-            k.line(format!("mad.lo.s32 {sum}, {count}, {}, {sum};", 1 << plane));
+    for (r, r_counts) in counts.iter().enumerate() {
+        let skip_label = format!("skip_r_{r}");
+        if let Some(active) = active {
+            k.line(format!("setp.ge.u32 {p}, {r}, {active};"));
+            k.line(format!("@{p} bra.uni {skip_label};"));
         }
-        k.line(format!("mad.lo.s32 {sum}, {sum}, -2, {total};"));
-        k.line(format!("cvt.rn.f32.s32 {score}, {sum};"));
-        k.line(format!("mul.rn.f32 {score}, {}, {score};", scales[own]));
-        ordered(k, score, order);
-        k.line(format!("sub.u32 {row}, {}, {lane};", POOL - 1 - own * BAND));
-        k.line(format!("mov.b64 {key}, {{{row}, {order}}};"));
-        key
-    });
-    let [first, second, other, least, last] = [0; 5].map(|_| k.reg(RegClass::B64));
-    k.line(format!("max.u64 {first}, {}, {};", keys[0], keys[1]));
-    k.line(format!("min.u64 {second}, {}, {};", keys[0], keys[1]));
-    for distance in [16, 8, 4, 2, 1] {
-        shuffled(k, other, first, distance);
-        shuffled(k, last, second, distance);
-        k.line(format!("min.u64 {least}, {first}, {other};"));
-        k.line(format!("max.u64 {first}, {first}, {other};"));
-        k.line(format!("max.u64 {second}, {second}, {last};"));
-        k.line(format!("max.u64 {second}, {second}, {least};"));
+        let total = k.reg(RegClass::B32);
+        k.line(format!(
+            "ld.shared.b32 {total}, [{base}+{}];",
+            r as u32 * planes_bytes + words * PLANES as u32 * 4
+        ));
+        // a row's score in the order of floats above its complement, so that of two equal rows the lower stands
+        let keys = [0, 1].map(|own| {
+            let sum = k.reg(RegClass::B32);
+            let score = k.reg(RegClass::F32);
+            let [order, row] = regs(k);
+            let key = k.reg(RegClass::B64);
+            k.line(format!(
+                "mul.lo.s32 {sum}, {}, -128;",
+                r_counts[own][PLANES - 1]
+            ));
+            for (plane, count) in r_counts[own][..PLANES - 1].iter().enumerate() {
+                k.line(format!("mad.lo.s32 {sum}, {count}, {}, {sum};", 1 << plane));
+            }
+            k.line(format!("mad.lo.s32 {sum}, {sum}, -2, {total};"));
+            k.line(format!("cvt.rn.f32.s32 {score}, {sum};"));
+            k.line(format!("mul.rn.f32 {score}, {}, {score};", scales[own]));
+            ordered(k, score, order);
+            k.line(format!("sub.u32 {row}, {}, {lane};", POOL - 1 - own * BAND));
+            k.line(format!("mov.b64 {key}, {{{row}, {order}}};"));
+            key
+        });
+        let [first, second, other, least, last] = [0; 5].map(|_| k.reg(RegClass::B64));
+        k.line(format!("max.u64 {first}, {}, {};", keys[0], keys[1]));
+        k.line(format!("min.u64 {second}, {}, {};", keys[0], keys[1]));
+        for distance in [16, 8, 4, 2, 1] {
+            shuffled(k, other, first, distance);
+            shuffled(k, last, second, distance);
+            k.line(format!("min.u64 {least}, {first}, {other};"));
+            k.line(format!("max.u64 {first}, {first}, {other};"));
+            k.line(format!("max.u64 {second}, {second}, {last};"));
+            k.line(format!("max.u64 {second}, {second}, {least};"));
+        }
+        let [a, b, low, high] = regs(k);
+        let none = k.reg(RegClass::B32);
+        for (to, key) in [(a, first), (b, second)] {
+            k.line(format!("mov.b64 {{{to}, {none}}}, {key};"));
+            k.line(format!("mad.lo.u32 {tmp}, {pool}, {POOL}, {};", POOL - 1));
+            k.line(format!("sub.u32 {to}, {tmp}, {to};"));
+        }
+        k.line(format!("min.u32 {low}, {a}, {b};"));
+        k.line(format!("max.u32 {high}, {a}, {b};"));
+        let to = k.reg(RegClass::B64);
+        k.line(format!("mad.lo.u32 {tmp}, {r}, {pools}, {pool};"));
+        k.line(format!("mad.wide.u32 {to}, {tmp}, {}, {out};", 4 * KEPT));
+        k.line(format!("setp.eq.u32 {p}, {lane}, 0;"));
+        k.line(format!("@{p} st.global.v2.b32 [{to}], {{{low}, {high}}};"));
+        if active.is_some() {
+            k.label(&skip_label)?;
+        }
     }
-    let [a, b, low, high] = regs(k);
-    let none = k.reg(RegClass::B32);
-    for (to, key) in [(a, first), (b, second)] {
-        k.line(format!("mov.b64 {{{to}, {none}}}, {key};"));
-        k.line(format!("mad.lo.u32 {tmp}, {pool}, {POOL}, {};", POOL - 1));
-        k.line(format!("sub.u32 {to}, {tmp}, {to};"));
-    }
-    k.line(format!("min.u32 {low}, {a}, {b};"));
-    k.line(format!("max.u32 {high}, {a}, {b};"));
-    let to = k.reg(RegClass::B64);
-    k.line(format!("mad.wide.u32 {to}, {pool}, {}, {out};", 4 * KEPT));
-    k.line(format!("setp.eq.u32 {p}, {lane}, 0;"));
-    k.line(format!("@{p} st.global.v2.b32 [{to}], {{{low}, {high}}};"));
     k.line(format!("add.u32 {pool}, {pool}, {SCANS};"));
     k.line(format!("sub.u32 {turns}, {turns}, 1;"));
     k.line(format!("setp.ne.u32 {p}, {turns}, 0;"));

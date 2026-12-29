@@ -23,9 +23,12 @@ use crate::kernel::{ArgKind, LaunchConfig, Target};
 use tenta_execution_artifact::{TURNED_LINE, TURNED_ROWS, turned_tile_bytes};
 
 /// Rows that a block sums, and the blocks of a turned tile.
-const ROWS_A_BLOCK: u32 = 256;
+/// 128 rows per block gives 6 row blocks per expert (60..180 CTAs across 48 SMs),
+/// halves shared scale memory to 16 KB, and halves per-lane accumulators to 4 rows.
+const ROWS_A_BLOCK: u32 = 128;
+const OWN_ROWS: usize = (ROWS_A_BLOCK / 32) as usize;
 const PARTS: u32 = TURNED_ROWS as u32 / ROWS_A_BLOCK;
-const _: () = assert!(PARTS * ROWS_A_BLOCK == TURNED_ROWS as u32);
+const _: () = assert!(PARTS * ROWS_A_BLOCK == TURNED_ROWS as u32 && OWN_ROWS == 4);
 /// Bytes from a column of the bank to the next.
 const LINE: u32 = TURNED_LINE as u32;
 /// Warps of a block. Sixteen take a sixth less time than eight for a lone row, and less for any other pass.
@@ -104,20 +107,17 @@ struct Lane {
     lists: Reg,
 }
 
-/// The magnitudes of the E2M1 codes as the top halves of FP32 values, and the bytes these are made of: the tables of
-/// `experts::minifloats`.
-fn weights(k: &mut KernelBuilder, word: Reg, scales: [Reg; 2]) -> Vec<Reg> {
+/// The magnitudes of the low four E2M1 nibbles in `word` (two bytes = four rows) scaled by the
+/// four E8M0 scale bytes packed in `scales`.
+fn weights(k: &mut KernelBuilder, word: Reg, scales: Reg) -> Vec<Reg> {
     super::experts::top_halves(k, word)
         .into_iter()
+        .take(OWN_ROWS)
         .zip(0_u32..)
         .map(|(top, i)| {
             let [bits] = regs(k, RegClass::B32);
             let [scale, weight] = regs(k, RegClass::F32);
-            k.line(format!(
-                "bfe.u32 {bits}, {}, {}, 8;",
-                scales[i as usize / 4],
-                8 * (i % 4)
-            ));
+            k.line(format!("bfe.u32 {bits}, {scales}, {}, 8;", 8 * i));
             k.line(format!("shl.b32 {bits}, {bits}, 23;"));
             // zero is the subnormal 2^-127
             k.line(format!("max.u32 {bits}, {bits}, 0x00400000;"));
@@ -139,7 +139,7 @@ fn chain(
     let sums: Vec<Vec<Reg>> = lane
         .xs
         .iter()
-        .map(|_| (0..8).map(|_| k.reg(RegClass::F32)).collect())
+        .map(|_| (0..OWN_ROWS).map(|_| k.reg(RegClass::F32)).collect())
         .collect();
     for sum in sums.iter().flatten() {
         k.line(format!("mov.b32 {sum}, 0f00000000;"));
@@ -160,7 +160,7 @@ fn chain(
     let batch: Vec<_> = (0..BATCH)
         .map(|u| {
             let own = k.reg(RegClass::Pred);
-            let [column, word, low, high, tmp] = regs(k, RegClass::B32);
+            let [column, word, scale_word, tmp] = regs(k, RegClass::B32);
             let from = k.reg(RegClass::B64);
             k.line(format!("add.u32 {tmp}, {i}, {u};"));
             k.line(format!("setp.lt.u32 {own}, {tmp}, {count};"));
@@ -174,7 +174,7 @@ fn chain(
                 "mad.wide.u32 {from}, {column}, {LINE}, {};",
                 lane.codes
             ));
-            k.line(format!("@{own} ld.global.b32 {word}, [{from}];"));
+            k.line(format!("@{own} ld.global.u16 {word}, [{from}];"));
             let xs: Vec<Reg> = lane
                 .xs
                 .iter()
@@ -191,9 +191,8 @@ fn chain(
                 "mad.lo.u32 {tmp}, {tmp}, {ROWS_A_BLOCK}, {};",
                 lane.scales
             ));
-            k.line(format!("ld.shared.b32 {low}, [{tmp}];"));
-            k.line(format!("ld.shared.b32 {high}, [{tmp}+4];"));
-            (word, [low, high], xs)
+            k.line(format!("ld.shared.b32 {scale_word}, [{tmp}];"));
+            (word, scale_word, xs)
         })
         .collect();
     for (word, scales, xs) in batch {
@@ -393,16 +392,16 @@ pub fn column_tiles(target: Target, columns: u32) -> Result<PtxKernel, EmitError
     k.line("cp.async.wait_all;");
     k.line("bar.sync 0;");
 
-    let [scales, lists, eight] = regs(k, RegClass::B32);
-    k.line(format!("shl.b32 {eight}, {lane}, 3;"));
-    k.line(format!("add.u32 {scales}, {smem}, {eight};"));
+    let [scales, lists, four] = regs(k, RegClass::B32);
+    k.line(format!("shl.b32 {four}, {lane}, 2;"));
+    k.line(format!("add.u32 {scales}, {smem}, {four};"));
     k.line(format!(
         "mad.lo.u32 {lists}, {warp}, {}, {smem};",
         room.list
     ));
     k.line(format!("add.u32 {lists}, {lists}, {};", room.lists));
     let codes = k.reg(RegClass::B64);
-    k.line(format!("mad.wide.u32 {codes}, {lane}, 4, {bank};"));
+    k.line(format!("mad.wide.u32 {codes}, {lane}, 2, {bank};"));
     let mut own = Lane {
         codes,
         xs,
@@ -426,7 +425,7 @@ pub fn column_tiles(target: Target, columns: u32) -> Result<PtxKernel, EmitError
         let mut distance = WARPS / 2;
         while distance > 0 {
             k.line("bar.sync 0;");
-            let bytes = 32 * 32 * count;
+            let bytes = 32 * 4 * OWN_ROWS as u32 * count;
             for (sender, name) in [(true, "send"), (false, "take")] {
                 let skip = format!("{name}_{count}_{distance}");
                 let [low, high] = if sender {
@@ -439,7 +438,10 @@ pub fn column_tiles(target: Target, columns: u32) -> Result<PtxKernel, EmitError
                 k.line(format!("@{p} bra.uni {skip};"));
                 let at = k.reg(RegClass::B32);
                 k.line(format!("mad.lo.u32 {at}, {tmp}, {bytes}, {smem};"));
-                k.line(format!("mad.lo.u32 {at}, {lane}, {}, {at};", 32 * count));
+                k.line(format!(
+                    "mad.lo.u32 {at}, {lane}, {}, {at};",
+                    4 * OWN_ROWS as u32 * count
+                ));
                 for (four, i) in total
                     .iter()
                     .flat_map(|sums| sums.as_chunks::<4>().0)
@@ -484,7 +486,7 @@ pub fn column_tiles(target: Target, columns: u32) -> Result<PtxKernel, EmitError
             k.line(format!("add.u32 {row}, {line}, {token};"));
             k.line(format!("mul.lo.u32 {row}, {row}, {height};"));
             k.line(format!("mad.lo.u32 {row}, {third}, {ROWS_A_BLOCK}, {row};"));
-            k.line(format!("add.u32 {row}, {row}, {eight};"));
+            k.line(format!("add.u32 {row}, {row}, {four};"));
             k.line(format!("mad.wide.u32 {at}, {row}, 4, {to};"));
             for sum in sums {
                 k.line(format!("add.rn.f32 {sum}, {sum}, 0f00000000;"));

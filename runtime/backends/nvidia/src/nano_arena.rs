@@ -691,6 +691,18 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_turned_bank_needs_exact_decode_inputs() {
+        let mut plan = seat(256);
+        for coded in [false, true] {
+            plan.coded_turns = coded;
+            for turned in [false, true] {
+                plan.copies.turned = turned;
+                assert_eq!(plan.check_decode().is_ok(), !(coded && turned));
+            }
+        }
+    }
+
     /// The figures are those of the measured 182-slot run, except that the
     /// metadata now stays on the card, the page tables carry their bound, a
     /// prompt block has the exact products' 256 rows and the card picks the token.
@@ -873,6 +885,15 @@ const fn slot_bytes(bytes: usize, slots: usize) -> u64 {
 }
 
 impl NanoSeatPlan {
+    /// The greedy screen recomputes candidates in the order of the native
+    /// product. A coded head and a turned bank cannot share this plan.
+    fn check_decode(&self) -> Result<(), EngineError> {
+        if self.coded_turns && self.copies.turned {
+            return Err("turned Nano banks require exact decode inputs".into());
+        }
+        Ok(())
+    }
+
     /// The layout of the plan's cards, each within its limit.
     fn layout(
         &self,
@@ -915,6 +936,7 @@ impl NanoSeatPlan {
         mut host: u64,
         prompt: PromptShape,
     ) -> Result<Vec<Reserve>, EngineError> {
+        self.check_decode()?;
         NanoPart::of(device.len(), self.ends.as_deref())
             .into_iter()
             .map(|part| {

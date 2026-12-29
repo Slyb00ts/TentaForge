@@ -27,7 +27,7 @@ fn the_program_has_no_local_memory_and_a_block_a_turned_tile() {
     }
     let (matrix, launch) = column_grid(bank(512), 40).unwrap();
     assert_eq!(matrix, 1_671_168);
-    assert_eq!(launch.grid, [3, 40, 1]);
+    assert_eq!(launch.grid, [6, 40, 1]);
     let whole = bank(512);
     for from in [
         Matrices { ggml: 21, ..whole },

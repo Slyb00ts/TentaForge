@@ -11,12 +11,24 @@ use super::*;
 #[test]
 fn every_program_builds_without_other_memory() {
     for target in [Target::Sm86, Target::Sm89, Target::Sm121a] {
-        for build in [
-            index_mean, index_norm, cache_rows, index_scan, index_pick, fold,
-        ] {
+        for build in [index_mean, index_norm, cache_rows, index_scan, fold] {
             let bounds = build(target).unwrap().descriptor.bounds;
             assert_eq!(bounds.max_local_bytes, 0);
             assert!(bounds.static_shared_bytes <= 1088);
+        }
+        let bounds = index_pick(target).unwrap().descriptor.bounds;
+        assert_eq!(bounds.max_local_bytes, 0);
+        assert!(
+            bounds.static_shared_bytes
+                <= if target == Target::Sm121a {
+                    49_152
+                } else {
+                    1_088
+                }
+        );
+        for scanned in SCAN_WIDTHS {
+            let bounds = index_scan_for(target, scanned).unwrap().descriptor.bounds;
+            assert_eq!([bounds.max_local_bytes, bounds.static_shared_bytes], [0; 2]);
         }
         // The bits of a million positions' tiles, the kept ones, and the scores that a row holds.
         let bounds = long_index_pick(target).unwrap().descriptor.bounds;
@@ -39,6 +51,19 @@ fn every_program_builds_without_other_memory() {
 }
 
 #[test]
+fn index_scans_reject_bad_widths_and_cover_the_last_partial_group() {
+    for width in [0, 3, 16] {
+        assert!(index_scan_grid_for(11, 4097, width).is_none());
+        assert!(index_scan_for(Target::Sm121a, width).is_err());
+    }
+    for width in SCAN_WIDTHS {
+        let launch = index_scan_grid_for(11, 4097, width).unwrap();
+        assert_eq!(launch.grid[1], 11u32.div_ceil(width));
+        assert_eq!(launch.grid[0], 4097u32.div_ceil(SCAN_WARPS * WALKED));
+    }
+}
+
+#[test]
 fn a_launch_covers_every_row_and_position() {
     let grids = index_norm_grids(33, 3072).unwrap().map(|g| g.grid);
     assert_eq!(grids, [[2, 1, 1], [24, 33, 1]]);
@@ -50,7 +75,9 @@ fn a_launch_covers_every_row_and_position() {
         );
     }
     assert_eq!(cache_rows_grid(7).unwrap().grid, [5, 7, 1]);
-    assert_eq!(index_scan_grid(9, 2049).unwrap().grid, [65, 2, 1]);
+    assert_eq!(index_scan_grid(9, 2049).unwrap().grid, [17, 2, 1]);
+    assert_eq!(index_scan_grid_for(1, 2049, 1).unwrap().grid, [17, 1, 1]);
+    assert_eq!(index_scan_grid_for(3, 2049, 4).unwrap().grid, [17, 1, 1]);
     for (target, blocks) in [(Target::Sm86, 3), (Target::Sm89, 3), (Target::Sm121a, 2)] {
         let grid = |rows, visible| index_units_grid(target, rows, visible);
         assert_eq!(grid(17, 1025).unwrap().grid, [blocks, 2, 1]);

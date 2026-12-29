@@ -557,13 +557,17 @@ impl NanoSession {
         self.ops.short_rows()
     }
 
-    /// The scores of the last pass, which was of rows that may be taken back and left their records alone.
+    /// The scores of the last pass, which left its records alone.
     pub(super) fn score_late(&mut self, rows: usize) -> Result<(), EngineError> {
-        if !self.unscored || !self.several || self.scored != rows {
+        if !self.unscored || self.scored != rows || (!self.several && rows != 1) {
             return Err(invalid());
         }
         self.guarded(|session| {
-            session.ops.score_rows_late(NanoTurn::Rows(rows))?;
+            if session.several {
+                session.ops.score_rows_late(NanoTurn::Rows(rows))?;
+            } else {
+                session.ops.score_row_late()?;
+            }
             session.unscored = false;
             Ok(())
         })

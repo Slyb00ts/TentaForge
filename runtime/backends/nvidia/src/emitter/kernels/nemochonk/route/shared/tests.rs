@@ -38,7 +38,7 @@ fn a_pass_launches_a_tile_for_every_pick() {
             [[128, tiles, 1], [24, tiles, 1]]
         );
         let (_, launches) = nano_shared_launches(banks, true, rows).unwrap();
-        assert_eq!(launches[1].grid, [3, tiles, 1]);
+        assert_eq!(launches[1].grid, [6, tiles, 1]);
     }
     for (banks, rows) in [
         (banks, 0),

@@ -866,7 +866,7 @@ enum Form {
 #[must_use]
 pub const fn expert_cut(target: Target, ggml: u32) -> [u32; 2] {
     match (target, ggml) {
-        (Target::Sm121a, 39) => [1, 4],
+        (Target::Sm121a, 39) => [2, 8],
         (Target::Sm86, 39) => [4, 8],
         _ => [1, 1],
     }
@@ -1633,7 +1633,7 @@ mod tests {
                     };
                     let module = module.unwrap();
                     let text = module.image.text();
-                    if grouped && code == 39 && target == Target::Sm86 {
+                    if grouped && code == 39 && matches!(target, Target::Sm86 | Target::Sm121a) {
                         // A turn reads seven words of its row and its inputs in eight pieces, and a word of codes takes
                         // an FMA for its scale and eight for its products.
                         let fused = 4 * (1 + 8);
@@ -1643,6 +1643,13 @@ mod tests {
                         assert_eq!(start.matches("ld.global").count(), 2 + 15);
                         let (ahead, sums) = turns.split_once("fma.rn.f32").unwrap();
                         assert_eq!(ahead.matches("ld.global").count(), 15);
+                        let prefetches = if target == Target::Sm121a {
+                            (4, 1)
+                        } else {
+                            (0, 0)
+                        };
+                        assert_eq!(start.matches("prefetch.global.L2").count(), prefetches.0);
+                        assert_eq!(ahead.matches("prefetch.global.L2").count(), prefetches.1);
                         let (even, odd) = sums.split_once("ld.global").unwrap();
                         assert_eq!(even.matches("fma.rn.f32").count(), fused - 1);
                         let (ahead, odd) = odd.split_once("fma.rn.f32").unwrap();
@@ -2072,9 +2079,9 @@ mod tests {
                 let short = code == 39;
                 assert_eq!(expert_cut(target, code) != [1, 1], short);
                 let text = experts(target, code).unwrap().image.text().to_owned();
-                // The GB10 adds a warp's rows one after another, the RTX 3090 all at once.
-                assert_eq!(text.contains("row_loop"), short && target == Target::Sm121a);
-                assert_eq!(text.contains("turn_loop"), short && target == Target::Sm86);
+                // Both the GB10 and RTX 3090 share a warp across eight MXFP4 expert rows.
+                assert!(!text.contains("row_loop"));
+                assert_eq!(text.contains("turn_loop"), short);
                 let single = nano_product(target, code).unwrap();
                 assert!(!single.image.text().contains("row_loop"));
             }
@@ -2088,8 +2095,8 @@ mod tests {
             let kind = (target, 39);
             block_descriptors(kind, shape, bytes, &jobs, 3072, out, &mut [0; 16])
         };
-        assert_eq!(grid(Target::Sm121a, 4096).unwrap().grid, [1024, 1, 1]);
-        assert!(grid(Target::Sm121a, 4094).is_none());
+        assert_eq!(grid(Target::Sm121a, 4096).unwrap().grid, [256, 1, 1]);
+        assert!(grid(Target::Sm121a, 4088).is_none());
         assert_eq!(grid(Target::Sm86, 4096).unwrap().grid, [128, 1, 1]);
         assert!(grid(Target::Sm86, 4080).is_none());
     }

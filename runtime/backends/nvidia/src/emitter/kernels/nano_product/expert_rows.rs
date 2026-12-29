@@ -155,6 +155,22 @@ pub(super) fn expert_rows(
     k.line(format!("shr.u32 {left}, {left}, {};", COLUMNS.ilog2()));
     k.line(format!("mul.lo.u32 {stride}, {left}, {BYTES};"));
     k.line(format!("mad.wide.u32 {w}, {row}, {stride}, {w};"));
+    // On GB10 (SM 12.1), prefetching the row's sectors into L2 ahead of reads saturates memory bandwidth.
+    let fetch = matches!(target, Target::Sm121a).then(|| {
+        let [last, own] = std::array::from_fn(|_| k.reg(RegClass::B32));
+        let [at, next] = std::array::from_fn(|_| k.reg(RegClass::B64));
+        k.line(format!("sub.u32 {last}, {stride}, 1;"));
+        for chunk in 0..4_u32 {
+            k.line(format!("mad.lo.u32 {own}, {share}, 32, {};", 128 * chunk));
+            k.line(format!("min.u32 {own}, {own}, {last};"));
+            k.line(format!("mad.wide.u32 {at}, {own}, 1, {w};"));
+            k.line(format!("prefetch.global.L2 [{at}];"));
+        }
+        k.line(format!("mul.lo.u32 {own}, {share}, 32;"));
+        k.line(format!("min.u32 {own}, {own}, {};", 2 * BYTES - 1));
+        k.line(format!("mad.wide.u32 {next}, {own}, 1, {w};"));
+        next
+    });
     k.line(format!("mad.wide.u32 {w}, {share}, 4, {w};"));
     k.line(format!("mad.wide.u32 {x}, {share}, 16, {x};"));
     k.line(format!("mad.wide.u32 {y}, {row}, 4, {y};"));
@@ -171,6 +187,12 @@ pub(super) fn expert_rows(
     k.line(".pragma \"nounroll\";");
     k.line(format!("sub.u32 {left}, {left}, 1;"));
     k.line(format!("setp.ne.u32 {more}, {left}, 0;"));
+    if let Some(fetch) = fetch {
+        let pf = k.reg(RegClass::Pred);
+        k.line(format!("setp.ge.u32 {pf}, {left}, 3;"));
+        k.line(format!("@{pf} prefetch.global.L2 [{fetch}+{}];", 6 * BYTES));
+        k.line(format!("add.u64 {fetch}, {fetch}, {};", 2 * BYTES));
+    }
     odd.read(k, "", [w, x], 1);
     even.add(k, &sums);
     // What lies behind the last turn belongs to the next row.

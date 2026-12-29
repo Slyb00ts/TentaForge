@@ -86,46 +86,72 @@ struct Cut {
     resident: u32,
     /// Turns of a row that the second cache is asked for before they are read, or none.
     ahead: u32,
+    /// Fewest runtime tokens this program guarantees without clamping. When less than `tile[1]`,
+    /// tail token reads clamp to `tokens - 1` so one block covers the pass without re-reading weights.
+    min_tokens: u32,
 }
 
-/// The cut of the blocks that [`NARROW`] and [`LOOKED_UP`] leave. A lane holds 64 sums under it.
+/// The cut of nine to sixteen tokens. A lane holds 64 sums under it, and one block covers up to sixteen tokens.
 const CUT: Cut = Cut {
     tile: [8, 8],
     warps: [4, 2],
     resident: 1,
     ahead: 0,
+    min_tokens: 8,
 };
 
-/// The cut of a block of eight tokens, and of up to three. Its blocks are half as large and two are resident, so more of a
-/// matrix is on its way at once: eight rows of a decode pass take 19 to 53 % less on the 3090 and 3 to 36 % less on the GB10.
-/// Six rows fill one and a half of its blocks and lose up to a fifth, so four to seven keep [`CUT`].
+/// The cut of seventeen tokens and more. A lane holds 64 sums under it, and one block covers up to 32 tokens
+/// so batches of 17..=32 read each weight matrix once instead of twice.
+const WIDE32: Cut = Cut {
+    tile: [4, 16],
+    warps: [4, 2],
+    resident: 1,
+    ahead: 0,
+    min_tokens: 16,
+};
+
+/// The cut of five to eight tokens. Two resident blocks hide latency and one block covers the whole pass
+/// without reading the weights twice on five to seven tokens.
 const NARROW: Cut = Cut {
     tile: [4, 8],
     warps: [4, 1],
     resident: 2,
     ahead: 0,
+    min_tokens: 5,
 };
 
-/// The cut of an IQ4_XS block of sixteen tokens and more. It decodes that encoding once for all sixteen, 13 to 15 % less time on the
-/// GB10 and as much on the 3090.
-const LOOKED_UP: Cut = Cut {
-    tile: [4, 16],
-    warps: [8, 1],
-    resident: 1,
+/// The cut of three or four tokens. One block covers both counts so three-token decode verify passes read
+/// every weight matrix once instead of twice, with two resident blocks per multiprocessor.
+const NARROW4: Cut = Cut {
+    tile: [4, 4],
+    warps: [4, 1],
+    resident: 2,
     ahead: 0,
+    min_tokens: 3,
+};
+
+/// The cut of up to two tokens.
+const NARROW2: Cut = Cut {
+    tile: [4, 2],
+    warps: [4, 1],
+    resident: 2,
+    ahead: 0,
+    min_tokens: 2,
 };
 
 /// The fewest tokens of the blocks that share a program, which a matrix has one of for each entry. A block takes the first that
 /// it fills.
-pub const BLOCKS: [u32; 5] = [LOOKED_UP.tile[1], NARROW.tile[1] + 1, NARROW.tile[1], 4, 2];
+pub const BLOCKS: [u32; 5] = [17, 9, 5, 3, 2];
 
 impl Cut {
     /// The cut of a block of `tokens`.
-    const fn of(ggml: u32, tokens: u32) -> Self {
-        match (ggml, tokens) {
-            (_, 0..=3 | 8) => NARROW,
-            (23, 16..) => LOOKED_UP,
-            _ => CUT,
+    const fn of(_ggml: u32, tokens: u32) -> Self {
+        match tokens {
+            0..=2 => NARROW2,
+            3..=4 => NARROW4,
+            5..=8 => NARROW,
+            9..=16 => CUT,
+            _ => WIDE32,
         }
     }
 
@@ -140,19 +166,22 @@ impl Cut {
         Self { ahead, ..self }
     }
 
-    /// The same cut for an axis that may be shorter than its tile. Such an axis takes the widest power of
-    /// two that it fills, in one tile a block.
+    /// The same cut for an axis that may be shorter than its tile. Rows shrink to the widest power of
+    /// two that fits; tokens keep a clamped partial tile when `tokens >= min_tokens`.
     fn fit(self, axes: [u32; 2]) -> Option<Self> {
         let [rows, tokens] = axes;
         if rows < 2 || tokens == 0 {
             return None;
         }
         let mut cut = self;
-        for (i, lines) in axes.into_iter().enumerate() {
-            if lines < cut.tile[i] {
-                cut.tile[i] = 1 << lines.ilog2();
-                cut.warps[i] = 1;
-            }
+        if rows < cut.tile[0] {
+            cut.tile[0] = 1 << rows.ilog2();
+            cut.warps[0] = 1;
+        }
+        if tokens < cut.min_tokens {
+            cut.tile[1] = 1 << tokens.ilog2();
+            cut.min_tokens = cut.tile[1];
+            cut.warps[1] = 1;
         }
         Some(cut)
     }
@@ -400,8 +429,16 @@ fn origin(
     k.line(format!("mov.u32 {first}, %tid.{warp};"));
     k.line(format!("mad.lo.u32 {own}, {own}, {warps}, {first};"));
     k.line(format!("mul.lo.u32 {own}, {own}, {tile};"));
-    k.line(format!("sub.u32 {first}, {lines}, {tile};"));
-    k.line(format!("min.u32 {first}, {first}, {own};"));
+    if axis == 1 && cut.min_tokens < cut.tile[1] {
+        let short = k.reg(RegClass::Pred);
+        k.line(format!("setp.lt.u32 {short}, {lines}, {tile};"));
+        k.line(format!("sub.u32 {first}, {lines}, {tile};"));
+        k.line(format!("selp.b32 {first}, 0, {first}, {short};"));
+        k.line(format!("min.u32 {first}, {first}, {own};"));
+    } else {
+        k.line(format!("sub.u32 {first}, {lines}, {tile};"));
+        k.line(format!("min.u32 {first}, {first}, {own};"));
+    }
     Ok([lines, own, first])
 }
 
@@ -467,25 +504,28 @@ fn load(k: &mut KernelBuilder, kind: &str, class: RegClass, at: Reg, offset: u32
 /// The words by which a lane asks for the lines of a turn before its warp needs them.
 struct Near {
     /// The lane's first place in the matrix and in the activations, each with the bytes of a turn there.
-    starts: [(Reg, u32); 2],
+    starts: Vec<(Reg, u32)>,
     /// Which start a place counts from, its offset, the type of its load and the register that takes the word.
     places: Vec<(usize, u32, &'static str, Reg)>,
 }
 
 impl Near {
     // `row` is the first row of the lane's half warp and `x` the first token of the tile, both at column zero.
+    // `last_tok` is the greatest valid token offset from `x` when `cut.min_tokens < cut.tile[1]`.
     fn new(
         k: &mut KernelBuilder,
         ggml: u32,
         cut: Cut,
         width: u32,
         [row, x, pair]: [Reg; 3],
+        last_tok: Option<Reg>,
     ) -> Option<Self> {
         let (turn, step) = encoding(ggml)?;
         let stride = row_bytes(ggml, width)?;
         let held = cut.tile[0] / 2;
-        let [weights, inputs] = std::array::from_fn(|_| k.reg(RegClass::B64));
+        let weights = k.reg(RegClass::B64);
         let t = k.reg(RegClass::B32);
+        let mut starts = vec![(weights, turn)];
         let mut places = Vec::new();
         // A turn that is not whole sectors may reach one more, where its last word lies. The rounding leaves
         // every such encoding a lane for that word.
@@ -513,18 +553,41 @@ impl Near {
         }
         // The row tiles of a block read the same tokens, so each asks for its share of them.
         let share = 1_u32 << cut.warps[0].min(cut.tile[1]).ilog2();
-        k.line(format!("mov.u32 {t}, %tid.z;"));
-        k.line(format!("and.b32 {t}, {t}, {};", share - 1));
-        k.line(format!("mad.wide.u32 {inputs}, {t}, {}, {x};", 4 * width));
-        k.line(format!("mov.u32 {t}, %tid.x;"));
-        k.line(format!("mad.wide.u32 {inputs}, {t}, {SECTOR}, {inputs};"));
+        let [own_warp, lane_x] = std::array::from_fn(|_| k.reg(RegClass::B32));
+        k.line(format!("mov.u32 {own_warp}, %tid.z;"));
+        k.line(format!("and.b32 {own_warp}, {own_warp}, {};", share - 1));
+        k.line(format!("mov.u32 {lane_x}, %tid.x;"));
+        let mut plain_input: Option<usize> = None;
         for token in (0..cut.tile[1]).step_by(share as usize) {
-            places.push((1, token * 4 * width, "u32", k.reg(RegClass::B32)));
+            if let Some(last_tok) = last_tok.filter(|_| token + share > cut.min_tokens) {
+                let inputs = k.reg(RegClass::B64);
+                k.line(format!("add.u32 {t}, {own_warp}, {token};"));
+                k.line(format!("min.u32 {t}, {t}, {last_tok};"));
+                k.line(format!("mad.wide.u32 {inputs}, {t}, {}, {x};", 4 * width));
+                k.line(format!(
+                    "mad.wide.u32 {inputs}, {lane_x}, {SECTOR}, {inputs};"
+                ));
+                let idx = starts.len();
+                starts.push((inputs, 4 * TURN));
+                places.push((idx, 0, "u32", k.reg(RegClass::B32)));
+            } else {
+                let idx = *plain_input.get_or_insert_with(|| {
+                    let inputs = k.reg(RegClass::B64);
+                    k.line(format!(
+                        "mad.wide.u32 {inputs}, {own_warp}, {}, {x};",
+                        4 * width
+                    ));
+                    k.line(format!(
+                        "mad.wide.u32 {inputs}, {lane_x}, {SECTOR}, {inputs};"
+                    ));
+                    let idx = starts.len();
+                    starts.push((inputs, 4 * TURN));
+                    idx
+                });
+                places.push((idx, token * 4 * width, "u32", k.reg(RegClass::B32)));
+            }
         }
-        Some(Self {
-            starts: [(weights, turn), (inputs, 4 * TURN)],
-            places,
-        })
+        Some(Self { starts, places })
     }
 
     // Load the lane's words of the turn that lies `turns` behind its pointers.
@@ -905,17 +968,29 @@ fn program(
     }
     let part = (parts > 1).then(|| Part::of(k, parts)).transpose()?;
 
-    // A tile past the end leaves. So does a program whose tile is wider than the axis, which its launch
-    // never pairs. Neither has read anything yet.
+    // A tile past the end leaves. So does a program whose guaranteed minimum is wider than the axis,
+    // which its launch never pairs. Neither has read anything yet.
     let [t, n] = std::array::from_fn(|_| k.reg(RegClass::B32));
     let p = k.reg(RegClass::Pred);
     let mut firsts = Vec::new();
+    let mut last_tok = None;
     for axis in 0..2 {
         let [lines, own, first] = origin(k, cut, axis, part.as_ref())?;
         k.line(format!("setp.ge.u32 {p}, {own}, {lines};"));
         k.line(format!("@{p} ret;"));
-        k.line(format!("setp.lt.u32 {p}, {lines}, {};", cut.tile[axis]));
+        let least = if axis == 1 {
+            cut.min_tokens
+        } else {
+            cut.tile[0]
+        };
+        k.line(format!("setp.lt.u32 {p}, {lines}, {least};"));
         k.line(format!("@{p} ret;"));
+        if axis == 1 && cut.min_tokens < cut.tile[1] {
+            let last = k.reg(RegClass::B32);
+            k.line(format!("sub.u32 {last}, {lines}, {first};"));
+            k.line(format!("sub.u32 {last}, {last}, 1;"));
+            last_tok = Some(last);
+        }
         firsts.push(first);
     }
     let [pair, half] = place(k);
@@ -931,8 +1006,20 @@ fn program(
         firsts[1],
         4 * width
     ));
-    let near = Near::new(k, ggml, cut, width, [row, x, pair]).ok_or(unsupported)?;
+    let near = Near::new(k, ggml, cut, width, [row, x, pair], last_tok).ok_or(unsupported)?;
     k.line(format!("mad.wide.u32 {x}, {pair}, 8, {x};"));
+    let x_tails: Vec<Reg> = if let Some(last) = last_tok {
+        (cut.min_tokens..tokens)
+            .map(|tok| {
+                let tail = k.reg(RegClass::B64);
+                k.line(format!("min.u32 {t}, {last}, {tok};"));
+                k.line(format!("mad.wide.u32 {tail}, {t}, {}, {x};", 4 * width));
+                tail
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let columns = k.reg(RegClass::B64);
     let pitch = match ggml {
         0 => 8,
@@ -1017,8 +1104,14 @@ fn program(
             let mut inputs: Vec<[Reg; 2]> = Vec::new();
             for _ in 0..tokens.min(READ) {
                 let [a, b] = std::array::from_fn(|_| k.reg(RegClass::F32));
-                let place = token * 4 * width + 128 * g;
-                k.line(format!("ld.global.v2.f32 {{{a}, {b}}}, [{x}+{place}];"));
+                if token >= cut.min_tokens {
+                    let tail = x_tails[(token - cut.min_tokens) as usize];
+                    let place = 128 * g;
+                    k.line(format!("ld.global.v2.f32 {{{a}, {b}}}, [{tail}+{place}];"));
+                } else {
+                    let place = token * 4 * width + 128 * g;
+                    k.line(format!("ld.global.v2.f32 {{{a}, {b}}}, [{x}+{place}];"));
+                }
                 inputs.push([a, b]);
                 token += 1;
             }
@@ -1043,6 +1136,9 @@ fn program(
         }
     }
     k.line(format!("add.u64 {x}, {x}, {};", 4 * TURN));
+    for tail in x_tails {
+        k.line(format!("add.u64 {tail}, {tail}, {};", 4 * TURN));
+    }
     for pointer in moving {
         k.line(format!("add.u64 {pointer}, {pointer}, {turn};"));
     }
@@ -1076,8 +1172,8 @@ fn program(
         k.line(format!("shr.u32 {line}, {pair}, {};", share.ilog2()));
     }
     // Zero under every launch, which only the host knows.
-    k.line(format!("shr.u32 {count}, {count}, 31;"));
-    k.line(format!("and.b32 {seen}, {seen}, {count};"));
+    k.line(format!("shr.u32 {t}, {count}, 31;"));
+    k.line(format!("and.b32 {seen}, {seen}, {t};"));
     k.line(format!("add.u32 {line}, {line}, {seen};"));
     for (i, sum) in finished.into_iter().enumerate() {
         if activate {
@@ -1095,6 +1191,9 @@ fn program(
         k.line(format!("and.b32 {t}, {pair}, {};", share - 1));
         k.line(format!("setp.eq.u32 {p}, {t}, 0;"));
         k.line(format!("setp.ge.and.u32 {p}, {token}, {own_token}, {p};"));
+        if cut.min_tokens < cut.tile[1] {
+            k.line(format!("setp.lt.and.u32 {p}, {token}, {count}, {p};"));
+        }
         k.line(format!("setp.ge.and.u32 {p}, {row}, {own_row}, {p};"));
         k.line(format!("@{p} st.global.f32 [{to}], {sum};"));
     }

@@ -12,9 +12,9 @@
 use super::super::super::{EngineError, MODEL, error};
 use crate::driver::{Arg, DeviceBuffer, DeviceView, LoadedKernel, ModuleMap};
 use crate::emitter::kernels::nemochonk::int8::{
-    COARSE_HUSHED, Int8Weights, coarse_bands, coarse_bands_grid, coarse_picks, coarse_picks_grid,
-    coarse_planes, coarse_planes_bytes, coarse_planes_grid, coarse_scan, coarse_scan_grid,
-    coarse_takes,
+    COARSE_HUSHED, COARSE_SCAN_GROUPS, Int8Weights, coarse_bands, coarse_bands_grid, coarse_picks,
+    coarse_picks_grid, coarse_planes, coarse_planes_bytes, coarse_planes_grid, coarse_scan_group,
+    coarse_scan_group_grid, coarse_takes,
 };
 use crate::engine::target_of;
 use std::sync::Arc;
@@ -45,7 +45,8 @@ pub(super) struct Proposals {
     bands: DeviceBuffer,
     scratch: DeviceBuffer,
     planes: Arc<LoadedKernel>,
-    scan: Arc<LoadedKernel>,
+    /// Coarse scans batched over `[1, 2, 4, 8]` readouts per block.
+    scans: [Arc<LoadedKernel>; 4],
     picks: Arc<LoadedKernel>,
     units: u32,
 }
@@ -73,7 +74,12 @@ impl Proposals {
             bands: card.alloc(BANDS)?,
             scratch: card.alloc(SCRATCH)?,
             planes: load(coarse_planes(target, SHAPE[1]))?,
-            scan: load(coarse_scan(target, SHAPE[1]))?,
+            scans: [
+                load(coarse_scan_group(target, SHAPE[1], COARSE_SCAN_GROUPS[0]))?,
+                load(coarse_scan_group(target, SHAPE[1], COARSE_SCAN_GROUPS[1]))?,
+                load(coarse_scan_group(target, SHAPE[1], COARSE_SCAN_GROUPS[2]))?,
+                load(coarse_scan_group(target, SHAPE[1], COARSE_SCAN_GROUPS[3]))?,
+            ],
             picks: load(coarse_picks(target, weights, SHAPE[1]))?,
             units: card.info().multiprocessors,
             matrix,
@@ -114,15 +120,25 @@ impl Proposals {
         let grid = coarse_planes_grid(SHAPE[1], own);
         let args = [readouts, &planes, &picks].map(Arg::View);
         self.planes.launch(&grid, &args, None).map_err(error)?;
-        let (grid, turns) = coarse_scan_grid([SHAPE[0], own], self.units);
+        let (idx, group) = match count {
+            1 => (0, 1),
+            2 => (1, 2),
+            3..=4 => (2, 4),
+            _ => (3, 8),
+        };
+        let (grid, turns) = coarse_scan_group_grid([SHAPE[0], own], self.units, group);
         let args = [
             Arg::Ptr(&self.bands),
             Arg::View(&planes),
             Arg::View(&lists),
             Arg::U32(SHAPE[0] / POOL as u32),
             Arg::U32(turns),
+            Arg::U32(own),
         ];
-        self.scan.launch(&grid, &args, None).map_err(error)?;
+        let len = if group == 1 { 5 } else { 6 };
+        self.scans[idx]
+            .launch(&grid, &args[..len], None)
+            .map_err(error)?;
         let launch = coarse_picks_grid(self.weights, SHAPE, own, self.units);
         let (grid, turns) = launch.ok_or("invalid Nano output matrix")?;
         let args = [

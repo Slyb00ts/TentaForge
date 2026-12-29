@@ -1297,6 +1297,24 @@ fn a_proposal_is_the_best_of_the_candidates_of_the_shared_definition() {
             args.extend([(rows / coarse_rows::POOL) as u32, turns].map(Arg::U32));
             program.launch(&grid, &args, None).unwrap();
         });
+        // Three readouts leave a partial group at every wider launch.
+        for width in [2, 4, 8] {
+            let program =
+                bench.load(&coarse_scan_group(bench.target, columns as u32, width).unwrap());
+            let (grid, turns) =
+                coarse_scan_group_grid([rows as u32, readouts as u32], units, width);
+            let together = bench.answer(listed.len(), |to| {
+                let mut args = vec![Arg::Ptr(&bands), Arg::Ptr(&planes), Arg::View(to)];
+                args.extend(
+                    [(rows / coarse_rows::POOL) as u32, turns, readouts as u32].map(Arg::U32),
+                );
+                program.launch(&grid, &args, None).unwrap();
+            });
+            assert!(
+                together == listed,
+                "{weights:?} candidates at width {width}"
+            );
+        }
         let words = |bytes: &[u8]| -> Vec<u32> {
             let words = bytes.as_chunks::<4>().0.iter();
             words.map(|word| u32::from_le_bytes(*word)).collect()

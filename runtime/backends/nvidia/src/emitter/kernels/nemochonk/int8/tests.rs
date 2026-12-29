@@ -18,6 +18,30 @@ pub(in super::super) mod definition;
 mod interpreter;
 
 const TARGETS: [Target; 3] = [Target::Sm86, Target::Sm89, Target::Sm121a];
+
+#[test]
+fn a_coarse_scan_covers_the_last_partial_group() {
+    let columns = 3072;
+    for target in TARGETS {
+        for width in COARSE_SCAN_GROUPS {
+            let kernel = coarse_scan_group(target, columns, width).unwrap();
+            let shared = kernel.descriptor.bounds.static_shared_bytes;
+            assert_eq!(
+                shared as usize,
+                width as usize * coarse_planes_bytes(columns)
+            );
+            for count in [1, width, width + 1, 13] {
+                let (launch, turns) = coarse_scan_group_grid([262_144, count], 48, width);
+                assert!(turns > 0);
+                assert_eq!(launch.grid[1], count.div_ceil(width));
+            }
+        }
+        for width in [0, 3, 16] {
+            assert!(coarse_scan_group(target, columns, width).is_err());
+        }
+    }
+}
+
 const TILES: [u32; 5] = [2, 4, 8, 16, 24];
 const ALL: [Int8Weights; 12] = [
     Int8Weights::Q8_0,

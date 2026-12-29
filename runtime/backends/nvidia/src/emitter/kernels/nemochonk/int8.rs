@@ -66,6 +66,8 @@ pub use walk::coarse::{
     coarse_planes, coarse_planes_bytes, coarse_planes_grid, coarse_scan, coarse_scan_grid,
     coarse_takes, head_shares, head_shares_grid,
 };
+#[cfg(any(test, target_os = "linux", target_os = "windows"))]
+pub(crate) use walk::coarse::{COARSE_SCAN_GROUPS, coarse_scan_group, coarse_scan_group_grid};
 pub use weights::Int8Weights;
 
 mod activate;

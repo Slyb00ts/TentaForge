@@ -601,6 +601,11 @@ impl NanoOperators {
         self.picks().map_or(0, CardPicks::short_rows)
     }
 
+    /// The scores of a single-row pass that ended with its record alone. No other pass ran since.
+    pub(super) fn score_row_late(&mut self) -> Result<(), EngineError> {
+        self.score()
+    }
+
     /// The scores of a pass that ended with its records alone. No other pass ran since.
     pub(super) fn score_rows_late(&mut self, pass: NanoTurn) -> Result<(), EngineError> {
         self.products.queue_scores_rows(pass)?;

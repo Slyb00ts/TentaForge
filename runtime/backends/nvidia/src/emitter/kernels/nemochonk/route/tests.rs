@@ -74,11 +74,11 @@ fn the_launches_are_those_of_any_choice() {
         assert_eq!(host, launches);
     }
     assert!(nano_expert_launches([((target, 8), up + 1), ((target, 8), down)], false, 1).is_none());
-    // over a turned bank a pick is three blocks of a tile
+    // over a turned bank a pick is six blocks of a tile
     let down = 1_671_168 * u64::from(EXPERTS);
     let banks = [((target, 8), up), ((target, 39), down)];
     let (strides, launches) = nano_expert_launches(banks, true, 2).unwrap();
-    assert_eq!((strides[1], launches[1].grid), (1_671_168, [3, 20, 1]));
+    assert_eq!((strides[1], launches[1].grid), (1_671_168, [6, 20, 1]));
     assert!(nano_expert_launches([banks[0], ((target, 8), down)], true, 2).is_none());
 }
 

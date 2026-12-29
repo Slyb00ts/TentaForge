@@ -11,7 +11,7 @@
 //! A value that a definition refuses raises a word of its row instead, which the caller reads at the end of its pass.
 //! Nothing that a raised row left behind may be used. The words of a launch follow each other in the order of its rows.
 
-use super::serial::{Add, Real, emit_serial_sum};
+use super::serial::{Add, Real};
 use super::{CACHE_BLOCK, RECORD, cached_value, nano_group};
 use crate::emitter::kernels::kv_e4m3::emit_e4m3_encode;
 use crate::emitter::{EmitError, KernelBuilder, PtxKernel, Reg, RegClass};
@@ -25,16 +25,23 @@ pub mod units;
 const PICKS: u32 = 2048;
 /// Index queries of a row, one for each of its four weights.
 const SCORED_QUERIES: usize = 4;
-/// Rows that one warp of [`index_scan`] scores together.
+/// Rows that one warp of [`index_scan`] scores together by default.
 const SCANNED: u32 = 8;
+/// Specialized row widths supported by [`index_scan_for`].
+pub(crate) const SCAN_WIDTHS: [u32; 4] = [1, 2, 4, 8];
+/// Warps per block of [`index_scan_for`]. Four warps fill every subpartition on SM 12.1.
+const SCAN_WARPS: u32 = 4;
 /// Positions that one warp of [`index_scan`] walks.
 const WALKED: u32 = 32;
+/// Warps per block of [`index_mean_wide`]. Four warps run all four starts of the exact FP64 sum concurrently.
+const MEAN_WARPS: u32 = 4;
 
 fn regs<const N: usize>(k: &mut KernelBuilder, class: RegClass) -> [Reg; N] {
     std::array::from_fn(|_| k.reg(class))
 }
 
 /// Raise the word where `bad` holds.
+/// Raise `bad` where any lane of the block saw a non-finite score.
 fn raise(k: &mut KernelBuilder, bad: Reg, raised: Reg) {
     let one = k.reg(RegClass::B32);
     k.line(format!("mov.b32 {one}, 1;"));
@@ -137,28 +144,29 @@ pub(crate) const FEW_INDEX_ROWS: u32 = 64;
 /// Values of its widest row.
 const WIDEST_INDEX_ROW: u32 = 3072;
 
-/// The launch of [`index_mean_wide`], a warp a row, for the few rows of a decode step. [`index_mean`] has a lane a row,
+/// The launch of [`index_mean_wide`], four warps a row, for the few rows of a decode step. [`index_mean`] has a lane a row,
 /// which is the better use of a card once the rows fill its warps.
 #[must_use]
 pub fn index_mean_wide_grid(rows: u32, width: u32) -> Option<LaunchConfig> {
     let fits = (1..=FEW_INDEX_ROWS).contains(&rows) && (128..=WIDEST_INDEX_ROW).contains(&width);
     (fits && width.is_multiple_of(128)).then_some(LaunchConfig {
         grid: [rows, 1, 1],
-        block: [32, 1, 1],
+        block: [32, MEAN_WARPS, 1],
         dynamic_shared_bytes: 0,
     })
 }
 
 /// The bits of [`index_mean`], for rows of at most [`WIDEST_INDEX_ROW`] values, a multiple of 128.
 ///
-/// All values of a row are multiples of the last place of its smallest one. Where their magnitudes together stay below
-/// 2^53 of these, no order of the binary64 sum rounds anything, so the lanes sum side by side. A row of a wider range is
-/// summed by one lane. The squares are a sum of [`emit_serial_sum`].
+/// Four warps split the row across the SM's four FP64 pipes: all four warps sum the values and compute
+/// the squared deviations in parallel, then each warp runs one of the four shifted starts of the exact
+/// serial variance sum simultaneously before lane 0 of warp 0 joins the 32 runs.
 /// # Errors
 /// Invalid PTX program.
+#[allow(clippy::too_many_lines)]
 pub fn index_mean_wide(target: Target) -> Result<PtxKernel, EmitError> {
     let mut k = KernelBuilder::new(target, "nano_index_mean_wide")?;
-    k.exact_block([32, 1, 1])?;
+    k.exact_block([32, MEAN_WARPS, 1])?;
     k.shared(8 * WIDEST_INDEX_ROW + Real::F64.table(), 0);
     for name in ["values", "spread"] {
         k.param(name, ArgKind::Ptr)?;
@@ -167,18 +175,22 @@ pub fn index_mean_wide(target: Target) -> Result<PtxKernel, EmitError> {
     let values = k.ld_param("values")?;
     let spread = k.ld_param("spread")?;
     let width = k.ld_param("width")?;
-    let [lane, row, tmp, left, low, bits, run] = regs(&mut k, RegClass::B32);
-    let [again, exact] = regs(&mut k, RegClass::Pred);
+    let [lane, warp, row, tmp, left, low, bits, run] = regs(&mut k, RegClass::B32);
+    let [again, exact, is_warp0, is_lead] = regs(&mut k, RegClass::Pred);
     let [at, own, held, step, table] = regs(&mut k, RegClass::B64);
     let [sum, mean, about, count] = regs(&mut k, RegClass::F64);
     let [size, all] = regs(&mut k, RegClass::F32);
     k.line(format!("mov.u32 {lane}, %tid.x;"));
+    k.line(format!("mov.u32 {warp}, %tid.y;"));
     k.line(format!("mov.u32 {row}, %ctaid.x;"));
+    k.line(format!("setp.eq.u32 {is_warp0}, {warp}, 0;"));
+    k.line(format!("setp.eq.u32 {is_lead}, {lane}, 0;"));
     k.line(format!("mul.lo.u32 {tmp}, {row}, {width};"));
     k.line(format!("mad.wide.u32 {values}, {tmp}, 4, {values};"));
     k.line(format!("mad.wide.u32 {spread}, {row}, {SPREAD}, {spread};"));
     k.line(format!("shr.u32 {run}, {width}, 5;"));
-    k.line(format!("mul.lo.u32 {tmp}, {lane}, {run};"));
+    // Thread `(lane, warp)` owns elements `lane * run + warp, lane * run + warp + 4, ...`.
+    k.line(format!("mad.lo.u32 {tmp}, {lane}, {run}, {warp};"));
     k.line(format!("mad.wide.u32 {own}, {tmp}, 4, {values};"));
     k.line(format!("cvt.rn.f64.u32 {count}, {width};"));
     k.line(format!("mov.u64 {held}, smem;"));
@@ -186,39 +198,30 @@ pub fn index_mean_wide(target: Target) -> Result<PtxKernel, EmitError> {
         "add.u64 {table}, {held}, {};",
         8 * WIDEST_INDEX_ROW
     ));
-    // `body` sees the `many` values from `from` on.
-    let read = |k: &mut KernelBuilder,
-                label: &str,
-                [from, many]: [Reg; 2],
-                body: &dyn Fn(&mut KernelBuilder, usize, Reg)| {
-        k.line(format!("mov.u64 {at}, {from};"));
-        k.line(format!("mov.u32 {left}, {many};"));
-        k.line(format!("{label}:"));
-        for (i, x) in load_four(k, at).into_iter().enumerate() {
-            body(k, i, x);
-        }
-        k.line(format!("add.u64 {at}, {at}, 16;"));
-        k.line(format!("sub.u32 {left}, {left}, 4;"));
-        k.line(format!("setp.ne.u32 {again}, {left}, 0;"));
-        k.line(format!("@{again} bra {label};"));
-    };
     let add = |k: &mut KernelBuilder, x: Reg| {
         let d = k.reg(RegClass::F64);
         k.line(format!("cvt.f64.f32 {d}, {x};"));
         k.line(format!("add.rn.f64 {sum}, {sum}, {d};"));
     };
-    // An empty sum is the negative zero. The smallest magnitude is found less one, so that a zero is never it.
+    // Phase 1: parallel sum across all 4 warps (128 threads).
     k.line(format!("mov.f64 {sum}, 0d8000000000000000;"));
     k.line(format!("mov.f32 {all}, 0f00000000;"));
     k.line(format!("mov.u32 {low}, 0xffffffff;"));
-    read(&mut k, "sum_run", [own, run], &|k, _, x| {
-        k.line(format!("abs.f32 {size}, {x};"));
-        k.line(format!("add.rn.f32 {all}, {all}, {size};"));
-        k.line(format!("mov.b32 {bits}, {size};"));
-        k.line(format!("sub.u32 {bits}, {bits}, 1;"));
-        k.line(format!("min.u32 {low}, {low}, {bits};"));
-        add(k, x);
-    });
+    k.line(format!("mov.u64 {at}, {own};"));
+    k.line(format!("mov.u32 {left}, {run};"));
+    k.line("sum_run:");
+    let x_one = k.reg(RegClass::F32);
+    k.line(format!("ld.global.f32 {x_one}, [{at}];"));
+    k.line(format!("abs.f32 {size}, {x_one};"));
+    k.line(format!("add.rn.f32 {all}, {all}, {size};"));
+    k.line(format!("mov.b32 {bits}, {size};"));
+    k.line(format!("sub.u32 {bits}, {bits}, 1;"));
+    k.line(format!("min.u32 {low}, {low}, {bits};"));
+    add(&mut k, x_one);
+    k.line(format!("add.u64 {at}, {at}, 16;"));
+    k.line(format!("sub.u32 {left}, {left}, 4;"));
+    k.line(format!("setp.ne.u32 {again}, {left}, 0;"));
+    k.line(format!("@{again} bra sum_run;"));
     for distance in [1, 2, 4, 8, 16] {
         let [a, b, c, d, e, f] = regs(&mut k, RegClass::B32);
         let other = k.reg(RegClass::F64);
@@ -235,8 +238,25 @@ pub fn index_mean_wide(target: Target) -> Result<PtxKernel, EmitError> {
         k.line(format!("mov.b64 {other}, {{{e}, {f}}};"));
         k.line(format!("add.rn.f64 {sum}, {sum}, {other};"));
     }
-    // Magnitudes below 2^(e - 126) in units of 2^(low - 150) have 53 bits while e is at most low + 29. One of these stays
-    // for the rounding of their sum. A subnormal value has the unit of the first binade.
+    // Combine the four warps through the start of `table` (64 bytes).
+    k.line(format!("mad.wide.u32 {step}, {warp}, 16, {table};"));
+    k.line(format!("@{is_lead} st.shared.f64 [{step}], {sum};"));
+    k.line(format!("@{is_lead} st.shared.f32 [{step}+8], {all};"));
+    k.line(format!("@{is_lead} st.shared.u32 [{step}+12], {low};"));
+    k.line("bar.sync 0;");
+    k.line(format!("ld.shared.f64 {sum}, [{table}];"));
+    k.line(format!("ld.shared.f32 {all}, [{table}+8];"));
+    k.line(format!("ld.shared.u32 {low}, [{table}+12];"));
+    for w in 1..MEAN_WARPS {
+        let other = k.reg(RegClass::F64);
+        k.line(format!("ld.shared.f64 {other}, [{table}+{}];", 16 * w));
+        k.line(format!("add.rn.f64 {sum}, {sum}, {other};"));
+        k.line(format!("ld.shared.f32 {size}, [{table}+{}];", 16 * w + 8));
+        k.line(format!("add.rn.f32 {all}, {all}, {size};"));
+        k.line(format!("ld.shared.u32 {bits}, [{table}+{}];", 16 * w + 12));
+        k.line(format!("min.u32 {low}, {low}, {bits};"));
+    }
+    // Exactness test (uniform across all four warps).
     k.line(format!("add.u32 {low}, {low}, 1;"));
     k.line(format!("shr.u32 {low}, {low}, 23;"));
     k.line(format!("max.u32 {low}, {low}, 1;"));
@@ -245,31 +265,114 @@ pub fn index_mean_wide(target: Target) -> Result<PtxKernel, EmitError> {
     k.line(format!("shr.u32 {bits}, {bits}, 23;"));
     k.line(format!("setp.le.u32 {exact}, {bits}, {low};"));
     k.line(format!("setp.ne.and.u32 {exact}, {bits}, 255, {exact};"));
-    k.line(format!("@{exact} bra summed;"));
+    k.line(format!("@{exact} bra.uni summed;"));
+    let root = k.reg(RegClass::Pred);
+    k.line(format!("and.pred {root}, {is_warp0}, {is_lead};"));
+    k.line(format!("@!{root} bra sum_wait;"));
     k.line(format!("mov.f64 {sum}, 0d8000000000000000;"));
-    read(&mut k, "sum_row", [values, width], &|k, _, x| add(k, x));
+    k.line(format!("mov.u64 {at}, {values};"));
+    k.line(format!("mov.u32 {left}, {width};"));
+    k.line("sum_row:");
+    for x in load_four(&mut k, at) {
+        add(&mut k, x);
+    }
+    k.line(format!("add.u64 {at}, {at}, 16;"));
+    k.line(format!("sub.u32 {left}, {left}, 4;"));
+    k.line(format!("setp.ne.u32 {again}, {left}, 0;"));
+    k.line(format!("@{again} bra sum_row;"));
+    k.line(format!("st.shared.f64 [{table}], {sum};"));
+    k.line("sum_wait:");
+    k.line("bar.sync 0;");
+    k.line(format!("ld.shared.f64 {sum}, [{table}];"));
     k.line("summed:");
     k.line(format!("div.rn.f64 {mean}, {sum}, {count};"));
-    // A lane has a column of the shared squares, so no two lanes ask one bank for two lines.
+    // Ensure all warps finished reading `table` before phase 2 writes per-warp `about` partials into it.
+    k.line("bar.sync 0;");
+
+    // Phase 2: all four warps compute `(x - mean)^2` and store into column-strided shared memory.
     k.line(format!("mov.f64 {about}, 0d0000000000000000;"));
-    k.line(format!("mad.wide.u32 {step}, {lane}, 8, {held};"));
-    read(&mut k, "square_run", [own, run], &|k, i, x| {
-        let d = k.reg(RegClass::F64);
-        k.line(format!("cvt.f64.f32 {d}, {x};"));
-        k.line(format!("sub.rn.f64 {d}, {d}, {mean};"));
-        k.line(format!("mul.rn.f64 {d}, {d}, {d};"));
-        k.line(format!("add.rn.f64 {about}, {about}, {d};"));
-        k.line(format!("st.shared.f64 [{step}+{}], {d};", 256 * i));
-        if i == 3 {
-            k.line(format!("add.u64 {step}, {step}, 1024;"));
-        }
-    });
-    // The first lane may read the squares of any other.
-    k.line("bar.warp.sync 0xffffffff;");
+    k.line(format!("mad.lo.u32 {tmp}, {warp}, 256, 0;"));
+    k.line(format!("mad.lo.u32 {tmp}, {lane}, 8, {tmp};"));
+    k.line(format!("mad.wide.u32 {step}, {tmp}, 1, {held};"));
+    k.line(format!("mov.u64 {at}, {own};"));
+    k.line(format!("mov.u32 {left}, {run};"));
+    k.line("square_run:");
+    let x_sq = k.reg(RegClass::F32);
+    let d_sq = k.reg(RegClass::F64);
+    k.line(format!("ld.global.f32 {x_sq}, [{at}];"));
+    k.line(format!("cvt.f64.f32 {d_sq}, {x_sq};"));
+    k.line(format!("sub.rn.f64 {d_sq}, {d_sq}, {mean};"));
+    k.line(format!("mul.rn.f64 {d_sq}, {d_sq}, {d_sq};"));
+    k.line(format!("add.rn.f64 {about}, {about}, {d_sq};"));
+    k.line(format!("st.shared.f64 [{step}], {d_sq};"));
+    k.line(format!("add.u64 {step}, {step}, 1024;"));
+    k.line(format!("add.u64 {at}, {at}, 16;"));
+    k.line(format!("sub.u32 {left}, {left}, 4;"));
+    k.line(format!("setp.ne.u32 {again}, {left}, 0;"));
+    k.line(format!("@{again} bra square_run;"));
+    // Combine each run's 4 partial sums in `table` (4 * 32 * 8 = 1024 bytes <= 1536).
+    k.line(format!("mad.lo.u32 {tmp}, {warp}, 32, {lane};"));
+    k.line(format!("mad.wide.u32 {step}, {tmp}, 8, {table};"));
+    k.line(format!("st.shared.f64 [{step}], {about};"));
+    k.line("bar.sync 0;");
+    k.line(format!("mad.wide.u32 {step}, {lane}, 8, {table};"));
+    k.line(format!("ld.shared.f64 {about}, [{step}];"));
+    for w in 1..MEAN_WARPS {
+        let part = k.reg(RegClass::F64);
+        k.line(format!("ld.shared.f64 {part}, [{step}+{}];", 256 * w));
+        k.line(format!("add.rn.f64 {about}, {about}, {part};"));
+    }
+
+    // Phase 3: prefix scan of `about` inside every warp, then each warp `w` runs start `low | w` in parallel.
+    let [follows, valid] = regs(&mut k, RegClass::Pred);
+    let [foot, end, room, start_low, start_top] = regs(&mut k, RegClass::B32);
+    let near = k.reg(RegClass::F64);
+    k.line(format!("mov.f64 {near}, {about};"));
+    for distance in [1, 2, 4, 8, 16] {
+        let [lo_w, hi_w, lo_m, hi_m] = regs(&mut k, RegClass::B32);
+        let below = k.reg(RegClass::F64);
+        k.line(format!("mov.b64 {{{lo_w}, {hi_w}}}, {near};"));
+        k.line(format!(
+            "shfl.sync.up.b32 {lo_m}, {lo_w}, {distance}, 0, 0xffffffff;"
+        ));
+        k.line(format!(
+            "shfl.sync.up.b32 {hi_m}, {hi_w}, {distance}, 0, 0xffffffff;"
+        ));
+        k.line(format!("mov.b64 {below}, {{{lo_m}, {hi_m}}};"));
+        k.line(format!("setp.ge.u32 {valid}, {lane}, {distance};"));
+        k.line(format!("@{valid} add.rn.f64 {near}, {near}, {below};"));
+    }
+    let [lo_w, hi_w, lo_m, hi_m] = regs(&mut k, RegClass::B32);
+    let below = k.reg(RegClass::F64);
+    k.line(format!("mov.b64 {{{lo_w}, {hi_w}}}, {near};"));
+    k.line(format!(
+        "shfl.sync.up.b32 {lo_m}, {lo_w}, 1, 0, 0xffffffff;"
+    ));
+    k.line(format!(
+        "shfl.sync.up.b32 {hi_m}, {hi_w}, 1, 0, 0xffffffff;"
+    ));
+    k.line(format!("mov.b64 {below}, {{{lo_m}, {hi_m}}};"));
+    k.line(format!("setp.ne.u32 {follows}, {lane}, 0;"));
+    k.line(format!("@!{follows} mov.f64 {below}, 0d0000000000000000;"));
+    k.line(format!("mov.b64 {{{start_low}, {start_top}}}, {below};"));
+    k.line(format!("and.b32 {start_low}, {start_low}, 0xfffffffc;"));
+    let binade: u32 = 1 << 20;
+    let drift: u32 = 4;
+    let found: u32 = 4 * 8 + 16;
+    k.line(format!("and.b32 {foot}, {start_top}, {};", !(binade - 1)));
+    k.line(format!("sub.s32 {room}, {start_top}, {foot};"));
+    k.line(format!("add.s32 {end}, {foot}, {binade};"));
+    k.line(format!("sub.s32 {tmp}, {end}, {start_top};"));
+    k.line(format!("min.s32 {room}, {room}, {tmp};"));
+    // Each warp runs ONE of the four starts (`start_low | warp`) concurrently!
+    let my_bits = k.reg(RegClass::B32);
+    let my_end = k.reg(RegClass::F64);
+    k.line(format!("or.b32 {my_bits}, {start_low}, {warp};"));
+    k.line(format!("mov.b64 {my_end}, {{{my_bits}, {start_top}}};"));
     let walk = |k: &mut KernelBuilder, name: &str, which: Reg, body: Add<'_>| {
-        let [from, left] = [k.reg(RegClass::B64), k.reg(RegClass::B32)];
+        let [from, left_w] = [k.reg(RegClass::B64), k.reg(RegClass::B32)];
         k.line(format!("mad.wide.u32 {from}, {which}, 8, {held};"));
-        k.line(format!("mov.u32 {left}, {run};"));
+        k.line(format!("mov.u32 {left_w}, {run};"));
         k.label(name)?;
         k.line(".pragma \"nounroll\";");
         let four: [Reg; 4] = regs(k, RegClass::F64);
@@ -280,25 +383,119 @@ pub fn index_mean_wide(target: Target) -> Result<PtxKernel, EmitError> {
             body(k, i, d);
         }
         k.line(format!("add.u64 {from}, {from}, 1024;"));
-        k.line(format!("sub.u32 {left}, {left}, 4;"));
-        k.line(format!("setp.ne.u32 {again}, {left}, 0;"));
+        k.line(format!("sub.u32 {left_w}, {left_w}, 4;"));
+        k.line(format!("setp.ne.u32 {again}, {left_w}, 0;"));
         k.line(format!("@{again} bra {name};"));
         Ok(())
     };
-    let var = emit_serial_sum(
-        &mut k,
-        Real::F64,
-        (lane, table),
-        about,
-        &walk,
-        "spread_found",
-    )?;
-    k.line(format!("div.rn.f64 {var}, {var}, {count};"));
+    walk(&mut k, "four_starts", lane, &|k, _, term| {
+        k.line(format!("add.rn.f64 {my_end}, {my_end}, {term};"));
+        let [lo_t, top_t] = regs(k, RegClass::B32);
+        k.line(format!("mov.b64 {{{lo_t}, {top_t}}}, {my_end};"));
+        k.line(format!("sub.s32 {tmp}, {top_t}, {end};"));
+        k.line(format!("abs.s32 {tmp}, {tmp};"));
+        k.line(format!("min.s32 {room}, {room}, {tmp};"));
+    })?;
+    let [lo_l, last_top] = regs(&mut k, RegClass::B32);
+    k.line(format!("mov.b64 {{{lo_l}, {last_top}}}, {my_end};"));
+    k.line(format!("add.s32 {end}, {end}, {binade};"));
+    k.line(format!("sub.s32 {tmp}, {end}, {last_top};"));
+    k.line(format!("min.s32 {room}, {room}, {tmp};"));
+    k.line(format!("sub.s32 {room}, {room}, {drift};"));
+    // Sync before writing `found` records into `table` (overwriting Phase 2's `about` partials).
+    k.line("bar.sync 0;");
+    k.line(format!("mad.wide.u32 {step}, {lane}, {found}, {table};"));
+    let my_slot = k.reg(RegClass::B64);
+    k.line(format!("mad.wide.u32 {my_slot}, {warp}, 8, {step};"));
+    k.line(format!("st.shared.f64 [{my_slot}], {my_end};"));
+    k.line(format!(
+        "@{is_warp0} st.shared.v4.b32 [{step}+32], {{{start_low}, {start_top}, {room}, {room}}};"
+    ));
+    k.line("bar.sync 0;");
+    k.line(format!("@!{is_warp0} bra spread_found;"));
+    k.line(format!("@{follows} bra spread_found;"));
+
+    // Lane 0 of warp 0 joins the 32 runs (identical to `serial::emit_serial_sum`).
+    let total = k.reg(RegClass::F64);
+    k.line(format!("mov.f64 {total}, {my_end};"));
+    let run_id = k.reg(RegClass::B32);
+    let ends: [Reg; 4] = regs(&mut k, RegClass::F64);
+    let ahead: [Reg; 4] = regs(&mut k, RegClass::F64);
+    let start_in: [Reg; 4] = regs(&mut k, RegClass::B32);
+    let ask = |k: &mut KernelBuilder, guard: &str| {
+        k.line(format!("add.u64 {step}, {step}, {found};"));
+        for (i, pair) in ahead.chunks(2).enumerate() {
+            k.line(format!(
+                "{guard}ld.shared.v2.f64 {{{}, {}}}, [{step}+{}];",
+                pair[0],
+                pair[1],
+                16 * i
+            ));
+        }
+        let [s0, s1, s2, s3] = start_in;
+        k.line(format!(
+            "{guard}ld.shared.v4.b32 {{{s0}, {s1}, {s2}, {s3}}}, [{step}+32];"
+        ));
+    };
+    k.line(format!("mov.u32 {run_id}, 1;"));
+    ask(&mut k, "");
+    k.label("next_run")?;
+    k.line(".pragma \"nounroll\";");
+    for (to, from) in ends.into_iter().zip(ahead) {
+        k.line(format!("mov.f64 {to}, {from};"));
+    }
+    for (to, from) in [start_low, start_top, room].into_iter().zip(start_in) {
+        k.line(format!("mov.b32 {to}, {from};"));
+    }
+    k.line(format!("setp.lt.u32 {valid}, {run_id}, 31;"));
+    ask(&mut k, &format!("@{valid} "));
+    let [t_bits, stands] = regs(&mut k, RegClass::B32);
+    k.line(format!("mov.b64 {{{t_bits}, {stands}}}, {total};"));
+    let [odd, upper] = [1, 2].map(|bit| {
+        let holds = k.reg(RegClass::Pred);
+        k.line(format!("and.b32 {tmp}, {t_bits}, {bit};"));
+        k.line(format!("setp.ne.u32 {holds}, {tmp}, 0;"));
+        holds
+    });
+    let [a, b, gained] = regs(&mut k, RegClass::F64);
+    for (to, [even, uneven], bit) in [
+        (a, [ends[0], ends[1]], odd),
+        (b, [ends[2], ends[3]], odd),
+        (gained, [a, b], upper),
+    ] {
+        k.line(format!("selp.f64 {to}, {uneven}, {even}, {bit};"));
+    }
+    k.line(format!("and.b32 {tmp}, {t_bits}, 3;"));
+    k.line(format!("or.b32 {start_low}, {start_low}, {tmp};"));
+    let near_run = k.reg(RegClass::F64);
+    k.line(format!("mov.b64 {near_run}, {{{start_low}, {start_top}}};"));
+    let apart = k.reg(RegClass::F64);
+    k.line(format!("sub.rn.f64 {apart}, {total}, {near_run};"));
+    let [_, n_top] = regs(&mut k, RegClass::B32);
+    k.line(format!("mov.b64 {{{tmp}, {n_top}}}, {near_run};"));
+    k.line(format!("sub.s32 {tmp}, {stands}, {n_top};"));
+    k.line(format!("abs.s32 {tmp}, {tmp};"));
+    k.line(format!("setp.gt.s32 {valid}, {tmp}, {room};"));
+    k.line(format!("@{valid} bra one_by_one;"));
+    k.line(format!("add.rn.f64 {total}, {gained}, {apart};"));
+    k.label("run_added")?;
+    k.line(format!("add.u32 {run_id}, {run_id}, 1;"));
+    k.line(format!("setp.ne.u32 {valid}, {run_id}, 32;"));
+    k.line(format!("@{valid} bra next_run;"));
+    k.line("bra serial_sum;");
+    k.label("one_by_one")?;
+    walk(&mut k, "terms", run_id, &|k, _, term| {
+        k.line(format!("add.rn.f64 {total}, {total}, {term};"));
+    })?;
+    k.line("bra run_added;");
+    k.label("serial_sum")?;
+
+    k.line(format!("div.rn.f64 {total}, {total}, {count};"));
     let least = 1e-6_f64.to_bits();
-    k.line(format!("add.rn.f64 {var}, {var}, 0d{least:016X};"));
-    k.line(format!("sqrt.rn.f64 {var}, {var};"));
+    k.line(format!("add.rn.f64 {total}, {total}, 0d{least:016X};"));
+    k.line(format!("sqrt.rn.f64 {total}, {total};"));
     k.line(format!("st.global.f64 [{spread}], {mean};"));
-    k.line(format!("st.global.f64 [{spread}+8], {var};"));
+    k.line(format!("st.global.f64 [{spread}+8], {total};"));
     k.label("spread_found")?;
     k.finish()
 }
@@ -443,27 +640,49 @@ pub fn cache_rows(target: Target) -> Result<PtxKernel, EmitError> {
 /// The launch of [`index_scan`] for `rows` rows over the first `visible` positions.
 #[must_use]
 pub fn index_scan_grid(rows: u32, visible: u32) -> Option<LaunchConfig> {
-    ((1..=1 << 20).contains(&visible) && (1..=1 << 16).contains(&rows)).then_some(LaunchConfig {
-        grid: [visible.div_ceil(WALKED), rows.div_ceil(SCANNED), 1],
-        block: [32, 1, 1],
+    index_scan_grid_for(rows, visible, SCANNED)
+}
+
+/// The launch of [`index_scan_for`] specialized to `scanned` rows per warp (`1`, `2`, `4`, or `8`).
+#[must_use]
+pub(crate) fn index_scan_grid_for(rows: u32, visible: u32, scanned: u32) -> Option<LaunchConfig> {
+    (SCAN_WIDTHS.contains(&scanned)
+        && (1..=1 << 20).contains(&visible)
+        && (1..=1 << 16).contains(&rows))
+    .then(|| LaunchConfig {
+        grid: [
+            visible.div_ceil(SCAN_WARPS * WALKED),
+            rows.div_ceil(scanned),
+            1,
+        ],
+        block: [32, SCAN_WARPS, 1],
         dynamic_shared_bytes: 0,
     })
 }
 
-/// Score normalized, unit-scale E4M3 index rows for the rows of one seat. Bind the index plane, whose blocks of
-/// [`CACHE_BLOCK`] rows lie `block` bytes apart, the FP32 queries `[rows,4,128]`, the signed FP32 weights `[rows,4]` and the
-/// scores `[rows,stride]`, behind which a scan over many positions leaves the tops of each row ([`tops::scored`]). `table` is the address of the seat's blocks in the order of its positions, or zero where the
-/// positions are the rows of the plane. A row may read only the scores of its own prefix. A dot that is not finite makes
-/// its score a NaN.
-///
-/// A dot is four products a lane and then the sum over the lanes, in halves. The rows meet inside those sums: where two
-/// rows wait for the same step, each half of the warp finishes one of them, so eight rows cost seven exchanges and not
-/// twenty-four.
+/// Score normalized, unit-scale E4M3 index rows for the rows of one seat, up to [`SCANNED`] rows a warp.
 /// # Errors
 /// Invalid PTX program.
 pub fn index_scan(target: Target) -> Result<PtxKernel, EmitError> {
-    let mut k = KernelBuilder::new(target, "nano_index_scan")?;
-    k.exact_block([32, 1, 1])?;
+    index_scan_for(target, SCANNED)
+}
+
+/// Specialized [`index_scan`] scoring `scanned` (`1`, `2`, `4`, or `8`) rows per warp in a four-warp block,
+/// batching four positions per iteration across whole cache blocks to saturate memory bandwidth.
+/// # Errors
+/// Invalid PTX program or unsupported `scanned`.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn index_scan_for(target: Target, scanned: u32) -> Result<PtxKernel, EmitError> {
+    if !SCAN_WIDTHS.contains(&scanned) {
+        return Err(EmitError::BadOperand("invalid Nano index scan width"));
+    }
+    let name = if scanned == SCANNED {
+        "nano_index_scan".to_owned()
+    } else {
+        format!("nano_index_scan_{scanned}")
+    };
+    let mut k = KernelBuilder::new(target, &name)?;
+    k.exact_block([32, SCAN_WARPS, 1])?;
     for name in ["index", "queries", "weights", "scores"] {
         k.param(name, ArgKind::Ptr)?;
     }
@@ -480,19 +699,25 @@ pub fn index_scan(target: Target) -> Result<PtxKernel, EmitError> {
     let stride = k.ld_param("stride")?;
     let block = k.ld_param("block")?;
     let table = k.ld_param("table")?;
-    let [lane, position, first, row, code, left, tmp] = regs(&mut k, RegClass::B32);
-    let [walked, group] = regs(&mut k, RegClass::B32);
+    let [lane, warp, position, first, row, left, tmp] = regs(&mut k, RegClass::B32);
+    let [group] = regs(&mut k, RegClass::B32);
     let [named, turns] = regs(&mut k, RegClass::Pred);
     let [skip, again, stores, finite] = regs(&mut k, RegClass::Pred);
     k.line(format!("mov.u32 {lane}, %tid.x;"));
+    k.line(format!("mov.u32 {warp}, %tid.y;"));
     k.line(format!("mov.u32 {position}, %ctaid.x;"));
+    k.line(format!(
+        "mad.lo.u32 {position}, {position}, {SCAN_WARPS}, {warp};"
+    ));
     k.line(format!("mul.lo.u32 {position}, {position}, {WALKED};"));
+    k.line(format!("setp.ge.u32 {skip}, {position}, {visible};"));
+    k.line(format!("@{skip} ret;"));
     k.line(format!("mov.u32 {first}, %ctaid.y;"));
-    k.line(format!("mul.lo.u32 {first}, {first}, {SCANNED};"));
+    k.line(format!("mul.lo.u32 {first}, {first}, {scanned};"));
     // Rows past the group's end multiply zeros, and no lane stores them.
     k.line(format!("mad.wide.u32 {queries}, {first}, 2048, {queries};"));
     k.line(format!("mad.wide.u32 {queries}, {lane}, 16, {queries};"));
-    let q: Vec<[[Reg; 4]; SCORED_QUERIES]> = (0..SCANNED)
+    let q: Vec<[[Reg; 4]; SCORED_QUERIES]> = (0..scanned)
         .map(|r| {
             k.line(format!("add.u32 {tmp}, {first}, {r};"));
             k.line(format!("setp.ge.u32 {skip}, {tmp}, {rows};"));
@@ -513,16 +738,26 @@ pub fn index_scan(target: Target) -> Result<PtxKernel, EmitError> {
             })
         })
         .collect();
-    // The row that a lane ends up with: its place is read off the halves it stood in.
-    let half: [Reg; 3] = regs(&mut k, RegClass::Pred);
+    // Row pairing halves (`row_bits` steps at 16, 8, 4), followed by two query pairing halves.
+    let row_bits = scanned.ilog2() as usize;
+    let row_steps: Vec<u32> = (0..row_bits).map(|i| 16 >> i).collect();
+    let half: Vec<Reg> = (0..row_bits).map(|_| k.reg(RegClass::Pred)).collect();
     k.line(format!("mov.u32 {row}, {first};"));
-    for (i, (half, step)) in half.iter().zip([16, 8, 4]).enumerate() {
+    for (i, (&half, &step)) in half.iter().zip(&row_steps).enumerate() {
         k.line(format!("and.b32 {tmp}, {lane}, {step};"));
         k.line(format!("setp.ne.u32 {half}, {tmp}, 0;"));
         k.line(format!("selp.b32 {tmp}, {}, 0, {half};", 1 << i));
         k.line(format!("add.u32 {row}, {row}, {tmp};"));
     }
-    k.line(format!("and.b32 {tmp}, {lane}, 3;"));
+    let q_step1 = 16 >> row_bits;
+    let q_step2 = 8 >> row_bits;
+    let [q_half1, q_half2] = regs(&mut k, RegClass::Pred);
+    k.line(format!("and.b32 {tmp}, {lane}, {q_step1};"));
+    k.line(format!("setp.ne.u32 {q_half1}, {tmp}, 0;"));
+    k.line(format!("and.b32 {tmp}, {lane}, {q_step2};"));
+    k.line(format!("setp.ne.u32 {q_half2}, {tmp}, 0;"));
+    let lane_mask = 2 * q_step1 - 1;
+    k.line(format!("and.b32 {tmp}, {lane}, {lane_mask};"));
     k.line(format!("setp.eq.u32 {stores}, {tmp}, 0;"));
     k.line(format!(
         "setp.lt.and.u32 {stores}, {row}, {rows}, {stores};"
@@ -554,17 +789,16 @@ pub fn index_scan(target: Target) -> Result<PtxKernel, EmitError> {
     ));
     k.line(format!("mad.wide.u32 {tops}, {tmp}, 4, {tops};"));
     let top = k.reg(RegClass::F32);
-    k.line(format!("mov.f32 {top}, 0fff7fffff;"));
     k.line(format!("sub.u32 {left}, {visible}, {position};"));
     k.line(format!("min.u32 {left}, {left}, {WALKED};"));
-    // The warp walks two blocks. The table has no entry for one behind the last position.
+    // The warp walks up to two blocks of `CACHE_BLOCK` (16) positions.
     k.line(format!(
         "shr.u32 {group}, {position}, {};",
         CACHE_BLOCK.ilog2()
     ));
     k.line(format!("setp.ne.u64 {named}, {table}, 0;"));
     k.line(format!("mad.wide.u32 {table}, {group}, 4, {table};"));
-    const _: () = assert!(WALKED == 2 * CACHE_BLOCK);
+    const _: () = assert!(WALKED == 2 * CACHE_BLOCK && CACHE_BLOCK == 16 && tops::TILE == 16);
     k.line(format!(
         "setp.gt.and.u32 {turns}, {left}, {CACHE_BLOCK}, {named};"
     ));
@@ -576,93 +810,149 @@ pub fn index_scan(target: Target) -> Result<PtxKernel, EmitError> {
         k.line(format!("mad.wide.u32 {at}, {id}, {block}, {index};"));
         at
     });
-    let [index, behind] = blocks;
-    k.line(format!("mov.u32 {walked}, 0;"));
-    k.line("next_position:");
-    k.line(format!("ld.global.u32 {code}, [{index}];"));
-    let keys: [Reg; 4] = std::array::from_fn(|i| {
-        let value = k.reg(RegClass::F32);
-        let byte = k.reg(RegClass::B32);
-        k.line(format!("bfe.s32 {byte}, {code}, {}, 8;", 8 * i));
-        cached_value(&mut k, value, byte);
-        value
-    });
-    let exchange = |k: &mut KernelBuilder, value: Reg, step: u32| {
-        let other = k.reg(RegClass::F32);
-        k.line(format!(
-            "shfl.sync.bfly.b32 {other}, {value}, {step}, 0x1f, 0xffffffff;"
-        ));
-        other
-    };
-    let dots: [Reg; SCORED_QUERIES] = std::array::from_fn(|query| {
-        let mut sums: Vec<Reg> = q
-            .iter()
-            .map(|row| {
-                let sum = k.reg(RegClass::F32);
-                k.line(format!("mul.rn.f32 {sum}, {}, {};", row[query][0], keys[0]));
-                for i in 1..4 {
-                    k.line(format!(
-                        "fma.rn.f32 {sum}, {}, {}, {sum};",
-                        row[query][i], keys[i]
-                    ));
-                }
-                sum
-            })
-            .collect();
-        for (half, step) in half.iter().zip([16, 8, 4]) {
-            sums = sums
-                .chunks(2)
-                .map(|pair| {
-                    // The upper half finishes the second row and gives its part of the first.
-                    let [kept, given] = regs(&mut k, RegClass::F32);
-                    k.line(format!(
-                        "selp.f32 {kept}, {}, {}, {half};",
-                        pair[1], pair[0]
-                    ));
-                    k.line(format!(
-                        "selp.f32 {given}, {}, {}, {half};",
-                        pair[0], pair[1]
-                    ));
-                    let other = exchange(&mut k, given, step);
-                    k.line(format!("add.rn.f32 {kept}, {kept}, {other};"));
-                    kept
+    let [cur, behind] = blocks;
+    // Prefetch the second cache block into L2 when this warp reaches it.
+    let has_second = k.reg(RegClass::Pred);
+    k.line(format!("setp.gt.u32 {has_second}, {left}, {CACHE_BLOCK};"));
+    if matches!(target, Target::Sm121a) {
+        for off in [0_u32, 512, 1024, 1536] {
+            k.line(format!(
+                "@{has_second} prefetch.global.L2 [{behind}+{off}];"
+            ));
+        }
+    }
+
+    let score_code = |k: &mut KernelBuilder, code: Reg, out_off: u32, top_reg: Option<Reg>| {
+        let keys: [Reg; 4] = std::array::from_fn(|i| {
+            let value = k.reg(RegClass::F32);
+            let byte = k.reg(RegClass::B32);
+            k.line(format!("bfe.s32 {byte}, {code}, {}, 8;", 8 * i));
+            cached_value(k, value, byte);
+            value
+        });
+        let exchange = |k: &mut KernelBuilder, value: Reg, step: u32| {
+            let other = k.reg(RegClass::F32);
+            k.line(format!(
+                "shfl.sync.bfly.b32 {other}, {value}, {step}, 0x1f, 0xffffffff;"
+            ));
+            other
+        };
+        let mut q_vals: [Reg; SCORED_QUERIES] = std::array::from_fn(|query| {
+            let mut sums: Vec<Reg> = q
+                .iter()
+                .map(|row| {
+                    let sum = k.reg(RegClass::F32);
+                    k.line(format!("mul.rn.f32 {sum}, {}, {};", row[query][0], keys[0]));
+                    for i in 1..4 {
+                        k.line(format!(
+                            "fma.rn.f32 {sum}, {}, {}, {sum};",
+                            row[query][i], keys[i]
+                        ));
+                    }
+                    sum
                 })
                 .collect();
+            for (&h, &step) in half.iter().zip(&row_steps) {
+                sums = sums
+                    .chunks(2)
+                    .map(|pair| {
+                        let [kept, given] = regs(k, RegClass::F32);
+                        k.line(format!("selp.f32 {kept}, {}, {}, {h};", pair[1], pair[0]));
+                        k.line(format!("selp.f32 {given}, {}, {}, {h};", pair[0], pair[1]));
+                        let other = exchange(k, given, step);
+                        k.line(format!("add.rn.f32 {kept}, {kept}, {other};"));
+                        kept
+                    })
+                    .collect();
+            }
+            sums[0]
+        });
+        // Pair (q0, q1) and (q2, q3) at `q_step1`, then pair those two at `q_step2`.
+        let pair_step = |k: &mut KernelBuilder, a: Reg, b: Reg, h: Reg, step: u32| -> Reg {
+            let [kept, given] = regs(k, RegClass::F32);
+            k.line(format!("selp.f32 {kept}, {b}, {a}, {h};"));
+            k.line(format!("selp.f32 {given}, {a}, {b}, {h};"));
+            let other = exchange(k, given, step);
+            k.line(format!("add.rn.f32 {kept}, {kept}, {other};"));
+            kept
+        };
+        let p0 = pair_step(k, q_vals[0], q_vals[1], q_half1, q_step1);
+        let p1 = pair_step(k, q_vals[2], q_vals[3], q_half1, q_step1);
+        let val = pair_step(k, p0, p1, q_half2, q_step2);
+        let mut step = q_step2 >> 1;
+        while step > 0 {
+            let other = exchange(k, val, step);
+            k.line(format!("add.rn.f32 {val}, {val}, {other};"));
+            step >>= 1;
         }
-        for step in [2, 1] {
-            let other = exchange(&mut k, sums[0], step);
-            k.line(format!("add.rn.f32 {}, {}, {other};", sums[0], sums[0]));
+        q_vals = [
+            val,
+            exchange(k, val, q_step1),
+            exchange(k, val, q_step2),
+            exchange(k, val, q_step1 | q_step2),
+        ];
+        let score = k.reg(RegClass::F32);
+        k.line(format!("mov.f32 {score}, 0f00000000;"));
+        for (dot, w) in q_vals.into_iter().zip(w) {
+            let value = k.reg(RegClass::F32);
+            k.line(format!("testp.finite.f32 {finite}, {dot};"));
+            k.line(format!("max.f32 {value}, {dot}, 0f00000000;"));
+            k.line(format!("@!{finite} mov.f32 {value}, 0f7fc00000;"));
+            k.line(format!("fma.rn.f32 {score}, {value}, {w}, {score};"));
         }
-        sums[0]
-    });
-    let score = k.reg(RegClass::F32);
-    k.line(format!("mov.f32 {score}, 0f00000000;"));
-    for (dot, w) in dots.into_iter().zip(w) {
-        let value = k.reg(RegClass::F32);
-        k.line(format!("testp.finite.f32 {finite}, {dot};"));
-        k.line(format!("max.f32 {value}, {dot}, 0f00000000;"));
-        k.line(format!("@!{finite} mov.f32 {value}, 0f7fc00000;"));
-        k.line(format!("fma.rn.f32 {score}, {value}, {w}, {score};"));
+        k.line(format!(
+            "@{stores} st.global.f32 [{scores}+{out_off}], {score};"
+        ));
+        if let Some(top_reg) = top_reg {
+            let value = tops::topped(k, score);
+            k.line(format!("max.NaN.f32 {top_reg}, {top_reg}, {value};"));
+        }
+    };
+
+    // Fast path: full blocks of `CACHE_BLOCK` (16) positions processed 4 at a time.
+    let [blk_done, chunk_left] = regs(&mut k, RegClass::B32);
+    let [full_ok] = regs(&mut k, RegClass::Pred);
+    k.line(format!("mov.u32 {blk_done}, 0;"));
+    k.line("full_block:");
+    k.line(format!("setp.lt.u32 {full_ok}, {left}, {CACHE_BLOCK};"));
+    k.line(format!("@{full_ok} bra.uni tail_check;"));
+    k.line(format!("mov.f32 {top}, 0fff7fffff;"));
+    k.line(format!("mov.u32 {chunk_left}, 4;"));
+    k.line("four_positions:");
+    k.line(".pragma \"nounroll\";");
+    let codes4: [Reg; 4] = regs(&mut k, RegClass::B32);
+    for (u, &code) in codes4.iter().enumerate() {
+        k.line(format!("ld.global.u32 {code}, [{cur}+{}];", 128 * u));
     }
-    k.line(format!("@{stores} st.global.f32 [{scores}], {score};"));
-    let value = tops::topped(&mut k, score);
-    k.line(format!("max.NaN.f32 {top}, {top}, {value};"));
-    k.line(format!("add.u64 {index}, {index}, 128;"));
-    k.line(format!("add.u32 {walked}, {walked}, 1;"));
-    // The largest score of a whole tile, behind its last one.
-    let [ends, tops_now] = regs(&mut k, RegClass::Pred);
-    k.line(format!("and.b32 {tmp}, {walked}, {};", tops::TILE - 1));
-    k.line(format!("setp.eq.u32 {ends}, {tmp}, 0;"));
-    k.line(format!("and.pred {tops_now}, {ends}, {tiled};"));
-    k.line(format!("@{tops_now} st.global.f32 [{tops}], {top};"));
-    k.line(format!("@{ends} add.u64 {tops}, {tops}, 4;"));
-    k.line(format!("@{ends} mov.f32 {top}, 0fff7fffff;"));
-    k.line(format!("setp.eq.u32 {turns}, {walked}, {CACHE_BLOCK};"));
-    k.line(format!("@{turns} mov.u64 {index}, {behind};"));
+    for (u, &code) in codes4.iter().enumerate() {
+        score_code(&mut k, code, 4 * u as u32, Some(top));
+    }
+    k.line(format!("add.u64 {cur}, {cur}, 512;"));
+    k.line(format!("add.u64 {scores}, {scores}, 16;"));
+    k.line(format!("sub.u32 {chunk_left}, {chunk_left}, 1;"));
+    k.line(format!("setp.ne.u32 {again}, {chunk_left}, 0;"));
+    k.line(format!("@{again} bra.uni four_positions;"));
+    k.line(format!("@{tiled} st.global.f32 [{tops}], {top};"));
+    k.line(format!("add.u64 {tops}, {tops}, 4;"));
+    k.line(format!("sub.u32 {left}, {left}, {CACHE_BLOCK};"));
+    k.line(format!("add.u32 {blk_done}, {blk_done}, 1;"));
+    k.line(format!("mov.u64 {cur}, {behind};"));
+    k.line(format!("setp.lt.u32 {again}, {blk_done}, 2;"));
+    k.line(format!("@{again} bra.uni full_block;"));
+
+    // Tail path: remaining 1..15 positions at the end of `visible` (never completes a 16-position top tile).
+    k.line("tail_check:");
+    k.line(format!("setp.eq.u32 {again}, {left}, 0;"));
+    k.line(format!("@{again} ret;"));
+    k.line("next_position:");
+    let code_one = k.reg(RegClass::B32);
+    k.line(format!("ld.global.u32 {code_one}, [{cur}];"));
+    score_code(&mut k, code_one, 0, None);
+    k.line(format!("add.u64 {cur}, {cur}, 128;"));
     k.line(format!("add.u64 {scores}, {scores}, 4;"));
     k.line(format!("sub.u32 {left}, {left}, 1;"));
     k.line(format!("setp.ne.u32 {again}, {left}, 0;"));
-    k.line(format!("@{again} bra next_position;"));
+    k.line(format!("@{again} bra.uni next_position;"));
     k.finish()
 }
 
@@ -795,6 +1085,409 @@ fn hold_digit(k: &mut KernelBuilder, pass: u32, need: Reg, held: Reg, [digit, ot
     k.line("bar.sync 0;");
 }
 
+/// Static shared-memory fast path for [`index_pick`] on GB10 (`visible <= 32,768`).
+/// Fits in 47,696 bytes (< 48 KB static shared memory, zero dynamic shared carveout):
+/// - Pass 1: 1-pass `floor(8*x)` histogram into 8 warp-private 1 KB tables (8x less atomic contention).
+/// - Pass 2: warp-ballot compact all `(key, u16 pos)` with `key >= floor` into shared memory (`<= 6,400`).
+/// - Pass 3: in-shared radix select over the compacted set with exact early exit on passes 1..=2.
+/// - Pass 4: bitset mark (`4 KB` larger + `4 KB` equal) and in-order scatter in at most 4 turns.
+///
+/// Falls back cleanly to `whole` on any non-finite score, bottom-bin floor, or `kept > SHORT_HELD`.
+const SHORT_MAX_VISIBLE: u32 = 32_768;
+const SHORT_THREADS: u32 = 256;
+const SHORT_UNDER_WAY: u32 = 4;
+const SHORT_WARP_BINS_AT: u32 = tops::DIGITS;
+const SHORT_LARGER_AT: u32 = tops::DIGITS;
+const SHORT_BITS_BYTES: u32 = SHORT_MAX_VISIBLE / 8;
+const SHORT_EQUAL_AT: u32 = SHORT_LARGER_AT + SHORT_BITS_BYTES;
+const SHORT_HELD_AT: u32 = SHORT_EQUAL_AT + SHORT_BITS_BYTES;
+const SHORT_KEYS_AT: u32 = SHORT_HELD_AT + 16;
+const SHORT_HELD: u32 = 6_400;
+const SHORT_POS_AT: u32 = SHORT_KEYS_AT + 4 * SHORT_HELD;
+const SHORT_SHARED: u32 = SHORT_POS_AT + 2 * SHORT_HELD;
+const _: () = assert!(
+    SHORT_SHARED <= 49_152
+        && 8 * 1024 <= 2 * SHORT_BITS_BYTES
+        && SHORT_MAX_VISIBLE <= u16::MAX as u32
+);
+
+fn fast_pick_short(
+    k: &mut KernelBuilder,
+    row: &tops::PickedRow,
+    whole: &str,
+) -> Result<(), EmitError> {
+    let tops::PickedRow {
+        thread,
+        lane,
+        warp,
+        smem,
+        visible,
+        scores,
+        table,
+        list,
+        ..
+    } = *row;
+    let [base, tmp, kept, need, held, floor_key, total] = regs(k, RegClass::B32);
+    let [at, key, below, ignored, zero, one] = regs(k, RegClass::B32);
+    let [test, bad, again] = regs(k, RegClass::Pred);
+    let floor = k.reg(RegClass::F32);
+
+    k.line(format!(
+        "setp.gt.u32 {test}, {visible}, {SHORT_MAX_VISIBLE};"
+    ));
+    k.line(format!("@{test} bra.uni {whole};"));
+
+    // Clear 8 warp-private 256-bin histograms (8,192 bytes = 8 words/thread) and fault word.
+    k.line(format!("mov.u32 {zero}, 0;"));
+    k.line(format!("mov.u32 {one}, 1;"));
+    k.line(format!("setp.ne.u32 {bad}, {thread}, {thread};"));
+    k.line(format!("setp.eq.u32 {test}, {thread}, 0;"));
+    k.line(format!("@{test} st.shared.u32 [{smem}+1068], {zero};"));
+    k.line(format!("mad.lo.u32 {at}, {thread}, 4, {smem};"));
+    for w in 0..8_u32 {
+        k.line(format!(
+            "st.shared.u32 [{at}+{}], {zero};",
+            SHORT_WARP_BINS_AT + w * 1024
+        ));
+    }
+    k.line("bar.sync 0;");
+
+    // Pass 1: 1-pass floor(8*score) histogram into warp-private tables (4 coalesced loads per turn).
+    let warp_base = k.reg(RegClass::B32);
+    k.line(format!("mad.lo.u32 {warp_base}, {warp}, 1024, {smem};"));
+    k.line(format!(
+        "add.u32 {warp_base}, {warp_base}, {SHORT_WARP_BINS_AT};"
+    ));
+    k.line(format!("mov.u32 {base}, 0;"));
+    k.label("short_sample")?;
+    let mut loaded = Vec::with_capacity(SHORT_UNDER_WAY as usize);
+    for i in 0..SHORT_UNDER_WAY {
+        let [own] = regs(k, RegClass::B32);
+        let from = k.reg(RegClass::B64);
+        let score = k.reg(RegClass::F32);
+        let there = k.reg(RegClass::Pred);
+        k.line(format!("add.u32 {own}, {base}, {thread};"));
+        if i > 0 {
+            k.line(format!("add.u32 {own}, {own}, {};", i * SHORT_THREADS));
+        }
+        k.line(format!("setp.lt.u32 {there}, {own}, {visible};"));
+        k.line(format!("mov.f32 {score}, 0f00000000;"));
+        k.line(format!("mad.wide.u32 {from}, {own}, 4, {scores};"));
+        k.line(format!("@{there} ld.global.f32 {score}, [{from}];"));
+        loaded.push((score, there));
+    }
+    for (score, there) in loaded {
+        let [bin, count] = regs(k, RegClass::B32);
+        let finite = k.reg(RegClass::Pred);
+        k.line(format!("testp.finite.f32 {finite}, {score};"));
+        k.line(format!("not.pred {finite}, {finite};"));
+        k.line(format!("and.pred {finite}, {finite}, {there};"));
+        k.line(format!("or.pred {bad}, {bad}, {finite};"));
+        k.line(format!("mul.rn.f32 {score}, {score}, 0f41000000;"));
+        k.line(format!("cvt.rmi.s32.f32 {bin}, {score};"));
+        k.line(format!("max.s32 {bin}, {bin}, -128;"));
+        k.line(format!("min.s32 {bin}, {bin}, 127;"));
+        k.line(format!("add.s32 {bin}, {bin}, 128;"));
+        k.line(format!("mad.lo.u32 {bin}, {bin}, 4, {warp_base};"));
+        k.line(format!(
+            "@{there} atom.shared.add.u32 {count}, [{bin}], {one};"
+        ));
+    }
+    k.line(format!(
+        "add.u32 {base}, {base}, {};",
+        SHORT_UNDER_WAY * SHORT_THREADS
+    ));
+    k.line(format!("setp.lt.u32 {again}, {base}, {visible};"));
+    k.line(format!("@{again} bra.uni short_sample;"));
+    k.line(format!(
+        "@{bad} atom.shared.or.b32 {ignored}, [{smem}+1068], {one};"
+    ));
+    k.line("bar.sync 0;");
+
+    // Fold the 8 warp histograms into smem[0..1024].
+    let sum = k.reg(RegClass::B32);
+    k.line(format!("mov.u32 {sum}, 0;"));
+    for w in 0..8_u32 {
+        k.line(format!(
+            "ld.shared.u32 {tmp}, [{at}+{}];",
+            SHORT_WARP_BINS_AT + w * 1024
+        ));
+        k.line(format!("add.u32 {sum}, {sum}, {tmp};"));
+    }
+    k.line(format!("st.shared.u32 [{at}], {sum};"));
+    k.line(format!("mov.u32 {need}, {PICKS};"));
+    let [bin, _] = digit_bounds(k, row, need, Some(kept));
+    k.line(format!("ld.shared.u32 {tmp}, [{smem}+1068];"));
+    k.line(format!("setp.ne.u32 {test}, {tmp}, 0;"));
+    k.line(format!("setp.eq.or.u32 {test}, {bin}, 0, {test};"));
+    k.line(format!(
+        "setp.gt.or.u32 {test}, {kept}, {SHORT_HELD}, {test};"
+    ));
+    k.line(format!("@{test} bra.uni {whole};"));
+
+    k.line(format!("add.s32 {bin}, {bin}, -128;"));
+    k.line(format!("cvt.rn.f32.s32 {floor}, {bin};"));
+    k.line(format!("mul.rn.f32 {floor}, {floor}, 0f3e000000;"));
+    ordered(k, floor, floor_key);
+
+    // Pass 2: compact all (key, u16 pos) with key >= floor_key into static shared memory.
+    k.line("bar.sync 0;");
+    k.line(format!("setp.eq.u32 {test}, {thread}, 0;"));
+    k.line(format!(
+        "@{test} st.shared.u32 [{smem}+{SHORT_HELD_AT}], {zero};"
+    ));
+    k.line("bar.sync 0;");
+    k.line(format!("mov.u32 {below}, %lanemask_lt;"));
+    k.line(format!("mov.u32 {base}, 0;"));
+    k.label("short_hold")?;
+    let mut read = Vec::with_capacity(SHORT_UNDER_WAY as usize);
+    for i in 0..SHORT_UNDER_WAY {
+        let [own] = regs(k, RegClass::B32);
+        let from = k.reg(RegClass::B64);
+        let score = k.reg(RegClass::F32);
+        let there = k.reg(RegClass::Pred);
+        k.line(format!("add.u32 {own}, {base}, {thread};"));
+        if i > 0 {
+            k.line(format!("add.u32 {own}, {own}, {};", i * SHORT_THREADS));
+        }
+        k.line(format!("setp.lt.u32 {there}, {own}, {visible};"));
+        k.line(format!("mov.f32 {score}, 0f00000000;"));
+        k.line(format!("mad.wide.u32 {from}, {own}, 4, {scores};"));
+        k.line(format!("@{there} ld.global.f32 {score}, [{from}];"));
+        read.push((own, score, there));
+    }
+    for (own, score, there) in read {
+        let [ballot, many, slot_base, place] = regs(k, RegClass::B32);
+        let [counts, first, fits] = regs(k, RegClass::Pred);
+        let short = k.reg(RegClass::B16);
+        ordered(k, score, key);
+        k.line(format!(
+            "setp.ge.and.u32 {counts}, {key}, {floor_key}, {there};"
+        ));
+        k.line(format!(
+            "vote.sync.ballot.b32 {ballot}, {counts}, 0xffffffff;"
+        ));
+        k.line(format!("popc.b32 {many}, {ballot};"));
+        k.line(format!("setp.eq.u32 {first}, {lane}, 0;"));
+        k.line(format!("mov.u32 {slot_base}, 0;"));
+        k.line(format!(
+            "@{first} atom.shared.add.u32 {slot_base}, [{smem}+{SHORT_HELD_AT}], {many};"
+        ));
+        k.line(format!(
+            "shfl.sync.idx.b32 {slot_base}, {slot_base}, 0, 0x1f, 0xffffffff;"
+        ));
+        k.line(format!("and.b32 {ballot}, {ballot}, {below};"));
+        k.line(format!("popc.b32 {place}, {ballot};"));
+        k.line(format!("add.u32 {place}, {place}, {slot_base};"));
+        k.line(format!(
+            "setp.lt.and.u32 {fits}, {place}, {SHORT_HELD}, {counts};"
+        ));
+        k.line(format!("mad.lo.u32 {tmp}, {place}, 4, {smem};"));
+        k.line(format!(
+            "@{fits} st.shared.u32 [{tmp}+{SHORT_KEYS_AT}], {key};"
+        ));
+        k.line(format!("mad.lo.u32 {tmp}, {place}, 2, {smem};"));
+        k.line(format!("cvt.u16.u32 {short}, {own};"));
+        k.line(format!(
+            "@{fits} st.shared.u16 [{tmp}+{SHORT_POS_AT}], {short};"
+        ));
+    }
+    k.line(format!(
+        "add.u32 {base}, {base}, {};",
+        SHORT_UNDER_WAY * SHORT_THREADS
+    ));
+    k.line(format!("setp.lt.u32 {again}, {base}, {visible};"));
+    k.line(format!("@{again} bra.uni short_hold;"));
+    k.line("bar.sync 0;");
+    k.line(format!("ld.shared.u32 {total}, [{smem}+{SHORT_HELD_AT}];"));
+    k.line(format!("setp.lt.u32 {test}, {total}, {PICKS};"));
+    k.line(format!(
+        "setp.gt.or.u32 {test}, {total}, {SHORT_HELD}, {test};"
+    ));
+    k.line(format!("@{test} bra.uni {whole};"));
+
+    // Pass 3: in-shared radix select over `total` keys, with exact early exit on passes 1..=2.
+    k.line(format!("mov.u32 {need}, {PICKS};"));
+    k.line(format!("mov.u32 {held}, 0;"));
+    for pass in 0..4_u32 {
+        clear_digits(k, thread, smem);
+        k.line(format!("mov.u32 {at}, {thread};"));
+        k.line(format!("setp.ge.u32 {test}, {at}, {total};"));
+        k.line(format!("@{test} bra short_held_{pass};"));
+        k.label(&format!("short_holds_{pass}"))?;
+        k.line(format!("mad.lo.u32 {tmp}, {at}, 4, {smem};"));
+        k.line(format!("ld.shared.u32 {key}, [{tmp}+{SHORT_KEYS_AT}];"));
+        count_digit(k, (key, held), pass, smem, None);
+        k.line(format!("add.u32 {at}, {at}, {SHORT_THREADS};"));
+        k.line(format!("setp.lt.u32 {again}, {at}, {total};"));
+        k.line(format!("@{again} bra short_holds_{pass};"));
+        k.label(&format!("short_held_{pass}"))?;
+        if (1..=2).contains(&pass) {
+            let through = k.reg(RegClass::B32);
+            let exact = k.reg(RegClass::Pred);
+            let bounds = digit_bounds(k, row, need, Some(through));
+            k.line(format!("setp.eq.u32 {exact}, {through}, {need};"));
+            hold_digit(k, pass, need, held, bounds);
+            k.line(format!("@{exact} bra.uni short_mark;"));
+        } else {
+            find_digit(k, row, pass, need, held);
+        }
+    }
+
+    // Pass 4: mark LARGER and EQUAL bitsets (reusing WARP_BINS space) and scatter in position order.
+    k.label("short_mark")?;
+    k.line("bar.sync 0;");
+    k.line(format!("mad.lo.u32 {at}, {thread}, 4, {smem};"));
+    for turn in 0..4_u32 {
+        let off = 4 * SHORT_THREADS * turn;
+        k.line(format!(
+            "st.shared.u32 [{at}+{}], {zero};",
+            SHORT_LARGER_AT + off
+        ));
+        k.line(format!(
+            "st.shared.u32 [{at}+{}], {zero};",
+            SHORT_EQUAL_AT + off
+        ));
+    }
+    k.line("bar.sync 0;");
+    k.line(format!("mov.u32 {at}, {thread};"));
+    k.line(format!("setp.ge.u32 {test}, {at}, {total};"));
+    k.line(format!("@{test} bra short_marked;"));
+    k.label("short_mark_loop")?;
+    {
+        let short = k.reg(RegClass::B16);
+        let [pos, bit, old] = regs(k, RegClass::B32);
+        let [larger, equal] = regs(k, RegClass::Pred);
+        k.line(format!("mad.lo.u32 {tmp}, {at}, 4, {smem};"));
+        k.line(format!("ld.shared.u32 {key}, [{tmp}+{SHORT_KEYS_AT}];"));
+        k.line(format!("mad.lo.u32 {tmp}, {at}, 2, {smem};"));
+        k.line(format!("ld.shared.u16 {short}, [{tmp}+{SHORT_POS_AT}];"));
+        k.line(format!("cvt.u32.u16 {pos}, {short};"));
+        k.line(format!("setp.gt.u32 {larger}, {key}, {held};"));
+        k.line(format!("setp.eq.u32 {equal}, {key}, {held};"));
+        k.line(format!("shr.u32 {tmp}, {pos}, 5;"));
+        k.line(format!("mad.lo.u32 {tmp}, {tmp}, 4, {smem};"));
+        k.line(format!("and.b32 {bit}, {pos}, 31;"));
+        k.line(format!("shl.b32 {bit}, {one}, {bit};"));
+        k.line(format!(
+            "@{larger} atom.shared.or.b32 {old}, [{tmp}+{SHORT_LARGER_AT}], {bit};"
+        ));
+        k.line(format!(
+            "@{equal} atom.shared.or.b32 {old}, [{tmp}+{SHORT_EQUAL_AT}], {bit};"
+        ));
+    }
+    k.line(format!("add.u32 {at}, {at}, {SHORT_THREADS};"));
+    k.line(format!("setp.lt.u32 {again}, {at}, {total};"));
+    k.line(format!("@{again} bra short_mark_loop;"));
+    k.label("short_marked")?;
+    k.line("bar.sync 0;");
+
+    // In-order scatter over `turns = ceil(visible / 8192)` (1..=4 turns).
+    let [turn, turns, bits, pos_base] = regs(k, RegClass::B32);
+    let own: [Reg; 2] = regs(k, RegClass::B32);
+    let done: [Reg; 2] = regs(k, RegClass::B32);
+    let [none, larger, taken] = regs(k, RegClass::Pred);
+    k.line(format!("add.u32 {turns}, {visible}, 8191;"));
+    k.line(format!("shr.u32 {turns}, {turns}, 13;"));
+    k.line(format!("mov.u32 {turn}, 0;"));
+    k.line(format!("mad.lo.u32 {at}, {thread}, 4, {smem};"));
+    k.line(format!("shl.b32 {pos_base}, {thread}, 5;"));
+    k.line(format!("mov.u32 {}, 0;", done[0]));
+    k.line(format!("mov.u32 {}, 0;", done[1]));
+    k.label("short_out_turn")?;
+    let mut before = [turn; 2];
+    for (i, (&word_reg, from_off)) in own
+        .iter()
+        .zip([SHORT_LARGER_AT, SHORT_EQUAL_AT])
+        .enumerate()
+    {
+        let [cnt, psum, all, other, w_at] = regs(k, RegClass::B32);
+        let follows = k.reg(RegClass::Pred);
+        k.line(format!("ld.shared.u32 {word_reg}, [{at}+{from_off}];"));
+        k.line(format!("popc.b32 {cnt}, {word_reg};"));
+        k.line(format!("mov.u32 {psum}, {cnt};"));
+        for distance in [1, 2, 4, 8, 16] {
+            k.line(format!(
+                "shfl.sync.up.b32 {other}, {psum}, {distance}, 0, 0xffffffff;"
+            ));
+            k.line(format!("setp.ge.u32 {follows}, {lane}, {distance};"));
+            k.line(format!("@{follows} add.u32 {psum}, {psum}, {other};"));
+        }
+        k.line(format!("mad.lo.u32 {w_at}, {warp}, 4, {smem};"));
+        k.line(format!("setp.eq.u32 {follows}, {lane}, 31;"));
+        k.line("bar.sync 0;");
+        k.line(format!("@{follows} st.shared.u32 [{w_at}+1024], {psum};"));
+        k.line("bar.sync 0;");
+        k.line(format!("sub.u32 {psum}, {psum}, {cnt};"));
+        k.line(format!("mov.u32 {all}, 0;"));
+        for b in 0..8_u32 {
+            k.line(format!("ld.shared.u32 {other}, [{smem}+{}];", 1024 + 4 * b));
+            k.line(format!("add.u32 {all}, {all}, {other};"));
+            k.line(format!("setp.gt.u32 {follows}, {warp}, {b};"));
+            k.line(format!("@{follows} add.u32 {psum}, {psum}, {other};"));
+        }
+        k.line("bar.sync 0;");
+        k.line(format!("add.u32 {psum}, {psum}, {};", done[i]));
+        k.line(format!("add.u32 {}, {}, {all};", done[i], done[i]));
+        before[i] = psum;
+    }
+    k.line(format!("or.b32 {bits}, {}, {};", own[0], own[1]));
+    k.line(format!("setp.eq.u32 {none}, {bits}, 0;"));
+    k.line(format!("@{none} bra short_out_empty;"));
+    k.label("short_out_bit")?;
+    {
+        let [turned, number, bit, place, rank, blk, id] = regs(k, RegClass::B32);
+        let addr = k.reg(RegClass::B64);
+        k.line(format!("brev.b32 {turned}, {bits};"));
+        k.line(format!("clz.b32 {number}, {turned};"));
+        k.line(format!("mov.u32 {bit}, 1;"));
+        k.line(format!("shl.b32 {bit}, {bit}, {number};"));
+        k.line(format!("xor.b32 {bits}, {bits}, {bit};"));
+        k.line(format!("and.b32 {bit}, {bit}, {};", own[0]));
+        k.line(format!("setp.ne.u32 {larger}, {bit}, 0;"));
+        k.line(format!("min.u32 {rank}, {}, {need};", before[1]));
+        k.line(format!("add.u32 {place}, {}, {rank};", before[0]));
+        k.line(format!(
+            "setp.lt.or.u32 {taken}, {}, {need}, {larger};",
+            before[1]
+        ));
+        k.line(format!(
+            "@{larger} add.u32 {}, {}, 1;",
+            before[0], before[0]
+        ));
+        k.line(format!(
+            "@!{larger} add.u32 {}, {}, 1;",
+            before[1], before[1]
+        ));
+        k.line(format!("add.u32 {number}, {number}, {pos_base};"));
+        k.line(format!("@!{taken} bra short_out_left;"));
+        k.line(format!("shr.u32 {blk}, {number}, {};", CACHE_BLOCK.ilog2()));
+        k.line(format!("mad.wide.u32 {addr}, {blk}, 4, {table};"));
+        k.line(format!("ld.global.u32 {id}, [{addr}];"));
+        k.line(format!(
+            "bfi.b32 {id}, {id}, {number}, {}, 28;",
+            CACHE_BLOCK.ilog2()
+        ));
+        k.line(format!("mad.wide.u32 {addr}, {place}, 4, {list};"));
+        k.line(format!("st.global.u32 [{addr}], {id};"));
+        k.label("short_out_left")?;
+        k.line(format!("setp.ne.u32 {none}, {bits}, 0;"));
+        k.line(format!("@{none} bra short_out_bit;"));
+    }
+    k.label("short_out_empty")?;
+    k.line("bar.sync 0;");
+    k.line(format!("add.u32 {at}, {at}, {};", 4 * SHORT_THREADS));
+    k.line(format!(
+        "add.u32 {pos_base}, {pos_base}, {};",
+        32 * SHORT_THREADS
+    ));
+    k.line(format!("add.u32 {turn}, {turn}, 1;"));
+    k.line(format!("setp.lt.u32 {again}, {turn}, {turns};"));
+    k.line(format!("@{again} bra.uni short_out_turn;"));
+    k.line("ret;");
+    Ok(())
+}
+
 /// The launch of [`index_pick`], or of [`long_index_pick`] where `long`, a block a row.
 #[must_use]
 pub fn index_pick_grid(rows: u32, long: bool) -> Option<LaunchConfig> {
@@ -840,6 +1533,8 @@ fn index_pick_of(target: Target, long: bool) -> Result<PtxKernel, EmitError> {
     // the scores that each warp counted stand there, and behind them the digit and the scores above it.
     if long {
         k.shared(0, tops::SHARED);
+    } else if target == Target::Sm121a {
+        k.shared(SHORT_SHARED, 0);
     } else {
         k.shared(tops::DIGITS, 0);
     }
@@ -892,6 +1587,9 @@ fn index_pick_of(target: Target, long: bool) -> Result<PtxKernel, EmitError> {
     };
     if long {
         tops::pick(&mut k, &of_row, "whole")?;
+        k.label("whole")?;
+    } else if target == Target::Sm121a {
+        fast_pick_short(&mut k, &of_row, "whole")?;
         k.label("whole")?;
     }
     // Each warp owns a run of whole lines, and its lanes walk them side by side.

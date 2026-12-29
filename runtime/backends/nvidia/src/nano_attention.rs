@@ -14,8 +14,8 @@ use crate::emitter::kernels::nemochonk::sparse::partial::whole::{
 use crate::emitter::kernels::nemochonk::sparse::tops::{first_top, scored, tiled};
 use crate::emitter::kernels::nemochonk::sparse::units::{index_units, index_units_grid};
 use crate::emitter::kernels::nemochonk::sparse::{
-    cache_rows, cache_rows_grid, fold, fold_grid, index_pick, index_pick_grid, index_scan,
-    index_scan_grid, long_index_pick,
+    SCAN_WIDTHS, cache_rows, cache_rows_grid, fold, fold_grid, index_pick, index_pick_grid,
+    index_scan_for, index_scan_grid_for, long_index_pick,
 };
 use crate::emitter::kernels::nemochonk::{CACHE_BLOCK, nano_partial, nano_partial_grid};
 use crate::emitter::{EmitError, PtxKernel};
@@ -455,7 +455,8 @@ pub(crate) fn work_parts(shape: AttentionShape) -> [usize; 2] {
 
 struct Programs {
     store: Arc<LoadedKernel>,
-    scan: Arc<LoadedKernel>,
+    /// Specialized index scans for `[1, 2, 4, 8]` rows per warp.
+    scans: [Arc<LoadedKernel>; 4],
     /// The picks of rows that all see few positions, and of any rows, for the same bits.
     picks: [Arc<LoadedKernel>; 2],
     /// A few rows: the records of their tiles, and their folds.
@@ -608,10 +609,23 @@ impl SeatAttention {
             return Err(invalid());
         }
         work.view(0, at.answers)?.fill(0)?;
+        let load_scan = |scanned: u32| {
+            let kernel =
+                index_scan_for(target, scanned).map_err(|e| EngineError(format!("{e:?}")))?;
+            modules
+                .load(card, &kernel.descriptor, &kernel.image)
+                .map_err(error)
+        };
+        let scans = [
+            load_scan(SCAN_WIDTHS[0])?,
+            load_scan(SCAN_WIDTHS[1])?,
+            load_scan(SCAN_WIDTHS[2])?,
+            load_scan(SCAN_WIDTHS[3])?,
+        ];
         Ok(Self {
             programs: Programs {
                 store: load(cache_rows)?,
-                scan: load(index_scan)?,
+                scans,
                 picks: [load(index_pick)?, load(long_index_pick)?],
                 few: [load(|target| nano_partial(target, false))?, load(fold)?],
                 rows: [load(nano_row_scores)?, load(nano_row_sums)?],
@@ -950,7 +964,18 @@ impl SeatAttention {
             let table = self.work.view(table, self.at.table)?.address();
             let [rows, visible, stride] = [rows, scan.visible, stride].map(|n| n as u32);
             let (program, grid) = match (self.order, &self.programs.units) {
-                (RowOrder::Tiles, _) => (&self.programs.scan, index_scan_grid(rows, visible)),
+                (RowOrder::Tiles, _) => {
+                    let (idx, scanned) = match rows {
+                        1 => (0, 1),
+                        2 => (1, 2),
+                        3..=4 => (2, 4),
+                        _ => (3, 8),
+                    };
+                    (
+                        &self.programs.scans[idx],
+                        index_scan_grid_for(rows, visible, scanned),
+                    )
+                }
                 (RowOrder::Units, Some([_, scores])) => {
                     let target = self.programs.target;
                     (scores, index_units_grid(target, rows, visible))

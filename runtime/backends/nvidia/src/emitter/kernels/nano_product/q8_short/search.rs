@@ -37,12 +37,29 @@ pub(crate) fn screen(target: Target, rows: usize) -> Result<PtxKernel, EmitError
         k.line(format!("mov.b32 {sum}, 0;"));
     }
     let left = k.reg(B32);
-    let more = k.reg(Pred);
+    let [more, pf] = regs(&mut k, Pred);
     k.line(format!("mov.u32 {left}, {BLOCKS};"));
-    k.label("screen_pair")?;
-    for g in 0..2 {
-        let word = k.reg(B32);
+    k.label("screen_quad")?;
+    const GROUP: usize = 4;
+    let words: [Reg; GROUP] = regs(&mut k, B32);
+    let scale_words: [[Reg; 4]; GROUP] = std::array::from_fn(|_| regs(&mut k, B32));
+    k.line(format!("setp.gt.u32 {pf}, {left}, {GROUP};"));
+    for g in 0..GROUP {
+        let word = words[g];
         k.line(format!("ld.global.b32 {word}, [{from}+{}];", 128 * g));
+        let [s0, s1, s2, s3] = scale_words[g];
+        k.line(format!(
+            "ld.global.v4.b32 {{{s0}, {s1}, {s2}, {s3}}}, [{scales}+{}];",
+            2 * TILE * g
+        ));
+        if matches!(target, Target::Sm121a) {
+            k.line(format!(
+                "@{pf} prefetch.global.L2 [{from}+{}];",
+                128 * (GROUP + g)
+            ));
+        }
+    }
+    for g in 0..GROUP {
         let input: Vec<_> = (0..rows)
             .map(|i| {
                 let v = k.reg(F32);
@@ -54,12 +71,12 @@ pub(crate) fn screen(target: Target, rows: usize) -> Result<PtxKernel, EmitError
             })
             .collect();
         let halves: [Reg; TILE] = regs(&mut k, B16);
-        for (i, h) in halves.iter().enumerate() {
-            k.line(format!(
-                "ld.global.b16 {h}, [{scales}+{}];",
-                2 * (TILE * g + i)
-            ));
+        for pair in 0..4 {
+            let [h0, h1] = [halves[2 * pair], halves[2 * pair + 1]];
+            let sw = scale_words[g][pair];
+            k.line(format!("mov.b32 {{{h0}, {h1}}}, {sw};"));
         }
+        let word = words[g];
         for (i, h) in halves.into_iter().enumerate() {
             let code = centre(&mut k, word, 4 * i);
             let weight = k.reg(F32);
@@ -71,12 +88,16 @@ pub(crate) fn screen(target: Target, rows: usize) -> Result<PtxKernel, EmitError
             }
         }
     }
-    for (ptr, step) in [(from, 256), (x, 256), (scales, TILE * 4)] {
+    for (ptr, step) in [
+        (from, 128 * GROUP),
+        (x, 128 * GROUP),
+        (scales, 2 * TILE * GROUP),
+    ] {
         k.line(format!("add.u64 {ptr}, {ptr}, {step};"));
     }
-    k.line(format!("sub.u32 {left}, {left}, 2;"));
+    k.line(format!("sub.u32 {left}, {left}, {GROUP};"));
     k.line(format!("setp.ne.u32 {more}, {left}, 0;"));
-    k.line(format!("@{more} bra screen_pair;"));
+    k.line(format!("@{more} bra screen_quad;"));
     let mask = at(&mut k, brief, BOUNDS, tile, 4 * TILE);
     for (t, acc) in sums.into_iter().enumerate() {
         let out = at(&mut k, work, t * ROWS * 4, tile, 4 * TILE);

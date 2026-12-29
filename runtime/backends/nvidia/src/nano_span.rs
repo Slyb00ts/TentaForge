@@ -1083,7 +1083,7 @@ impl NanoSpan {
         };
         // the groups of several stages lie one behind another, so one stage alone can come back to its call
         let short = match &sessions[..] {
-            [whole] => whole.short_rows(),
+            [whole] => whole.short_rows().min(GROUP_ROWS),
             _ => 0,
         };
         let least = |of: fn(&NanoSession) -> usize| sessions.iter().map(of).min().unwrap_or(0);
@@ -1587,6 +1587,9 @@ impl NanoSpan {
         self.late.leave();
         let shared = Arc::clone(self.shared()?);
         self.end_prompts(&rows.iter().map(|row| row.seat).collect::<Vec<_>>())?;
+        // Only a synchronous step offers these scores later. A short pass
+        // fits in one group on a single stage and can score its last rows again.
+        let keep = keep && self.late.keeps(rows.len());
         let earlier = (round + 1) % ROUNDS;
         let before = self.rounds[earlier].as_ref();
         let source = |row: &SpanRow| match row.token {
@@ -1781,7 +1784,6 @@ impl NanoSpan {
                 rows: round.rows.clone(),
                 places: round.places.clone(),
             };
-            *self.late.pending() = 0;
         }
         self.collect(0)
     }
@@ -2330,6 +2332,13 @@ mod tests {
     /// up to the second's slices, each target from one reading. A machine with fewer cards runs the spans that it has cards
     /// for.
     fn sliced_targets(ends: &[(&[usize], usize)]) -> Vec<NanoSpan> {
+        targets_with_copies(ends, crate::nano_arena::NanoCopies::default())
+    }
+
+    fn targets_with_copies(
+        ends: &[(&[usize], usize)],
+        copies: crate::nano_arena::NanoCopies,
+    ) -> Vec<NanoSpan> {
         use crate::nano_arena::tests::retained_target;
         use crate::nano_arena::{NanoSeatPlan, NanoTargetUpload};
         use tenta_execution_artifact as artifact;
@@ -2367,8 +2376,9 @@ mod tests {
                 let free: Vec<_> = cards.iter().map(|c| c.free_memory().unwrap()).collect();
                 let plan = NanoSeatPlan {
                     coded_prompt: true,
-                    coded_turns: true,
-                    copies: crate::nano_arena::NanoCopies::default(),
+                    // The serving plan only turns banks for exact decode inputs.
+                    coded_turns: !copies.turned,
+                    copies,
                     tries: true,
                     ends: Some(ends.to_vec()),
                     slices,
@@ -2452,6 +2462,42 @@ mod tests {
             ends.extend(streams.unwrap().pop());
         }
         ends
+    }
+
+    /// Ask for one row's scores after a greedy step, then repeat the same
+    /// step with eager scoring. The screen must leave both the winning
+    /// record and every score unchanged, even after a refused step.
+    #[test]
+    #[ignore = "opens one GB10 and reads the whole Nano MXFP4 target"]
+    fn a_single_step_can_supply_the_same_scores_later() {
+        let copies = crate::nano_arena::NanoCopies {
+            turned: true,
+            spans: true,
+        };
+        let mut spans = targets_with_copies(&[(&[MODEL.layers], 1)], copies);
+        let span = &mut spans[0];
+        start(span);
+        let first = row(span, 0);
+        let delayed = span.step(&[first]).unwrap();
+        assert_eq!(*span.late.pending(), 1);
+        assert!(span.step(&[first]).is_err());
+        assert_eq!(*span.late.pending(), 1);
+        let bits = |span: &NanoSpan| {
+            let scores = span.scores(0).unwrap();
+            assert!(scores.iter().any(|score| score.is_finite()));
+            scores.into_iter().map(f32::to_bits).collect::<Vec<_>>()
+        };
+        let scores = bits(span);
+        assert_eq!(*span.late.pending(), 0);
+        assert!(scores == bits(span));
+        span.reset(0).unwrap();
+        let eager = span.step(&[row(span, 0)]).unwrap();
+        assert_eq!(*span.late.pending(), 0);
+        let all = bits(span);
+        let at = delayed[0][0] as usize;
+        assert_eq!(scores[at], delayed[0][2]);
+        assert_eq!(eager, delayed);
+        assert!(scores == all);
     }
 
     /// Every seat on its own, one after the other, nothing cut.
