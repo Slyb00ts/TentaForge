@@ -284,11 +284,15 @@ pub fn drafter_buffer_sizes(
     let draft_rows = DRAFT_REQUESTS * block;
     let rings = ring_count(shape, seats);
     let appended = rows.max(draft_rows);
-    let seats_table = draft_contexts::geometry_blocks(window, 1) * 4;
+    let row_entries = draft_contexts::geometry_blocks(window, 1)
+        + tenta_cache::capacity::BlockTable::SLACK_ENTRIES;
     let mut sizes = Vec::new();
     if !contexts_in_p {
+        let whole = b
+            .arena
+            .min(context_reservation(seats, window, shape.kv_width()));
         for window in &shape.windows {
-            let arena = arena_reserved(shape, b.arena, window.is_some().then_some(rings)) as u64;
+            let arena = arena_reserved(shape, whole, window.is_some().then_some(rings)) as u64;
             sizes.extend([arena, arena]);
         }
     }
@@ -362,9 +366,8 @@ pub fn drafter_buffer_sizes(
     if let Some(token) = products.token_rows(shape, appended) {
         sizes.extend(token_bytes(token).map(|bytes| bytes as u64));
     }
-    // the block table: a row of every seat's entries and one of every ring's (priced a row here: at most the pool's
-    // blocks over the seats, `seats_table` a row; [`drafter_device_bytes`] counts the rows)
-    sizes.push(seats_table as u64);
+    // One row including the slack entry. [`drafter_allocations`] counts all seat and ring rows.
+    sizes.push((row_entries * 4) as u64);
     sizes
 }
 
@@ -464,6 +467,45 @@ pub(crate) fn drafter_allocations(
     }
     sizes.push(layout.device_bytes() as u64);
     Ok(sizes)
+}
+
+/// Virtual address space for one full layer's keys or values. The target can join
+/// the ledger after the drafter attaches, so reserve the reach of
+/// [`DraftContexts::size_by_need`] including the block read past the pool.
+/// This reservation does not map memory.
+fn context_reservation(seats: usize, window: usize, kv_width: usize) -> usize {
+    let blocks = draft_contexts::geometry_blocks(window, seats.max(1))
+        .min(draft_contexts::DRAFT_POOL_MOST_BLOCKS);
+    draft_contexts::extent_bytes(kv_width, blocks + 1)
+}
+
+/// Switch an idle drafter to the target's ledger before releasing any maps.
+/// Even a drafter with only sliding layers needs the logical table for
+/// `plan_append` and `can_draft`. The table's row stride and the rings' offsets
+/// depend on the served geometry, independent of how many blocks it may issue.
+fn prepare_context_backing(contexts: &mut DraftContexts, ledgered: bool) -> R<()> {
+    if (0..contexts.seats()).any(|seat| contexts.held(seat).is_some())
+        || contexts.ring_held_extents() != (0, 0)
+    {
+        return Err(refused(
+            "a drafter with a held context cannot change its backing",
+        ));
+    }
+    if !ledgered {
+        // Only a new drafter can attach without a ledger. Never turn the
+        // enlarged logical pool into an unbudgeted physical allocation.
+        if contexts.extent_blocks().is_some() {
+            return Err(refused("a ledger-backed drafter cannot map its whole pool"));
+        }
+        return Ok(());
+    }
+    // A published table block also refuses the resize before any change.
+    contexts.size_by_need().map_err(fail)?;
+    contexts
+        .back_in_extents(CONTEXT_EXTENT_BLOCKS)
+        .map_err(fail)?;
+    let rings: Vec<usize> = (0..contexts.ring_pool_extents()).collect();
+    contexts.ring_given_back(&rings).map_err(fail)
 }
 
 /// **An arena's reservation**: a full layer's keys (or values) over the pool (`arena` bytes), a sliding layer's over its
@@ -1073,11 +1115,12 @@ impl LayeredDrafter {
         // (each arena reserved whole and backed by none: [`Self::draw_contexts_on`] maps it; a sliding layer's at the
         // rings' size)
         let extent_bytes = context_extent_bytes(kv);
+        let full = context_reservation(seats, window, kv);
         let windowed: Vec<bool> = shape.windows.iter().map(Option::is_some).collect();
         let mut arenas = Vec::with_capacity(2 * shape.layers);
         for _ in 0..2 {
             for &sliding in &windowed {
-                let reserved = arena_reserved(shape, shared.arena, sliding.then_some(rings));
+                let reserved = arena_reserved(shape, full, sliding.then_some(rings));
                 arenas.push(
                     card.reserve_growable(reserved, extent_bytes)
                         .map_err(fail)?,
@@ -1258,19 +1301,13 @@ impl LayeredDrafter {
                 "a drafter whose appends wait draws its contexts on another budget",
             ));
         }
+        prepare_context_backing(&mut self.contexts, account.is_some())?;
         // the slots past the first are mapped again below, or by the passes that take them
         let past_the_first = self.slot_stride * (DEFERRED_PROMPT_PASSES - 1);
         self.slot_region
             .unmap(self.slot_stride, past_the_first)
             .map_err(fail)?;
         self.packing = None;
-        if account.is_some() {
-            self.contexts
-                .back_in_extents(CONTEXT_EXTENT_BLOCKS)
-                .map_err(fail)?;
-            let rings: Vec<usize> = (0..self.contexts.ring_pool_extents()).collect();
-            self.contexts.ring_given_back(&rings).map_err(fail)?;
-        }
         self.unmap_extents(0..self.slots(false), false);
         self.unmap_extents(0..self.slots(true), true);
         self.whole_pool.clear();
@@ -1310,15 +1347,20 @@ impl LayeredDrafter {
     /// **The extents mapped with pool extent `extent`**: itself, and with the pool's last the extent past it where the block
     /// past the pool begins one of its own.
     fn extent_span(&self, extent: usize) -> std::ops::Range<usize> {
-        let past = self
-            .contexts
-            .arena_extents(CONTEXT_EXTENT_BLOCKS)
-            .min(self.slots(false));
         if extent + 1 == self.contexts.pool_extents() {
-            extent..past.max(extent + 1)
+            extent..self.contexts.arena_extents(CONTEXT_EXTENT_BLOCKS)
         } else {
             extent..extent + 1
         }
+    }
+
+    /// The last pool extent also backs the block immediately past the pool.
+    /// Include its physical extent on both the promise and the return path.
+    fn pool_span_bytes(&self, first: usize, end: usize) -> u64 {
+        if first >= end {
+            return 0;
+        }
+        (self.extent_span(end - 1).end - first) as u64 * self.extent_charge(false)
     }
 
     /// Maps pool extent `extent` and what goes with it ([`Self::extent_span`]); none where one refuses.
@@ -1555,21 +1597,20 @@ impl LayeredDrafter {
     /// ([`Self::extent_span`]). Zero for a pool mapped whole.
     pub(crate) fn record_bytes_wanted(&self, promised: &[usize]) -> u64 {
         let wanted = self.contexts.promised_extents(promised.iter().copied());
-        let extents: usize = (self.contexts.backed_extents()..wanted)
-            .map(|extent| self.extent_span(extent).len())
-            .sum();
+        let pool = self.pool_span_bytes(self.contexts.backed_extents(), wanted);
         let rings = self
             .contexts
             .ring_promised_extents(promised.iter().copied())
             .saturating_sub(self.contexts.ring_backed_extents());
-        extents as u64 * self.extent_charge(false) + rings as u64 * self.extent_charge(true)
+        pool + rings as u64 * self.extent_charge(true)
     }
 
     /// **The bytes of `P` a room road's give takes back**: the backed extents no block or ring holds, and the prompt slots
     /// past the first no cut pass holds, a slot that waiting appends read among them (the give queues them first: a
     /// request's last appends wait past its end, and the slots they pin are the room a next request is promised from).
     pub(crate) fn spare_context_bytes(&self) -> u64 {
-        self.contexts.spare_extents(0) as u64 * self.extent_charge(false)
+        let end = self.contexts.backed_extents();
+        self.pool_span_bytes(end - self.contexts.spare_extents(0), end)
             + self.contexts.ring_spare_extents(0).len() as u64 * self.extent_charge(true)
             + (self.spare_slots(true).len() * self.slot_stride) as u64
     }
@@ -4299,12 +4340,9 @@ fn trace_taps(stream: &Stream, x: &DeviceBuffer, ordinal: usize, rows: u32, word
     Ok(())
 }
 
-/// **A drafter image of Gemma 4 31B's DFlash geometry over a target of `model_dim` and `vocabulary`** (a test's): every
-/// matrix's `Q8_0` steps with block scales of 1/128 and pseudo-random codes, every vector's elements one.
 #[cfg(test)]
-pub(crate) fn test_drafter(model_dim: usize, vocabulary: u32) -> (DFlashShape, Vec<u8>) {
-    use tenta_execution_artifact::DFLASH_Q8_STEP_BYTES;
-    let shape = DFlashShape {
+fn test_drafter_shape(model_dim: usize, vocabulary: u32) -> DFlashShape {
+    DFlashShape {
         never_proposed: Vec::new(),
         model_dim,
         hidden_dim: 4_096,
@@ -4322,7 +4360,15 @@ pub(crate) fn test_drafter(model_dim: usize, vocabulary: u32) -> (DFlashShape, V
         vocabulary,
         selector: None,
         windows: vec![Some(2_047), Some(2_047), Some(2_047), Some(2_047), None],
-    };
+    }
+}
+
+/// **A drafter image of Gemma 4 31B's DFlash geometry over a target of `model_dim` and `vocabulary`** (a test's): every
+/// matrix's `Q8_0` steps with block scales of 1/128 and pseudo-random codes, every vector's elements one.
+#[cfg(test)]
+pub(crate) fn test_drafter(model_dim: usize, vocabulary: u32) -> (DFlashShape, Vec<u8>) {
+    use tenta_execution_artifact::DFLASH_Q8_STEP_BYTES;
+    let shape = test_drafter_shape(model_dim, vocabulary);
     let layout = DFlashLayout::of(&shape).expect("the geometry's layout");
     let mut image = vec![0_u8; layout.device_bytes()];
     let scale = tenta_quant::f32_to_fp16(1.0 / 128.0).to_le_bytes();
@@ -4421,6 +4467,182 @@ mod tests {
     use super::*;
     use crate::driver::Driver;
     use crate::emitter::kernels::{q8_gemm, q8_gemm_f16};
+
+    #[test]
+    fn context_reservations_follow_the_served_window_and_price_every_slack_entry() {
+        let gemma = test_drafter_shape(512, 4096);
+        let muse = muse_drafter_shape();
+        for (shape, products) in [
+            (&gemma, DrafterProducts::Q8),
+            (&muse, DrafterProducts::muse_glimmer(DFlashEncoding::Q4K)),
+        ] {
+            let (layered, _) = layered_shape(shape);
+            let kv = layered.kv_width();
+            for (seats, window) in [
+                (1, 17),
+                (1, 65_536),
+                (1, 131_040),
+                (1, 131_072),
+                (128, 262_144),
+            ] {
+                let rings = ring_count(&layered, seats);
+                let mut c = DraftContexts::new(seats, window, kv).unwrap();
+                c.ring_windows(rings);
+                c.reads_from_base(1);
+                prepare_context_backing(&mut c, false).unwrap();
+                let fixed = c.arena_bytes(kv);
+                let table = c.table_bytes();
+                let entries = draft_contexts::geometry_blocks(window, 1)
+                    + tenta_cache::capacity::BlockTable::SLACK_ENTRIES;
+                assert_eq!(table.len(), (seats + rings) * entries * 4);
+                assert_eq!(
+                    c.pool_blocks(),
+                    draft_contexts::geometry_blocks(window, seats).min(4096)
+                );
+                for budgeted in [false, true] {
+                    let sizes = drafter_allocations(
+                        shape,
+                        products,
+                        (seats, 256, window),
+                        (0, 1),
+                        budgeted,
+                    )
+                    .unwrap();
+                    assert_eq!(sizes[sizes.len() - 2], table.len() as u64);
+                    if !budgeted {
+                        for (layer, slide) in layered.windows.iter().enumerate() {
+                            let arena =
+                                arena_reserved(&layered, fixed, slide.is_some().then_some(rings))
+                                    as u64;
+                            assert_eq!(&sizes[2 * layer..2 * layer + 2], &[arena, arena]);
+                        }
+                    }
+                }
+                prepare_context_backing(&mut c, true).unwrap();
+                assert_eq!(c.backed_extents(), 0);
+                assert_eq!(context_reservation(seats, window, kv), c.arena_bytes(kv));
+                assert_eq!(c.table_bytes(), table);
+                if seats == 128 {
+                    assert_eq!(c.pool_blocks(), draft_contexts::DRAFT_POOL_MOST_BLOCKS);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sliding_only_layers_still_need_a_full_logical_row_past_the_fixed_pool() {
+        for budgeted in [false, true] {
+            for n in [65_504, 65_505, 65_520, 65_521, 130_816, 260_000] {
+                let mut c = DraftContexts::new(1, 262_144, 256).unwrap();
+                c.ring_windows(1);
+                c.reads_from_base(1);
+                prepare_context_backing(&mut c, budgeted).unwrap();
+                c.grow_to(c.pool_extents()).unwrap();
+                c.ring_backed(&(0..c.ring_pool_extents()).collect::<Vec<_>>());
+                let mut write = |_: usize, _: &[u8]| Ok(());
+                for first in (0..n).step_by(2048) {
+                    let rows = 2048.min(n - first);
+                    let runs = c.plan_append(&[(0, first, rows, 0)], &mut write);
+                    if runs.is_empty() {
+                        break;
+                    }
+                    assert_eq!(runs[0].window_skip, 0);
+                    c.appended(&runs);
+                }
+                assert_eq!(c.held(0) == Some(n), budgeted || n <= 65_520);
+                assert_eq!(c.can_draft(0, n, &mut write), budgeted || n <= 65_504);
+            }
+        }
+    }
+
+    #[test]
+    fn a_short_pool_or_a_refused_rebind_preserves_other_held_rows() {
+        let mut c = DraftContexts::new(2, 131_072, 256).unwrap();
+        c.ring_windows(2);
+        c.reads_from_base(1);
+        prepare_context_backing(&mut c, true).unwrap();
+        c.grow_to(1).unwrap();
+        c.ring_backed(&(0..c.ring_pool_extents()).collect::<Vec<_>>());
+        let mut write = |_: usize, _: &[u8]| Ok(());
+        let runs = c.plan_append(&[(0, 0, 32, 0)], &mut write);
+        c.appended(&runs);
+        assert!(c.plan_append(&[(1, 0, 1024, 0)], &mut write).is_empty());
+        assert_eq!(c.held(1), None);
+        let table = c.table_bytes();
+        assert!(prepare_context_backing(&mut c, true).is_err());
+        assert_eq!(c.table_bytes(), table);
+        assert_eq!(c.backed_extents(), 1);
+        assert_eq!(c.held(0), Some(32));
+        assert!(c.can_draft(0, 32, &mut write));
+        let _ = c.publish(0, 42, 32);
+        c.release(0);
+        c.forget_window(42);
+        assert!(prepare_context_backing(&mut c, true).is_err());
+        assert_eq!(c.backed_extents(), 1);
+        c.drop_prefix(42);
+        assert!(prepare_context_backing(&mut c, false).is_err());
+        prepare_context_backing(&mut c, true).unwrap();
+        assert_eq!(c.backed_extents(), 0);
+    }
+
+    #[test]
+    #[ignore = "opens card 0"]
+    fn a_late_ledger_maps_the_guard_with_the_last_context_extent_or_neither() {
+        let _turn = ONE_CARD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let card = Driver::load().unwrap().open(0).unwrap();
+        let (shape, image) = test_drafter(512, 4096);
+        let granule = card.growable_granule().unwrap();
+        let budget = 1_u64 << 30;
+        let ledger = tenta_cache::device_ledger::DeviceLedger::new();
+        let account = Arc::new(ledger.account(budget, granule as u64).unwrap());
+        // Exactly 128 full extents plus the guard's own extent.
+        let mut d = LayeredDrafter::new(
+            &card,
+            &shape,
+            (&image, DrafterProducts::Q8),
+            (1, 256, 131_040),
+            (0, 1),
+        )
+        .unwrap();
+        assert_eq!(d.slots(false), 129);
+        assert!(d.arenas.iter().all(|a| a.mapped_bytes() == 0));
+        d.draw_contexts_on(&card, None).unwrap();
+        assert_eq!(d.contexts.pool_blocks(), 4096);
+        d.contexts.start_at(0, 7);
+        assert!(d.draw_contexts_on(&card, Some(&account)).is_err());
+        assert_eq!(d.contexts.held(0), Some(7));
+        assert!(d.slot_mapped(1));
+        for index in d.group(false) {
+            assert_eq!(d.arenas[index].mapped_bytes(), 65 * d.extent_bytes);
+        }
+        d.contexts.release(0);
+        d.draw_contexts_on(&card, Some(&account)).unwrap();
+        assert_eq!(d.contexts.pool_blocks(), 8192);
+        assert!(d.slot_mapped(0));
+        assert!(!d.slot_mapped(1));
+        assert!(d.arenas.iter().all(|a| a.mapped_bytes() == 0));
+        assert_eq!(account.device_mapped(), 0);
+        let promised = [131_040];
+        let full = d.extent_charge(false);
+        let wanted = 129 * full + 3 * d.extent_charge(true);
+        assert_eq!(d.record_bytes_wanted(&promised), wanted);
+        // Leave room for the last ordinary extent but not its guard.
+        let hold = account.request(budget - 128 * full).unwrap();
+        d.back_blocks(8192, 0);
+        assert_eq!(d.contexts.backed_extents(), 127);
+        assert_eq!(account.device_mapped(), 127 * full);
+        account.cancelled(hold);
+        assert!(d.back_promised(&promised));
+        assert_eq!(d.contexts.backed_extents(), 128);
+        assert_eq!(account.device_mapped(), wanted);
+        assert_eq!(d.record_bytes_wanted(&promised), 0);
+        assert_eq!(d.spare_context_bytes(), wanted);
+        d.give_back_spare_extents();
+        assert_eq!(account.device_mapped(), 0);
+        assert_eq!(d.record_bytes_wanted(&promised), wanted);
+    }
 
     /// A target's KV mappings survive a replaced or discarded drafter. An
     /// uncharged slot must never grant room against those surviving maps.
