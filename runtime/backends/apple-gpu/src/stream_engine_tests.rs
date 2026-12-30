@@ -4014,6 +4014,88 @@ fn qwen4_35b_a3b_verify_rows_and_commits_are_plain_steps() {
     }
 }
 
+/// ABI 48 on the Stream program. A joined run can pass over 8,192 positions before the 4,096
+/// the drafter still needs. Follow one seat in full and tell the other where its prompt ends.
+fn check_wide_dflash_skip(
+    device: &MetalDevice,
+    landed: &Landed,
+    arena: &ArenaView<'_>,
+    image: &tenta_serving::dflash::DFlashImage,
+    code: &[u32],
+) {
+    use crate::hybrid::DflashDrive as _;
+    const WIDE: usize = 8_192;
+    const END: usize = WIDE + 4_096;
+    let mut engine = verify_engine_of(device, landed, arena, (2, 16_384, None), Some(WIDE as u64));
+    engine
+        .attach_dflash_image(
+            device,
+            crate::hybrid::DflashImage::Bytes(&image.bytes),
+            &image.shape,
+            tenta_execution_artifact::DFlashEncoding::Q8_0,
+        )
+        .expect("the drafter attached");
+    let mut side =
+        tenta_serving::side_rows::side_rows_of_document(&landed.document, landed.files.clone())
+            .expect("the side rows");
+    let mut run = |told: bool| {
+        let seat = engine
+            .acquire(device)
+            .expect("acquired")
+            .expect("a free seat");
+        engine.reserve(device, seat, END + 64).expect("the promise");
+        let mut logits = Vec::new();
+        for (index, pass) in code[..END].chunks(WIDE).enumerate() {
+            let first = index * WIDE;
+            let keys: Vec<_> = pass
+                .iter()
+                .enumerate()
+                .map(|(i, token)| key(seat, *token, first + i))
+                .collect();
+            let histories = staged(&mut side, &mut engine, &keys);
+            engine.set_prompt_rows(true);
+            engine.note_prompt_end(seat, told.then_some(END));
+            let answer = engine
+                .step_wide(
+                    device,
+                    arena,
+                    seat,
+                    first,
+                    pass,
+                    crate::placement::METAL_PROMPT_PASS as usize,
+                    if first == 0 {
+                        Pick::Nothing
+                    } else {
+                        Pick::Logits
+                    },
+                )
+                .expect("a wide prompt pass");
+            engine.note_prompt_end(seat, None);
+            engine.set_prompt_rows(false);
+            side.commit(histories);
+            assert_eq!(engine.drafter_passed_over(), u64::from(told));
+            assert_eq!(engine.dflash_ring_of(seat).2, Some(first + pass.len()));
+            logits = answer.rows;
+        }
+        assert!(!logits.is_empty() && logits.iter().all(|v| v.is_finite()));
+        let context = engine
+            .dflash_context_bytes(device, seat)
+            .expect("the complete suffix");
+        let draft = engine
+            .dflash_draft_one(device, arena, seat, argmax(&logits) as u32, 7)
+            .expect("a draft");
+        assert_eq!(draft.len(), 7);
+        let bits: Vec<_> = logits.into_iter().map(f32::to_bits).collect();
+        (engine.dflash_ring_window(seat), context, bits, draft)
+    };
+    let (window, context, bits, draft) = run(false);
+    let (slid, kept, row, proposed) = run(true);
+    assert_eq!(slid, window, "ring positions");
+    assert!(kept == context, "the ring's keys and values");
+    assert!(row == bits, "the target's last logits");
+    assert_eq!(proposed, draft, "the first draft");
+}
+
 /// **A DFlash 2 draft on the Metal Stream program is its seat's own bits, whatever road its prompt took and whatever
 /// seats draft beside it** (TF-P02-140, AMD's `stream_dflash` card rule): Qwen4-35B-A3B under `--decode-precision exact`
 /// with RadixArk's drafter attached, one 2,600-token prompt written four ways (in passes of 512, in wide passes of
@@ -4075,6 +4157,7 @@ fn qwen4_35b_a3b_dflash_drafts_are_their_seats_own_on_every_road() {
         tail: None,
         stream: None,
     };
+    check_wide_dflash_skip(device, &landed, &arena, &image, &code);
     let mut engine = verify_engine(device, &landed, &arena, 6, Some(2_048));
     engine
         .attach_dflash_image(

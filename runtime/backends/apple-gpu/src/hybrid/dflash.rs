@@ -623,6 +623,15 @@ pub(crate) struct DflashRun {
     pub(crate) row: usize,
 }
 
+/// Ring placements for a wide target pass. A pass that skips its taps must slide the ring at
+/// the same rows as one that captures them. The whole pass can be wider than the ring itself.
+fn follow_windows(chunk: u64, rows: usize) -> impl Iterator<Item = (usize, usize)> {
+    let width = crate::placement::pass_rows(chunk) as usize;
+    (0..rows)
+        .step_by(width)
+        .map(move |from| (from, from.saturating_add(width).min(rows)))
+}
+
 /// **Where a write lands in a seat's ring**: the physical row of its first position, the window's
 /// base, and the slide the write needs first, `(rows to shift by, rows kept)`.
 pub(crate) struct RingPlacement {
@@ -1652,13 +1661,12 @@ pub(crate) trait DflashDrive: DrafterHost {
             .dflash_slot()
             .as_ref()
             .map_or(0, |state| state.held.len());
-        let window =
-            (crate::placement::pass_rows(self.drafter_pass_chunk()) as usize).clamp(1, total);
         let mut held = Some(captured);
-        let mut from = 0_usize;
         let mut outcome = Ok(());
-        while from < total && outcome.is_ok() {
-            let to = (from + window).min(total);
+        for (from, to) in follow_windows(self.drafter_pass_chunk(), total) {
+            if outcome.is_err() {
+                break;
+            }
             // each run's rows inside the window, at their rows from the window's start
             let part: Vec<DflashRun> = runs
                 .iter()
@@ -1688,7 +1696,6 @@ pub(crate) trait DflashDrive: DrafterHost {
                 Ok(false) => {}
                 Err(refusal) => outcome = Err(refusal),
             }
-            from = to;
         }
         // the capture goes back to the target's scratch, kept from pass to pass (the drafter's charge prices it); one a
         // follow left on the device reads stays with the drafter until it is settled, the spare in its place
@@ -3564,26 +3571,24 @@ impl HybridEngine {
         self.dflash_flush(device);
         self.dflash_make_rings_for(device, &[seat]);
         let seats = self.dflash.as_ref().map_or(0, |state| state.held.len());
-        let mut scratch = DflashPending::for_seats(seats);
-        scratch.reach(count);
-        let run = DflashRun {
-            seat,
-            first,
-            count,
-            row: 0,
-        };
-        // The plan takes the seat's ring; a seat it could not give one is not followed.
-        let planned = self.dflash_plan(&[run], 0, &mut scratch);
-        let ringless = self
-            .dflash
-            .as_ref()
-            .is_some_and(|state| state.ring_index(seat).is_none());
-        if (planned.is_err() || ringless)
-            && let Some(state) = self.dflash.as_mut()
-            && let Some(held) = state.held.get_mut(seat)
-        {
-            // A seat no ring holds is not followed, passed over or not.
-            *held = None;
+        for (from, to) in follow_windows(self.drafter_pass_chunk(), count) {
+            let run = DflashRun {
+                seat,
+                first: first + from,
+                count: to - from,
+                row: 0,
+            };
+            let mut scratch = DflashPending::for_seats(seats);
+            scratch.reach(run.count);
+            // A single run places rows only if the seat has a ring and its history is complete.
+            if !matches!(self.dflash_plan(&[run], 0, &mut scratch), Ok(true)) {
+                if let Some(state) = self.dflash.as_mut()
+                    && let Some(held) = state.held.get_mut(seat)
+                {
+                    *held = None;
+                }
+                break;
+            }
         }
     }
 
