@@ -1882,10 +1882,16 @@ impl DraftContexts {
         })
     }
 
-    /// **The pool addresses every seat's whole served window** (2026-12-09, as vLLM's drafter layers are cache groups of
-    /// the target's pool): never a fixed [`GEMMA4_DRAFT_POSITIONS`], so a request past it drafts. Only for a pool backed in
-    /// extents as records of `P` ([`Self::back_in_extents`], called after this): a backend that backs its pool whole
-    /// keeps the fixed pool, and one beside a target with no budget backs only its first [`GEMMA4_DRAFT_POSITIONS`].
+    /// **The pool addresses every seat's served window**, up to [`DRAFT_POOL_MOST_BLOCKS`].
+    /// If any layer uses table blocks for keys and values, call this only before
+    /// [`Self::back_in_extents`] under the target's budget. A physically backed
+    /// pool without a budget keeps the [`GEMMA4_DRAFT_POSITIONS`] limit.
+    ///
+    /// When every layer keeps both keys and values in [`Self::ring_windows`],
+    /// the ordinary blocks are logical indices for append and verify. With no
+    /// physical table arena the backend may size these indices without an
+    /// extent budget. The row stride and ring offsets already follow the served
+    /// geometry. Neither the device table nor the rings grow.
     ///
     /// # Errors
     /// A table that holds a block already, or refuses the pool.

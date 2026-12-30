@@ -1302,6 +1302,13 @@ impl LayeredDrafter {
             ));
         }
         prepare_context_backing(&mut self.contexts, account.is_some())?;
+        // The idle check above precedes any resize. For a table with no
+        // physical layers, only the host's free list and references grow.
+        // Its device rows already cover the served window. The full group
+        // has zero slots below and every ring keeps its original backing.
+        if account.is_none() && self.table_is_logical() {
+            self.contexts.size_by_need().map_err(fail)?;
+        }
         // the slots past the first are mapped again below, or by the passes that take them
         let past_the_first = self.slot_stride * (DEFERRED_PROMPT_PASSES - 1);
         self.slot_region
@@ -1391,6 +1398,20 @@ impl LayeredDrafter {
     /// Whether layer `layer`'s keys and values are rings.
     fn ringed(&self, layer: usize) -> bool {
         self.contexts.rings() && self.windowed.get(layer).copied().unwrap_or(false)
+    }
+
+    /// With every key and value in a ring the ordinary table is only a
+    /// position index. Use the same layer partition as `group`: a missing
+    /// flag, an empty set or a full layer must keep the physical pool limit.
+    fn table_is_logical(&self) -> bool {
+        let layers = self.shape.layers;
+        layers > 0
+            && self.keys.len() == layers
+            && self.values.len() == layers
+            && self.arenas.len() == 2 * layers
+            && self.windowed.len() == layers
+            && self.contexts.ring_pool_extents() > 0
+            && (0..layers).all(|layer| self.ringed(layer))
     }
 
     /// **The arenas of one group** (`ring`: the sliding layers' rings, else the table's layers), by index: each layer's
@@ -4556,6 +4577,106 @@ mod tests {
     }
 
     #[test]
+    fn two_long_prompts_share_the_table_without_growing_the_ring_arenas() {
+        let shape = layered_shape(&muse_drafter_shape()).0;
+        for ranks in [2, 4] {
+            let share = crate::engine::DrafterShare::of(&shape, 0, ranks).unwrap();
+            let rank = share.shape();
+            assert!(rank.every_layer_slides());
+            let mut c = DraftContexts::new(2, 262_144, rank.kv_width()).unwrap();
+            c.ring_windows(ring_count(rank, 2));
+            c.reads_from_base(1);
+            let table = c.table_bytes();
+            let rings = c.ring_pool_extents();
+            c.size_by_need().unwrap();
+            assert_eq!(c.table_bytes(), table);
+            assert_eq!(c.pool_extents(), 0);
+            assert_eq!(c.ring_pool_extents(), rings);
+            c.ring_backed(&(0..rings).collect::<Vec<_>>());
+            let mut write = |_: usize, _: &[u8]| Ok(());
+            let mut first = 0;
+            for end in [65_504, 65_505, 65_521, 131_072, 260_000] {
+                while first < end {
+                    let rows = (end - first).min(2_048);
+                    let runs =
+                        c.plan_append(&[(0, first, rows, 0), (1, first, rows, rows)], &mut write);
+                    assert_eq!(runs.len(), 2);
+                    assert!(runs.iter().all(|run| run.window_skip == 0));
+                    c.appended(&runs);
+                    first += rows;
+                }
+                for seat in 0..2 {
+                    assert_eq!(c.held(seat), Some(end));
+                    assert!(c.can_draft(seat, end, &mut write));
+                }
+                assert_ne!(c.window_row(0).unwrap(), c.window_row(1).unwrap());
+            }
+            let held = c.table_bytes();
+            assert!(c.size_by_need().is_err());
+            assert_eq!(c.table_bytes(), held);
+            assert_eq!(c.ring_backed_extents(), rings);
+            c.release(0);
+            assert!(c.can_draft(1, first, &mut write));
+        }
+    }
+
+    #[test]
+    #[ignore = "opens card 0"]
+    fn only_a_complete_set_of_ring_arenas_can_use_a_long_unbudgeted_table() {
+        let _turn = ONE_CARD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let card = Driver::load().unwrap().open(0).unwrap();
+        let (mut shape, image) = test_drafter(512, 4096);
+        shape.windows.fill(Some(2_047));
+        let geometry = (2, 256, 262_144);
+        for ranks in [2, 4] {
+            let mut d = LayeredDrafter::new(
+                &card,
+                &shape,
+                (&image, DrafterProducts::Q8),
+                geometry,
+                (0, ranks),
+            )
+            .unwrap();
+            assert_eq!(d.contexts.pool_blocks(), 4096);
+            let flags = std::mem::take(&mut d.windowed);
+            assert!(!d.table_is_logical());
+            d.windowed.extend_from_slice(&flags[1..]);
+            assert!(!d.table_is_logical());
+            d.windowed = flags;
+            assert!(d.table_is_logical());
+            assert_eq!(d.slots(false), 0);
+            assert_eq!(d.group(true).len(), 2 * shape.layers);
+            let table = d.contexts.table_bytes();
+            let rings = d.contexts.ring_pool_extents();
+            let mapped = |d: &LayeredDrafter| {
+                d.arenas
+                    .iter()
+                    .map(GrowableBuffer::mapped_bytes)
+                    .sum::<usize>()
+            };
+            let granule = card.growable_granule().unwrap();
+            let arena = (rings * d.extent_bytes).div_ceil(granule) * granule;
+            let charge = arena * 2 * shape.layers;
+            d.draw_contexts_on(&card, None).unwrap();
+            assert_eq!(
+                d.contexts.pool_blocks(),
+                draft_contexts::geometry_blocks(geometry.2, 2)
+            );
+            assert_eq!(d.contexts.table_bytes(), table);
+            assert_eq!(d.contexts.ring_backed_extents(), rings);
+            assert_eq!(mapped(&d), charge);
+            assert_eq!(d.record_bytes_wanted(&[260_000; 2]), 0);
+            d.contexts.start_at(0, 65_505);
+            assert!(d.draw_contexts_on(&card, None).is_err());
+            assert_eq!(d.contexts.held(0), Some(65_505));
+            assert_eq!(mapped(&d), charge);
+            assert!(d.slot_mapped(1));
+        }
+    }
+
+    #[test]
     fn a_short_pool_or_a_refused_rebind_preserves_other_held_rows() {
         let mut c = DraftContexts::new(2, 131_072, 256).unwrap();
         c.ring_windows(2);
@@ -4606,6 +4727,7 @@ mod tests {
             (0, 1),
         )
         .unwrap();
+        assert!(!d.table_is_logical());
         assert_eq!(d.slots(false), 129);
         assert!(d.arenas.iter().all(|a| a.mapped_bytes() == 0));
         d.draw_contexts_on(&card, None).unwrap();
