@@ -2,6 +2,7 @@
 // File: packed_prefill_check.rs
 // Description: Diagnostic: the chunks of several seats in one engine pass answer, bit for bit, what each chunk
 //              answers alone, for the prompt row, a continuing chunk and the decode step that follows.
+//              Both schedules must also refuse a recurrent continuation outside the delta group grid.
 // Example: cargo run --release -p tenta-backend-nvidia --example packed_prefill_check -- <gguf>
 // =============================================================================
 
@@ -48,7 +49,23 @@ mod real {
         Ok(())
     }
 
+    fn expect_group_origin(
+        engine: &mut Engine,
+        rows: &[StepRow],
+        per_seat: usize,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        const REFUSAL: &str = "group-origin: a prompt run of a recurrent model starts at position 100, \
+                               not a multiple of 16:";
+        match engine.step(rows, per_seat) {
+            Err(error) if error.0.starts_with(REFUSAL) => Ok(()),
+            Err(error) => Err(error.into()),
+            Ok(()) => Err("accepted a recurrent continuation at position 100".into()),
+        }
+    }
+
     fn differing(a: &[f32], b: &[f32]) -> usize {
+        assert!(!a.is_empty(), "missing logits");
+        assert_eq!(a.len(), b.len(), "different logit counts");
         a.iter()
             .zip(b)
             .filter(|(x, y)| x.to_bits() != y.to_bits())
@@ -76,8 +93,11 @@ mod real {
             (2, 256, 32),
             (4, 128, 64),
             (8, 128, 48),
+            (4, 96, 28),
+            (4, 96, 32),
             (4, 100, 28),
         ] {
+            let refuse = engine.recurrent() && len == 100;
             // alone
             set_tables(&mut engine)?;
             let mut solo_first = Vec::new();
@@ -88,19 +108,26 @@ mod real {
                 engine.step(&rows_of(seat as u32, 0, &t), len)?;
                 solo_first.push(engine.logits(len - 1)?);
                 let u = tokens(seat as u32 + 50, second);
-                engine.step(&rows_of(seat as u32, len, &u), second)?;
+                let continued = rows_of(seat as u32, len, &u);
+                if refuse {
+                    expect_group_origin(&mut engine, &continued, second)?;
+                    continue;
+                }
+                engine.step(&continued, second)?;
                 solo_second.push(engine.logits(second - 1)?);
             }
-            for seat in 0..count {
-                engine.step(
-                    &[StepRow {
-                        slot: seat as u32,
-                        token: 1234,
-                        position: (len + second) as u32,
-                    }],
-                    1,
-                )?;
-                solo_decode.push(engine.logits(0)?);
+            if !refuse {
+                for seat in 0..count {
+                    engine.step(
+                        &[StepRow {
+                            slot: seat as u32,
+                            token: 1234,
+                            position: (len + second) as u32,
+                        }],
+                        1,
+                    )?;
+                    solo_decode.push(engine.logits(0)?);
+                }
             }
             // packed
             set_tables(&mut engine)?;
@@ -118,6 +145,15 @@ mod real {
             let mut rows = Vec::new();
             for seat in 0..count {
                 rows.extend(rows_of(seat as u32, len, &tokens(seat as u32 + 50, second)));
+            }
+            if refuse {
+                expect_group_origin(&mut engine, &rows, second)?;
+                println!(
+                    "{count} seats x {len} rows (+{second}): {diff} differing first logits, \
+                     group-origin refused alone and packed"
+                );
+                bad += diff;
+                continue;
             }
             engine.step(&rows, second)?;
             for seat in 0..count {

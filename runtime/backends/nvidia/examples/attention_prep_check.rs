@@ -346,6 +346,8 @@ mod real {
                     Arg::U32(splits),
                     Arg::U32(split),
                     Arg::U32(0),
+                    Arg::U32(0),
+                    Arg::U32(qh),
                 ],
                 None,
             )?;
@@ -375,6 +377,8 @@ mod real {
                     Arg::U32(splits),
                     Arg::U32(split),
                     Arg::U32(0),
+                    Arg::U32(0),
+                    Arg::U32(qh),
                 ],
                 None,
             )?;
