@@ -3070,18 +3070,65 @@ pub(crate) fn recorded() -> String {
 }
 
 /// What the engines computed, as [`record_effective`] kept it after each model's last load, one a model.
-static EFFECTIVE: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+#[derive(Clone, Debug)]
+struct Loaded {
+    fields: String,
+    model: Option<crate::console::StartupModel>,
+    effective: Option<(Effective, &'static str)>,
+}
+
+static EFFECTIVE: std::sync::Mutex<Vec<Option<Loaded>>> = std::sync::Mutex::new(Vec::new());
+
+/// Source and weights of the model held by the active session.
+pub(crate) fn loaded_model() -> Option<crate::console::StartupModel> {
+    EFFECTIVE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(selected())?
+        .as_ref()?
+        .model
+        .clone()
+}
+
+/// Only a backend-provided plan is a confirmed compute mode.
+pub(crate) fn loaded() -> Option<(Effective, &'static str)> {
+    EFFECTIVE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(selected())?
+        .as_ref()?
+        .effective
+}
 
 /// Keeps the `effective_*` fields the backend's report gave after the selected model's load, replacing its last.
-pub(crate) fn record_effective(fields: String) {
-    let mut effective = EFFECTIVE
+pub(crate) fn record_effective(
+    fields: String,
+    effective: Option<(Effective, &[Role])>,
+    model: Option<crate::console::StartupModel>,
+) {
+    let effective = effective.map(|(computed, plan)| {
+        let copy = plan
+            .iter()
+            .find(|entry| {
+                entry.role == role::WEIGHT_COPY && entry.honoured() && entry.encoding == Q8_BLOCKS
+            })
+            .map_or("native", |entry| {
+                weight_copy_word(std::slice::from_ref(entry))
+            });
+        (computed, copy)
+    });
+    let mut records = EFFECTIVE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let index = selected();
-    if effective.len() <= index {
-        effective.resize(index + 1, String::new());
+    if records.len() <= index {
+        records.resize(index + 1, None);
     }
-    effective[index] = fields;
+    records[index] = Some(Loaded {
+        fields,
+        model,
+        effective,
+    });
 }
 
 /// The first four fields of [`recorded`] — the umbrella word and the three parts with who chose
@@ -3099,10 +3146,10 @@ pub(crate) fn recorded_parts() -> String {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(selected())
-        .cloned()
-        .unwrap_or_default();
-    if !effective.is_empty() {
-        parts.push(effective);
+        .and_then(Option::as_ref)
+        .map(|entry| entry.fields.clone());
+    if let Some(fields) = effective {
+        parts.push(fields);
     }
     parts.join(" ")
 }

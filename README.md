@@ -250,11 +250,15 @@ tenta --model gemma-4-31B_q4_0-it.gguf serve --drafter off --speculation off
 tenta --model gemma-4-E4B_q4_0-it.gguf run --text "Explain RDNA4 in two sentences." --predict 128
 ```
 
-`serve` prints an access token at startup (`tenta serve credential=<token>`) and listens on
-`127.0.0.1:8080`. A program that starts the server can choose the token instead: it writes one line of 32 to 256
-letters, digits and `-._~+/` (with `=` padding at the end) to a file only it can read and passes
-`--credential-file <file>`; that token is never printed. Every server prints `tenta serve ready` once it answers
-requests.
+`serve` listens on `127.0.0.1:8080` by default. In a terminal, a text server shows the model,
+loaded settings and API address. Use the generated bearer token once `Ready` appears.
+To supply your own token, pass `--credential-file <file>`. Put one line of 32 to 256 letters,
+digits or `-._~+/` in a private file, with any `=` padding at the end. TentaForge never prints
+a token read from this file.
+
+Redirected output and diagnostic runs retain the structured records. Scripts can wait for
+`tenta serve ready` and read the generated token from `tenta serve credential=<token>`.
+Protect captured output or use a credential file.
 
 | Route | Purpose |
 | --- | --- |

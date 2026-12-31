@@ -918,6 +918,21 @@ fn tell_tower_event(event: &ExecutorEvent) {
 /// `seat-agreement.sh` and `narrowed-window.sh` parse these, and they must parse the same bytes
 /// whichever road served the traffic.
 pub fn print_executor_event(event: &ExecutorEvent) {
+    if crate::console::compact()
+        && matches!(
+            event,
+            ExecutorEvent::RecyclesBlocks { .. }
+                | ExecutorEvent::BlocksReturned { .. }
+                | ExecutorEvent::TierMove { .. }
+                | ExecutorEvent::RoomGiven { .. }
+                // Failed sizing probes also raise this event. A real request
+                // refusal still reaches the operator through the server.
+                | ExecutorEvent::PoolShort { .. }
+                | ExecutorEvent::BatchedDecodeDispatched { .. }
+        )
+    {
+        return;
+    }
     match event {
         // **Not a line: the per-step trace's own series** (ADR-0034 Stage 3, S6). The adapter
         // executor keeps no diagnostic series of its own, so `--diagnostics gate-trace` asks it for this
@@ -1294,15 +1309,25 @@ fn written_credential(text: &str) -> Result<&str, &'static str> {
 /// printed, so a server whose output is kept has no bearer in it.
 #[must_use]
 pub fn credential_line(material: &str) -> String {
-    credential_line_of(WRITTEN_CREDENTIAL.get().map(String::as_str), material)
+    credential_line_of(
+        WRITTEN_CREDENTIAL.get().map(String::as_str),
+        material,
+        crate::console::compact(),
+    )
 }
 
 /// [`credential_line`] over what was written, for a test.
-fn credential_line_of(written: Option<&str>, material: &str) -> String {
+fn credential_line_of(written: Option<&str>, material: &str, compact: bool) -> String {
     if written == Some(material) {
+        if compact {
+            return "Using the bearer token from --credential-file".to_owned();
+        }
         "tenta serve credential-file=read note=the-bearer-is-the-operators-file-and-is-not-printed"
             .to_owned()
     } else {
+        if compact {
+            return format!("Bearer token  {material}");
+        }
         format!(
             "tenta serve credential={material} note=process-local-bearer-printed-because-this-binary-has-no-identity-provider"
         )
@@ -3020,10 +3045,10 @@ impl ResidentServing {
         )
         .map_err(refusal_as_io)?;
         if let Some(pool) = pool.as_ref() {
-            println!("{}", move_pool_line(model, pool, planned));
+            detail!("{}", move_pool_line(model, pool, planned));
         } else if let Some(planned) = planned.filter(|bytes| *bytes > 0) {
             // (a pool the plan names and nobody reserves leaves every tier below the cards empty: said, not left to be seen)
-            println!(
+            detail!(
                 "tenta serve move_pool model={model} planned={planned} reserved=0 reason=no-tier-of-this-model-takes-it"
             );
         }
@@ -4638,7 +4663,7 @@ fn assemble_runtime(
         MovePoolReserved::ByTheRuntime => {
             let planned = crate::precision::planned_move_pool();
             if let Some(pool) = runtime.reserve_move_pool(planned).map_err(refusal_as_io)? {
-                println!(
+                detail!(
                     "{}",
                     move_pool_line(&ports_bag.catalog.name, &pool, planned)
                 );
@@ -5063,7 +5088,7 @@ fn warm_the_pool(
                 .saturating_sub(free1)
                 .saturating_sub(mapped1.saturating_sub(mapped0))
         });
-    println!(
+    detail!(
         "tenta serve pool_warmup model={name} window={window} promised={promised} short_of_window={} passes={} secs={:.3} \
          card_free_before={} card_free_after={} mapped_before={} mapped_after={} measured_transient={}",
         u8::from(short_of_window),
@@ -6203,6 +6228,14 @@ impl ModelHost {
         self.resident.drafter_attached()
     }
 
+    pub(super) fn attached_drafter_id(&self) -> Option<&str> {
+        self.resident
+            .start_figures()?
+            .drafter
+            .as_ref()
+            .map(|entry| entry.id.as_str())
+    }
+
     /// What fraction of a splice this composition recomputes, read off the composition.
     #[must_use]
     pub const fn blend_recompute(&self) -> f32 {
@@ -6461,7 +6494,7 @@ impl ServingHost {
             && models.iter().all(|(_, replica, _)| replica.is_none())
             && crate::precision::names_pool_accounting())
         .then(tenta_serving::device_room::DeviceRoom::new);
-        println!(
+        detail!(
             "tenta serve device_room={} models={}",
             if device_room.is_some() {
                 "shared"
@@ -6505,7 +6538,7 @@ impl ServingHost {
             let reads_stable_prefix = serving.entry().prefill_chunk_tokens().is_some_and(|chunk| {
                 tenta_serving::FlowRuntime::reads_stable_prefix(&assembly.runtime, chunk)
             });
-            println!("tenta serve model={name} {}", resident.mixed_line);
+            detail!("tenta serve model={name} {}", resident.mixed_line);
             built.push(ModelHost {
                 name,
                 replica,
@@ -15540,11 +15573,13 @@ pub(crate) mod tests {
         assert!(!presents("0123456789abcdef0123456789abcdeX"));
         assert!(!presents("0123456789abcdef0123456789abcde"));
         assert!(!presents(""));
-        let line = credential_line_of(Some(written), operator.material());
+        let line = credential_line_of(Some(written), operator.material(), false);
         assert!(
             line.starts_with("tenta serve credential-file=read ") && !line.contains(written),
             "a written bearer is not printed: {line}"
         );
+        let compact = credential_line_of(Some(written), operator.material(), true);
+        assert!(compact.contains("--credential-file") && !compact.contains(written));
 
         let minted = LocalOperator::of(None, 1_000);
         assert!(minted.material().starts_with("tenta-local-"));
@@ -15554,12 +15589,14 @@ pub(crate) mod tests {
                 .is_some()
         );
         assert_eq!(
-            credential_line_of(None, minted.material()),
+            credential_line_of(None, minted.material(), false),
             format!(
                 "tenta serve credential={} note=process-local-bearer-printed-because-this-binary-has-no-identity-provider",
                 minted.material()
             )
         );
+        let interactive = credential_line_of(None, minted.material(), true);
+        assert!(interactive.strip_prefix("Bearer token  ") == Some(minted.material()));
     }
 
     /// **Every kind of server says its credential through `credential_line` and then says it is

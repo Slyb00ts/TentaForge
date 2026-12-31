@@ -206,6 +206,7 @@ pub mod speech_model;
 pub mod speech_replicas;
 pub mod speech_route;
 pub mod stages;
+pub mod startup_output;
 pub mod stats;
 pub mod stream;
 pub mod stream_artifact;

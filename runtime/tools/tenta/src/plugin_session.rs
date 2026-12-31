@@ -844,7 +844,7 @@ fn plan_the_load(
 ) -> io::Result<()> {
     if !declares_precision_plan(execution, device) {
         crate::precision::native_only(plan).map_err(io::Error::other)?;
-        println!("tenta precision_plan load={what} source=native-backend");
+        detail!("tenta precision_plan load={what} source=native-backend");
         return Ok(());
     }
     let (parent, row) = sources;
@@ -854,7 +854,7 @@ fn plan_the_load(
         "requesting the load's precision plan",
         |source| set_precision_plan(port, source, load, plan),
     )?;
-    println!(
+    detail!(
         "tenta precision_plan load={what} source=abi22 answer=\"{}\"",
         crate::precision::plan_fields(&answer)
     );
@@ -4688,9 +4688,10 @@ impl PluginHost {
         let devices = std::path::Path::new("/sys/bus/pci/devices");
         let outputs = crate::memory_ceiling::outputs_of(devices, &facts.address);
         let (percent, why) = crate::memory_ceiling::default_share(facts.row, &outputs);
-        println!(
+        detail!(
             "tenta vram_default card={ordinal} address={} target={} percent={percent} reason={why}",
-            facts.address, facts.target
+            facts.address,
+            facts.target
         );
         self.default_shares.borrow_mut().push((ordinal, percent));
     }
@@ -4911,7 +4912,7 @@ impl PluginHost {
                     if !crate::memory_ceiling::unified_device_read()
                         && crate::memory_ceiling::ram().is_some_and(|ram| !ram.ceiling().written())
                     {
-                        println!(
+                        detail!(
                             "tenta ram_ceiling=0 card={ordinal} reason=one-memory-device-read (no host tier where the device's memory is the host's own; write --ram for one)"
                         );
                     }
@@ -4930,7 +4931,7 @@ impl PluginHost {
                     (true, Some(_)) => {
                         let base = crate::memory_ceiling::unified_base(free, total, host_at_start);
                         if base != free {
-                            println!(
+                            detail!(
                                 "tenta memory_first_reading card={ordinal} first_reading={free} base={base} \
                                  source=host-available-at-start"
                             );
@@ -5359,10 +5360,11 @@ impl PluginHost {
             crate::backend::drafter_mapped_host_bytes(self.chosen, &sizing, window)
                 .saturating_mul(plan.rank_bytes.len().max(1) as u64);
         plan.priced_at.0 = window;
-        println!(
+        detail!(
             "tenta drafter_priced model={name} window={window} device_bytes={} mapped_host_bytes={} \
              priced_window={priced}",
-            plan.device_bytes, plan.mapped_host_bytes
+            plan.device_bytes,
+            plan.mapped_host_bytes
         );
     }
 
@@ -6363,7 +6365,7 @@ impl PluginHost {
             } else {
                 format!("{reason} slots_with={with} slots_without={without}")
             };
-            println!("tenta drafter=none reason={reason} model={name}");
+            detail!("tenta drafter=none reason={reason} model={name}");
             record_drafter_decision(name, format!("none reason={reason}"));
             return Ok(());
         }
@@ -6389,7 +6391,7 @@ impl PluginHost {
                     None => "no pinned drafter is catalogued for this model file".to_owned(),
                 },
             };
-            println!("tenta drafter=none reason=\"{reason}\" model={name}");
+            detail!("tenta drafter=none reason=\"{reason}\" model={name}");
             uncatalogued_drafter(
                 name,
                 written && !self.drafter_choice_per_file.get(),
@@ -6402,7 +6404,7 @@ impl PluginHost {
         // and no refusal): nothing is charged to any rank for it, and a written `--drafter on` starts without one, as the
         // group's attach left it before
         if let Some(reason) = self.group_drafter_gap(&question.1, 1) {
-            println!("tenta drafter=none reason=\"{reason}\" model={name}");
+            detail!("tenta drafter=none reason=\"{reason}\" model={name}");
             record_drafter_decision(name, format!("none reason=\"{reason}\""));
             return Ok(());
         }
@@ -6419,11 +6421,11 @@ impl PluginHost {
                 entry, target, seats, question, arena, encodings, budget, written,
             ) {
                 Ok(Some(plan)) => {
-                    println!(
+                    detail!(
                         "{}",
                         drafter_plan_line(&plan.figures(), plan.attach_bytes, seats, name)
                     );
-                    println!(
+                    detail!(
                         "tenta drafter_choice={} id={} reason={} model={name}",
                         entry.kind.name(),
                         entry.id,
@@ -6452,14 +6454,14 @@ impl PluginHost {
                     ));
                 }
                 Err(error) => {
-                    println!("tenta drafter=none reason=\"{error}\" model={name}");
+                    detail!("tenta drafter=none reason=\"{error}\" model={name}");
                     kind = error.kind();
                     skipped.push(format!("{}: {error}", entry.id));
                 }
             }
         }
         let reason = unplanned_drafter(name, written, &skipped, kind)?;
-        println!("tenta drafter=none reason=\"{reason}\" model={name}");
+        detail!("tenta drafter=none reason=\"{reason}\" model={name}");
         record_drafter_decision(name, format!("none reason=\"{reason}\""));
         Ok(())
     }
@@ -6748,13 +6750,13 @@ impl PluginHost {
     ) -> io::Result<Option<DrafterPlan>> {
         let name = question.0;
         if !crate::backend::runs_drafter_kind(self.chosen, entry.kind) {
-            println!("tenta drafter=none reason=backend-runs-no-drafter model={name}");
+            detail!("tenta drafter=none reason=backend-runs-no-drafter model={name}");
             return Ok(None);
         }
         // **A drafter the backend cannot attach to this file is not planned**, so nothing is charged for it
         // (AMD's DSpine drafter over the frozen Q4_K_M's `Q6_K` head, window a49-dsone)
         if !crate::backend::drafts_for_target(self.chosen, entry.kind, target.class.kind) {
-            println!(
+            detail!(
                 "tenta drafter=none id={} reason=the-backend's-{}-drafter-cannot-read-this-file's-head \
                  model={name}",
                 entry.id,
@@ -6832,7 +6834,7 @@ impl PluginHost {
                 unified: crate::backend::card_shares_host_memory(self.chosen, self.drafter_card()),
             },
         ) else {
-            println!("tenta drafter=none reason=backend-runs-no-drafter model={name}");
+            detail!("tenta drafter=none reason=backend-runs-no-drafter model={name}");
             return Ok(None);
         };
         let mut device_bytes = bytes?;
@@ -6889,7 +6891,7 @@ impl PluginHost {
                         if peak_beside {
                             split_peak = peak;
                         }
-                        println!(
+                        detail!(
                             "tenta drafter_split=key-heads ranks={} rank_bytes={} load_peak={peak} \
                              past_ceiling={past_ceiling} load_peak_charged={}",
                             last + 1,
@@ -6937,7 +6939,7 @@ impl PluginHost {
                         if peak_beside {
                             split_peak = peak;
                         }
-                        println!(
+                        detail!(
                             "tenta drafter_split=group ranks={ranks} rank_bytes={} load_peak={peak} \
                              past_ceiling={past_ceiling} load_peak_charged={}",
                             shares
@@ -7081,7 +7083,7 @@ impl PluginHost {
                 &mut device_bytes,
                 &mut rank_bytes,
             ));
-            println!(
+            detail!(
                 "tenta drafter_load_peak=card bytes={card_peak} past_ceiling={} \
                  load_peak_charged={charged}",
                 past_ceiling.map_or_else(|| "none".to_owned(), |bytes| bytes.to_string())
@@ -7093,7 +7095,7 @@ impl PluginHost {
             if charged {
                 host_bytes = host_bytes.saturating_add(host_peak);
             }
-            println!(
+            detail!(
                 "tenta drafter_load_peak=host bytes={host_peak} past_ram_ceiling={} \
                  load_peak_charged={charged}",
                 past_ceiling.map_or_else(|| "none".to_owned(), |bytes| bytes.to_string())
@@ -7455,7 +7457,7 @@ impl PluginHost {
                 ));
             }
         }
-        println!(
+        detail!(
             "{described} converted_s={:.1} loaded_s={:.1}",
             converted.as_secs_f64(),
             started.elapsed().as_secs_f64()
@@ -7493,7 +7495,7 @@ impl PluginHost {
         (model_name, written): (&str, bool),
     ) -> io::Result<PluginSession> {
         let Some(mut held) = held else {
-            println!("tenta drafter=none model={model_name}");
+            detail!("tenta drafter=none model={model_name}");
             // A plan that was made but not loaded (or no plan at all) leaves the decision line
             // the planner wrote, unless that said a drafter would run.
             if drafter_decision(model_name).is_some_and(|text| !text.starts_with("none")) {
@@ -7552,9 +7554,9 @@ impl PluginHost {
             (held.held_bytes, free_before, card_free(&held))
         {
             let measured = load.saturating_add(before.saturating_sub(after));
-            println!("tenta drafter_held planned_bytes={planned} measured_bytes={measured}");
+            detail!("tenta drafter_held planned_bytes={planned} measured_bytes={measured}");
         }
-        println!(
+        detail!(
             "tenta drafter={} attached=true model={model_name}",
             held.entry.id
         );
@@ -8203,7 +8205,7 @@ impl PluginHost {
                 backed: 0,
                 room: available,
             };
-            println!(
+            detail!(
                 "{}",
                 on_host.line(
                     "host",
@@ -8342,7 +8344,7 @@ impl PluginHost {
         if self.chosen == crate::backend::Backend::Cpu {
             crate::memory_ceiling::note_tower_held(card, session.placement_ledger()?.on_card_total);
         }
-        println!(
+        detail!(
             "{}",
             tower_line(
                 (&name, artifact.profile()),
@@ -8607,7 +8609,7 @@ impl PluginHost {
                     backed: 0,
                     room: available,
                 };
-                println!(
+                detail!(
                     "{}",
                     on_host.line(
                         host_side,
@@ -8677,7 +8679,7 @@ impl PluginHost {
             backed,
             room,
         };
-        println!(
+        detail!(
             "{}",
             on_card.line("card", name, card_past_ceiling(ceiling, headroom))
         );
@@ -8709,7 +8711,7 @@ impl PluginHost {
             let (_, _, _, _, held) = self.ceiling_on(self.loading_card())?;
             Some(held.saturating_sub(held_before))
         });
-        println!(
+        detail!(
             "tenta load_peak model={name} {}",
             load_seen_words(
                 &before,
@@ -10205,17 +10207,20 @@ impl PluginSession {
             if let Ok(Some(store)) = &answered {
                 let estimate = crate::memory_ceiling::one_shot_snapshot_page();
                 if estimate > 0 && store.page_bytes > estimate {
-                    println!(
+                    detail!(
                         "tenta prefix_snapshots page_past_estimate page_bytes={} estimate={estimate} pages={} budget={bytes}",
-                        store.page_bytes, store.pages
+                        store.page_bytes,
+                        store.pages
                     );
                 }
             }
             match answered {
-                Ok(Some(store)) => println!(
+                Ok(Some(store)) => detail!(
                     "tenta prefix_snapshots budget={bytes} page_bytes={} pages={} grid={} \
                      residence=host",
-                    store.page_bytes, store.pages, store.grid
+                    store.page_bytes,
+                    store.pages,
+                    store.grid
                 ),
                 Ok(None) => {}
                 Err(refusal) => {

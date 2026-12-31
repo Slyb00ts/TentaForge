@@ -575,6 +575,9 @@ impl CpuKvArenas {
     /// plane, the arenas and extents, and the most the extents charge the account past the records' blocks (one
     /// partial extent an arena, once a pool, ruling (a) of 2026-11-23).
     pub(crate) fn note_extents(&self, granule: u64) {
+        if tenta_device::startup_output::compact() {
+            return;
+        }
         eprintln!(
             "tenta-backend-cpu kv_extents extent_blocks={} plane_bytes={} arenas={} extents={} past_records_at_most={}",
             self.extent_blocks,

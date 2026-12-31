@@ -470,6 +470,9 @@ pub(crate) fn run(device: &MetalDevice, kernels: &KernelSet) -> Result<(), Metal
         eprintln!("tenta metal refuses this device: {error}");
         return Err(error);
     }
+    if tenta_device::startup_output::compact() {
+        return Ok(());
+    }
     static SAID: Once = Once::new();
     SAID.call_once(|| {
         eprintln!(

@@ -70,6 +70,7 @@ pub mod plugin;
 pub mod profile;
 pub mod registry;
 pub mod selection;
+pub mod startup_output;
 pub mod state;
 mod toml;
 pub mod topology;

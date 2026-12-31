@@ -302,7 +302,11 @@ pub(crate) fn launch(
     match spawn(&binary, &words, credential) {
         Ok(guard) => {
             let pid = guard.child.as_ref().map_or(0, Child::id);
-            println!("tenta ui address=http://{bind}/ pid={pid}");
+            if crate::console::compact() {
+                println!("UI  http://{bind}/");
+            } else {
+                println!("tenta ui address=http://{bind}/ pid={pid}");
+            }
             Some(guard)
         }
         Err(error) => {
