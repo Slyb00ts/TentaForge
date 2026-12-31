@@ -14,7 +14,7 @@ use super::plan::{
     Lines, Product, ProductMatrix, Sheet, TILE_LIMIT, TILE_RECORD, TileStorage, copied_quads,
     half_rows, lone_product, over_rows,
 };
-use super::plan_tests::Noise;
+use super::plan_tests::{self, Noise};
 use super::{LATENT_WORDS, PAIR_WORDS};
 use crate::discovery::Device;
 use crate::kernels::program::{Dispatch, NANO_LIVE_LIST};
@@ -1466,6 +1466,192 @@ fn router_rates() {
             "router of type {code} over {rows} rows: {:.0} us in FP32, {:.0} us in BF16",
             times[0], times[1]
         );
+    }
+}
+
+/// Three shapes of a prompt's other matrices in BF16, as [`a_router_in_bf16_is_near_the_host_and_its_own`]: every 61st sum of
+/// a row lies within a bound of the host's over the same rounded values, every sum is finite, and a row has its bits at any
+/// place of a block and in any part of the matrix.
+#[test]
+#[ignore = "opens /dev/kfd, the R9700, under the card's lock"]
+fn a_prompts_matrix_in_bf16_is_near_the_host_and_its_own() {
+    let mut runner = runner();
+    let mut noise = Noise(0xb19);
+    let half = |value: f32| f32::from_bits((value.to_bits() + 0x8000) & 0xffff_0000);
+    for (height, columns, rows) in [(9216, 3072, 37), (3072, 12288, 18), (3072, 768, 130)] {
+        let weights = noise.row(height * columns, 0.25);
+        let weights = weights.into_iter().map(half).collect::<Vec<_>>();
+        let bytes = weights.iter().flat_map(|v| v.to_le_bytes()[2..].to_vec());
+        let bytes = bytes.collect::<Vec<_>>();
+        let mut matrix = runner.allocate_device(bytes.len() as u64 + 256).unwrap();
+        matrix.write(0, &bytes).unwrap();
+        let some = noise.row(rows * columns, 3.);
+        let mut tokens = runner
+            .allocate_device((rows * columns * 4 + 256) as u64)
+            .unwrap();
+        tokens.write_f32(0, &some).unwrap();
+        let mut product = |first: usize, count: usize, part: usize| {
+            let out = runner.allocate_device((count * height * 4) as u64).unwrap();
+            let plan = (0..height).step_by(part).map(|at| {
+                let shape = ProductMatrix {
+                    rank: 0,
+                    rows: part.min(height - at),
+                    columns,
+                    weights: matrix.va() + (at * columns * 2) as u64,
+                    map: 0,
+                    storage: storage(30),
+                    skipped: 0,
+                };
+                let from = Lines {
+                    first: tokens.va() + (first * columns * 4) as u64,
+                    stride: columns,
+                };
+                let to = Lines {
+                    first: out.va() + (at * 4) as u64,
+                    stride: height,
+                };
+                half_rows(shape, count, from, to).unwrap().unwrap()
+            });
+            let plan = plan.collect::<Vec<_>>();
+            runner.submit(&plan).unwrap();
+            let sums = floats(&read(&mut runner, &out, count * height * 4));
+            assert_eq!(sums.len(), count * height);
+            assert!(sums.iter().all(|sum| sum.is_finite()));
+            sums
+        };
+        let all = product(0, rows, height);
+        let mut worst = 0_f64;
+        for row in 0..rows {
+            let token = &some[row * columns..][..columns];
+            for line in (row % 61..height).step_by(61) {
+                let (mut sum, mut size) = (0_f64, 0_f64);
+                for (a, b) in token.iter().zip(&weights[line * columns..]) {
+                    let part = f64::from(half(*a)) * f64::from(*b);
+                    (sum, size) = (sum + part, size + part.abs());
+                }
+                let card = f64::from(all[row * height + line]);
+                assert!(sum.is_finite() && size.is_finite() && size > 0.);
+                let distance = (card - sum).abs() / size;
+                assert!(
+                    distance <= 2e-6,
+                    "row {row}, sum {line}: {card}, the host has {sum}"
+                );
+                worst = worst.max(distance);
+            }
+        }
+        println!(
+            "{height} rows of {columns}: at most {worst:.1e} of the summed sizes from the host"
+        );
+        for (first, count, part) in [
+            (0, rows, 512),
+            (0, 1, 128),
+            (rows - 1, 1, 1024),
+            (3, 14, 512),
+        ] {
+            let own = product(first, count, part);
+            let there = &all[first * height..][..count * height];
+            assert!(
+                plan_tests::same(&own, there),
+                "{height} rows of {columns}: other bits from row {first} on in parts of {part}"
+            );
+        }
+    }
+}
+
+/// The matrices of a prompt block in BF16 over the rows of a card's half: a packet for all rows of the matrix, and packets of
+/// fewer of them side by side, whose waves of one matrix part follow each other. Both have the same bits. Before them the
+/// product in FP32 that a prompt of this file runs today.
+#[test]
+#[ignore = "a rate: opens /dev/kfd, the R9700, under the card's lock"]
+fn half_product_rates() {
+    let mut runner = runner();
+    let mut noise = Noise(0xb18);
+    let mut table = runner
+        .allocate_device((TILE_LIMIT * TILE_RECORD * 4) as u64)
+        .unwrap();
+    let shapes = [
+        ("k of a recurrent layer", 9216, 3072),
+        ("v of a recurrent layer", 4608, 3072),
+        ("shared up", 4096, 3072),
+        ("shared down", 3072, 4096),
+        ("dense up", 12288, 3072),
+        ("dense down", 3072, 12288),
+        ("latent down", 768, 3072),
+        ("latent up", 3072, 768),
+    ];
+    for (name, height, columns) in shapes {
+        let weights = noise.row(height * columns, 0.25);
+        let weights = weights.iter().flat_map(|v| v.to_le_bytes()[2..].to_vec());
+        let weights = weights.collect::<Vec<_>>();
+        let mut matrix = runner.allocate_device(weights.len() as u64 + 256).unwrap();
+        matrix.write(0, &weights).unwrap();
+        let mut tokens = runner
+            .allocate_device((1024 * columns * 4 + 256) as u64)
+            .unwrap();
+        tokens.write_f32(0, &noise.row(1024 * columns, 3.)).unwrap();
+        let whole = ProductMatrix {
+            rank: 0,
+            rows: height,
+            columns,
+            weights: matrix.va(),
+            map: 0,
+            storage: storage(30),
+            skipped: 0,
+        };
+        let from = Lines {
+            first: tokens.va(),
+            stride: columns,
+        };
+        for rows in [256, 1024] {
+            let mut first: Option<Vec<u8>> = None;
+            let out = runner.allocate_device((rows * height * 4) as u64).unwrap();
+            let to = Lines {
+                first: out.va(),
+                stride: height,
+            };
+            let mut sheet = Sheet::at(table.va());
+            let exact = over_rows(&mut sheet, &[whole], rows, from, to, false);
+            let exact = [exact.unwrap().unwrap()];
+            table.write(0, &sheet.bytes()).unwrap();
+            let times = (0..8).map(|_| runner.submit(&exact).unwrap());
+            let best = times.min().unwrap().as_secs_f64();
+            let macs = (rows * height * columns) as f64;
+            println!(
+                "{name}, {rows} rows in FP32: {:.3} ms, {:.1} TMAC/s",
+                best * 1e3,
+                macs / best / 1e12
+            );
+            for part in [height, 1024, 512, 256, 128] {
+                if part > height {
+                    continue;
+                }
+                let plan = (0..height).step_by(part).map(|at| {
+                    let shape = ProductMatrix {
+                        rows: part.min(height - at),
+                        weights: matrix.va() + (at * columns * 2) as u64,
+                        ..whole
+                    };
+                    let to = Lines {
+                        first: out.va() + (at * 4) as u64,
+                        stride: height,
+                    };
+                    let mut packet = half_rows(shape, rows, from, to).unwrap().unwrap();
+                    packet.barrier = at == 0;
+                    packet
+                });
+                let plan = plan.collect::<Vec<_>>();
+                let times = (0..8).map(|_| runner.submit(&plan).unwrap());
+                let best = times.min().unwrap().as_secs_f64();
+                println!(
+                    "{name}, {rows} rows, parts of {part}: {:.3} ms, {:.1} TMAC/s",
+                    best * 1e3,
+                    macs / best / 1e12
+                );
+                let bits = read(&mut runner, &out, rows * height * 4);
+                let known = first.get_or_insert_with(|| bits.clone());
+                assert!(*known == bits, "{name}: parts of {part} have other bits");
+            }
+        }
     }
 }
 
