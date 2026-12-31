@@ -54,7 +54,7 @@ pub(crate) struct Known {
     pub(crate) backend: Instrumented,
 }
 
-/// **Every instrument a `--diagnostics` list may name**, in one place (each is described in `--help`,
+/// **Every instrument a `--diagnostics` list may name**, in one place (each is described in the reference,
 /// which a test holds to this table).
 pub(crate) const KNOWN: &[Known] = &[
     // every dispatch its own command buffer, device time summed by kernel; `=<GB/s>` is the read peak
@@ -668,9 +668,9 @@ mod tests {
     }
 
     /// **`stage-times` is a row of the CPU's and the Apple GPU's, off unless written**: the table names it
-    /// for both hybrid engines, `--help` lists it under the CPU, and a list that does not name it leaves it off.
+    /// for both hybrid engines, the reference lists it under the CPU, and a list that does not name it leaves it off.
     ///
-    /// **Mutation.** Put the row back as the Apple GPU's alone, or drop the CPU's help line: this fails.
+    /// **Mutation.** Put the row back as the Apple GPU's alone, or drop the CPU's reference line: this fails.
     #[test]
     fn the_stage_times_are_a_cpu_row_and_off_by_default() {
         let row = KNOWN
@@ -684,9 +684,9 @@ mod tests {
                 .expect("parsed")
                 .is_on("stage-times")
         );
-        let cpu = crate::USAGE
+        let cpu = crate::help::reference()
             .split_once("                     CPU:\n")
-            .expect("a CPU section in --help")
+            .expect("a CPU section in the reference")
             .1;
         assert!(
             cpu.starts_with("                     stage-times  "),
@@ -694,11 +694,11 @@ mod tests {
         );
     }
 
-    /// **The table names each instrument once, and `--help` describes each as it is written.**
+    /// **The table names each instrument once, and the reference describes each as it is written.**
     ///
-    /// **Mutation.** Append a row without its help line: this fails.
+    /// **Mutation.** Append a row without its reference line: this fails.
     #[test]
-    fn every_known_name_is_one_row_and_in_the_help() {
+    fn every_known_name_is_one_row_and_in_the_reference() {
         for (index, known) in KNOWN.iter().enumerate() {
             assert!(
                 KNOWN[index + 1..]
@@ -712,7 +712,7 @@ mod tests {
                 Takes::OptionalNumber => format!("{}[=<", known.name),
                 Takes::Number | Takes::Path | Takes::Text => format!("{}=<", known.name),
             };
-            assert!(crate::USAGE.contains(&written), "{written}");
+            assert!(crate::help::reference().contains(&written), "{written}");
         }
     }
 }

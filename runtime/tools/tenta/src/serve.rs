@@ -2095,7 +2095,7 @@ pub enum DeclaredChatTemplate {
 }
 
 impl DeclaredChatTemplate {
-    /// Every source this build has, in the order `--help` lists them.
+    /// Every source this build has, in the order the reference lists them.
     pub const ALL: &'static [Self] = &[Self::AsModelDeclares, Self::None];
 
     /// The word this source is written and reported as.
@@ -12902,6 +12902,12 @@ pub(crate) mod tests {
     /// closing quote one glyph later. `&'static str` satisfies neither, and reading it as a literal
     /// runs to the next quote anywhere in the file.
     pub(crate) fn stripped_of_comments_and_literals(text: &str) -> String {
+        source_without_comments(text, false)
+    }
+
+    /// The adapter audit also counts names inside strings. In either mode
+    /// a literal cannot open a comment that hides the source after it.
+    pub(crate) fn source_without_comments(text: &str, keep_literals: bool) -> String {
         let bytes = text.as_bytes();
         let mut out = vec![b' '; bytes.len()];
         let mut cursor = 0;
@@ -12930,6 +12936,7 @@ pub(crate) mod tests {
                 }
                 continue;
             }
+            let start = cursor;
             // A raw string: `r`, any number of `#`, then a quote; it ends at a quote followed by
             // the same number of `#`, and a backslash inside it is a backslash.
             if bytes[cursor] == b'r' {
@@ -12948,6 +12955,9 @@ pub(crate) mod tests {
                         cursor += 1;
                     }
                     cursor = (cursor + terminator.len()).min(bytes.len());
+                    if keep_literals {
+                        out[start..cursor].copy_from_slice(&bytes[start..cursor]);
+                    }
                     continue;
                 }
             }
@@ -12963,6 +12973,9 @@ pub(crate) mod tests {
                         break;
                     }
                     cursor += 1;
+                }
+                if keep_literals {
+                    out[start..cursor].copy_from_slice(&bytes[start..cursor]);
                 }
                 continue;
             }
@@ -12982,6 +12995,9 @@ pub(crate) mod tests {
                             break;
                         }
                         cursor += 1;
+                    }
+                    if keep_literals {
+                        out[start..cursor].copy_from_slice(&bytes[start..cursor]);
                     }
                     continue;
                 }
@@ -13682,7 +13698,7 @@ pub(crate) mod tests {
                 }
                 tenta_serving::ProvenanceEvidence::CommandLineArgument(argument) => {
                     assert!(
-                        crate::USAGE.contains(argument),
+                        crate::help::reference().contains(argument),
                         "{line}: {argument} is not an argument this binary documents"
                     );
                     assert!(

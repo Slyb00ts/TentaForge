@@ -112,7 +112,7 @@ try {
     Write-Host "  tenta models list                       what can be downloaded"
     Write-Host "  tenta models pull <id>                  download a model"
     Write-Host "  tenta --model <id or file> serve        serve it on http://127.0.0.1:8080"
-    Write-Host "  tenta --help                            every option"
+    Write-Host "  tenta --help                            how to start a model"
 } finally {
     Remove-Item $Temp -Recurse -Force -ErrorAction SilentlyContinue
 }

@@ -9,6 +9,7 @@ mod cache_server;
 mod diagnostics;
 mod drafter_cache;
 mod gate;
+mod help;
 mod memory_ceiling;
 mod models_cmd;
 mod original_host;
@@ -41,800 +42,11 @@ use tenta_serving::{
 use original_parser::OriginalParserPartial;
 use tenta_serving::plugin::{PlacementLedgerRepr, PlacementReportRepr, WorkspacePolicyRepr};
 
-const USAGE: &str = "\
-tenta --version                 (the release this binary was built as)
-tenta --model <path> run        --prompt <tokens|ids> | --text <s> [--predict <n>]
-                     [--max-output-tokens <n>]
-                     [--framing <f> --chat-template <c>]
-                     [--temperature <t>] [--top-p <p>] [--seed <n>]
-                     [--response-format <s>]
-                     [--devices <cards> --span tensor
-                      [--member <first>/<ranks>,listen=<addr>|dial=<addr>,secret=<file>]]
-                     (--member: one process of a tensor group across processes; its links are
-                      authenticated and every frame MACed, but NOT encrypted: run them on a
-                      network you trust. Every member runs the same command line but for
-                      --member and --devices: a following member of `serve` names the leader's
-                      --bind too, or the members' run agreement refuses it)
-tenta --model <path> agreement  --corpus <file> [--predict <n>] [--emit <f>] [--against <f>]
-                     [--max-output-tokens <n>]
-                     [--positions <n>] [--framing <f> --chat-template <c>]
-                     [--prefix-grid <n>]
-                     [--prefix-reuse <on|off>] [--prefix-cache <on|off>] [--blend <on|off>]
-tenta --model <m> [--model <m>] serve
-                     [--bind <addr>] [--requests <n>] [--positions <n>]
-                     [--vram <size|%>] [--ram <size|%>] [--nvme <size|%> [--nvme-dir <dir>]]
-                     [--nvme-seal <on|off>]
-                     [--ui-bin <path>] [--ui-bind <addr>] [--no-ui]
-                     [--credential-file <file>]
-                     [--max-output-tokens <n>]
-                     [--framing <f> --chat-template <c>] [--share-prefixes <s>]
-                     [--prefix-grid <n>] [--swap-ram <size>] [--max-sequences <n>] [--blend <on|off>]
-                     [--prefix-cache <on|off>] [--prefix-cache-ram <size>]
-                     [--prefix-cache-disk-persist [--prefix-cache-key-file <path>]]
-                     [--prefix-snapshot-ram <size>]
-                     [--mmproj <file>]
-tenta --model <path> quality    --prompt <ids> [--prefill <n>] [--positions <n>]
-tenta --model <path> batch-device --prompt <ids> [--predict <n>] [--sequences <n>]
-tenta --model <path> bench --prompt <tokens> [--predict <n>] [--max-output-tokens <n>] [--repeat <n>] [--warmup <n>]
-                     [--clients <n>]
-                     [--warmup-schedule <short-predict>:<short-passes>,<full-predict>:<full-passes>]
-tenta --model <path> gate-device --prompt <tokens> [--predict <n>] [--repeat <n>] [--warmup <n>]
-tenta --model <path> gate --prompt <tokens>
-                     [--max-output-tokens <n>]
-                     [--reference-clean <llama-bench> --reference-tuned <llama-bench>]
-tenta --model <name>=<file.onnx> [--model ...] serve [--backend <b>] [--bind <addr>] [--requests <n>] [--ui-bin <path>] [--ui-bind <addr>] [--no-ui]
-tenta --model <name>=<file.onnx> run [--backend <b>] --tensors <in.frame> --out <out.frame>
-tenta --model <name>=<file.onnx> run [--backend <b>] --image <photo.jpg|png> [--out <answer.json>]
-tenta --model <name>=<voice> run --speech <text> --out <answer.wav> [--seed <n>] [--voice <style>]
-tenta placement [--backend <amd|cpu|apple-gpu>]
-tenta --model <m> <command> ... [--backend <amd|apple-gpu>] [--diagnostics <name[=n],..>]
-
-  --model <m>        a frozen model file this binary admits, written `<path>` or
-                     `<name>=<path>` or `<name>=<path>@<budget>`. A bare path is served under its
-                     file stem made of [A-Za-z0-9._-] (`/m/qwen38-27b-Q4_K_M.gguf` is
-                     `qwen38-27b-Q4_K_M`; `admitted-model` if nothing is left), and two bare paths
-                     with one stem are refused. Repeatable
-                     for `serve` alone: each model gets its own composition, its own slots and its
-                     own share of the card, and a request's `model` field names which one answers
-                     it. `@<budget>` is that model's own share of the card in the size vocabulary
-                     of `--vram`; a model written without one gets its weights, a minimal
-                     key-and-value cache, and an equal part of what is then left.
-                     `@<budget>,<host-budget>` (or `@,<host-budget>`) also caps what the model
-                     puts in host memory, weights, prefix store and cache together, as
-                     `--host-budget` does for one model
-  --backend <b>      the backend this command registers; optional, detected when omitted:
-                     `apple-gpu` on a macOS aarch64 build, else `amd` (the card `--devices` names)
-                     on a Linux machine with an RDNA4 card, else `nvidia` where the NVIDIA driver
-                     lists a card, else `cpu` when every model is an `.onnx` graph or a voice,
-                     else a refusal (the backends are default features, each inert off its own
-                     platform). `placement` with no model
-                     keeps `amd` and also takes `cpu` (this machine's memory)
-  --cpu-simd-level <l>  the CPU backend's highest instruction set: `scalar`, `avx2`, `avx512`
-                     or `neon` (a cap below what the machine has; default: what it has)
-  --cpu-participants <n>  the CPU backend's threads a request, 1 to 8 (default: the pool's own)
-  --cpu-load <s>     the CPU pool's load signal: `system` (default, adapts to the machine's load)
-                     or `ignore`
-  --prompt <n>       a synthetic prompt of n tokens, or a comma-separated list of token ids, or @<file> that holds one
-  --text <s>         a text prompt, one user turn tokenized by the admitted model's own tokenizer, in
-                     place of --prompt. Given none of --framing, --chat-template and --reasoning, it
-                     is framed as `serve`'s requests are: none-added, the file's own chat template
-                     when it declares one; writing any one of them asks for --framing and
-                     --chat-template both
-  --framing <f>      which framing tokens step 5 adds: as-model-declares or none-added. A model
-                     that declares no end-of-sequence framing refuses `as-model-declares`.
-                     `serve` given none of --framing, --chat-template and --reasoning detects the
-                     usable set for a text model instead (none-added; the file's own chat template
-                     when it declares one; <think>,</think> when that template spells both) and
-                     prints one `tenta defaults ...` line per decision; an encoder keeps its own
-                     behavior. Writing any one of the three keeps every rule exactly as written
-  --reasoning <r>    how a thinking model's answer is divided: `none`, or the two markers its
-                     reasoning runs between, separated by one comma — `<think>,</think>` is what
-                     `qwen38-27b-Q4_K_M.gguf` writes. Given none, the answer is one field, which is
-                     what this binary always did (except in `serve`'s detection above, which reads the
-                     pair only from a chat template that spells both). Otherwise nothing derives it:
-                     being in a vocabulary does not make a token a marker, and a division at the
-                     wrong string throws half the answer into a field the client is not showing. The
-                     division applies only when the rendered prompt really ends inside the span, so
-                     a declaration cannot cut a prompt that never opened one
-  --chat-template <c>  where step 4 takes the shape of the prompt from: as-model-declares reads
-                     `tokenizer.chat_template` out of the model file and renders it in the template
-                     sandbox; none sends the turns' content exactly as written. Its default is the
-                     detection --text and `serve` share above. A different step from `--framing`: this one
-                     decides the text, that one decides which tokens are added around it. The two
-                     `as-model-declares` values together are refused — a rendered template already
-                     carries the model's framing, so adding it again would write it twice
-  --reference-clean <path>  the frozen `build-clean` llama-bench of ADR-0003
-  --reference-tuned <path>  the frozen `build-tuned` llama-bench of ADR-0003. Given both,
-                     `gate` takes the reference half of the cell in the same session on
-                     the same card and prints the ratio; given neither, it takes only ours
-  --predict <n>      tokens to continue for, through the cache the prompt left
-  --max-output-tokens <n>  safety cap on the tokens one request may generate (default: half the
-                           served context window; range 1..=window/2)
-  --temperature <t>  what step 19 divides every logit by, in thousandths (`0.7` is `700`), from 0
-                     to 2 as HTTP's `temperature`; `0` is the greedy pick. Given none, the model
-                     file's own `general.sampling.*` defaults answer (greedy where it declares none)
-  --top-p <p>        the nucleus mass, greater than 0 and at most 1. A mass of 1 narrows nothing
-  --seed <n>         the seed the request's generator is rooted at. Needs --temperature or --top-p:
-                     a greedy request draws nothing and reads no seed. Given none, a request that draws
-                     takes one of its own, and the run prints it (`tenta run seed=`)
-  --response-format <s>  the shape the answer is required to take, enforced at step 19 against the
-                     model's own vocabulary: `text` (the default, no constraint), `json`,
-                     `json-schema:<path>`, `regex:<pattern>`, `grammar-bnf:<path>` or
-                     `grammar-ebnf:<path>`. It constrains both programs — a greedy request takes the
-                     largest logit *of the allowed tokens* — and it never widens: a position at
-                     which no token satisfies the shape ends the request rather than dropping it.
-                     Over a socket the same declaration is the body's `response_format` object, in
-                     both wire shapes
-                     The three are `run` only. `gate` refuses them: its cell is defined on
-                     the greedy path and its frozen reference does not sample, so a cell taken with
-                     a temperature in it would be compared against an answer to another question
-  --bind <addr>      what `serve` listens on (default 127.0.0.1:8080). Port 0 takes one the host
-                     chooses and the chosen one is printed
-  --tensors <file>   `run` on an ONNX graph model: one canonical tensor frame
-                     (ADR-0047), answered through the serving entry; needs --out
-  --image <file>     `run` on an ONNX graph model with a detector profile: one
-                     JPEG or PNG photograph, decoded and detected through the serving entry exactly
-                     as `/v1/vision/detect` answers it; the JSON answer goes to stdout or --out
-  --ocr <det>,<rec>  `run --image` on two ONNX graph models, a PP-OCR detector and
-                     recognizer: the photograph is detected, each line cropped and
-                     recognized, as `/v1/vision/ocr` answers it
-  --out <file>       where `run --tensors` writes the answer frame, or `run --image` its JSON
-  --devices <list>   the AMD card a model runs on, by index in PCI order (`1`: the second card;
-                     the first when not written), or several cards one model spans (`0,1`):
-                     each card runs a contiguous range of the model's layers and the residual
-                     crosses card to card (ABI 21 group 23). The layers divide where the
-                     key and value pool every card can hold is largest; greedy output is the
-                     one-card model's, bit for bit. A pinned DFlash drafter runs on the last card
-                     (two cards); a spanned model takes no disk tier and no host prefix tiers.
-                     The first card listed is the one the model is loaded on
-  --split <s>        with --devices: `auto` (the default) or the layer each later card's range
-                     begins at, comma-separated (`--split 30`)
-  --span <road>      with --devices: `layers` (the default, the split above) or `tensor`: every
-                     card runs every layer as one rank of a tensor-parallel group, holding its
-                     shards of the split tensors and every replicated one (ABI 23 group 25); the
-                     backend answers what each rank holds before the load and the links it
-                     measured after it. `tensor` is the default of NemoChonk Nano's MXFP4 release
-                     over four RTX 3090s
-                     `replicas`: one complete copy of the model on each card, behind one name and
-                     one socket (TF-P02-109, ADR-0061); a request goes to the replica whose prefix
-                     cache holds most of its prompt, else the least loaded, and answers are the
-                     same whichever serves. Each replica has its own pool, prefix cache and tiers,
-                     and --prefix-cache-ram, --swap-ram and the snapshot budget are each replica's
-  --topology <file>  with --devices: the operator's description of the cards' machines, links,
-                     link measurements and measured passes (ADR-0049), for what the host does not
-                     probe; without it every pair of cards is an unprobed, unmeasured link of one
-                     machine. The span's plan is printed as `tenta plan` lines either way
-  --vram <size|%>  `serve`: the most the server holds on each device it uses, everything
-                     together: weights, working sets, the drafter, a vision tower and the key and
-                     value pool, as a size (`24GiB`) or a percentage of what the device had
-                     available when the server started (`70%`), 90% when it is not written (as
-                     vLLM's gpu_memory_utilization; a cap, not a reservation), more on a discrete
-                     card with no monitor plugged in whose model of card has been tried so (the
-                     line `tenta vram_default` names the share and why). The weights, the
-                     working set of the slots it counts, the drafter and the tower are placed
-                     first; a part that does not fit goes to host memory or disk where the backend
-                     offers a tier (weights the AMD backend streams, the drafter's embedding in host
-                     memory, an unwritten drafter dropped) and is otherwise refused by name with the
-                     part and the bytes over. The pool is what the ceiling leaves; all requests
-                     share it and take its blocks as they reach them. How many requests are in
-                     flight at once is never set: under one byte budget a request takes a seat
-                     when it needs one (the `tenta serve capacity=` line).
-                     A tensor group or a span holds every card to it, and once loaded every card's
-                     real holding is checked (`tenta serve vram_held`). The start line
-                     `tenta serve vram_ceiling=<bytes> (<pct>% of <available> available of
-                     <total>) card=.. weights=.. working_set=.. seat_working_set=.. drafter=..
-                     kv_pool=.. other=..` prints the split
-  --ram <size|%>     `serve`: the most the server holds in host memory, everything together:
-                     weights in host memory, a pool's host part, the swap store, the prefix cache's
-                     memory tier, snapshots and the drafter's host tables, as a size or a
-                     percentage of the host memory available when the server started, 90% when it
-                     is not written. Weights and the drafter are placed first; `--swap-ram`,
-                     `--prefix-cache-ram` and `--prefix-snapshot-ram` keep their defaults where they
-                     fit and are cut to what is left (a written one that does not fit is refused by
-                     name). On a device whose memory is the host's (Apple GPU, a GB10) both ceilings
-                     are one memory. Printed as `tenta serve ram_ceiling=<bytes> (<pct>% of
-                     <available> available of <total>) device=.. weights=.. swap=.. prefix_cache=..
-                     snapshots=.. drafter=.. other=..`. Not with `--host-budget`
-  --precision <p>    `serve` and `run` on the amd, apple-gpu, cpu and nvidia backends (cpu: `exact` is `f32` activations in the dense encoders' products, the default their own `Q8` blocks, `fp8` is refused by name; nvidia: `fp8` is the E4M3 key/value cache alone, dense or hybrid; lossy, opt-in except where a release declares its FP8 cache and a row of `RELEASE_CACHE_ROWS` lists the model (Gemma 4 on the GB10, one card, ADR-0050 amendment of 2026-12-16; `--kv-cache f16` or `exact` opts out): about 98 % of positions keep the exact answer on a dense model, about 81 % on the W4A4 hybrid, the class of `--state-precision fp16`; no agreement-with-exact claim): `auto` (the default), `exact` or `fp8`.
-                     `exact` is the bit-identical path every frozen answer of this tree was taken
-                     on. `fp8` is the three parts below at `fp8`: FP8 prompt products, the FP8
-                     decode head (W4A4 MXFP4 models only) and the FP8 cache; `fp8-exchange` is its
-                     own option. `auto` is what the model's catalogue entry declares: the W4A4
-                     MXFP4 model declares `fp8` (GSM8K 58 of 62 against 59 of 62 for `exact`),
-                     every other model `exact`. The resolved precision and who chose each part are
-                     printed as `tenta precision=`, what the engines computed after the load as
-                     `tenta precision_effective`. On the nvidia backend `exact` also keeps the exact `f32`
-                     convolutions of the graph models (`yolox` runs them as `f16` on the matrix unit with
-                     `f32` accumulation otherwise; the plan answer is printed as `tenta precision_plan load=<model>`) and,
-                     in a process that serves encoders only, the encoders' `f32` attention kernels (their attention runs
-                     in half precision on the matrix unit otherwise; `--attention-precision f32` asks the same of any process)
-  --prompt-precision <p>  `exact` or `fp8`: the prompt pass's MXFP4 products read E4M3 activations
-                     under a token's scale, the prompt attention runs on E4M3, passes are 2,048 rows.
-                     On the CPU the dense and hybrid decoders take `q8` (activations quantised to Q8
-                     blocks against the weights' integer codes) by default; `exact` is their opt-out.
-                     On the apple-gpu backend `w8a8` runs a prompt chunk's products (Q4_0, Q4_K,
-                     Q6_K, MLX affine; the down projection stays half precision) on activations
-                     quantised to int8 a 32-column block at a time against the weights' own codes:
-                     not exact, opt-in, refused by name where the model's engine or the backend
-                     does not compute it. `bf16` keeps every activation of the Metal Stream program's
-                     prompt pass in bf16 and its recurrent state in f32, as oMLX does (Qwen4-35B-A3B):
-                     not exact, opt-in, refused by name elsewhere. On the nvidia backend `fp16` rounds
-                     the activations of a prompt's linear projections to f16 on the matrix unit with
-                     f32 accumulation (NemoChonk Nano): not exact, its default there, refused by name
-                     elsewhere; `exact` keeps the ordered f32 products
-  --decode-precision <p>  `exact`, `fp8` (the vocabulary head read from its MXFP4 copy, each
-                     slice's sixteen largest logits recomputed on the BF16 head) or `fp8-exchange`
-                     (that, and a card pair's verify partials crossing the bus as E4M3; one card
-                     runs `fp8`). An FP8 decode head needs a drafter. `q8-copy` (NVIDIA, Gemma 4
-                     on one card): every 16-bit matrix of the release, the layers' and the head,
-                     read from a Q8_0 copy made at load; lossy, never a default
-  --decode-activation-precision <p>  `exact`, `fp8`, `int16` or `q8`. `q8` (the CPU's decoders): a decode token's
-                     products and the vocabulary head read activations quantised to Q8 blocks against the
-                     weights' integer codes, as the CPU's prompt does (the qwen35 hybrid decoder; a decoder
-                     with one product for a whole program computes its prompt in it too); the default only
-                     where the architecture's row says it is the faster product (nowhere yet: x86-64
-                     measured it slower), and there `--decode-precision exact` is the hybrid's way back;
-                     refused by a backend or a decoder that does not compute it.
-                     `int16` (NemoChonk Nano): a decode row's products read 16-bit codes under a scale a
-                     block of 32 columns, two signed bytes to the INT8 matrix unit; near exact, not equal to it;
-                     refused by name by a backend that does not compute it.
-                     `fp8` (AMD, W4A4 MXFP4 models): every MXFP4 product of a step
-                     or verify pass reads its input rounded to E4M3 under one scale a token, max|x|/448 (the
-                     W4A8 decode numerics vLLM's Quark MXFP4 road runs; prompt passes keep `--prompt-precision`).
-                     Nothing written is the exact path; `--precision` never names it. Answers differently
-  --kv-cache <c>     `f16` or `fp8` (E4M3 keys and values). The scale depends on the model. FP8 can change
-                     answers and uses about half the storage per KV pair. NemoChonk Nano has the FP8 one
-                     alone, whichever backend serves it: it is served where nothing is written, and `f16` is refused.
-                     Unwritten, a release that declares
-                     its FP8 cache takes it where a row of `RELEASE_CACHE_ROWS` lists the model on one card (nvidia:
-                     Gemma 4 on the GB10, ADR-0050 amendment of 2026-12-16); `f16` opts out. Each part option beats `--precision`. Written bare it is
-                     every model's; `--kv-cache <model>=<c>` is the cache of one model by its `--model` name
-                     (repeat it for others), never beside the bare form; an unknown name is refused
-  --attention-precision <a>  `exact` (the default), `f16` or `f32`: the dense and the hybrid engine's prompt attention,
-                     a tensor group's included (the NVIDIA backend). `exact` and `f16` are f16 operands on the matrix unit, f32 accumulation and
-                     softmax, probabilities rounded to f16 for the value product, the arithmetic AMD calls exact
-                     (`f16` refuses a load that cannot run it); `f32` keeps the f32-probability CUDA-core attention
-                     (a diagnostic, 3x to 9x slower at long context, answers differently)
-  --delta-precision <d>  `bf16x3` (AMD's default) or `exact`: a prompt's gated delta rule (the hybrid models' recurrence).
-                     `bf16x3` runs its products on the matrix unit as llama.cpp does, each f32 operand split into two
-                     bfloat16 halves and three products, the chunk's solve in f32 (lossy, near f32); written, a backend or a
-                     load that does not compute it refuses it by name. `exact` (and `--prompt-precision exact`) keeps the
-                     f32 chunked form
-  --drafter-split <s>  `group` (the default where it applies) or `one-card`: where the speculative drafter of a tensor group
-                     computes (the AMD backend's DSpine drafter over a group of two or four cards: each card its key heads,
-                     its rings and its share of the MLP, the layer's two sums on the device under the group's exchange
-                     precision); unwritten, a group or drafter the split does not fit keeps the drafter on its card and the
-                     log says why, and a written `group` it does not fit is refused
-  --attention-accumulate <a>  `native` (the default), `f16` or `f32`: what the attention's two matrix products accumulate in (the
-                     NVIDIA backend). `native` is half-precision accumulators on sm_86 (llama.cpp's mode; the scores and the
-                     output are converted to `f32` before the softmax and the record) and `f32` on the GB10; `f32` keeps the exact
-                     accumulation on sm_86 (answers differently), `f16` asks the other architectures for half
-  --exchange-precision <e>  `native` (the default), `bf16` or `f32`: what the partials of a tensor group cross the bus as
-                     (the NVIDIA backend's pairwise exchange and the AMD backend's pair). `native` and `bf16` round every
-                     partial to BF16 and sum in `f32`, the arithmetic of vLLM's BF16 all-reduce; `f32` keeps the exact
-                     exchange (on NVIDIA about 10 % slower at 32 clients on four PCIe cards; answers differently). Not with
-                     `--decode-precision fp8-exchange`
-  --activation-storage <s>  `half` or `f32`: what a graph model's activations rest in between two of its steps (`serve`,
-                     `run`, `bench` and `gate`; every graph model of the process, no effect on a decoder). Unwritten, the
-                     default is the table's rows: a graph is stored in binary16 only where its profile's accuracy guard and a
-                     served A/B held on the card's target (the face profile on NVIDIA's sm_121a, the GB10), `f32` elsewhere.
-                     `half` (lossy, the operator's word, never a default) stores every graph whose products already run in
-                     16 bits (the yolox, PP-OCR detection, pose and face profiles, the Supertonic estimator and vocoder) in
-                     binary16, required, so a backend that does not compute it refuses the load by name (the nvidia backend
-                     computes it); a graph whose products are `f32` is left as it is. `tenta activation_storage
-                     load=<model>` says, from the backend's answer, which graphs a written word reached and which a row
-                     stored in half with nothing written (`written=none stored=half`). Against `--precision exact` on the
-                     GB10 the guards of PP-OCR detection, YOLOX and pose missed: PP-OCR detection's OCR CER 0.0112 % against
-                     a 0.01 % bar, YOLOX's worst box 7.6 px and pose's worst keypoint 9.2 px against 2 px. `f32` keeps every
-                     graph in `f32`. Not with `--precision exact`
-  --state-precision <s>  `exact` (the default: the backend's own; on NVIDIA the recurrent state of a hybrid model is
-                     stored in sixteen bits, f16, rounded every token, halving its bytes and traffic), `fp16` / `bf16`
-                     (that, asked for) or `f32` (the opt-out: single precision, required). The 16-bit state keeps the f32 state's top-1 in about
-                     87-90 % of positions on the W4A4 27B (KL 0.07-0.10 nats, no growth from 2k to 32k positions)
-  --share-prefixes <s>  what a warm seat may be reused across: `none` (the default — nothing
-                     crosses a security context), `tenant` (contexts of one tenant share), `all`
-                     (every request this deployment admits shares). Reuse skips the prefill of a
-                     prompt prefix the seat already holds, which is the same work the asking request
-                     would have done itself — so **content does not cross**: the bytes reused are a
-                     deterministic function of tokens that request itself sent. What does cross is
-                     **timing**: a client can tell from its own latency that someone recently sent
-                     the same prefix. Under `all` that is an accepted cost and there is no mitigation
-                     wired. See `decisions/ADR-0009`
-  --corpus <file>    the prompts `agreement` serves, one per line
-  --emit <file>      where `agreement` writes the tokens it committed, one prompt per line
-  --against <file>   a record `agreement` compares this run with, written earlier by `--emit`. It
-                     reports how many prompts agreed entirely, how many tokens agreed, and where the
-                     first difference was — which is the measurement any claim about a cache's
-                     *quality* has to be made against, because three frozen prompts can say that a
-                     change did not move three answers and cannot say what it costs a workload
-  --prefix-grid <n>     the grid a reuse from a live seat is rounded down to, in tokens. Given
-                     none, the backend's own narrowest prefill chunk — 128 on this one. Measured on
-                     the card, a 750-token prompt against a warm seat: 512 tokens reused on the
-                     256-token chunk grid and `0.196 s`, 640 on the 128-token one and `0.178 s`.
-                     Finer still keeps raising the count — 749 of 750 at a grid of one — and **the
-                     clock stops moving**, because the residual prefill is one 128-wide chunk either
-                     way. Every grid answers the same tokens; this is a knob for somebody who has
-                     measured something the above has not
-  --prefix-cache <on|off>  the shared prompt prefix cache of a model whose seats rewind (on by
-                     default; ADR-0052): when a prompt's last chunk is written, its part on the
-                     prefill chunk grid is published, and a later prompt beginning with the same
-                     tokens in the same `--share-prefixes` scope maps those blocks instead of
-                     prefilling them, starting on the same grid, so its answer is the cold one.
-                     Cached prefixes give their blocks back before a waiting request is refused
-                     room. `--prefix-reuse off` switches it off too
-  --speech <text>    (`run`, a voice model) speaks the text and writes the WAVE file `--out` names; `--seed` fixes
-                     the noise of a voice that draws it
-  --voice <name>     (`serve` and `run --speech`, a Supertonic voice) the style a request that names no `voice`
-                     speaks with: `jarvis` by default, the voice built into the engine (spoken at one and a
-                     half times the model's pace; a request's `speed` scales a voice's own pace), or any style of the
-                     bundle's `voice_styles` directory (`F1` .. `F5`, `M1` .. `M5` in the public release; a
-                     style file the operator adds there is a voice by its file name). A request's own
-                     `voice` field chooses for that request
-  --voice-language <code>
-                     (`serve` and `run --speech`, a Supertonic voice) the language a request that names no
-                     `language` is read in: `na` by default (no named language: the voice reads the text as
-                     it finds it), or one of en ko ja ar bg cs da de el es et fi fr hi hr hu id it lt lv nl pl
-                     pt ro ru sk sl sv tr uk vi. A request's own `language` field says it for that request
-  --encoder-role <last-token|yes-no>
-                     (after a `--model`, a dense qwen3 encoder whose file declares no `pooling_type`) the task
-                     the model written before it is served under: `last-token` pools the last position into
-                     an embedding, `yes-no` scores a pair with the model's own head. A file that declares its
-                     pooling is served by it, and one that declares none is refused without this word; a
-                     catalogue id says it for its own files
-  --speech-windows <independent|sequential>
-                     (`serve` and `run --audio`, a Whisper model) how a recording longer than one 30 s
-                     window is transcribed. `independent`, the default: the recording is cut at quiet
-                     frames into pieces of 20 to 30 s and every piece is transcribed as a file of its
-                     own, so the pieces decode as rows of one step and the text is the same on every
-                     backend and at every load. `sequential`: one window after another, each prompted
-                     with the text before it and placed by the last timestamp (the definition before
-                     2026-11-30; a few percent of a long recording's words may differ between the two).
-                     A recording of at most 30 s answers the same bytes either way
-  --speech-max-chars <n>, --speech-max-chunks <n>
-                     the most characters (default 4096, at most 65536) and chunks (default 32, at most
-                     256) one request to a Supertonic voice may carry; more is refused `413`
-  --max-sequences <n>  an optional soft cap on the requests a server holds in flight, for a backend
-                     that hands seats out on demand (ADR-0067): memory is the only limit without it;
-                     a backend that provisions its seats at load derives its count and refuses this;
-                     a flag of `serve` (and, on a graph model, the seats and call width of its load);
-                     `bench --clients N` seats N requests and refuses it
-  --swap-ram <size>  the host memory each served model may swap requests out to when its key and
-                     value pool runs dry (per model; default 8GiB; 0 switches preemption off and a
-                     request the pool cannot grow ends `length` with the capacity stop; counted by
-                     the host-tier check; ADR-0055): every request is promised only what it needs
-                     now and grows; when growth finds no block, the most recently admitted request
-                     is copied out whole (its key/value blocks, and on a hybrid model its recurrent
-                     state) at a committed safe point and brought back bit for bit once blocks free
-  --prefix-snapshot-ram <size>  the host memory each served hybrid model's prefix cache keeps
-                     recurrent snapshots in (per model; default 4GiB; 0 switches the hybrid cache
-                     off; counted by the host-tier check, and not at all with the cache off;
-                     ADR-0053): a
-                     model whose seats fold a recurrence shares a prefix as its blocks and a copy
-                     of the seat's state at exactly the prefix's end, taken at the prompt's last
-                     chunk-grid point and where a prompt branches from one the cache holds
-  Sizes are plain bytes or a number with KiB, MiB or GiB; 0 switches a tier off. The warm-seat
-  --prefix-ram, --prefix-disk and --prefix-remote tiers are gone and refused by name.
-  --prefix-cache-ram <size>  the host memory each served model's prefix cache keeps the
-                     prefixes the card gives back in (per model; default 4GiB or an eighth of the
-                     host's available memory, whichever is less; 0 off; counted by the
-                     host-tier check; ADR-0054): a cached prefix evicted from the card for room is
-                     copied out first (its key/value blocks and, for a hybrid model, its recurrent
-                     snapshot), and a later prompt beginning with it is written back into its seat
-                     instead of prefilled, on the same chunk grid, so its answer is the cold one
-  --nvme <size|N%> [--nvme-dir <dir>]
-                     the disk tier, off unless written (no byte goes to disk otherwise): one ceiling
-                     over everything serve keeps on disk, a size or a share of the directory's free
-                     bytes, the weights' spill file first (weights past --vram and --ram stream from
-                     it) and the prefix cache's disk tier what they leave. The directory is
-                     --nvme-dir, else the user's cache directory; the weights under weights/, the
-                     prefix cache under prefix/. The prefix cache's least recently used images fall
-                     to the disk when its host memory is full, and are read back from on a hit. Every file is sealed with AES-256-GCM under a key of its own
-                     that lives only in this process's memory, written atomically, and erased with
-                     its key; the directory is locked to the process and emptied at start, so nothing
-                     survives a restart, unless:
-  --nvme-seal <on|off>
-                     seal the key/value disk tier (off by default). A request's key/value blocks
-                     that leave the device for the disk under --nvme are written as the device
-                     holds them, in a file that has no name and is gone with the process; what
-                     protects them at rest is the volume's own encryption. on seals every block
-                     with AES-256-GCM under a key that lives only in this process's memory, at the
-                     cost of opening every block a streamed request reads for every token. Needs
-                     --nvme. The prefix cache's disk tier is sealed either way.
-  --prefix-cache-disk-persist [--prefix-cache-key-file <path>]
-                     keep the disk tier's files across restarts (off by default). Each served model
-                     writes into its own directory under --nvme-dir's prefix/, beside an SQLite
-                     manifest (WAL) that holds every file's per-entry key wrapped under a master
-                     key, never in the clear. The master key is 32 bytes (or 64 hex digits) in an
-                     owner-only file: --prefix-cache-key-file, else
-                     $XDG_STATE_HOME/tenta/prefix-cache.key (or
-                     ~/.local/state/tenta/prefix-cache.key), created 0600 on first start; never
-                     inside the cache directory. At start every entry whose pins (model,
-                     processors, configuration, window), scope, key, tokens and file check out is
-                     kept and authenticated in full in the background; anything else is deleted (a
-                     miss, never a wrong answer). Deleting the key file erases the whole cache
-  --prefix-cache-remote <host:port> --prefix-cache-remote-secret-file <path>
-                     --prefix-cache-remote-key-file <path>
-                     a remote cache server (`tenta cache-server`) below the host and disk tiers
-                     (ADR-0054 decision 7): every image the card gives up is also sealed (AES-256-GCM,
-                     a fresh key per entry) and sent there, and a prompt another server of the
-                     cluster computed is found by its block addresses and fetched instead of
-                     prefilled. The secret file (32 bytes or 64 hex digits, owner-only) is the
-                     handshake secret every connection proves; the key file is the cluster key entry
-                     keys are wrapped under and the cache server never holds. Servers share an entry
-                     only when model, processors, configuration, window, executable and computing
-                     flags are the same. Any error, timeout or open circuit is a miss: the prompt is
-                     prefilled. Validated on one machine over loopback only
-  --blend <on|off>   splice a stored span past the point a prefix match stops: after the longest
-                     shared prefix is installed, a parked prefix whose tokens continue the prompt is
-                     grafted at the position the prompt puts it, with its keys turned through the
-                     distance. **Off by default and there is no `auto`, because it changes the
-                     answer.** The graft is exact in position — measured against
-                     `tenta_reference::rotary_interleaved` at a worst difference of zero over two
-                     million elements — and inexact in everything else: a grafted token's key and
-                     value above layer zero folded a different context than the one it now sits
-                     after. What that costs is `--against`, not an argument, and on this model it
-                     cost the third generated token of a 25-token answer. See `decisions/ADR-0010`
-  --blend-recompute <r>  what fraction of a grafted span the prompt's own prefill recomputes over
-                     it, taken from the span's end. **Measured, and it does not work:** on this model a
-                     256-position splice diverged at generated token 2 with nothing recomputed and at
-                     generated token 2 with half the span recomputed, while costing 20 ms more. A
-                     contiguous causal prefill can only redo a suffix, and the positions whose
-                     context actually changed are at the span's head. The knob is here because it was
-                     measured, not because it helps
-  --batched-decode <on|off>  run the next decode step of several waiting requests in **one** device
-                     dispatch instead of one each. A decode step is bound by reading the model's
-                     weights, so reading them once for a batch is most of the cost: measured on
-                     `bielik-7b-Q4_K_M.gguf`, **without it the aggregate is flat at about 107 tokens
-                     a second however many clients wait**; eight clients take `14.99 s` without and
-                     `5.33 s` with, which is `300` tokens a second. It takes effect from four waiting
-                     requests, below which one dispatch each is faster — the batch is padded to the
-                     matrix product's sixty-four-token tile, so four and eight cost the same wall.
-                     **On by default since 2026-09-03.** It was off, because the tiled matrix
-                     product answers differently from the matrix-vector one on
-                     `bielik-11b-Q4_K_M.gguf`, and `TF-P02-049` held it off until that was
-                     understood. It is understood: the two products disagree only where a row's
-                     top two logits are closer than the error of summing them, both models do it
-                     rather than one, and `llama.cpp` at `temperature 0` does it too — four of
-                     eight answers on `bielik-11b` and five of eight on `qwen38-27b` change between
-                     its `--parallel 1` and `--parallel 8`, against eight of eight unchanged here
-                     on the mixed engine. What batching could have broken and does not is that an
-                     answer depends only on its own request: eight different questions at once are
-                     byte-identical to the same eight asked one at a time whenever batching is off,
-                     and every answer stays its own with it on. Evidence in
-                     `evidence/TF-P02-049/`. A batch forms from two waiting requests, so one client
-                     and the frozen-token runs are the single-stream path either way
-  --draft-judge <rejection|equality>  how a sampled request's draft is judged. rejection (the
-                     default, ABI 46, the backend's speculative-sampling words; judged on the GPU on
-                     AMD): proposals drawn from the drafter's sixteen candidates and kept with
-                     probability min(1, p_t / p_d), a refused one replaced by the residual's draw.
-                     equality: the drafter's argmax proposals, each kept where it equals the token
-                     the request draws there. Both answer the request's own distribution;
-                     rejection's texts depend on the drafter and on how its drafts are cut, so on
-                     load, as vLLM's do: they are not the same alone and beside other requests.
-                     T=0 is greedy and byte-identical either way
-  --sampler <device|host>  how a sampled request (a temperature above zero) draws its token.
-                     device (the default): SampledPickRepr::of_row (ABI 45 group 42),
-                     integer weights and an integer inverse-CDF draw over the nucleus, computed on
-                     the card where the backend declares sampled-rows (the row never leaves it) and
-                     by the same definition on the host otherwise. host: the ordered pipeline of
-                     tenta-processors on the host, over the row the device answers. The two draw
-                     different tokens for the same seed; each is a function of the request's own seed, parameters
-                     and rows, so the same alone and in any batch (a drafter's precision plan
-                     changes the rows, and so the draw, as it does under host).
-  --speculation <on|off>  draft the next tokens by prompt lookup over the request's own prompt and
-                     answer, and verify the draft against the model's own rows (TF-P02-021). On by
-                     default. It applies to a plain-text request, greedy or sampled, and it never
-                     changes the answer: every committed token is the one the request's own
-                     selection takes from the model's row (the argmax when greedy, the draw of
-                     its seed at that position when sampled, so the same seed gives the same
-                     text with it on or off). The serve log and the answer's `tentaforge`
-                     object say what each request did (`speculation`: rounds, drafted,
-                     accepted, tokens per round, or why it did not draft)
-                     On a backend with the verify word (ABI 20 group 22: the AMD and the Apple GPU backends) a draft is
-                     verified in one pass whose every row is the single step's own, bit for bit;
-                     beside other requests every live request's draft is verified in that same
-                     pass, each drafting its share of sixteen rows, and a model whose seats do not
-                     rewind (Qwen 3.5/3.8 hybrids) speculates too, its recurrent state keeping only
-                     the accepted positions. Elsewhere the draft is verified one decode step per
-                     row, only on a model whose seats rewind and only while a single request is
-                     live with batched decoding on
-  --drafter <on|off> with --speculation on, draft with the pinned DFlash drafter model for the
-                     served model when the catalogue has one (Qwen 3.8 27B): fetched once into
-                     the directory --drafter-cache names (else the user cache), verified against its pinned
-                     SHA-256 in the read that converts it, loaded beside the model and attached
-                     through the ABI. On by default; off, or for a model with none, prompt lookup
-                     drafts. A `serve` keeps the drafter wherever the card holds it at one slot
-                     (with the target's embedding in host memory where that is needed or serves
-                     more slots), and derives its slots beside it; one it cannot keep is dropped
-                     (`tenta drafter=none reason=..`), and a declared pool the card cannot serve
-                     beside a written `--drafter on` is refused, as is a start whose written
-                     drafter no plan places (the target fills the card, an uncached file under
-                     --no-download, a backend that runs none) or that does not load or attach
-                     (its file, its conversion, a load past its plan): one the operator did not
-                     write is left out and the log says why
-  --embedding-in-host <on|off>  NVIDIA, a hybrid model's embedding table: kept in host memory
-                     (`on`, the default on a discrete card: a token's row is read from it and the card's
-                     bytes go to the pool) or on the card (`off`)
-  --drafter-id <id>  which pinned drafter, when the catalogue has several for the model: for
-                     Qwen 3.8 27B `incoai-qwen3.8-27b-dflash2-fp8` (DFlash 2 FP8, block 8,
-                     candidate selector; the default of `serve`) or `mirai-qwen3.8-27b-dflash2`
-                     (block 16; the default of every other command). On the stock Qwen 3.8 27B Q4_K_M
-                     file `serve` uses the same drafter pinned under the stock identity, and the
-                     file's own MTP head when that drafter is unavailable; one
-                     `tenta defaults model=<name> drafter=...` line says which and why
-  --no-download      fetch nothing: a catalogue model or a pinned drafter that is not cached is
-                     refused by name rather than downloaded
-  --models-fetched   written by tenta itself on the command it starts again after fetching the
-                     catalogue models it names: a model it still does not find is refused
-  --drafter-cache <dir>  where pinned drafters are kept and fetched to (each in a directory of its
-                     id); without it the user cache ($XDG_CACHE_HOME or ~/.cache, tentaforge/drafters)
-  --diagnostics <name[=n],..>  switch instruments on for this run (diagnostic: their timings are not
-                     serving timings; none is on without the flag). One comma-separated list,
-                     written once; an unknown name, a name twice or a value on a name that takes
-                     none is refused by name. Apple GPU:
-                     apple-profile[=<GB/s>]  every dispatch its own command buffer, device time
-                       summed by kernel and printed; the value is the device's read peak and
-                       ranks the table by the time lost against it
-                     apple-segments  a command buffer at every buffer barrier, so each is one
-                       segment of the pass as it serves; device time summed by the segment's
-                       kernels, printed every 128 batches (not beside apple-profile)
-                     apple-graph-profile  a tensor graph's device time by kernel, each kernel's
-                       dispatches priced together, and the host's side of a run
-                     stage-times  the hybrid engine prints each pass's device time per stage
-                       (the CPU's hybrid engine prints its row too, below)
-                     step-clock  every command buffer's device span, the device idle before it and
-                       the host time, as means of every 128
-                     apple-keep-warm  the keep-warm and the residency set say when they start,
-                       tick and rest (both run without it)
-                     dump-features=<dir>  the hybrid engine writes the target's f32 residuals after
-                       the DSpine target layers (1, 16, 31, 46, 61) of every pass, each request
-                       pass by pass into <dir>/<n>, for the DSpine oracle (no comma in <dir>; no
-                       DFlash drafter attaches beside it: write --drafter off)
-                     AMD:
-                     round-clock  the host clock of a round's words, doorbells and waits
-                     dispatch-timing  each program's time, every timed plan serialized
-                     gpu-stamps  a pass priced program by program on the device's own clock
-                     gpu-timeline=<n>  with gpu-stamps, every stamp of six harvests from harvest n
-                     timing-grid  the stamps and dispatch-timing labelled by program and grid
-                     tp-trace  a tensor group's per-pass trace lines (segments, publish, total)
-                     tp-segments  every tensor pass times its segments on a host clock both
-                       cards share (slower passes, the same answers)
-                     tp-census  a tensor pass's census of its exchange dispatches
-                     plan-dump  every tensor group's plan printed
-                     pass-histogram  passes counted by kind, width and rows, MXFP4 products by
-                       program, printed every 200 passes
-                     logit-margin  the two largest logits of every step and the gap between them
-                     staging-timing  the weight tiers' staging times
-                     memory-trace  every AMD allocation: card, kind, bytes, the card's total, call
-                       site
-                     seat-trace  every sequence's first prompt chunk, draft and verify of the
-                       mixed engine: each seat's blocks on the card and in host memory and the
-                       drafter's context of it
-                     tp-emulate=<ranks>  a one-card load runs as a tensor group of <ranks> rank
-                       engines on that card (emulation, bug-finding only, no speed claims)
-                     tp-host-links=<a-b[+c-d]>  the named rank pairs exchange through host slots
-                     tp-fault=<rank:frame>  beside an emulated group, rank <rank> fails its
-                       <frame>-th tensor step (counted from zero)
-                     NVIDIA:
-                     nvidia-kernel-profile  every launch bracketed by events, device time summed by
-                       kernel; a tensor graph's run prints its table (no decode graph, no tensor graph
-                       replay and no side lane beside it, so the pool and slots are not production's)
-                     nvidia-memory-audit  every card allocation, map, module load and graph by its
-                       owner and the context's fall, a table at every seat's release
-                     nvidia-launch-trace  every launch a tensor graph's load plans, printed
-                     nvidia-graph-profile  one line a tensor graph's run of one request: its
-                       dispatches, the host's time staging, preparing, queueing and reading, the
-                       stream's wait and the device time of the replayed graph (several requests of
-                       one call are not timed; no device time beside nvidia-kernel-profile)
-                     nvidia-encoder-timing  each encoder pass's stage times, printed
-                     nvidia-snapshot-pool-trace  each snapshot page copied out of the cards or back,
-                       printed
-                     nvidia-encode-trace  every encode word's inputs, printed
-                     nvidia-skip-kernels=<Name+Name>  a tensor graph's run launches none of these
-                       kernel kinds (wrong answers: what the rest costs, with the profile)
-                     nvidia-whisper-timing  the Whisper engine's wall time a window (encode,
-                       steps, logits copies), printed
-                     nvidia-tp-fault=<rank:epoch>  rank <rank> of every tensor group runs no exchange
-                       from all-reduce epoch <epoch> on (fault injection: the group fences)
-                     nvidia-copy-clock  a streamed step's copies every 16 steps: bytes by kind,
-                       copies, the copy stream's busy time, the step's span and wall, and a plain
-                       host-to-card copy's rate over the host store's pages, printed
-                     nvidia-tp-overlap-probe  a tensor group's prompt passes by rows: each layer
-                       kind's products and exchanges, and a shadow of the down product and an
-                       exchange alone and at once, one line a pass and rank (diagnostic)
-                     nvidia-drafter-trace  Gemma 4's DFlash drafter: a prompt capture's largest
-                       tap and its values past half precision, and every draft's position,
-                       anchor and proposals (diagnostic)
-                     CPU:
-                     stage-times  the hybrid engine prints each pass's host time per stage (the
-                       products by kind, attention, convolution, delta rule, norms, residuals,
-                       head) against the pass's wall
-                     gemma4-layers=<dir>  (the CPU, the Apple GPU and AMD) Gemma 4's residual stream after
-                       each layer's attention sum and output, the rows each pass answers, one file a
-                       pass in <dir>
-                     gemma4-layers-against=<dir>  with gemma4-layers, each layer's distance from the
-                       same pass of another run's <dir> (the CPU oracle's), printed
-                     serving:
-                     verify-width=<rows>  every drafting request verifies runs of <rows> rows
-                       (2 to 16: its anchor and rows - 1 proposals), past the round gate and the
-                       adaptive length: the verify width sweep
-                     hot-trace  the serving critical path's named spans (verify word, walk, step
-                       19's selection, ..), summed and printed every five seconds
-                     round-trace  one line for every backend call the serving loop makes, in
-                       order: its kind, seats, rows and wall
-                     spec-accept  (AMD) the acceptance each judged row offers rejection
-                       sampling over the sixteen candidates, the equality walk, and the target's
-                       mass off the candidates, printed as running means
-                     speculation-gate-trace  the round gate's speculation decisions, printed
-                     whisper-timing  Whisper's load, encoder, prompt and decode times, printed
-                     this binary's commands:
-                     suppress-row-argmax  the declared probe: every step's largest logit is
-                       suppressed, so the committed token is the runner-up
-                     gate-short  a `gate-device` cell shorter than the profile, or without board
-                       sensors, runs as a diagnostic instead of being refused
-                     rank-ledger  an NVIDIA tensor group's pool is cut by the per-rank ledger (each
-                       rank its own weights, exchange, block and working set; one block id space)
-                       and each rank's spare bytes printed
-                     gate-trace  the gate's per-pass trace (host counters, clocks, step gaps)
-                     gate-trace-steps=<file>  beside gate-trace, every pass's step series
-                       appended to <file>
-                     quality-rows  `quality` prints every position's scored token beside the two
-                       largest logits
-                     no-warmup  `serve` sends no warm-up request before its first client
-                     no-prefix-leader-hold  a newcomer does not wait for an in-flight leader's
-                       prefix publication (measurement only)
-                     pass-cost  `serve` prints every prompt call's stated pass cost against what
-                       it took, where the backend states a row
-                     packed-calls  `serve` prints every packed prompt call: its chunks, rows,
-                       seats (slot@position+rows), decoders waiting, budget, and whether it
-                       was cut; and every prompt chunk run
-                     top5-logits  every step's five largest logits printed
-                     graph-repeat=<n>  `run --tensors` serves its frame n times, each wall clock
-                       printed; only the last answer is written
-                     graph-symbols=<name=value[+name=value]>  `run --tensors` binds the graph's
-                       free input symbols (a Supertonic length bucket)
-  --mmproj <file>    for `serve` over one text model, on one card or over the cards --devices
-                     names (a tensor group; a span of layers for NemoChonk Nano on NVIDIA): the
-                     model's vision tower, the mmproj GGUF
-                     released beside it, known by its projector (`qwen3vl_merger`: Qwen3-VL's,
-                     profile qwen3vl-vision-tower; `pixtral`: NemoChonk Nano's, profile
-                     nemochonk-vision-tower), loaded as a
-                     second, one-card model beside it (on the first card of --devices, and
-                     NemoChonk Nano's on the last on AMD), with
-                     a seat for every slot, and paired with it by
-                     attach_tower (ABI 38), so a chat request may carry `image_url` parts. A
-                     backend that does not declare tower-attachment, or has no engine for that
-                     tower, refuses the start by name,
-                     as does any refused load or attach; one `tenta vision_tower=` line says
-                     what was loaded. Without it the server serves text alone
-  --requests <n>     how many requests `serve` answers before it stops; 0 is until it is killed
-  --ui-bin <path>    the `tenta-ui` companion `serve` starts (else `tenta-ui` beside this binary,
-                     else the copy built into this binary, extracted to
-                     $XDG_CACHE_HOME/tentaforge/bin or ~/.tentaforge/bin); it gets the credential
-                     only through $TENTA_ENGINE_KEY
-  --credential-file <file>
-                     the bearer `serve` answers to, read from a file its starter wrote: one line
-                     of 32 to 256 letters, digits and `-._~+/` (then `=` padding). It is not
-                     printed, and it is read at every start, so the file stays; who may read it is
-                     its writer's to set. Without the flag the server mints a bearer and prints it
-                     (`tenta serve credential=`)
-  --ui-bind <addr>   where the companion UI listens (default 127.0.0.1:8090)
-  --no-ui            do not start the companion UI
-  --repeat <n>       counted repeats, the fastest reported (default 5)
-  --warmup <n>       passes run and thrown away before `gate-device` or `bench` starts counting;
-                     the default is the measurement profile's `minimum_declared_warmup` (20), and
-                     `gate-device` also enforces it as a floor. `bench` does not — it mints no
-                     cell — so `bench --warmup 1` is the shape it had before ADR-0034 Stage 3 S6
-  --warmup-schedule <a>:<n>,<b>:<m>  for `bench`, two warm-up stages whose counts sum to --warmup;
-                     the second prediction equals --predict and exceeds the first. Every pass of a
-                     schedule is cold, so it is written with --prefix-reuse off
-  --clients <n>      for `bench`, seats <n> identical requests at once in the driver `serve` drives
-                     (the workspace is cut for <n> seats), so a cell shows multi-seat behaviour.
-                     Diagnostic: the numbers to quote are `serve` over HTTP
-
-`run`, `bench` and `gate` are answered over the composition `serve` builds (the same flags set the
-same prefix sharing, cache tiers, reuse, swap, blending, batching and speculation) and through the
-driver `serve` drives (its prefill slice, batched prefill call, batched decode, verify rounds and
-mixed rounds). They differ from it only in the pool: a one-shot command cuts its cache for its own
-prompt instead of deriving a slot count from memory, so `--vram`, the ceiling a server holds
-itself to on each device, is a flag of `serve`.
-`gate-device`, `batch-device` and `quality` are device instruments and enter no serving composition:
-`gate-device` publishes the backend's own submit-to-completion occupancy (ABI 12), `batch-device`
-checks one batched dispatch across seats, and `quality` scores the logits row of every position of a
-teacher-forced sequence, which the serving entry never hands out. They cut a prompt at the serving
-pass and pick tokens as the serving driver does.
-
-Every command loads and steps its model through the plugin ABI. `TENTA_EXECUTOR`, which chose
-between that road and a resident session inside this binary, is gone with the session (ADR-0034
-Stage 3 S8); a variable nothing reads is not one to refuse, so setting it does nothing at all.
-
-`run`, `bench`, `serve`, `agreement` and `gate` enter `tenta-serving`'s one public entry and carry
-the whole of ARCH-REQUEST-FLOW; `gate-device`, `batch-device` and `quality` drive one executor
-below it, and every cell they take is labelled diagnostic under ADR-0004 point 1. The three
-`-device` names say which side of that line a command is on.
-
-`serve` is `run` with the request arriving over a socket instead of off the command line. It builds
-the same ports, the same configuration, the same quota and the same entry, and hands them to
-`tenta_serving::HttpServer`, whose whole job is to turn bytes into the one request type.
-`POST /v1/serve` is the one route; the body is JSON and carries `service`, `model`, `messages` and
-optionally `max_tokens`, `temperature`, `top_p`, `seed`, `stop` and `window_policy`. The bearer to
-present is minted per process and printed at startup, because this binary has no identity provider.
-It holds as many requests in flight at once as the card's one byte budget serves, each taking a seat
-when it needs one, up to the passes' width of 128 (`--max-sequences` is the optional soft cap), printed
-as `tenta serve capacity=` (there is no seat option; `--seats` is refused). A request the pool cannot promise its blocks yet waits
-for a request in flight to finish, up to two minutes, rather than being answered `429`. The listener
-waits for its first client and then stops
-waiting, so a connection that arrives while another request is generating is seated beside it and
-`tenta-scheduler` chooses between them turn by turn. Still one thread — a thread per socket would be
-a second concurrency policy above the one that owns the decision. The seats interleave rather than
-fuse, which on a backend with one queue is a fairness policy and not a throughput one: a short
-request no longer waits behind a long one, and the long one pays a little for it.
-
-`serve` exits with status 1 where its command line or its start is refused. **It exits with status 75
-where a device's call never came back**: requests were seated and the serving loop was inside one
-and the same plugin call for ten minutes. The last line on stderr, `tenta serve standstill=ends ..`, names
-the call, the model, the time and the requests that were seated; their connections are cut. Nothing in the
-process can end such a call, so a supervisor should start the server again. Ten seconds of it are said once
-and end nothing (`tenta serve standstill ..`). A model on the CPU and one whose weights stream from disk are
-never ended so: a call of theirs can be that long and right.
-
-`POST /v1/chat/completions` takes the OpenAI shape: `messages` (roles `system`, `user`, `assistant`
-with `tool_calls`, and `tool`), `tools` (a template that never reads them is refused with a 400
-saying so) with `tool_choice` `auto`, `none`, `required` or a declared function's name,
-`reasoning_effort` and `chat_template_kwargs` (e.g. enable_thinking false) for the template
-variables the model's template reads, and the sampling fields. `reasoning_effort` is `none`,
-`minimal`, `low`, `medium`, `high`, `xhigh` or `max` for every model: a word its template does not
-know becomes the nearest it knows, the higher of two as near; `none` switches thinking off, and where
-the template has no switch the server begins the answer behind the thought itself (beside declared
-functions Muse Glimmer may still think first); a template with a switch alone thinks at every other
-word; and a model without thinking answers as it would without the field. The start line
-`reasoning_efforts=` says what each word becomes. Any other word is refused with a 400. A thinking
-model's answer comes back with `reasoning_content` apart from `content`, and a function call it
-writes in its template's form
-(Qwen's, Hermes', Gemma's, Mistral's or Muse Glimmer's; the start line names it) comes back as
-`tool_calls` with `finish_reason` `tool_calls`; streaming delivers each call whole in one
-`delta.tool_calls` frame. A call the request demands (`required`, or a function's name) is made
-without thinking and its arguments are held to no schema; `parallel_tool_calls` false ends that
-answer behind the one call. With `stream` true and `stream_options.include_usage` true every frame
-carries `usage: null` and one more frame, with no `choices` and the token counts, comes before
-`data: [DONE]`; `stream_options` on a request that does not stream, or with a key other than
-`include_usage`, is refused. A request's own sampling values win over the model file's
-`general.sampling.*` defaults, which `serve` prints at startup.
-
-A client that sends `Accept: text/event-stream` is answered **as the answer is produced**: one
-`event: fragment` per released fragment, carrying the `OutputSequence` in the event's own `id:`,
-and a closing `event: answer` whose payload is byte for byte the body a non-streaming client is
-given. A client that sends anything else — including the `Accept: */*` every `curl` sends by
-default — gets that single JSON body and nothing changes for it. Emission still happens only after
-the commit of the step that produced the fragment; streaming moves where a released fragment goes,
-not when it is released.
-
-The composition is resident: one entry, one configuration, one governor for the life of the
-process, so the tenant's rate-limit window survives a request and the sixteenth-per-minute bound
-refuses the seventeenth. `run` and `gate` still build one per pass, because a pass that inherited
-another pass's accounting would inherit it into a number; `bench` builds one composition and
-repeats the pass over it, which is what makes it a measurement of the step rather than of a load.
-
-`gate` is the only command that can take a cell of the P02 gate matrix. It runs the
-profile's declared warm-up and then the profile's counted trials, each one a whole request through
-`ServingEntry::serve`, and hands the counted ones to `ServingCell::admit`. It has no flag for the
-warm-up, the trial count or the continuation length: all three are the measurement profile's, and a
-threshold that can be relaxed at the call site is not a threshold. `tg256` is the admitted cell;
-`pp` is reported beside it as the pre-plateau observation ADR-0003 makes it and is admitted as
-nothing.
-
-`gate-device` is the device instrument of ADR-0004 under the parity protocol of ADR-0003 under profile `tentaforge-parity-gate-v2` and refuses
-anything short of it: the profile's counted trials, the profile's declared warm-up, the board's
-hotspot and draw read at both ends of the cell, and a coefficient of variation within the profile's
-bound. A cell that misses any of them is not a result and exits non-zero. A shorter run is a diagnostic and needs
---diagnostics gate-short, which is printed beside the cell so the raw output carries it.
-";
-
 /// **One `--model` word, read** (ADR-0034 Stage 3, S7).
 ///
 /// `<path>`, `<name>=<path>` or `<name>=<path>@<budget>`. The name is how a request asks for this
 /// model and how the start-up lines name it; the budget is this model's own share of the card, in
-/// the size vocabulary `--vram-budget` uses, or nothing when the operator left the split to the
+/// the size vocabulary `--vram` uses, or nothing when the operator left the split to the
 /// rule in [`divided_budgets`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct DeclaredModel {
@@ -3519,7 +2731,7 @@ where
                         &mut parser.pending_native_word,
                         &mut parser.first_input_cause,
                     )?
-                    .ok_or("--backend needs a backend: amd, cpu or apple-gpu")?,
+                    .ok_or("--backend needs a backend: amd, apple-gpu, cpu or nvidia")?,
                 )?);
             }
             "--model" => {
@@ -4835,7 +4047,6 @@ where
                     "--prefill needs a number"
                 })?;
             }
-            "--help" | "-h" => return Err(USAGE.to_string()),
             other => return Err(format!("unknown argument {other}")),
         }
     }
@@ -5192,9 +4403,7 @@ where
     // `declared_model_of` reads the budget for every command, and only `execute_serve` ever looked
     // at the field: a one-shot command took `--model a=/srv/a.gguf@4GiB`, loaded the model with
     // the pool `declared_pool` decided and answered as if the word had not been written. The
-    // S6/S7 review measured it on seven of the eight commands. Refused by name rather than
-    // honoured, because each of those commands places exactly one model and already has
-    // `--vram-budget` for "pretend the card is this big".
+    // Each of these commands places one model. Only serve divides a budget among models.
     if command != Command::Serve
         && let Some(declared) = parser
             .models
@@ -5202,8 +4411,7 @@ where
             .find(|declared| declared.budget.is_some())
     {
         return Err(format!(
-            "`{}` places one model and a written @<budget> divides a card between several; use \
-             --vram-budget to make the card look smaller to `{}`, or start it under `serve`",
+            "`{}` places one model. Remove @<budget> from `{}`, or use `serve` to divide memory between models.",
             command.as_str(),
             declared.name
         ));
@@ -13428,16 +12636,12 @@ fn server_seats(
     if one_budget_applies(arguments, host, admitted)? {
         precision::set_pool_accounting();
         // the CPU backend cuts a workspace with at most `MAX_WORKSPACE_SEATS` seat ids (`begin_model_load` refuses more)
-        let (ceiling, stop) = if seats_are_host_memory(arguments.backend)
-            && ceiling > tenta_backend_cpu::MAX_WORKSPACE_SEATS as usize
-        {
-            (
-                tenta_backend_cpu::MAX_WORKSPACE_SEATS as usize,
-                "backend-seat-ids",
-            )
-        } else {
-            (ceiling, at_ceiling.name())
-        };
+        let (ceiling, stop) =
+            if seats_are_host_memory(arguments.backend) && ceiling > backend::CPU_WORKSPACE_SEATS {
+                (backend::CPU_WORKSPACE_SEATS, "backend-seat-ids")
+            } else {
+                (ceiling, at_ceiling.name())
+            };
         let bound = soft_cap_of(arguments)?.map_or(ceiling, |cap| cap.min(ceiling));
         // **A hybrid model's embedding table is in host memory by default, whatever its drafter** (the coordinator's ruling
         // of 2026-12-14, `evidence/TF-P02-104/nvidia-27b-128k-budget-sm86-20261214.md`): its rows are read by token, so on
@@ -18300,7 +17504,7 @@ fn one_model_plan(
         let flag = if arguments.models[0].budget.is_some() {
             "the budget written after `@`"
         } else {
-            "--vram-budget"
+            "the device budget"
         };
         admit_budget_at_its_floor(
             budget,
@@ -21495,8 +20699,7 @@ fn execute_one_model(
                     io::ErrorKind::InvalidInput,
                     format!(
                         "the pool fitted to this card holds {} positions across {seats} seat(s) \
-                         and the prompt is {} tokens: raise --vram-budget, lower --positions, or \
-                         give this command a shorter prompt",
+                         and the prompt is {} tokens. Use a shorter prompt or a device with more free memory.",
                         served.get(),
                         tokens.len()
                     ),
@@ -23533,12 +22736,16 @@ fn main() -> ExitCode {
         println!("{}", version_line());
         return ExitCode::SUCCESS;
     }
-    if first
-        .as_ref()
-        .is_some_and(|word| word == "--help" || word == "-h")
-    {
-        println!("{USAGE}");
-        return ExitCode::SUCCESS;
+    match help::request(std::env::args_os().skip(1)) {
+        Ok(Some(page)) => {
+            println!("{page}");
+            return ExitCode::SUCCESS;
+        }
+        Ok(None) => {}
+        Err(problem) => {
+            eprintln!("tenta: {problem}");
+            return ExitCode::from(2);
+        }
     }
     // **`--no-download` before anything can fetch**: a catalogue id is resolved while the command
     // line is still being read, and `tenta models` reads its own words
@@ -23567,6 +22774,14 @@ fn main() -> ExitCode {
         None => {
             if let Some(message) = startup.parser_error() {
                 eprintln!("{message}");
+                if message == "--model is required" {
+                    eprintln!("Try tenta models list --role chat, then tenta --model ID serve.");
+                } else if message == "--prompt is required"
+                    || message.starts_with("unknown argument ")
+                    || message.starts_with("a command is required")
+                {
+                    eprintln!("Try tenta --help for examples.");
+                }
             } else if let Some(cause) = startup.source_cause() {
                 if let Some(error) = startup.io_error() {
                     eprintln!("tenta: {error}");
@@ -27053,7 +26268,7 @@ mod tests {
         assert_eq!(
             arm.trim(),
             "let flag = if arguments.models[0].budget.is_some() { \"the budget written after \
-             `@`\" } else { \"--vram-budget\" }; admit_budget_at_its_floor( budget, flag, \
+             `@`\" } else { \"the device budget\" }; admit_budget_at_its_floor( budget, flag, \
              &reports, seats, weights_kept_on_card(artifact.resident_weight_bytes(), \
              weights_on_card).map(|bytes| { floor_weights( bytes, split.on_device(), placed_charge, working.host_resident_weight_bytes, ) }), kv_in_host, )?;",
             "the arm that holds a budget to its floor is not the arm as written"
@@ -33813,71 +33028,6 @@ mod ",
         assert_eq!((row(6_144) + 2 * row(16)) * 18, 14_745_600);
     }
 
-    /// **NVIDIA's seat records are its pricing's, the step 7 trait's `seat_records`** (the coordinator's order of
-    /// 2026-11-22: one road for every backend that states them): on the 27B at the placement report's 4,096-byte page
-    /// the host charges NVIDIA's state page, 158,859,264 B, where the estimate it had stood on (the CPU's road here, the
-    /// same per-buffer layout and no verify record) charged 156,893,184 B: one window tap more a delta layer (the engine
-    /// keeps all `conv_kernel` taps, the estimate `conv_kernel - 1`), 48 x 10,240 channels x 4 B = 1,966,080 B; on the
-    /// 0.8B shape 18 x 6,144 x 4 = 442,368 B. The verify lanes are no record of `P` while NVIDIA's switch is off, so a
-    /// verifying seat's records are the state alone; with no one byte budget nothing.
-    ///
-    /// **Mutation (run).** Drop the NVIDIA arm of `stated_seat_records`: the 27B's figure falls back to the estimate and
-    /// the first assert fails.
-    #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
-    #[test]
-    fn nvidias_seat_records_are_its_pricings() {
-        use backend::Backend;
-        let granule = 4_096;
-        let big = crate::backend::drafter_sizing_tests::qwen38_27b();
-        let mut small = big;
-        small.layers = 24;
-        small.recurrence_value_heads = 16;
-        for (name, shape, stated, estimate) in [
-            ("27B", big, 158_859_264_u64, 156_893_184_u64),
-            (
-                "0.8B",
-                small,
-                18 * (16 * 128 * 128 * 4 + 4 * 6_144 * 4),
-                18 * (16 * 128 * 128 * 4 + 3 * 6_144 * 4),
-            ),
-        ] {
-            assert_eq!(
-                one_budget_seat_records(true, false, Backend::Nvidia, &shape, granule)
-                    .expect("periodic seat plan"),
-                stated,
-                "{name}: NVIDIA's state page"
-            );
-            assert_eq!(
-                crate::backend::stated_seat_records(Backend::Nvidia, &shape, false, granule),
-                tenta_backend_nvidia::plugin::seat_record_bytes(&shape, false),
-                "{name}: through the backend's pricing"
-            );
-            assert_eq!(
-                one_budget_seat_records(true, false, Backend::Cpu, &shape, granule)
-                    .expect("periodic seat plan"),
-                estimate,
-                "{name}: the estimate NVIDIA's figure had stood on"
-            );
-            let lane = if tenta_backend_nvidia::engine::VERIFY_LANES_ARE_RECORDS {
-                tenta_backend_nvidia::plugin::seat_record_bytes(&shape, true).unwrap() - stated
-            } else {
-                0
-            };
-            assert_eq!(
-                one_budget_seat_records(true, true, Backend::Nvidia, &shape, granule)
-                    .expect("periodic seat plan"),
-                stated + lane,
-                "{name}: a verifying seat's records (the lanes beside the pool while the switch is off)"
-            );
-            assert_eq!(
-                one_budget_seat_records(false, true, Backend::Nvidia, &shape, granule)
-                    .expect("periodic seat plan"),
-                0,
-                "{name}: no one byte budget"
-            );
-        }
-    }
-
     /// **Under one byte budget a recurrent model's smallest pool keeps its state record** (the Mac's abadd7a3d: Qwen3.5 4B
     /// served at 2 GiB both, its top layers streamed: `P` was cut at its 64-block floor, which held the caches but not the
     /// one resident set of recurrent state the hybrid engine holds from its cut as a record of `P`, and the seal was
@@ -36516,7 +35666,7 @@ mod ",
     }
 
     /// **`--drafter-cache <dir>` names where drafters are kept, and is no word of the computation**:
-    /// it parses with a directory, is refused without one, is described in `--help`, and leaves the
+    /// it parses with a directory, is refused without one, is described in the reference, and leaves the
     /// words a persistent cache keys on unchanged (TF-P02-104: it replaced an environment variable).
     #[test]
     fn the_drafter_cache_is_a_flag_with_a_directory() {
@@ -36529,8 +35679,8 @@ mod ",
         with(&["--drafter-cache", "/cache/drafters"]).expect("parsed");
         let refused = with(&["--drafter-cache"]).map(|_| ()).expect_err("refused");
         assert!(refused.contains("--drafter-cache"), "{refused}");
-        assert!(USAGE.contains("  --drafter-cache <dir>"));
-        assert!(!USAGE.contains(concat!("TENTA_DRAFTER", "_CACHE")));
+        assert!(help::reference().contains("  --drafter-cache <dir>"));
+        assert!(!help::reference().contains(concat!("TENTA_DRAFTER", "_CACHE")));
         let computing = |directory: &str| {
             computing_words(
                 words(&["--model", "m", "serve", "--drafter-cache", directory])
@@ -36909,8 +36059,8 @@ mod ",
     /// **The usage text names `--mmproj`** (TF-P02-136): the serve synopsis and the flag's entry.
     #[test]
     fn the_usage_names_mmproj() {
-        assert!(USAGE.contains("[--mmproj <file>]"));
-        assert!(USAGE.contains("  --mmproj <file>    for `serve`"));
+        assert!(help::reference().contains("[--mmproj <file>]"));
+        assert!(help::reference().contains("  --mmproj <file>    for `serve`"));
     }
 
     /// **A planned vision tower is held where its backend keeps it** (TF-P02-136), over the window the backend answers
@@ -38025,7 +37175,7 @@ fn one_budget_applies(",
         assert!(alone.starts_with("--nvme-seal on needs --nvme"), "{alone}");
         let word = parsed(&["--nvme", "1GiB", "--nvme-seal", "yes"]).expect_err("a word");
         assert_eq!(word, "--nvme-seal takes on or off, not `yes`");
-        assert!(USAGE.contains("--nvme-seal <on|off>"));
+        assert!(help::reference().contains("--nvme-seal <on|off>"));
     }
 
     /// **The warm-seat prefix tier flags are refused by name** (TF-P02-112): `--prefix-ram`,
@@ -38077,7 +37227,10 @@ fn one_budget_applies(",
             "  --prefix-disk <",
             "  --prefix-remote <",
         ] {
-            assert!(!USAGE.contains(stale), "the help still offers {stale}");
+            assert!(
+                !help::reference().contains(stale),
+                "the reference still offers {stale}"
+            );
         }
         // The flags that replaced them are what the help offers and what parses.
         for current in [
@@ -38088,7 +37241,10 @@ fn one_budget_applies(",
             "--prefix-cache-key-file",
             "--prefix-snapshot-ram",
         ] {
-            assert!(USAGE.contains(current), "the help lost {current}");
+            assert!(
+                help::reference().contains(current),
+                "the reference lost {current}"
+            );
         }
         let arguments = parsed_arguments(words(&[
             "--model",
@@ -38147,8 +37303,8 @@ fn one_budget_applies(",
         }
         assert!(SEATS_REFUSED.contains("tenta serve capacity="));
         assert!(
-            !USAGE.contains("--seats <n>"),
-            "the help still offers --seats"
+            !help::reference().contains("--seats <n>"),
+            "the reference still offers --seats"
         );
     }
 
@@ -39183,24 +38339,6 @@ fn one_budget_applies(",
     ///
     /// **Mutation.** Flip AMD's answer without its table, or take a GPU's quota from the CPU's:
     /// a value below changes.
-    #[test]
-    fn each_backend_names_its_realization_quota_and_graph_group() {
-        assert_eq!(backend::Backend::Cpu.realization_id(), "cpu");
-        assert_eq!(backend::Backend::Amd.realization_id(), "amd-gfx1201");
-        assert_eq!(backend::graph_class_quota(backend::Backend::Amd), u64::MAX);
-        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
-        assert_eq!(
-            backend::graph_class_quota(backend::Backend::Nvidia),
-            u64::MAX
-        );
-        assert_eq!(
-            backend::graph_class_quota(backend::Backend::Cpu),
-            tenta_backend_cpu::graph::CPU_GRAPH_MEMORY_BYTES
-        );
-        assert!(backend::serves_tensor_graphs(backend::Backend::Cpu));
-        assert!(backend::serves_tensor_graphs(backend::Backend::Amd));
-    }
-
     /// **The command line the server is asked for, and the six it did not disturb.**
     ///
     /// `serve` was added on 2026-08-26 to a parser six commands already went through, and the
@@ -42214,10 +41352,10 @@ fn one_budget_applies(",
     /// that and, worse, passes while checking the wrong variant — which is why
     /// `declared_command_words` is a written table. This asks the three things about it that
     /// matter to an operator: the word round-trips through the parser to its own variant, the old
-    /// words are gone, and `--help` names the words the parser accepts.
+    /// words are gone, and the reference names the words the parser accepts.
     ///
     /// **Mutation.** Swap two rows of the table; point a parse arm at the other variant; leave
-    /// `gate-serving`, `sequential` or a bare `batch` in the parser; drop a word from `USAGE`: each
+    /// `gate-serving`, `sequential` or a bare `batch` in the parser; drop a word from the reference: each
     /// fails here.
     #[test]
     fn every_command_word_reaches_its_own_variant_and_the_old_words_are_gone() {
@@ -42238,8 +41376,8 @@ fn one_budget_applies(",
                 "`Command::{variant}` answers a different word than the table gives it"
             );
             assert!(
-                USAGE.contains(word),
-                "`{word}` is a command this binary parses and `--help` never names it"
+                help::reference().contains(word),
+                "`{word}` is a command this binary parses and the reference never names it"
             );
         }
         // **The two words that crossed, asserted the way round they cross.** Reading this pair

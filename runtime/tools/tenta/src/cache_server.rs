@@ -11,21 +11,6 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use tenta_serving::prefix_cache_server::{CacheServer, ServerConfig};
 
-const USAGE: &str = "\
-usage: tenta cache-server --listen <host:port> --dir <path> --size <size> --secret-file <path>
-
-  --listen <host:port>   where to listen (e.g. 0.0.0.0:7800)
-  --dir <path>           where sealed entries are kept (created 0700); kept across restarts
-  --size <size>          the most bytes the directory holds, least recently used out first
-                         (a number of bytes, or one followed by KiB, MiB or GiB)
-  --secret-file <path>   32 bytes (or 64 hex digits) of shared secret in an owner-only file: the
-                         clients' `--prefix-cache-remote-secret-file`. Every client proves it holds
-                         it before it is answered, and so does this server
-
-The server holds sealed bytes it cannot open: entry keys are wrapped under the cluster key
-(`--prefix-cache-remote-key-file` of the serving processes), which this command is never given.
-";
-
 struct Arguments {
     listen: String,
     directory: PathBuf,
@@ -70,10 +55,6 @@ fn parse(words: Vec<OsString>) -> io::Result<Arguments> {
 
 /// Runs the command until the process ends.
 pub(crate) fn run(words: Vec<OsString>) -> ExitCode {
-    if words.iter().any(|word| word == "--help" || word == "-h") {
-        print!("{USAGE}");
-        return ExitCode::SUCCESS;
-    }
     let started = parse(words).and_then(|arguments| {
         let secret = tenta_serving::prefix_persist::read_secret_file(&arguments.secret)
             .map_err(|reason| io::Error::new(io::ErrorKind::InvalidInput, reason))?;
@@ -93,7 +74,7 @@ pub(crate) fn run(words: Vec<OsString>) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(error) => {
-            eprintln!("tenta cache-server: {error}\n\n{USAGE}");
+            eprintln!("tenta cache-server: {error}\n\n{}", crate::help::CACHE);
             ExitCode::FAILURE
         }
     }

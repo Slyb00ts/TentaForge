@@ -19,20 +19,6 @@ use tenta_fetch::{
 };
 use tenta_serving::dflash::DrafterEntry;
 
-const USAGE: &str = "\
-usage: tenta models list   [--json] [--role <role>]
-       tenta models info   <id> [--json]
-       tenta models pull   <id>... [--json] [--keep-source]
-       tenta models verify [<id>...] [--json]
-       tenta models remove <id>... [--yes]
-       (any of them: [--no-download] fetches nothing, [--drafter-cache <dir>] names the drafters' cache)
-       tenta models path
-
-  The cache is $TENTA_MODEL_CACHE, else the platform's cache directory (see `info`). Every file is pinned by length and SHA-256; a file that does not match is
-  deleted and the command ends with the refusal's name (pin-length, pin-digest, ...). Nothing downloaded is executed. A token for a gated repository is read
-  from HF_TOKEN or the hub's own token file and never printed. HF_ENDPOINT may name an https mirror.
-";
-
 /// What an id names: a model of the catalogue or a pinned drafter (which `tenta-catalog` does not carry: the drafter catalogue is in `tenta-speculative`, in reach here).
 #[derive(Clone, Copy)]
 enum Item {
@@ -444,13 +430,13 @@ pub(crate) fn fetch_pending_and_rerun(ids: &[String]) -> ExitCode {
 /// `tenta models …`
 pub(crate) fn run(words: Vec<OsString>) -> ExitCode {
     let Some((command, rest)) = words.split_first() else {
-        eprint!("{USAGE}");
+        eprintln!("{}", crate::help::MODELS);
         return ExitCode::from(2);
     };
     let options = match parse(rest) {
         Ok(options) => options,
         Err(message) => {
-            eprintln!("tenta models: {message}\n{USAGE}");
+            eprintln!("tenta models: {message}\n{}", crate::help::MODELS);
             return ExitCode::from(2);
         }
     };
@@ -473,7 +459,7 @@ pub(crate) fn run(words: Vec<OsString>) -> ExitCode {
             }
         },
         _ => {
-            eprint!("{USAGE}");
+            eprintln!("{}", crate::help::MODELS);
             ExitCode::from(2)
         }
     }
@@ -544,7 +530,7 @@ fn framing_json(item: &Item) -> String {
 
 fn info(options: &Options) -> ExitCode {
     let [id] = options.ids.as_slice() else {
-        eprint!("{USAGE}");
+        eprintln!("{}", crate::help::MODELS);
         return ExitCode::from(2);
     };
     let Some(found) = lookup(id) else {
@@ -726,7 +712,7 @@ fn printer(json: bool) -> impl FnMut(&PullEvent) {
 
 fn pull_ids(options: &Options) -> ExitCode {
     if options.ids.is_empty() {
-        eprint!("{USAGE}");
+        eprintln!("{}", crate::help::MODELS);
         return ExitCode::from(2);
     }
     let mut code = ExitCode::SUCCESS;
@@ -911,7 +897,7 @@ fn verify_one(root: &Path, id: &str) -> Result<(), PullRefusal> {
 
 fn remove_ids(options: &Options) -> ExitCode {
     if options.ids.is_empty() {
-        eprint!("{USAGE}");
+        eprintln!("{}", crate::help::MODELS);
         return ExitCode::from(2);
     }
     let root = match root_or_exit() {

@@ -212,8 +212,11 @@ UI is built into it.
 
 ## Usage
 
-The model comes first, then the command. `tenta --help` lists every option. Without `--backend` the
-engine uses the GPU the machine has: the Apple GPU on a Mac, else an RDNA4 card, else an NVIDIA card.
+Run `tenta --help` to try a model. Use `tenta run --help` for a single answer and
+`tenta serve --help` for a local API. The [command reference](runtime/tools/tenta/REFERENCE.md)
+covers model management, precision, memory limits and diagnostics.
+
+Without `--backend`, TentaForge looks for the Apple GPU on a Mac, then an RDNA4 card or an NVIDIA card.
 
 ```sh
 # Chat on the machine's GPU (a catalogue id is fetched on first use, a file path is served as it is)

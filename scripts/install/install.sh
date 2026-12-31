@@ -190,7 +190,7 @@ report() {
   printf '  tenta models list                       what can be downloaded\n'
   printf '  tenta models pull <id>                  download a model\n'
   printf '  tenta --model <id or file> serve        serve it on http://127.0.0.1:8080\n'
-  printf '  tenta --help                            every option\n\n'
+  printf '  tenta --help                            how to start a model\n\n'
   printf 'Uninstall: curl -fsSL https://raw.githubusercontent.com/%s/main/scripts/install/uninstall.sh | sh\n' "$REPO"
 }
 

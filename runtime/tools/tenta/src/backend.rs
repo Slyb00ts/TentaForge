@@ -1210,6 +1210,9 @@ pub(crate) const fn routed_engine(backend: Backend) -> tenta_serving::moe_artifa
 /// Apple GPU alike.
 const GPU_GRAPH_CLASS_UNCAPPED: u64 = u64::MAX;
 
+/// Largest number of seat IDs addressable by a CPU workspace.
+pub(crate) const CPU_WORKSPACE_SEATS: usize = tenta_backend_cpu::MAX_WORKSPACE_SEATS as usize;
+
 /// **The graph class quota a backend's own memory policy sets for tensor graphs** (ADR-0047 §4;
 /// S4d E1; S6 packet §8): the CPU's graph memory, or the GPU class cap. The graph account's limits
 /// are never above it. Whether the backend serves graphs at all is [`serves_tensor_graphs`].
@@ -7157,6 +7160,90 @@ mod tests {
     };
     use tenta_serving::concurrent::MixedRounds;
 
+    /// **NVIDIA's seat records are its pricing's, the step 7 trait's `seat_records`** (the coordinator's order of
+    /// 2026-11-22: one road for every backend that states them): on the 27B at the placement report's 4,096-byte page
+    /// the host charges NVIDIA's state page, 158,859,264 B, where the estimate it had stood on (the CPU's road here, the
+    /// same per-buffer layout and no verify record) charged 156,893,184 B: one window tap more a delta layer (the engine
+    /// keeps all `conv_kernel` taps, the estimate `conv_kernel - 1`), 48 x 10,240 channels x 4 B = 1,966,080 B; on the
+    /// 0.8B shape 18 x 6,144 x 4 = 442,368 B. The verify lanes are no record of `P` while NVIDIA's switch is off, so a
+    /// verifying seat's records are the state alone; with no one byte budget nothing.
+    ///
+    /// **Mutation (run).** Drop the NVIDIA arm of `stated_seat_records`: the 27B's figure falls back to the estimate and
+    /// the first assert fails.
+    #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+    #[test]
+    fn nvidias_seat_records_are_its_pricings() {
+        use crate::one_budget_seat_records;
+        let granule = 4_096;
+        let big = crate::backend::drafter_sizing_tests::qwen38_27b();
+        let mut small = big;
+        small.layers = 24;
+        small.recurrence_value_heads = 16;
+        for (name, shape, stated, estimate) in [
+            ("27B", big, 158_859_264_u64, 156_893_184_u64),
+            (
+                "0.8B",
+                small,
+                18 * (16 * 128 * 128 * 4 + 4 * 6_144 * 4),
+                18 * (16 * 128 * 128 * 4 + 3 * 6_144 * 4),
+            ),
+        ] {
+            assert_eq!(
+                one_budget_seat_records(true, false, Backend::Nvidia, &shape, granule)
+                    .expect("periodic seat plan"),
+                stated,
+                "{name}: NVIDIA's state page"
+            );
+            assert_eq!(
+                crate::backend::stated_seat_records(Backend::Nvidia, &shape, false, granule),
+                tenta_backend_nvidia::plugin::seat_record_bytes(&shape, false),
+                "{name}: through the backend's pricing"
+            );
+            assert_eq!(
+                one_budget_seat_records(true, false, Backend::Cpu, &shape, granule)
+                    .expect("periodic seat plan"),
+                estimate,
+                "{name}: the estimate NVIDIA's figure had stood on"
+            );
+            let lane = if tenta_backend_nvidia::engine::VERIFY_LANES_ARE_RECORDS {
+                tenta_backend_nvidia::plugin::seat_record_bytes(&shape, true).unwrap() - stated
+            } else {
+                0
+            };
+            assert_eq!(
+                one_budget_seat_records(true, true, Backend::Nvidia, &shape, granule)
+                    .expect("periodic seat plan"),
+                stated + lane,
+                "{name}: a verifying seat's records (the lanes beside the pool while the switch is off)"
+            );
+            assert_eq!(
+                one_budget_seat_records(false, true, Backend::Nvidia, &shape, granule)
+                    .expect("periodic seat plan"),
+                0,
+                "{name}: no one byte budget"
+            );
+        }
+    }
+
+    #[test]
+    fn each_backend_names_its_realization_quota_and_graph_group() {
+        use crate::backend;
+        assert_eq!(backend::Backend::Cpu.realization_id(), "cpu");
+        assert_eq!(backend::Backend::Amd.realization_id(), "amd-gfx1201");
+        assert_eq!(backend::graph_class_quota(backend::Backend::Amd), u64::MAX);
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        assert_eq!(
+            backend::graph_class_quota(backend::Backend::Nvidia),
+            u64::MAX
+        );
+        assert_eq!(
+            backend::graph_class_quota(backend::Backend::Cpu),
+            tenta_backend_cpu::graph::CPU_GRAPH_MEMORY_BYTES
+        );
+        assert!(backend::serves_tensor_graphs(backend::Backend::Cpu));
+        assert!(backend::serves_tensor_graphs(backend::Backend::Amd));
+    }
+
     /// **AMD's ordinary `BUSY` has no effect on one card, on an in-process group of seats that do not rewind and on an
     /// in-process Gemma 4 group** (its ranks rehearse every pass that maps a new block before any rank meets, so a room
     /// shortfall moves nothing on any rank), and stays uncertain on a span by layers, another dense group whose seats
@@ -7790,7 +7877,7 @@ mod tests {
                 .to_string_lossy()
                 .replace('\\', "/");
             let text = std::fs::read_to_string(&path).expect("a readable source file");
-            let code = without_comments(&text);
+            let code = crate::serve::tests::source_without_comments(&text, true);
             checked += 1;
             let mentions = code.matches("tenta_backend_").count();
             // Literals too, for these three: this test's own sentences name what they refuse.
@@ -7957,8 +8044,18 @@ mod tests {
             if name == "backend.rs" {
                 let flat_code = &flat;
                 assert_eq!(
-                    cpu, 12,
-                    "the adapter names `tenta_backend_cpu` {cpu} time(s); twelve times cover the test that holds the encoder rows to the CPU's own constants (twice), registration, device, measured provenance, the graph class quota (S4d E1), the graph group it declares (TF-P02-080 S6-A), its registration's largest allocation (TF-P02-026), the operating system's available-memory reading where `/proc/meminfo` does not exist (Windows; the CPU decoder's resident budget, TF-P02-104) the hybrid engine's `--diagnostics stage-times` switch and Gemma 4's `--diagnostics gemma4-layers` switch"
+                    bare.matches("tenta_backend_cpu::MAX_WORKSPACE_SEATS")
+                        .count(),
+                    1
+                );
+                assert_eq!(
+                    bare.matches("tenta_backend_cpu::graph::CPU_GRAPH_MEMORY_BYTES")
+                        .count(),
+                    2
+                );
+                assert_eq!(
+                    cpu, 14,
+                    "the adapter names `tenta_backend_cpu` {cpu} time(s); fourteen times cover the CPU workspace seat limit, the graph quota cross-check, the test that holds the encoder rows to the CPU's own constants (twice), registration, device, measured provenance, the graph class quota (S4d E1), the graph group it declares (TF-P02-080 S6-A), its registration's largest allocation (TF-P02-026), the operating system's available-memory reading where `/proc/meminfo` does not exist (Windows; the CPU decoder's resident budget, TF-P02-104) the hybrid engine's `--diagnostics stage-times` switch and Gemma 4's `--diagnostics gemma4-layers` switch"
                 );
                 assert!(
                     flat_code.contains("=> tenta_backend_cpu::diagnostics::stage_times(),"),
@@ -8232,56 +8329,18 @@ mod tests {
         }
     }
 
-    /// Blanks line and block comments, leaving byte offsets alone so a count is a count of code.
-    fn without_comments(text: &str) -> String {
-        let mut out = String::with_capacity(text.len());
-        let mut characters = text.chars().peekable();
-        let mut in_line = false;
-        let mut block_depth = 0usize;
-        while let Some(character) = characters.next() {
-            if in_line {
-                if character == '\n' {
-                    in_line = false;
-                    out.push('\n');
-                } else {
-                    out.push(' ');
-                }
-                continue;
-            }
-            if block_depth > 0 {
-                if character == '*' && characters.peek() == Some(&'/') {
-                    characters.next();
-                    block_depth -= 1;
-                    out.push_str("  ");
-                } else if character == '/' && characters.peek() == Some(&'*') {
-                    characters.next();
-                    block_depth += 1;
-                    out.push_str("  ");
-                } else {
-                    out.push(if character == '\n' { '\n' } else { ' ' });
-                }
-                continue;
-            }
-            if character == '/' {
-                match characters.peek() {
-                    Some('/') => {
-                        characters.next();
-                        in_line = true;
-                        out.push_str("  ");
-                        continue;
-                    }
-                    Some('*') => {
-                        characters.next();
-                        block_depth = 1;
-                        out.push_str("  ");
-                        continue;
-                    }
-                    _ => {}
-                }
-            }
-            out.push(character);
+    #[test]
+    fn an_http_wildcard_in_a_string_cannot_hide_backend_calls() {
+        let source = r##"let raw = r#"Accept: */*"#; let plain = "/*";
+            /* ignored /* nested */ */ backend_call(); // ignored"##;
+        let kept = crate::serve::tests::source_without_comments(source, true);
+        let bare = crate::serve::tests::stripped_of_comments_and_literals(source);
+        assert!(kept.contains("Accept: */*"));
+        assert!(!bare.contains("Accept:"));
+        for code in [kept, bare] {
+            assert!(code.contains("backend_call();"));
+            assert!(!code.contains("ignored"));
         }
-        out
     }
 }
 
