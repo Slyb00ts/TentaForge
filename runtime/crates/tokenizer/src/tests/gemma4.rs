@@ -390,6 +390,8 @@ fn gguf_file() -> &'static str {
 }
 const GGUF_BYTES: u64 = 557_950_176;
 const GGUF_SHA256: &str = "68bae29d62fb8c7d23e98d21fd4662753ddd636e6b62b8a70dfe059a9844f216";
+// ADR-0035, gguf-artifact/2. Computed independently from the pinned file's tensor ranges.
+const GGUF_ARTIFACT_V2: &str = "af1d72edceb227cfd26a7ec00c26b4610f73c91109025d32cfebf4c49217720c";
 const CORPUS: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/fixtures/gemma4-corpus-v1.tsv"
@@ -401,9 +403,8 @@ fn hex(bytes: &[u8]) -> String {
 
 /// The tokenizer EmbeddingGemma 2's own GGUF declares, through the contract's `gemma4` rule.
 ///
-/// No frozen profile names this file yet (TF-P02-089's profile slice adds it), so the contract is
-/// read with [`TokenizerContract::from_declared`] — the function every profile's contract goes
-/// through — under [`ContractRule::Gemma4`] and against the file's pinned digest.
+/// Verify the release by its whole-file SHA-256. The tokenizer contract uses the document's
+/// tree digest, which covers these same bytes under the GGUF artifact schema.
 fn embeddinggemma2() -> Option<Tokenizer> {
     let path = std::path::Path::new(gguf_file());
     let Ok(metadata) = std::fs::metadata(path) else {
@@ -419,6 +420,11 @@ fn embeddinggemma2() -> Option<Tokenizer> {
         "the pinned length of {gguf_file}",
         gguf_file = gguf_file()
     );
+    assert_eq!(
+        hex(&plain_sha256(gguf_file())),
+        GGUF_SHA256,
+        "the pinned SHA-256"
+    );
     let mut source = GgufReadConstruction::<std::io::Empty>::holding(
         GgufReadInput::Path {
             path: path.to_path_buf(),
@@ -430,7 +436,11 @@ fn embeddinggemma2() -> Option<Tokenizer> {
         panic!("the EmbeddingGemma 2 document must be complete");
     };
     let document = document.document();
-    assert_eq!(hex(&document.digest()), GGUF_SHA256, "the pinned SHA-256");
+    assert_eq!(
+        hex(&document.digest()),
+        GGUF_ARTIFACT_V2,
+        "the GGUF artifact tree"
+    );
 
     let mut contract = ContractConstruction::prepare();
     assert!(
@@ -466,6 +476,7 @@ fn embeddinggemma2() -> Option<Tokenizer> {
     );
     let tokenizer = original.tokenizer().expect("the gemma4 tokenizer").clone();
     let contract = tokenizer.contract();
+    assert_eq!(contract.source_model_digest, document.digest());
     assert_eq!(tokenizer.algorithm(), TokenizerAlgorithm::Gemma4);
     assert_eq!(
         (contract.model.as_str(), contract.pre_tokenizer.as_str()),
