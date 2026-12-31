@@ -196,9 +196,11 @@ fn tried(target: &mut NemochonkTarget, known: &Known, (most, turn): (usize, usiz
 #[test]
 #[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"]
 fn rows_that_stay_are_as_many_steps() {
+    runs_that_stay(coded(UNIT_FILE, MOST_STEP_SEATS, 3072));
+}
+
+pub(super) fn runs_that_stay(mut target: NemochonkTarget) {
     let clock = Instant::now();
-    let mut target = coded(UNIT_FILE, MOST_STEP_SEATS, 3072);
-    eprintln!("loaded: {:.1} s", clock.elapsed().as_secs_f64());
     let known = known(&mut target, MOST_STEP_SEATS, length);
     eprintln!("the steps: {:.1} s", clock.elapsed().as_secs_f64());
     let behind = (0..MOST_STEP_SEATS)
@@ -633,8 +635,12 @@ fn waiting_rows_and_prompts_keep_apart() {
 #[test]
 #[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"]
 fn a_run_with_no_number_ends_alone() {
+    a_run_with_no_number(coded(UNIT_FILE, 4, 256));
+}
+
+/// Four seats of 256 positions, one of which ends inside a verify.
+pub(super) fn a_run_with_no_number(mut target: NemochonkTarget) {
     const SEATS: usize = 4;
-    let mut target = coded(UNIT_FILE, SEATS, 256);
     let asked = (0..SEATS).flat_map(|seat| (0..3).map(move |at| row_of(seat, token(seat, at))));
     let asked = asked.collect::<Vec<_>>();
     let all = (0..SEATS).map(|seat| (seat, 3)).collect::<Vec<_>>();

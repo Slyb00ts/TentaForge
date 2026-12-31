@@ -101,6 +101,8 @@ mod prompt_device_tests;
 #[cfg(test)]
 mod queue_device_tests;
 #[cfg(test)]
+pub(crate) mod release_device_tests;
+#[cfg(test)]
 mod rows_device_tests;
 #[cfg(test)]
 mod sparse_device_tests;

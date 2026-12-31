@@ -337,8 +337,7 @@ fn told(target: &mut NemochonkTarget, groups: &[&[usize]], apart: usize) -> Vec<
 }
 
 /// Seats at different positions have the logits, the state and the cache they get alone, in groups of every size.
-fn seats_do_not_see_each_other(file: &str) {
-    let mut target = coded(file, MOST_STEP_SEATS, 3072);
+pub(super) fn seats_do_not_see_each_other(mut target: NemochonkTarget) {
     let alone = told(&mut target, &[&[1]], 1);
     let ways: [(&[&[usize]], usize); 4] = [
         (&[&[MOST_STEP_SEATS]], 1),
@@ -367,25 +366,24 @@ fn seats_do_not_see_each_other(file: &str) {
 #[test]
 #[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"]
 fn a_seat_has_the_bits_it_gets_alone() {
-    seats_do_not_see_each_other(UNIT_FILE);
+    seats_do_not_see_each_other(coded(UNIT_FILE, MOST_STEP_SEATS, 3072));
 }
 
 #[test]
 #[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf"]
 fn a_seat_over_two_bit_types_has_the_bits_it_gets_alone() {
-    seats_do_not_see_each_other(SMALL_FILE);
+    seats_do_not_see_each_other(coded(SMALL_FILE, MOST_STEP_SEATS, 3072));
 }
 
 #[test]
 #[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-UD-Q3_K_XL.gguf"]
 fn a_seat_over_mixed_types_has_the_bits_it_gets_alone() {
-    seats_do_not_see_each_other(FILE);
+    seats_do_not_see_each_other(coded(FILE, MOST_STEP_SEATS, 3072));
 }
 
 /// Rounds in which so many rows choose their positions and the others see all of theirs, the long ones spread over the round
 /// or behind the others: every row and every seat has the bits it gets alone.
-fn long_and_short_rows_share_a_round(file: &str) {
-    let mut target = coded(file, MOST_STEP_SEATS, 3072);
+pub(super) fn long_and_short_rows_share_a_round(mut target: NemochonkTarget) {
     for (long, count) in [(1, 8), (3, 8), (7, 8), (1, 32), (20, 32)] {
         // The states of 32 seats take minutes to read, and the second step's rows follow from them.
         let few = count == 8;
@@ -428,13 +426,13 @@ fn long_and_short_rows_share_a_round(file: &str) {
 #[test]
 #[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"]
 fn a_row_beside_longer_ones_has_the_bits_it_gets_alone() {
-    long_and_short_rows_share_a_round(UNIT_FILE);
+    long_and_short_rows_share_a_round(coded(UNIT_FILE, MOST_STEP_SEATS, 3072));
 }
 
 #[test]
 #[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-UD-Q3_K_XL.gguf"]
 fn a_row_of_mixed_types_beside_longer_ones_has_the_bits_it_gets_alone() {
-    long_and_short_rows_share_a_round(FILE);
+    long_and_short_rows_share_a_round(coded(FILE, MOST_STEP_SEATS, 3072));
 }
 
 /// A seat whose state holds a value that is no number ends alone, on either card. A step that is refused moves no seat.

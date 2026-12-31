@@ -5,7 +5,9 @@
 // =============================================================================
 
 use super::block::ExpertBank;
-use super::decode::{QUEUES, StepBench, StepForm, StepHost, StepPlanes, WrittenStep, constants};
+use super::decode::{
+    QUEUES, StepBench, StepForm, StepHost, StepPlanes, StepProducts, WrittenStep, constants,
+};
 use super::host::{Decays, IndexNorm, QueryNorm, StoredRowDecoder};
 use super::plan::{
     DECAYS, DELTA_WORDS, MIXED_WORDS, NANO_TAPS, ONES, Product, ProductMatrix, ProductPair,
@@ -129,10 +131,23 @@ struct Spread {
     owner: fn(usize) -> usize,
     /// Whether two cards share the readout.
     halves: bool,
-    /// The GGUF type of the matrices. The readout is `Q5_K` where they are `Q6_K`.
+    /// The GGUF type of the matrices. The readout is `Q5_K` where they are `Q6_K`, and the experts are MXFP4 where they are
+    /// BF16.
     code: u32,
     /// Whether the steps may read codes.
     coded: bool,
+    /// Whether the routed layers have their second branch.
+    routed: bool,
+}
+
+impl Spread {
+    fn products(self) -> StepProducts {
+        match (self.coded, self.code) {
+            (false, _) => StepProducts::Exact,
+            (true, 30) => StepProducts::Mixed,
+            (true, _) => StepProducts::Codes,
+        }
+    }
 }
 
 /// The room of a row's scores where its positions are chosen.
@@ -159,6 +174,7 @@ const ALONE: Spread = Spread {
     halves: false,
     code: 0,
     coded: false,
+    routed: true,
 };
 
 /// What the definition of a layer keeps.
@@ -246,15 +262,17 @@ impl World {
             key += 7919;
             stored_as(matrix(0, rows, columns, key), spread.code)
         };
-        let coded = |pair: ProductPair| {
-            let [up, down] = [pair.up, pair.down].map(|matrix| stored_as(matrix, spread.code));
+        let coded = |pair: ProductPair, code: u32| {
+            let [up, down] = [pair.up, pair.down].map(|matrix| stored_as(matrix, code));
             ProductPair { up, down }.checked().unwrap()
         };
+        let own = if spread.code == 30 { 39 } else { spread.code };
         let mut vectors = vec![Vectors::new(); NANO.layers + 1];
         let mut layers = Vec::new();
         let mut known = Vec::new();
         for (place, &id) in ids.iter().enumerate() {
             let (sparse, forward) = nemochonk_branches(id).unwrap();
+            let forward = if spread.routed { forward } else { forward % 2 };
             for (key, words) in residual_vectors(forward) {
                 vectors[place].insert(key.to_owned(), noise.row(words, 1.));
             }
@@ -332,12 +350,13 @@ impl World {
                     let [router, narrow, widen] =
                         ROUTED_MATRICES.map(|(_, rows, columns)| whole(rows, columns));
                     let experts = (0..NEMOCHONK_EXPERTS)
-                        .map(|expert| coded(expert_pair((spread.owner)(expert), expert)));
+                        .map(|expert| coded(expert_pair((spread.owner)(expert), expert), own));
                     let experts = experts.collect::<Vec<_>>();
                     // An exact step reads no table of a bank, and only the halves of a pair are one.
                     let banks = (0..spread.cards).map(|rank| ExpertBank::of(rank, &experts));
                     let banks = banks.collect::<io::Result<Vec<_>>>();
-                    let shared = (0..spread.cards).map(|rank| coded(shared_pair(rank)));
+                    let shared =
+                        (0..spread.cards).map(|rank| coded(shared_pair(rank), spread.code));
                     Forward::Routed(Box::new(ExpertLayer {
                         inputs: [router, narrow],
                         widen,
@@ -381,11 +400,12 @@ impl World {
         let mut planes = Vec::new();
         for (rank, heads) in heads.iter().enumerate() {
             let at = |base: Room| {
-                StepPlanes::at(base, (rank, spread.cards), heads, window, spread.coded)
+                StepPlanes::at(base, (rank, spread.cards), heads, window, spread.products())
             };
             let Room { kept, scratch } = at(Room::default()).bytes;
-            // Words a coded step has. Nothing here plays its packets.
-            let room = |bytes: u64| if spread.coded { 0 } else { bytes as usize / 4 };
+            // Words a step over codes has. Nothing here plays its packets.
+            let unplayed = spread.products() == StepProducts::Codes;
+            let room = |bytes: u64| if unplayed { 0 } else { bytes as usize / 4 };
             let base = Room {
                 kept: memory.space("planes", kept as usize / 4),
                 scratch: memory.space("scratch", room(scratch).max(ONES)),
@@ -447,9 +467,13 @@ impl World {
         .scripts()
     }
 
-    /// The scripts of an exact step, whose records lie on the cards.
-    fn laid(&mut self, chosen: bool) -> Vec<Script> {
-        let written = self.scripts(usize::from(chosen), exact(chosen)).unwrap();
+    /// The scripts of a step of one row, whose records lie on the cards.
+    fn laid(&mut self, chosen: bool, coded: bool) -> Vec<Script> {
+        let kind = StepForm {
+            coded,
+            ..exact(chosen)
+        };
+        let written = self.scripts(usize::from(chosen), kind).unwrap();
         let scripts = written
             .into_iter()
             .flat_map(|WrittenStep { scripts, records }| {
@@ -630,7 +654,7 @@ fn steps(spread: Spread, first: usize) {
         let (token, position) = (3 - turn, first + turn);
         let chosen = position + 1 > NANO_CHOSEN_POSITIONS;
         let own = &mut scripts[usize::from(chosen)];
-        let scripts = own.get_or_insert_with(|| world.laid(chosen));
+        let scripts = own.get_or_insert_with(|| world.laid(chosen, spread.coded));
         let row = world.step(scripts, token, position, turn);
         let want = world.defined(token, position);
         assert!(same(&row, &want), "position {position}, queue {turn} ahead");
@@ -651,6 +675,7 @@ const HALVED: Spread = Spread {
     halves: true,
     code: 14,
     coded: false,
+    routed: true,
 };
 
 /// The first step still attends to every position, and the others ask the index for as many.
@@ -664,6 +689,28 @@ fn a_step_on_two_cards_follows_the_definition() {
 fn steps_over_the_same_packets_follow_the_definition() {
     steps(HALVED, NANO_CHOSEN_POSITIONS + 14);
     steps(HALVED, 15);
+}
+
+/// A pair whose matrices are BF16 beside MXFP4 experts.
+const HALF: Spread = Spread {
+    code: 30,
+    coded: true,
+    ..HALVED
+};
+
+/// A step over codes multiplies by BF16 matrices as an exact one does: in the layers without experts nothing is rounded, so
+/// it follows the definition to the bit, whichever queue is ahead, with the readout on both cards and on the first alone.
+#[test]
+fn bf16_layers_of_a_step_over_codes_follow_the_definition() {
+    for halves in [true, false] {
+        let spread = Spread {
+            halves,
+            routed: false,
+            ..HALF
+        };
+        // The last of these rows choose among their positions, with the query as the exact step asks it.
+        steps(spread, NANO_CHOSEN_POSITIONS - 1);
+    }
 }
 
 /// The heads stay on the first card, which has no room for a second part of them either.
@@ -735,11 +782,16 @@ fn the_signals_of_single_packets_and_of_a_whole_stage() {
 #[test]
 fn the_queues_of_a_step_never_wait_for_ever() {
     let ids = (0..NANO.layers).collect::<Vec<_>>();
-    let spread = Spread {
+    let coded = Spread {
         coded: true,
         ..HALVED
     };
-    let world = World::of(&ids, spread, NANO_CHOSEN_POSITIONS + 16);
+    for spread in [coded, HALF] {
+        queues_end(&World::of(&ids, spread, NANO_CHOSEN_POSITIONS + 16));
+    }
+}
+
+fn queues_end(world: &World) {
     let coded = [1, 2, 8, 9, 16, 17, MOST_STEP_ROWS].map(|rows| (rows, true));
     for (rows, coded) in [(1, false)].into_iter().chain(coded) {
         for (chosen, bank) in [(false, 0), (true, 1)] {

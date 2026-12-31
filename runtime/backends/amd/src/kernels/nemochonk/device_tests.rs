@@ -34,6 +34,25 @@ fn runner(card: Device) -> DispatchRunner {
     DispatchRunner::open_unprobed_on(context).expect("its queue")
 }
 
+/// A queue on every card.
+pub(super) fn cards() -> Vec<DispatchRunner> {
+    Device::present().into_iter().map(runner).collect()
+}
+
+/// What the cards have free, and two gibibytes of the host, whose token embeddings may be BF16.
+pub(super) fn allowance(cards: &[DispatchRunner]) -> NemochonkAllowance {
+    let free = cards.iter().map(|card| {
+        let memory = card.context().device_memory().expect("the card's memory");
+        let free = memory.card_free.unwrap_or(memory.kfd_available);
+        free.min(memory.kfd_available)
+    });
+    NemochonkAllowance {
+        cards: free.collect(),
+        weights: None,
+        host: 2 << 30,
+    }
+}
+
 /// Rows of one made-up matrix, how many of them there are, and the token rows they are multiplied with.
 const HEIGHT: usize = 36;
 const MATRICES: usize = 3;
@@ -499,22 +518,7 @@ fn uploaded(
         expected_model_snapshot: &manifest.model_snapshot_hash,
         expected_binding_schema: &binding,
     };
-    let cards = Device::present()
-        .into_iter()
-        .map(runner)
-        .collect::<Vec<_>>();
-    let allowance = || NemochonkAllowance {
-        cards: cards
-            .iter()
-            .map(|card| {
-                let memory = card.context().device_memory().expect("the card's memory");
-                let free = memory.card_free.unwrap_or(memory.kfd_available);
-                free.min(memory.kfd_available)
-            })
-            .collect(),
-        weights: None,
-        host: 1 << 30,
-    };
+    let cards = cards();
     let plan = [KV_CACHE_KEY, KV_CACHE_VALUE].map(|role| {
         PrecisionRoleRepr::request(role, PrecisionRoleRepr::REQUIRED, PLAN_FP8_E4M3, [0; 4])
     });
@@ -532,7 +536,7 @@ fn uploaded(
     // the driver wipes what the test before this one held, and gives it back behind that test's end
     let asked = Instant::now();
     let quote = loop {
-        match NemochonkQuote::over(manifest, &allowance(), &seat, most) {
+        match NemochonkQuote::over(manifest, &allowance(&cards), &seat, most) {
             Err(_) if asked.elapsed() < Duration::from_secs(10) => {
                 std::thread::sleep(Duration::from_millis(100));
             }

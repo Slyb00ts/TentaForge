@@ -357,6 +357,77 @@ struct Arenas {
 }
 
 impl Arenas {
+    /// The cards' buffers at their price and the room of the steps and the seats, for the weights of `layout`.
+    fn allocated(
+        cards: Vec<DispatchRunner>,
+        layout: &NanoRankLayout,
+        quote: &NemochonkQuote,
+        budgets: &[Option<PoolLedger>],
+        fault: Fault,
+    ) -> io::Result<Self> {
+        let NemochonkQuote {
+            directory,
+            arena,
+            price,
+            room: shape,
+        } = quote;
+        let (shape, positions) = (*shape, shape.window);
+        if layout.arena_bytes() != *arena {
+            return Err(malformed("another manifest than the priced one"));
+        }
+        let twins = price
+            .cards
+            .iter()
+            .enumerate()
+            .map(|(rank, card)| twins(directory, layout, rank, card))
+            .collect::<io::Result<Vec<_>>>()?;
+        // The topology may have changed since pricing. Start no workers
+        // until the host and every card fit, and bind the quoted limit.
+        tenta_cpu_simd::WorkerPool::global_under(price.workers as usize).map_err(|need| {
+            io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                format!(
+                    "NemoChonk: workers need {need} bytes, reserved {}",
+                    price.workers
+                ),
+            )
+        })?;
+        let contexts = cards
+            .iter()
+            .map(|card| card.context().clone())
+            .collect::<Vec<_>>();
+        let tokens = token_rows(&contexts, layout.aside_bytes(), price.tokens)?;
+        let cards = cards.into_iter().zip(&price.cards).enumerate();
+        let cards = cards.map(|(rank, (runner, card))| {
+            let peer = (contexts.len() == PAIR_CARDS).then(|| &contexts[1 - rank]);
+            PairCard::open(runner, peer, card, price.results)
+        });
+        let cards = cards.collect::<io::Result<Vec<_>>>()?;
+        let room = match cards.as_slice() {
+            [first, second] if price.units() => Some(UnitRoom::open(
+                [first, second],
+                [first.heads.clone(), second.heads.clone()],
+                positions,
+            )?),
+            _ => None,
+        };
+        let runners = cards.iter().map(|card| &card.runner).collect::<Vec<_>>();
+        let heads = cards.iter().map(|card| card.heads.clone()).collect();
+        let steps = StepRoom::open(&cards, heads, positions, price.products())?;
+        let stepping = cards.iter().filter(|card| !card.heads.is_empty()).count();
+        let records = NanoGdpLayout::for_ranks(stepping).map_err(other)?;
+        let seats = SeatRoom::open(&runners, shape, &records, budgets)?;
+        Ok(Arenas {
+            cards,
+            tokens,
+            twins,
+            room,
+            steps,
+            seats,
+            fault,
+        })
+    }
+
     /// Places one authenticated part. What the copies of any card need goes to them from the same bytes.
     fn write(&mut self, rank: usize, offset: u64, bytes: &[u8]) -> io::Result<()> {
         let at = usize::try_from(offset).map_err(other)?;
@@ -399,11 +470,7 @@ fn refusal_of(fault: &Fault, refusal: impl std::fmt::Display) -> io::Error {
 pub(crate) struct NemochonkUpload {
     receiver: NanoUpload<'static, Arenas, Writer>,
     fault: Fault,
-    directory: Directory,
-    /// Whether the price has room for rows that may be taken back.
-    tries: bool,
-    /// Whether every product of the experts reads codes: then the load lays their MXFP4 downs out by their columns.
-    turned: bool,
+    quote: NemochonkQuote,
 }
 
 impl NemochonkUpload {
@@ -425,17 +492,9 @@ impl NemochonkUpload {
         if cards.is_empty() || ids.collect::<BTreeSet<_>>().len() != cards.len() {
             return Err(refused("no card, or one card twice"));
         }
-        let NemochonkQuote {
-            directory,
-            arena,
-            price,
-            room: shape,
-        } = quote;
-        let (positions, tries) = (shape.window, price.tries());
-        if [cards.len(), budgets.len()] != [price.cards.len(); 2] {
+        if [cards.len(), budgets.len()] != [quote.price.cards.len(); 2] {
             return Err(refused("one card a rank of the price"));
         }
-        let turned = cards.len() == PAIR_CARDS && price.units() && price.coded();
         let fault = Fault::default();
         let writer: Writer = |arenas, rank, offset, bytes| {
             arenas.write(rank, offset, bytes).map_err(|error| {
@@ -444,69 +503,11 @@ impl NemochonkUpload {
                 text
             })
         };
-        let allocate = |layout: &NanoRankLayout| -> io::Result<Arenas> {
-            if layout.arena_bytes() != arena {
-                return Err(malformed("another manifest than the priced one"));
-            }
-            let twins = price
-                .cards
-                .iter()
-                .enumerate()
-                .map(|(rank, card)| twins(&directory, layout, rank, card))
-                .collect::<io::Result<Vec<_>>>()?;
-            // The topology may have changed since pricing. Start no workers
-            // until the host and every card fit, and bind the quoted limit.
-            tenta_cpu_simd::WorkerPool::global_under(price.workers as usize).map_err(|need| {
-                io::Error::new(
-                    io::ErrorKind::OutOfMemory,
-                    format!(
-                        "NemoChonk: workers need {need} bytes, reserved {}",
-                        price.workers
-                    ),
-                )
-            })?;
-            let contexts = cards
-                .iter()
-                .map(|card| card.context().clone())
-                .collect::<Vec<_>>();
-            let tokens = token_rows(&contexts, layout.aside_bytes(), price.tokens)?;
-            let cards = cards.into_iter().zip(&price.cards).enumerate();
-            let cards = cards.map(|(rank, (runner, card))| {
-                let peer = (contexts.len() == PAIR_CARDS).then(|| &contexts[1 - rank]);
-                PairCard::open(runner, peer, card, price.results)
-            });
-            let cards = cards.collect::<io::Result<Vec<_>>>()?;
-            let room = match cards.as_slice() {
-                [first, second] if price.units() => Some(UnitRoom::open(
-                    [first, second],
-                    [first.heads.clone(), second.heads.clone()],
-                    positions,
-                )?),
-                _ => None,
-            };
-            let runners = cards.iter().map(|card| &card.runner).collect::<Vec<_>>();
-            let heads = cards.iter().map(|card| card.heads.clone()).collect();
-            let steps = StepRoom::open(&cards, heads, positions, price.coded())?;
-            let stepping = cards.iter().filter(|card| !card.heads.is_empty()).count();
-            let records = NanoGdpLayout::for_ranks(stepping).map_err(other)?;
-            let seats = SeatRoom::open(&runners, shape, &records, budgets)?;
-            Ok(Arenas {
-                cards,
-                tokens,
-                twins,
-                room,
-                steps,
-                seats,
-                fault: Arc::clone(&fault),
-            })
-        };
-        let shares = expert_shares(arena.len())?;
-        let cut = |manifest: &ExecutionManifest| {
-            let (stepping, halves) = (price.stepping(), price.is_halved());
-            NanoRankLayout::with_shares(manifest, &arena, &shares, stepping, halves)
-        };
+        let shares = expert_shares(quote.arena.len())?;
+        let cut = |manifest: &ExecutionManifest| quote.layout(manifest, &shares);
         let open = |layout: &NanoRankLayout| {
-            allocate(layout).map_err(|error| {
+            let allocated = Arenas::allocated(cards, layout, &quote, budgets, Arc::clone(&fault));
+            allocated.map_err(|error| {
                 let text = error.to_string();
                 *fault.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);
                 text
@@ -514,7 +515,7 @@ impl NemochonkUpload {
         };
         let mut receiver = NanoUpload::open_with(context, address, metadata, cut, writer, open)
             .map_err(|error| refusal_of(&fault, error))?;
-        if turned {
+        if quote.turned() {
             receiver = receiver.turning(LineOrder::Strided);
         }
         for (i, piece) in metadata.chunks(MAX_CHUNK_BYTES).enumerate() {
@@ -527,9 +528,7 @@ impl NemochonkUpload {
         Ok(Self {
             receiver: receiver.into_payload().map_err(malformed)?,
             fault,
-            directory,
-            tries,
-            turned,
+            quote,
         })
     }
 
@@ -565,7 +564,23 @@ impl NemochonkUpload {
         change: impl FnOnce(&mut [PairCard]),
     ) -> io::Result<NemochonkTarget> {
         let (layout, arenas) = self.receiver.finish().map_err(malformed)?;
-        let Arenas {
+        arenas.bound(&layout, self.quote, change)
+    }
+}
+
+impl Arenas {
+    /// The target over weights that have all arrived.
+    fn bound(
+        self,
+        layout: &NanoRankLayout,
+        quote: NemochonkQuote,
+        change: impl FnOnce(&mut [PairCard]),
+    ) -> io::Result<NemochonkTarget> {
+        let turned = quote.turned();
+        let NemochonkQuote {
+            directory, price, ..
+        } = quote;
+        let Self {
             mut cards,
             tokens,
             twins,
@@ -573,24 +588,23 @@ impl NemochonkUpload {
             mut steps,
             seats,
             ..
-        } = arenas;
+        } = self;
         change(&mut cards);
         let mut grid = PairCards { cards };
         // The price has the copies for either.
-        let copied = room.is_some() || steps.coded();
-        let readers = if copied { grid.cards.len() } else { 1 };
-        let vectors = grid.vectors(&layout, &self.directory)?;
-        let decays = grid.decays(&layout, &self.directory, &vectors)?;
+        let readers = if price.copied() { grid.cards.len() } else { 1 };
+        let vectors = grid.vectors(layout, &directory)?;
+        let decays = grid.decays(layout, &directory, &vectors)?;
         let binder = Binder {
             cards: &grid.cards,
-            layout: &layout,
-            directory: &self.directory,
+            layout,
+            directory: &directory,
             twins: &twins,
             tokens: &tokens,
             vectors: &vectors,
             seats: &seats,
             readers,
-            turned: self.turned,
+            turned,
         };
         let layers = binder.layers(decays)?;
         let heads = grid.cards.iter().map(|card| card.heads.clone());
@@ -612,7 +626,7 @@ impl NemochonkUpload {
             readout: &readout,
         };
         let mut steps = Rounds::of(steps, &bound)?;
-        if self.tries {
+        if price.tries() {
             steps.tries(&grid.cards, seats.shape().window)?;
         }
         Ok(NemochonkTarget {
@@ -620,7 +634,7 @@ impl NemochonkUpload {
             tokens,
             units,
             width: CodeWidth::Int8,
-            tiled: self.directory.tiled()?,
+            tiled: directory.tiled()?,
             layers,
             tables,
             coded: steps.most(true) > 1,
@@ -3118,6 +3132,32 @@ impl NemochonkTarget {
         });
         let answers = self.step(&rows.collect::<Vec<_>>())?;
         Ok(answers.into_iter().map(StepAnswer::row).collect())
+    }
+
+    /// The target of `quote` over what `fill` puts at the manifest's offsets of its weights. No hash is asked for.
+    pub(super) fn placed_from(
+        cards: Vec<DispatchRunner>,
+        manifest: &ExecutionManifest,
+        quote: NemochonkQuote,
+        budgets: &[Option<PoolLedger>],
+        fill: impl FnOnce(&mut dyn FnMut(u64, &[u8])),
+    ) -> io::Result<Self> {
+        let layout = quote.layout(manifest, &expert_shares(quote.arena.len())?);
+        let layout = layout.map_err(malformed)?;
+        let mut arenas = Arenas::allocated(cards, &layout, &quote, budgets, Fault::default())?;
+        fill(&mut |offset, bytes| {
+            let put = |rank: usize, at: u64, part: &[u8]| {
+                let written = arenas.write(rank, at, part);
+                written.map_err(|error| error.to_string())
+            };
+            layout.write_verified(0, offset, bytes, put).unwrap();
+        });
+        arenas.bound(&layout, quote, |_| ())
+    }
+
+    /// Whether the next steps of one row read codes. The target has room for both ways.
+    pub(super) fn step_over_codes(&mut self, coded: bool) {
+        self.coded = coded;
     }
 
     /// The codes the next blocks on the matrix units read.

@@ -5,6 +5,7 @@
 // =============================================================================
 
 use super::coarse::picked_from;
+use super::decode::StepProducts;
 use super::drafts::COPIED_ROW_BYTES;
 use super::host::{
     Blocks, Decays, IndexNorm, Landed, StoredRowDecoder, Team, abreast, abreast_into, add_rows,
@@ -1023,6 +1024,94 @@ fn a_prompt_goes_to_the_units_where_they_take_the_file() {
     ] {
         let other = directory_of(|name| if name == odd { code } else { smallest(name) });
         assert!(!other.takes_units().unwrap(), "{odd}");
+    }
+}
+
+/// The types of the original release: MXFP4 experts beside BF16.
+fn original_release(name: &str) -> u32 {
+    if name.ends_with("_exps.weight") {
+        39
+    } else {
+        30
+    }
+}
+
+/// A pair steps over codes where BF16 lies beside the experts. The second card has no copies for products that stay whole,
+/// the planes have room for their FP32 rows, and a byte less on either card refuses the codes before anything is allocated.
+#[test]
+fn steps_over_codes_take_bf16_beside_the_experts() {
+    let (release, plan) = (directory_of(original_release), cache_plan());
+    let (arena, ample) = ([1 << 30, 3 << 28], [u64::MAX; 2]);
+    let seat = |coded: bool| NemochonkSeats {
+        units: true,
+        coded,
+        tries: coded,
+        count: 1,
+        whole: 1,
+        positions: SEAT_POSITIONS,
+        requested: &plan,
+        effective: &plan,
+    };
+    let admitted = |directory: &Directory, coded: bool, cards: &[u64], most: usize| {
+        let allowance = NemochonkAllowance {
+            cards: cards.to_vec(),
+            weights: None,
+            host: u64::MAX,
+        };
+        let laid = laid(&arena, None);
+        Price::admitted(directory, &laid, &seat(coded), &allowance, most).unwrap()
+    };
+    let steps = |code: &dyn Fn(&str) -> u32| directory_of(code).steps().unwrap();
+    assert_eq!(steps(&original_release), Some(StepProducts::Mixed));
+    assert_eq!(steps(&mxfp4_release), Some(StepProducts::Codes));
+    let (exact, coded) = (
+        admitted(&release, false, &ample, 2),
+        admitted(&release, true, &ample, 2),
+    );
+    // The prompt has no units for the file, and the steps do not need them.
+    assert!(!exact.units() && !exact.coded() && !coded.units());
+    assert!(coded.coded() && coded.tries() && !coded.copied());
+    assert_eq!(coded.products(), StepProducts::Mixed);
+    for (coded, exact) in coded.cards.iter().zip(&exact.cards) {
+        assert_eq!(coded.copies, exact.copies);
+        assert!(coded.step > exact.step && coded.scratch > exact.scratch);
+    }
+    // The room of a verify goes first, then the codes.
+    let mut bare = Price::of(&release, &arena, &seat(true), 2).unwrap();
+    bare = bare.with_codes(&release).unwrap();
+    let least = [0, 1].map(|rank| bare.cards[rank].total().unwrap());
+    let price = admitted(&release, true, &least, 2);
+    assert!(price.coded() && !price.tries());
+    for rank in 0..2 {
+        let mut cards = least;
+        cards[rank] -= 1;
+        assert!(!admitted(&release, true, &cards, 2).coded());
+    }
+    assert!(!admitted(&release, true, &ample, 1).coded());
+    // One matrix over codes that both cards share brings the copies back.
+    let mixed = |name: &str| match name {
+        "blk.3.attn_output.weight" => 8,
+        _ => original_release(name),
+    };
+    assert!(admitted(&directory_of(mixed), true, &ample, 2).copied());
+    // Experts in BF16, half a pair of them, and a type that no unit takes keep the exact products.
+    for (odd, code) in [
+        ("blk.9.ffn_up_exps.weight", 30),
+        ("blk.9.ffn_down_exps.weight", 30),
+        ("blk.9.ffn_up_shexp.weight", 8),
+        ("blk.9.ffn_down_shexp.weight", 8),
+        ("blk.0.ffn_up.weight", 8),
+        ("blk.9.ffn_latent_up.weight", 0),
+    ] {
+        let other = |name: &str| {
+            if name == odd {
+                code
+            } else {
+                original_release(name)
+            }
+        };
+        assert_eq!(steps(&other), None, "{odd}");
+        assert!(!admitted(&directory_of(other), true, &ample, 2).coded());
     }
 }
 

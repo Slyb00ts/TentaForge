@@ -280,29 +280,50 @@ fn verifies(entry: &Role) -> bool {
 
 /// The answers of [`resolve_plan`] for a load that runs its prompt on INT8 activations and its steps on INT16 ones where
 /// `quote` says so. A file with a matrix of a type that has no such product, and a pair without room for the planes of
-/// one, keep the exact products. Only steps on codes verify drafts, where both cards have room for the rows of one.
+/// one, keep the exact products, as do steps [`asks_steps`] does not ask for. Only steps on codes verify drafts, where both
+/// cards have room for the rows of one.
 ///
 /// # Errors
 ///
-/// Such a load under a plan that requires the codes or the lanes.
+/// Such a load under a plan that requires the codes or the lanes, with what it lacks for them.
 fn settled(answers: Vec<Role>, quote: &NemochonkQuote) -> Result<Vec<Role>, String> {
+    let [units, steps] = quote.allows().map_err(|error| error.to_string())?;
     let answers = answers.into_iter().map(|answer| {
-        let what = match () {
-            () if codes_a_prompt(&answer) && !quote.units() => "INT8 prompt activations",
-            () if codes_a_step(&answer) && !quote.coded() => "INT16 decode activations",
-            () if verifies(&answer) && !quote.tries() => "verify lanes",
+        let (what, allowed) = match () {
+            () if codes_a_prompt(&answer) && !quote.units() => ("INT8 prompt activations", units),
+            () if codes_a_step(&answer) && !quote.coded() => ("INT16 decode activations", steps),
+            () if verifies(&answer) && !quote.tries() => ("verify lanes", steps),
             () => return Ok(answer),
         };
         if answer.requirement == Role::REQUIRED {
-            return Err(format!(
-                "the plan requires {what}, which NemoChonk Nano computes for a file whose matrices all have a product on \
-                 the matrix units, on a pair with room for the planes"
-            ));
+            let why = if !allowed {
+                "NemoChonk Nano has no kernel of that kind for a matrix type in this file"
+            } else if verifies(&answer) && !quote.coded() {
+                "NemoChonk Nano verifies drafts only with INT16 decode steps, and this load runs exact ones"
+            } else {
+                "their working memory does not fit beside the weights and the seats on the two cards or in the host's \
+                 memory"
+            };
+            return Err(format!("the plan requires {what}, but {why}"));
         }
         let reason = Role::REASON_NOT_COMPUTED;
         Ok(Role::answer(&answer, Role::NATIVE, [0; 4], reason))
     });
     answers.collect()
+}
+
+/// Whether the answers ask for steps on INT16 activations of this file. Where its BF16 matrices would stay in FP32 beside
+/// them, neither the quality nor the rate of such a step is measured, so only a plan that requires them gets them (ADR-0050
+/// amendment of 2026-12-23 on Nano's 16-bit decode).
+fn asks_steps(answers: &[Role], manifest: &ExecutionManifest) -> AmdPluginResult<bool> {
+    let Some(asked) = answers.iter().find(|answer| codes_a_step(answer)) else {
+        return Ok(false);
+    };
+    if asked.requirement == Role::REQUIRED {
+        return Ok(true);
+    }
+    let mixes = NemochonkQuote::mixes(manifest).map_err(|error| load_refusal(&error))?;
+    Ok(!mixes)
 }
 
 /// The bytes a card's byte budget grants for the seats that are priced whole, in whole granules as the driver charges them.
@@ -418,7 +439,7 @@ fn priced(
         whole,
         positions: usize::try_from(positions).unwrap_or(usize::MAX),
         units: answers.iter().any(codes_a_prompt),
-        coded: answers.iter().any(codes_a_step),
+        coded: asks_steps(answers, manifest)?,
         tries: answers.iter().any(verifies),
         requested: &cache(plan),
         effective: &cache(answers),

@@ -17,8 +17,8 @@
 //! reads another row. **A step that breaks off** has moved its seats by different layers, so the caller fences the target.
 
 use super::decode::{
-    BANKS, QUEUES, SCRIPTS, SIGNALS, StepBench, StepForm, StepHost, StepPlanes, WrittenStep,
-    constants,
+    BANKS, QUEUES, SCRIPTS, SIGNALS, StepBench, StepForm, StepHost, StepPlanes, StepProducts,
+    WrittenStep, constants,
 };
 use super::drafts::head_bytes;
 use super::pick::{self, PickRows};
@@ -138,8 +138,12 @@ pub(super) struct SeatRun {
 
 /// The bytes of each card's scratch that a step of seats of `window` positions and the prediction head write: the rows that wait
 /// there lie behind them. The head may be on any of the cards.
-pub(super) fn waiting_behind(heads: &[Range<usize>], window: usize) -> io::Result<Vec<u64>> {
-    let (steps, _) = round_bytes(heads, window, true)?;
+pub(super) fn waiting_behind(
+    heads: &[Range<usize>],
+    window: usize,
+    products: StepProducts,
+) -> io::Result<Vec<u64>> {
+    let (steps, _) = round_bytes(heads, window, products)?;
     let (_, head) = head_bytes((1, window), 0)?;
     Ok(steps.iter().map(|step| step.scratch.max(head)).collect())
 }
@@ -193,13 +197,13 @@ const PICKED_BYTES: u64 = (SELECTION_PAGES * SELECTION_PAGE_BYTES) as u64;
 pub(super) fn round_bytes(
     heads: &[Range<usize>],
     window: usize,
-    coded: bool,
+    products: StepProducts,
 ) -> io::Result<(Vec<Room>, u64)> {
     let count = heads.len();
     let cards = heads.iter().enumerate().map(|(rank, heads)| {
-        StepPlanes::at(Room::default(), (rank, count), heads, window, coded).bytes
+        StepPlanes::at(Room::default(), (rank, count), heads, window, products).bytes
     });
-    let host = mapped_bytes(Left::of(coded).bytes)? + mapped_bytes(PICKED_BYTES)?;
+    let host = mapped_bytes(Left::of(products.coded()).bytes)? + mapped_bytes(PICKED_BYTES)?;
     let signals = mapped_bytes(Signals::bytes(SIGNALS + 1 + sample::SIGNALS))?;
     Ok((cards.collect(), BANKS as u64 * signals + host))
 }
@@ -217,20 +221,16 @@ pub(super) struct StepRoom {
     /// A page a bank.
     picks: SelectionBuffer,
     heads: Vec<Range<usize>>,
-    coded: bool,
+    products: StepProducts,
 }
 
 impl StepRoom {
-    /// Whether the steps may read codes.
-    pub(super) const fn coded(&self) -> bool {
-        self.coded
-    }
     /// Allocates what [`round_bytes`] names beside the scratch of the cards.
     pub(super) fn open(
         pair: &[PairCard],
         heads: Vec<Range<usize>>,
         window: usize,
-        coded: bool,
+        products: StepProducts,
     ) -> io::Result<Self> {
         let runners = pair.iter().map(|card| &card.runner).collect::<Vec<_>>();
         let count = runners.len();
@@ -238,7 +238,7 @@ impl StepRoom {
             return Err(refused("a step over no card or over more than a pair"));
         }
         let peer = |rank: usize| (count > 1).then(|| runners[1 - rank].context());
-        let (bytes, _) = round_bytes(&heads, window, coded)?;
+        let (bytes, _) = round_bytes(&heads, window, products)?;
         let mut cards = Vec::with_capacity(count);
         let mut planes = Vec::with_capacity(count);
         for (rank, runner) in runners.iter().enumerate() {
@@ -252,11 +252,11 @@ impl StepRoom {
                 (rank, count),
                 &heads[rank],
                 window,
-                coded,
+                products,
             ));
             cards.push(card);
         }
-        let left = Left::of(coded);
+        let left = Left::of(products.coded());
         let host = runners[0].allocate(left.bytes)?;
         // One more says that the picks are there.
         let signals = (0..BANKS)
@@ -270,7 +270,7 @@ impl StepRoom {
             left,
             picks: SelectionBuffer::new(runners[0].allocate(PICKED_BYTES)?)?,
             heads,
-            coded,
+            products,
         };
         for rank in 0..count {
             for (address, bytes) in constants(&room.planes[rank]) {
@@ -421,7 +421,7 @@ impl Rounds {
         // A file the steps cannot take is refused here and not inside an answer.
         for (rows, coded) in [(1, false), (1, true), (MOST_STEP_ROWS, true)] {
             for chosen in [None, choice.map(|choice| choice.seen_by(WINDOW))] {
-                if coded == rounds.room.coded {
+                if coded == rounds.room.products.coded() {
                     let kind = StepForm {
                         bank: 0,
                         rows,
@@ -443,7 +443,7 @@ impl Rounds {
 
     /// Whether steps may read codes, and the most rows of one.
     pub(super) fn most(&self, coded: bool) -> usize {
-        StepPlanes::most(coded && self.room.coded)
+        StepPlanes::most(coded && self.room.products.coded())
     }
 
     /// The place of the scripts of a kind, which are built where no place has them.
@@ -505,12 +505,12 @@ impl Rounds {
 
     /// Finds the room for rows that may be taken back in the cards' scratch, for seats of up to `window` positions.
     pub(super) fn tries(&mut self, cards: &[PairCard], window: usize) -> io::Result<()> {
-        if !self.room.coded {
+        if !self.room.products.coded() {
             return Err(refused("rows that may be taken back in exact steps"));
         }
         let heads = &self.room.heads;
         let layers = recurrent_layers()?;
-        let fronts = waiting_behind(heads, window)?;
+        let fronts = waiting_behind(heads, window, self.room.products)?;
         let rooms = fronts.into_iter().zip(unsure_bytes(heads)?);
         let planes = { cards.iter().zip(heads).zip(rooms) }.map(|((card, own), (front, bytes))| {
             let first = card.scratch_bytes().checked_sub(bytes);

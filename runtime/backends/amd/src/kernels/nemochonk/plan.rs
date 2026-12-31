@@ -605,14 +605,21 @@ pub(super) struct Product {
 pub(super) struct Sheet {
     address: u64,
     words: Vec<u32>,
+    /// The most records it holds.
+    limit: usize,
 }
 
 impl Sheet {
     /// Records for a table at `address`, which holds [`TILE_LIMIT`] of them.
     pub(super) fn at(address: u64) -> Self {
+        Self::within(address, TILE_LIMIT)
+    }
+    /// Records for a table at `address` that holds `limit` of them.
+    pub(super) fn within(address: u64, limit: usize) -> Self {
         Self {
             address,
             words: Vec::new(),
+            limit,
         }
     }
     #[cfg(test)]
@@ -724,7 +731,7 @@ pub(super) fn products(
     };
     let workgroups = tiles * rows.div_ceil(group);
     // The program divides a workgroup by the tiles with one multiplication, which is exact below this bound.
-    if sheet.words.len() > TILE_LIMIT * TILE_RECORD
+    if sheet.words.len() > sheet.limit * TILE_RECORD
         || workgroups as u64 * tiles as u64 > u64::from(u32::MAX)
     {
         return Err(refused("a launch of too many tiles"));

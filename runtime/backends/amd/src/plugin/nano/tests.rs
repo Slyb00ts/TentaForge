@@ -6,6 +6,7 @@
 
 use super::*;
 use crate::kernels::nemochonk::host_tests::{made_exact_quote, made_quote};
+use crate::kernels::nemochonk::release_device_tests::manifest;
 use tenta_core_types::encoding_code::PLAN_MXFP4;
 
 const R9700: u32 = crate::discovery::R9700_GFX_TARGET_VERSION;
@@ -259,6 +260,72 @@ fn lanes_are_taken_where_a_verify_has_room() {
                 .contains("does not compute")
         );
     }
+}
+
+/// The original release has BF16 matrices beside its MXFP4 experts. A plan that prefers INT16 steps gets the exact ones, and says
+/// so, with ample room and without. One that requires them gets them where they fit, and is told what is missing where not.
+#[test]
+fn a_file_with_bf16_matrices_codes_its_steps_only_on_demand() {
+    let manifest = manifest();
+    let room = |cards: [u64; 2]| NemochonkAllowance {
+        cards: cards.to_vec(),
+        weights: None,
+        host: u64::MAX,
+    };
+    let ample = room([u64::MAX; 2]);
+    let load = |entries: &[Role], room: &NemochonkAllowance| {
+        let plan = plan_with(entries);
+        let (_, answers) = resolve_plan(&plan).unwrap();
+        let quote = priced(&manifest, room, ([4, 4], 3072), (&plan, &answers)).unwrap();
+        (settled(answers, &quote), quote)
+    };
+    let steps =
+        |ask: fn(u32, u32, [u64; 4]) -> Role| ask(role::DECODE_ACTIVATION, PLAN_INT16, [0; 4]);
+    let lanes =
+        |ask: fn(u32, u32, [u64; 4]) -> Role| ask(role::VERIFY_LANES, Role::NATIVE, [8, 0, 0, 0]);
+
+    let (answers, exact) = load(&[steps(preferred), lanes(preferred)], &ample);
+    assert!(!exact.coded() && !exact.tries());
+    for answer in &answers.unwrap()[2..] {
+        assert_eq!(
+            (answer.encoding, answer.parameters, answer.reason),
+            (Role::NATIVE, [0; 4], Role::REASON_NOT_COMPUTED)
+        );
+    }
+    let (answers, quote) = load(&[steps(required), lanes(preferred)], &ample);
+    assert!(quote.coded() && quote.tries());
+    assert!(answers.unwrap().iter().all(Role::honoured));
+
+    let refused = |entries: &[Role], room: &NemochonkAllowance, what: &str, why: &str| {
+        let said = load(entries, room).0.unwrap_err();
+        assert!(
+            said.starts_with(&format!("the plan requires {what}, but ")),
+            "{said}"
+        );
+        assert!(said.contains(why), "{said}");
+    };
+    let exact_steps = "only with INT16 decode steps, and this load runs exact ones";
+    refused(
+        &[steps(preferred), lanes(required)],
+        &ample,
+        "verify lanes",
+        exact_steps,
+    );
+    let prompt = required(role::PROMPT_ACTIVATION, PLAN_Q8_BLOCKS, [0; 4]);
+    let no_kernel = "no kernel of that kind for a matrix type in this file";
+    refused(&[prompt], &ample, "INT8 prompt activations", no_kernel);
+    // Cards with room for the exact step alone.
+    let held = exact.cards().unwrap();
+    let least = room([0, 1].map(|rank| held[rank].total().unwrap()));
+    let no_room = "memory does not fit beside the weights and the seats";
+    refused(
+        &[steps(required)],
+        &least,
+        "INT16 decode activations",
+        no_room,
+    );
+    let (answers, quote) = load(&[steps(preferred)], &least);
+    assert!(!quote.coded() && answers.unwrap()[2].encoding == Role::NATIVE);
 }
 
 /// **A crowd drafts whatever its seats hold**: the rows of two tokens beside each of 32 seats have room in the scratch of the

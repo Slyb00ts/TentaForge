@@ -8,6 +8,7 @@
 //! same field, and refuses a buffer that is larger than its price. What a card's runner holds since it was opened
 //! (its queue, its code and its argument blocks) belongs to the caller, and so do the file and the upload's chunks.
 
+use super::decode::StepProducts;
 use super::lead::unit_bytes;
 use super::matrix::{CodeWidth, lane_table};
 use super::plan::{
@@ -34,7 +35,10 @@ use tenta_device::plugin::repr::PrecisionRoleRepr;
 use tenta_execution_artifact::{
     ExecutionManifest, NEMOCHONK_EXPERTS, NanoRowGeometry, nemochonk_branches,
 };
-use tenta_tensor_parallel::nemochonk::{NanoGdpLayout, NanoRankLayout, seat_state, sparse_backing};
+use tenta_tensor_parallel::TensorParallelResult;
+use tenta_tensor_parallel::nemochonk::{
+    ExpertShares, NanoGdpLayout, NanoRankLayout, seat_state, sparse_backing,
+};
 
 /// Where one tensor lies in the manifest, and its stored rows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,6 +46,13 @@ pub(super) struct PlacedTensor {
     pub(super) span: u32,
     pub(super) offset: u64,
     pub(super) geometry: NanoRowGeometry,
+}
+
+impl PlacedTensor {
+    /// Whether its elements are BF16.
+    fn is_half(&self) -> bool {
+        self.geometry.ggml_type == 30
+    }
 }
 
 /// The tensors of the target by name.
@@ -133,6 +144,49 @@ impl Directory {
             };
         }
         Ok(all)
+    }
+    /// How a pair's steps over several rows multiply by the matrices of this file, or none where it has no such steps. A
+    /// matrix in BF16 stays in FP32. The experts have to have a program over codes, and both matrices of a pair the same
+    /// kind of product.
+    pub(super) fn steps(&self) -> io::Result<Option<StepProducts>> {
+        if self.takes_units()? {
+            return Ok(Some(StepProducts::Codes));
+        }
+        let half = |name: &str| Ok::<_, io::Error>(self.get(name)?.is_half());
+        for (name, ..) in matrices()? {
+            if !half(&name)? {
+                continue;
+            }
+            let other = match name.contains(".ffn_up") {
+                true => name.replace(".ffn_up", ".ffn_down"),
+                false => name.replace(".ffn_down", ".ffn_up"),
+            };
+            if name.ends_with("_exps.weight") || !half(&other)? {
+                return Ok(None);
+            }
+        }
+        // The other matrices have to be what the matrix units take, as they would be beside `Q8_0` in the place of BF16.
+        let mut others = self.clone();
+        for stored in others.0.values_mut() {
+            if stored.is_half() {
+                stored.geometry.ggml_type = 8;
+            }
+        }
+        Ok(others.takes_units()?.then_some(StepProducts::Mixed))
+    }
+    /// Whether the cards share a product of a step over codes, each with some columns of a matrix ([`StepProducts`]).
+    fn parts(&self) -> io::Result<bool> {
+        let mut any = false;
+        for (name, ..) in matrices()? {
+            let shared = [
+                ".ffn_up.weight",
+                ".ffn_up_shexp.weight",
+                ".attn_output.weight",
+            ];
+            let shared = shared.iter().any(|key| name.ends_with(key));
+            any |= shared && !self.get(&name)?.is_half();
+        }
+        Ok(any)
     }
     /// Whether every matrix but the readout has a tile program, so that a prompt can run in blocks the host leads.
     pub(super) fn tiled(&self) -> io::Result<bool> {
@@ -533,8 +587,8 @@ pub(super) struct Price {
     /// The window of a seat.
     positions: usize,
     pub(super) cards: Vec<CardPrice>,
-    /// Whether the steps read codes.
-    coded: bool,
+    /// How the steps multiply.
+    products: StepProducts,
     /// The results of each card in host memory.
     pub(super) results: u64,
     /// The token embeddings, the results of all cards, the vectors, the decays, the experts' addresses, a bound on a block's rows, one on the
@@ -553,7 +607,17 @@ impl Price {
 
     /// Whether the steps read codes, for several seats at once.
     pub(super) fn coded(&self) -> bool {
-        self.coded
+        self.products.coded()
+    }
+
+    /// How the steps multiply.
+    pub(super) fn products(&self) -> StepProducts {
+        self.products
+    }
+
+    /// Whether the second card has a copy of every matrix that a row reads.
+    pub(super) fn copied(&self) -> bool {
+        self.cards.iter().any(|card| card.rows)
     }
 
     /// Whether rows that may be taken back have room.
@@ -595,21 +659,27 @@ impl Price {
     /// The price with steps that read codes, for several seats at once.
     pub(super) fn with_codes(mut self, directory: &Directory) -> io::Result<Self> {
         let heads = self.paired()?;
-        let (_, exact) = round_bytes(&heads, self.positions, false)?;
-        let (steps, host) = round_bytes(&heads, self.positions, true)?;
+        let products = directory.steps()?;
+        let products = products.ok_or_else(|| refused("steps over codes for another file"))?;
+        let (_, exact) = round_bytes(&heads, self.positions, StepProducts::Exact)?;
+        let (steps, host) = round_bytes(&heads, self.positions, products)?;
         for (card, step) in self.cards.iter_mut().zip(steps) {
             card.step = step.kept;
             card.scratch = card.scratch.max(step.scratch);
         }
         self.host += host - exact;
-        self.coded = true;
-        self.with_rows(directory)
+        self.products = products;
+        // Products in FP32 are whole, and the second card has those of its heads and the shared pairs without more copies.
+        if products == StepProducts::Codes || directory.parts()? {
+            self = self.with_rows(directory)?;
+        }
+        Ok(self)
     }
 
     /// The price with room for the rows of a verify, behind [`Self::with_codes`].
     pub(super) fn with_tries(mut self) -> io::Result<Self> {
         let heads = self.paired()?;
-        let fronts = waiting_behind(&heads, self.positions)?;
+        let fronts = waiting_behind(&heads, self.positions, self.products)?;
         let rooms = fronts.into_iter().zip(unsure_bytes(&heads)?);
         for (card, (front, waiting)) in self.cards.iter_mut().zip(rooms) {
             card.scratch = card.scratch.max(front + waiting);
@@ -647,18 +717,18 @@ impl Price {
             Ok::<_, io::Error>(ways.find(|price| price.admit(allowance).is_ok()))
         };
         let most = most.min(ways.len()).min(DECAYS / HEAD_UNIT);
-        if (seat.units || seat.coded)
-            && (most, allowance.cards.len()) == (PAIR_CARDS, PAIR_CARDS)
-            && directory.takes_units()?
-        {
+        let pair = (most, allowance.cards.len()) == (PAIR_CARDS, PAIR_CARDS);
+        let units = pair && seat.units && directory.takes_units()?;
+        let coded = pair && seat.coded && directory.steps()?.is_some();
+        if units || coded {
             let mut price = of(PAIR_CARDS)?;
-            if seat.units {
+            if units {
                 price = price.with_units(directory)?;
             }
-            if seat.coded {
+            if coded {
                 price = price.with_codes(directory)?;
             }
-            if seat.coded
+            if coded
                 && seat.tries
                 && let Some(trying) = fitting(&price.clone().with_tries()?)?
             {
@@ -756,7 +826,7 @@ impl Price {
         let recurrent = NanoGdpLayout::for_ranks(stepping).map_err(other)?;
         let own = |rank: usize| shares.get(rank).map_or(0..0, |share| share.heads.clone());
         let heads = (0..arena.len()).map(own).collect::<Vec<_>>();
-        let (steps, stepping) = round_bytes(&heads, seat.positions, false)?;
+        let (steps, stepping) = round_bytes(&heads, seat.positions, StepProducts::Exact)?;
         let mut cards = Vec::with_capacity(arena.len());
         for (rank, &weights) in arena.iter().enumerate() {
             let heads = own(rank);
@@ -811,7 +881,7 @@ impl Price {
         Ok(Self {
             positions: seat.positions,
             cards,
-            coded: false,
+            products: StepProducts::Exact,
             results,
             tokens,
             host,
@@ -926,6 +996,21 @@ impl NemochonkQuote {
         })
     }
 
+    /// Where the weights of the priced manifest lie.
+    pub(super) fn layout(
+        &self,
+        manifest: &ExecutionManifest,
+        shares: &ExpertShares,
+    ) -> TensorParallelResult<NanoRankLayout> {
+        let (stepping, halves) = (self.price.stepping(), self.price.is_halved());
+        NanoRankLayout::with_shares(manifest, &self.arena, shares, stepping, halves)
+    }
+
+    /// Whether every product of the experts reads codes: then the load lays their MXFP4 downs out by their columns.
+    pub(super) fn turned(&self) -> bool {
+        self.price.cards.len() == PAIR_CARDS && self.price.units() && self.price.coded()
+    }
+
     /// Whether the load runs its prompt on the integer matrix unit. It does not where the file, the cards or their room
     /// do not allow it.
     pub(crate) fn units(&self) -> bool {
@@ -935,6 +1020,21 @@ impl NemochonkQuote {
     /// Whether its steps read codes, for several seats at once.
     pub(crate) fn coded(&self) -> bool {
         self.price.coded()
+    }
+
+    /// Whether the file's matrices allow a prompt on the matrix units, and steps over codes.
+    pub(crate) fn allows(&self) -> io::Result<[bool; 2]> {
+        let steps = self.directory.steps()?.is_some();
+        Ok([self.directory.takes_units()?, steps])
+    }
+
+    /// Whether steps over codes multiply by some matrices of the file in FP32.
+    ///
+    /// # Errors
+    ///
+    /// A manifest that is not this target's.
+    pub(crate) fn mixes(manifest: &ExecutionManifest) -> io::Result<bool> {
+        Ok(Directory::of(manifest)?.steps()? == Some(StepProducts::Mixed))
     }
 
     /// Whether they have room for rows that may be taken back.

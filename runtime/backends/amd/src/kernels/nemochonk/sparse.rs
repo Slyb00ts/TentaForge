@@ -7,9 +7,10 @@
 //! A row attends to every position it sees while they are no more than [`NANO_CHOSEN_POSITIONS`]. Past that the index picks as many:
 //! four heads of a normed query against a key of 128 codes a position, the positive dots weighed by a second
 //! projection of the row. The prompt blocks and the coded steps ask it with E4M3 queries on the matrix unit, as the model
-//! states its index, and the exact chain and the exact step with FP32 ones ([`Sought`]). The other programs are the same for
-//! all. `sparse_device_tests` states each as a host function and holds it to the same bits, but for the matrix unit's sums:
-//! their rounding is the card's, so a test holds them to a bound and a row to its own bits in any crowd.
+//! states its index, and the exact chain and the exact step with FP32 ones ([`Sought`]). So do the coded steps of a file whose
+//! index has its query matrix in BF16. The other programs are the same for all. `sparse_device_tests` states each as a host
+//! function and holds it to the same bits, but for the matrix unit's sums: their rounding is the card's, so a test holds them
+//! to a bound and a row to its own bits in any crowd.
 //!
 //! The index keys of all positions lie on the second card, which chooses for both. The keys and values lie on the card
 //! that owns the position, so each card walks its own list and leaves its heads' sums, peaks and masses, which

@@ -705,8 +705,10 @@ impl Memory {
                 let [streams, update, second, read, shortcut, constants] =
                     [0, 8, 16, 24, 32, 40].map(long);
                 assert!(groups == 1 && word(72) == 1);
-                // Only a coded step has token tiles and a third addend. The copy goes to the second card.
-                assert!([0x50, 0x58, 0x60, 0x68].iter().all(|&at| long(at) == 0));
+                // Only products over codes have token tiles and a third addend. The copy goes to the second card. A visit
+                // without a shortcut leaves the place of its tiles alone.
+                assert!([0x50, 0x58, 0x68].iter().all(|&at| long(at) == 0));
+                assert!(shortcut == 0 || long(0x60) == 0);
                 let copy = long(0x70);
                 let place = |stream: usize, column: usize| {
                     past(streams, (column / 16 * 3 + stream) * 16 + column % 16)

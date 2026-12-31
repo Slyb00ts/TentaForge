@@ -1468,3 +1468,69 @@ fn router_rates() {
         );
     }
 }
+
+/// The scale of a 16-bit block is its largest magnitude divided by 32639, and a code is a value times the quotient the other
+/// way round. A product with a rounded reciprocal gives other bits for some magnitudes, so every fraction of one exponent is
+/// asked for, then every exponent, and both sides of 2^-100, on every card.
+#[test]
+#[ignore = "runs on every card"]
+fn int16_blocks_have_the_quotients_of_every_magnitude() {
+    const COLUMNS: usize = 3072;
+    const ROWS: usize = 2048;
+    const BLOCKS: usize = ROWS * COLUMNS / 32;
+    const FRACTIONS: u32 = 1 << 23;
+    // A reciprocal gives 0x31528b48 here.
+    let known = quantize_block_int16(&[f32::from_bits(0x38d1_b717); 32]);
+    assert_eq!(known.1.to_bits(), 0x3152_8b47);
+    let edges = [
+        0,
+        1,
+        0x007f_ffff,
+        0x0d7f_ffff,
+        0x0d80_0000,
+        0x0d80_0001,
+        0x38d1_b717,
+        0x7f7f_ffff,
+    ];
+    let exponents = (0..255).flat_map(|e| [0, 1, 0x0051_b717, 0x007f_ffff].map(|f| e << 23 | f));
+    let some = edges.into_iter().chain(exponents);
+    let all = (0..FRACTIONS).map(|fraction| 0x3800_0000 | fraction);
+    let peaks = some.chain(all).collect::<Vec<u32>>();
+    let mut noise = Noise(0x7fff);
+    for card in Device::present() {
+        let context = NativeContext::open(card).unwrap();
+        let mut runner = DispatchRunner::open_unprobed_on(context).unwrap();
+        let bytes = ROWS / TILE_ROWS * CodeWidth::Int16.tile_bytes(COLUMNS);
+        let mut source = runner.allocate_device((ROWS * COLUMNS * 4) as u64).unwrap();
+        let tiles = runner.allocate_device(bytes as u64).unwrap();
+        for peaks in peaks.chunks(BLOCKS) {
+            let mut values = vec![0_f32; ROWS * COLUMNS];
+            for (block, &peak) in values.chunks_mut(32).zip(peaks) {
+                let size = f32::from_bits(peak);
+                let word = noise.next();
+                for (at, value) in block.iter_mut().enumerate() {
+                    let part = (word >> (at % 32)) as u16 ^ (at as u16).wrapping_mul(7919);
+                    *value = size * (f32::from(part) / 32768. - 1.);
+                }
+                let sign = (word as u32 & 32) << 26;
+                block[word as usize % 32] = f32::from_bits(peak | sign);
+            }
+            source.write_f32(0, &values).unwrap();
+            let rows = SourceRows {
+                address: source.va(),
+                stride: COLUMNS,
+                list: None,
+                slots: ROWS,
+            };
+            let to = TokenTiles {
+                address: tiles.va(),
+                columns: COLUMNS,
+                width: CodeWidth::Int16,
+            };
+            runner.submit(&[quantized(&rows, to).unwrap()]).unwrap();
+            let got = read(&mut runner, &tiles, bytes);
+            assert_tiled("every magnitude", &got, &values, COLUMNS, CodeWidth::Int16);
+        }
+        println!("{card:?}: {} magnitudes", peaks.len());
+    }
+}

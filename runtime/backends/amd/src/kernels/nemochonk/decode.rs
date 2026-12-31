@@ -20,18 +20,19 @@
 //!
 //! **The products.** A coded step reads its rows as 16-bit codes on the integer matrix unit
 //! ([`super::matrix::CodeWidth::Int16`]). The products a prompt block keeps in FP32 stay so: the strengths, the exponents, the router, and
-//! the index's weights and its keys where a file has them in 16 bits. An exact step is one row, and every product of it is
-//! the lone row's own FP32 one ([`super::plan::lone_product`]).
+//! the index's weights and its keys where a file has them in 16 bits. So does every matrix the file stores in BF16, whose
+//! product over any rows has the bits of the lone row's ([`StepProducts::Mixed`]). An exact step is one row, and every
+//! product of it is the lone row's own FP32 one ([`super::plan::lone_product`]).
 //!
 //! **The first card** holds the streams. It routes the rows, folds and reduces them, and widens the experts' sums. **Each
 //! card** steps its own heads, attends to its own positions and runs its own experts, and the second one takes a half of the
 //! readout where it has room for one. What it computes goes to its place in the first card's memory. Alone, the first card
 //! does all of it. The queues of both cards wait for each other by the signals of [`StepEvent`].
 //!
-//! **The parted products.** In a coded step each card multiplies its own heads by their columns of a recurrent layer's
+//! **The parted products.** Over codes each card multiplies its own heads by their columns of a recurrent layer's
 //! output matrix, and it has its part of the units between the two matrices of a shared or a dense pair. The next visit adds the
-//! first card's row and the second one's. In an exact step the first card has the output products and the dense pairs,
-//! and the second one the shared pairs.
+//! first card's row and the second one's. In FP32 a sum stays whole: the first card has the output products and the dense
+//! pairs, and the second one the shared pairs.
 
 use super::block::POSITION_WORDS;
 use super::matrix::{
@@ -40,9 +41,9 @@ use super::matrix::{
 };
 use super::pick;
 use super::plan::{
-    DECAYS, DELTA_WORDS, HEAD_WORDS, HeadPlanes, LISTED_BYTES, Lines, ONES, ProductMatrix,
-    ProductPair, RecurrentHome, Sheet, TILE_LIMIT, TILE_RECORD, copied_quads, listed_products,
-    lone_runs, over_rows, past,
+    DECAYS, DELTA_WORDS, HEAD_BANDS, HEAD_WORDS, HeadPlanes, LISTED_BYTES, Lines, ONES,
+    ProductMatrix, ProductPair, RecurrentHome, Sheet, TILE_LIMIT, TILE_RECORD, copied_quads,
+    listed_products, lone_runs, over_rows, past,
 };
 use super::price::index_room;
 use super::rows::{
@@ -100,17 +101,47 @@ const _: () = assert!(NANO.feed_forward <= HIDDEN);
 const LISTED: usize = 2 * GATES;
 /// Which of a recurrent layer's projections has the strengths.
 const STRENGTHS: usize = 3;
-/// The products of one script, each as often as it takes to hold its rows, and the bytes of its records: those, and the
-/// FP32 tiles behind them.
+/// The products of one script, each as often as it takes to hold its rows, and the bytes of its records. The FP32 tiles lie
+/// behind them ([`StepProducts::sheet`]).
 const PARTS: usize = 1024 * MOST_STEP_ROWS.div_ceil(WIDTH.record_rows());
 const PART_BYTES: usize = PARTS * PART_WORDS * 4;
-const SCRIPT_BYTES: usize = PART_BYTES + TILE_LIMIT * TILE_RECORD * 4;
+/// The FP32 tiles of a script of [`StepProducts::Mixed`]: at most sixteen runs of matrices a layer, and the readout.
+const MIXED_TILES: usize = (16 * NANO.layers + 1) * TILES;
 /// The scripts whose records a card keeps.
 pub(super) const SCRIPTS: usize = 16;
 
 /// The steps that may be on the cards at once, each with [`RoundPlanes`] and signals of its own. The other planes are shared:
 /// a card runs one step behind the other, and the first card's streams end one only behind all that is done for it.
 pub(super) const BANKS: usize = 2;
+
+/// How the steps of a load multiply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StepProducts {
+    /// Every matrix in FP32, a row at a time.
+    Exact,
+    /// Every matrix that has a program over 16-bit codes reads its rows so.
+    Codes,
+    /// The same, and the matrices stored in BF16 are multiplied in FP32, with the bits of an exact step.
+    Mixed,
+}
+
+impl StepProducts {
+    /// Whether some products read codes, and several rows make a step.
+    pub(super) const fn coded(self) -> bool {
+        !matches!(self, Self::Exact)
+    }
+    /// The FP32 tiles of one script.
+    const fn sheet(self) -> usize {
+        match self {
+            Self::Mixed if MIXED_TILES > TILE_LIMIT => MIXED_TILES,
+            _ => TILE_LIMIT,
+        }
+    }
+    /// The bytes of the records of one script.
+    const fn script_bytes(self) -> usize {
+        PART_BYTES + self.sheet() * TILE_RECORD * 4
+    }
+}
 
 /// What the packets of a step follow from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -264,7 +295,7 @@ pub(super) struct ChoiceRows {
     /// The queries of the index, turned or as codes, and the weights of its heads.
     queries: u64,
     weights: u64,
-    /// The factors of a coded step's dots.
+    /// The factors of the dots with codes.
     factors: u64,
     scores: u64,
     /// The room of the scores of a row that sees the whole window, in positions.
@@ -314,6 +345,7 @@ pub(super) struct StepPlanes {
     pub(super) sampling: u64,
     /// The rows they have room for.
     pub(super) capacity: usize,
+    products: StepProducts,
     pub(super) own: OwnRows,
     /// Those of the first card. Another card's name no place.
     pub(super) near: NearRows,
@@ -335,14 +367,15 @@ impl StepPlanes {
         if coded { MOST_STEP_ROWS } else { 1 }
     }
     /// The planes of the card `rank` of so many over the buffer of the steps and its scratch, for seats of up to `window`
-    /// positions and steps that may be `coded`.
+    /// positions and steps of such `products`.
     pub(super) fn at(
         base: Room,
         (rank, cards): (usize, usize),
         heads: &Range<usize>,
         window: usize,
-        coded: bool,
+        products: StepProducts,
     ) -> Self {
+        let coded = products.coded();
         let (mut kept, mut scratch) = (Shelf(base.kept), Shelf(base.scratch));
         let capacity = Self::most(coded);
         let rows = |words: usize| capacity * words * 4;
@@ -361,8 +394,14 @@ impl StepPlanes {
         let mut take = |count: usize| if count > 0 { scratch.take(count) } else { 0 };
         let heads = take(HeadPlanes::over(heads, capacity).words() * 4);
         let normed = take(tiles(DELTA_WORDS, TILES));
-        // The larger part of a pair's units, the widest of a dense one.
-        let pair = take(tiles(first_units(NANO.feed_forward), TILES));
+        // The larger part of a pair's units, the widest of a dense one. A pair in FP32 is not parted: the first card has the
+        // dense ones and the second one the shared ones.
+        let whole = match (products, rank) {
+            (StepProducts::Mixed, 0) => rows(NANO.feed_forward),
+            (StepProducts::Mixed, _) => rows(PAIR_WORDS),
+            _ => 0,
+        };
+        let pair = take(tiles(first_units(NANO.feed_forward), TILES).max(whole));
         let dots = take(capacity * DOT_BYTES);
         let runs = take(rows(
             ListedAttention::parts(NANO_CHOSEN_POSITIONS) * QUERY_WORDS,
@@ -478,12 +517,13 @@ impl StepPlanes {
             runs,
             powers: keep(size_of_val(&POWERS)),
             scrap,
-            scripts: keep(SCRIPTS * SCRIPT_BYTES),
+            scripts: keep(SCRIPTS * products.script_bytes()),
         };
         let tables = table_bytes(rank, cards);
         let start = keep(tables);
         Self {
             capacity,
+            products,
             sampling,
             own,
             near,
@@ -502,7 +542,7 @@ impl StepPlanes {
     }
     /// Where the records of a script lie, by its number among [`SCRIPTS`].
     const fn script(&self, slot: usize) -> u64 {
-        self.own.scripts + (slot * SCRIPT_BYTES) as u64
+        self.own.scripts + (slot * self.products.script_bytes()) as u64
     }
 }
 
@@ -582,6 +622,8 @@ struct Desk {
     parts: ProductParts,
     sheet: Sheet,
     at: [u64; 2],
+    /// The bytes of its records.
+    room: usize,
 }
 
 impl Desk {
@@ -592,13 +634,14 @@ impl Desk {
             script: Script::default(),
             aside: Script::default(),
             parts: ProductParts::at(parts, PARTS, WIDTH),
-            sheet: Sheet::at(sheet),
+            sheet: Sheet::within(sheet, planes.products.sheet()),
             at: [parts, sheet],
+            room: planes.products.script_bytes(),
         }
     }
     fn written(self) -> io::Result<WrittenStep> {
         let [parts, sheet] = [self.parts.bytes(), self.sheet.bytes()];
-        if parts.len() > PART_BYTES || parts.len() + sheet.len() > SCRIPT_BYTES {
+        if parts.len() > PART_BYTES || parts.len() + sheet.len() > self.room {
             return Err(refused("a step of too many products"));
         }
         let scripts = [self.script, self.aside];
@@ -621,9 +664,10 @@ impl Desk {
 enum Reader {
     /// The attention of a layer, or behind the last one the readout.
     Attention(usize),
-    Dense,
+    /// The pair of a dense layer.
+    Dense(usize),
     /// The shared pair of a routed layer.
-    Shared,
+    Shared(usize),
 }
 
 /// What of a step's branches the visit behind one adds to the first card's row: the second card's, and the widened experts.
@@ -664,9 +708,15 @@ impl StepBench<'_> {
     const fn rows(&self) -> usize {
         self.kind.rows
     }
-    /// Whether the cards share the products over the rows of all heads and those of a pair. Such a step has two cards.
-    const fn parted(&self) -> bool {
-        self.kind.coded
+    /// Whether the cards share the products of a pair, each over its part of the units between the two. The parts of a sum in
+    /// FP32 are not the sum, so a pair in FP32 stays whole.
+    fn parted(&self, pairs: &[ProductPair]) -> bool {
+        let pair = pairs.first();
+        pair.is_some_and(|pair| self.codes(&pair.up) && self.codes(&pair.down))
+    }
+    /// The same of a recurrent layer's output matrix, of which each card has the columns of its heads.
+    fn parts_heads(&self, layer: &RecurrentLayer) -> bool {
+        { layer.outputs.first() }.is_some_and(|output| self.codes(output))
     }
     fn shape(&self, rank: usize) -> CacheBlock {
         CacheBlock::of(rank, self.planes.len())
@@ -723,10 +773,20 @@ impl StepBench<'_> {
         from: Lines,
         to: Lines,
     ) -> io::Result<Option<Dispatch>> {
+        self.whole(desk, runs, (from, to), false)
+    }
+    /// [`Self::exact`], or the activations of the sums.
+    fn whole(
+        &self,
+        desk: &mut Desk,
+        runs: &[ProductMatrix],
+        (from, to): (Lines, Lines),
+        activated: bool,
+    ) -> io::Result<Option<Dispatch>> {
         if self.rows() == 1 {
-            return lone_runs(runs, from.first, to.first, false).map(Some);
+            return lone_runs(runs, from.first, to.first, activated).map(Some);
         }
-        over_rows(&mut desk.sheet, runs, self.rows(), from, to, false)
+        over_rows(&mut desk.sheet, runs, self.rows(), from, to, activated)
     }
     /// Runs of one matrix over the rows of the step, from their token tiles where the step has them and the matrix unit
     /// takes the type.
@@ -772,14 +832,24 @@ impl StepBench<'_> {
         if pair.up.rank != rank || pair.up.rows > NANO.feed_forward {
             return Err(refused("a pair on another card, or past its activations"));
         }
-        let (own, to) = (self.own(rank), close(self.part(rank), pair.down.rows));
-        if self.parted() {
+        let parted = self.parted(pairs);
+        let to = close(self.part(rank, parted), pair.down.rows);
+        let own = self.own(rank);
+        if parted {
             let first = first_units(pair.up.rows);
             let units = [0..first, first..pair.up.rows];
             let ProductPair { up, down } = pair.of_units(units[rank].clone())?;
             return Ok([
                 desk.parts.activated(up, own.tiles, self.rows(), own.pair)?,
                 desk.parts.over(&[down], own.pair, self.rows(), to)?,
+            ]);
+        }
+        if self.kind.coded {
+            let middle = close(own.pair, pair.up.rows);
+            let from = close(own.row, pair.up.columns);
+            return Ok([
+                self.whole(desk, &[pair.up], (from, middle), true)?,
+                self.whole(desk, &[pair.down], (middle, to), false)?,
             ]);
         }
         // The experts of the row may run beside them.
@@ -795,28 +865,60 @@ impl StepBench<'_> {
         ])
     }
 
-    /// Where a card's part of an update goes.
-    fn part(&self, rank: usize) -> u64 {
+    /// Where a card leaves an update, or its part of a `parted` one.
+    fn part(&self, rank: usize, parted: bool) -> u64 {
         let near = self.near();
-        if rank > 0 && self.parted() {
+        if rank > 0 && parted {
             near.second
         } else {
             near.update
         }
     }
 
-    /// What a visit leaves of the rows it read beside them, by who reads them: token tiles for each card in a coded step, and
-    /// the FP32 rows for the second card. Of a coded step only the heads read those.
+    /// The pairs of the second branch of a layer: a dense one's, or the shared ones.
+    fn pairs(&self, id: usize) -> &[ProductPair] {
+        match self.layers.get(id).map(|layer| &layer.forward) {
+            Some(Forward::Dense(pairs)) => pairs,
+            Some(Forward::Routed(layer)) => &layer.shared,
+            _ => &[],
+        }
+    }
+
+    /// What a visit leaves of the rows it read beside them, by who reads them: token tiles for each card whose products read
+    /// codes, and the FP32 rows for the second card. The heads always read those.
     fn copies(&self, reader: Reader) -> ReadCopies {
-        let (paired, coded) = (self.paired(), self.kind.coded);
-        let ([near, far], heads) = match reader {
+        let paired = self.paired();
+        let codes = |matrices: &[ProductMatrix]| matrices.iter().any(|own| self.codes(own));
+        let ([near, far], heads, coded) = match reader {
             Reader::Attention(id) => match self.layers.get(id).map(|layer| &layer.attention) {
-                Some(TokenMixer::Recurrent(layer)) => ([true, layer.homes.len() > 1], true),
-                Some(TokenMixer::Sparse(_)) => ([true, false], false),
-                None => ([true, self.readout.len() > 1], false),
+                Some(TokenMixer::Recurrent(layer)) => {
+                    let inputs = layer.homes.iter().flat_map(|home| &home.inputs);
+                    let coded = { inputs.enumerate() }
+                        .any(|(at, runs)| at % HEAD_BANDS.len() != STRENGTHS && codes(runs));
+                    ([true, layer.homes.len() > 1], true, coded)
+                }
+                Some(TokenMixer::Sparse(layer)) => ([true, false], false, codes(&layer.inputs)),
+                None => {
+                    let shared = self.readout.len() > 1;
+                    ([true, shared], false, codes(self.readout))
+                }
             },
-            Reader::Dense => ([true, self.parted()], false),
-            Reader::Shared => ([!paired || self.parted(), paired], false),
+            Reader::Dense(id) => {
+                let parted = self.parted(self.pairs(id));
+                ([true, parted], false, parted)
+            }
+            Reader::Shared(id) => {
+                let parted = self.parted(self.pairs(id));
+                ([!paired || parted, paired], false, parted)
+            }
+        };
+        // The way into the experts' width reads the shortcut's row, which the visit in front of the attention leaves.
+        let narrow = match reader {
+            Reader::Attention(id) => match self.layers.get(id).map(|layer| &layer.forward) {
+                Some(Forward::Routed(layer)) => self.codes(&layer.inputs[1]),
+                _ => self.kind.coded,
+            },
+            _ => self.kind.coded,
         };
         let far = far && self.sent();
         let place = |asked: bool, rank: usize, of: fn(&OwnRows) -> u64| {
@@ -828,7 +930,11 @@ impl StepBench<'_> {
                 place(far && coded, 1, |own| own.tiles),
             ],
             row: place(far && (heads || !coded), 1, |own| own.row),
-            shortcut: if coded { self.near().shortcut_tiles } else { 0 },
+            shortcut: if narrow {
+                self.near().shortcut_tiles
+            } else {
+                0
+            },
         }
     }
     /// Whether the visits leave the second card what it reads of the streams. Past so many rows it fetches them.
@@ -932,12 +1038,15 @@ impl StepBench<'_> {
             let behind = Reader::Attention(id + 1);
             let reader = match &layer.forward {
                 Forward::None => behind,
-                Forward::Dense(_) => Reader::Dense,
-                Forward::Routed(_) => Reader::Shared,
+                Forward::Dense(_) => Reader::Dense(id),
+                Forward::Routed(_) => Reader::Shared(id),
             };
-            let recurrent = matches!(&layer.attention, TokenMixer::Recurrent(_));
+            let parted = match &layer.attention {
+                TokenMixer::Recurrent(layer) => self.parts_heads(layer),
+                TokenMixer::Sparse(_) => false,
+            };
             let beside = Beside {
-                second: (self.parted() && recurrent).then_some(near.second),
+                second: parted.then_some(near.second),
                 third: None,
             };
             desk.script.stage([self.behind(next()?, beside, reader)?]);
@@ -989,35 +1098,42 @@ impl StepBench<'_> {
         Ok(())
     }
 
-    /// The rows the matrix unit reads on a card, and where they lie in FP32 for a matrix that it does not take.
+    /// The rows of the streams on a card, for either kind of product. The second card has those its products read
+    /// ([`Self::copies`], [`Self::received`], [`Self::sourced`]).
     fn fed(&self, rank: usize) -> Fed {
         let own = self.own(rank);
-        let rows = if self.kind.coded { 0 } else { rank };
         Fed {
-            rows: self.own(rows).row,
+            rows: own.row,
             tiles: own.tiles,
         }
     }
 
     /// The rows a recurrent layer reads, brought to the second card from the first one's memory, and their token tiles, where the
-    /// visit has not left them.
-    fn received(&self, desk: &mut Desk) -> io::Result<()> {
+    /// visit has not left them. Heads whose matrices are all in FP32 have no use for tiles.
+    fn received(&self, desk: &mut Desk, home: &RecurrentHome) -> io::Result<()> {
         if self.sent() {
             return Ok(());
         }
         let (own, words) = (self.own(1), self.rows() * STREAM_WORDS);
         desk.script
             .stage([copied_quads(own.row, self.own(0).row, words / 4)?]);
-        desk.script
-            .stage(self.coded(own.row, STREAM_WORDS, own.tiles)?);
+        let mut inputs = home.inputs.iter().enumerate();
+        if inputs.any(|(at, runs)| at != STRENGTHS && runs.iter().any(|own| self.codes(own))) {
+            desk.script
+                .stage(self.coded(own.row, STREAM_WORDS, own.tiles)?);
+        }
         Ok(())
     }
 
-    /// The token tiles a pair or the readout reads, brought to the second card from the first one's, where the visit has not left
-    /// them. They are the tiles of the same rows, and half the bytes.
-    fn sourced(&self) -> io::Result<Option<Dispatch>> {
-        if self.sent() || !self.kind.coded {
+    /// What a pair or the readout reads, brought to the second card from the first one's memory, where the visit has not left
+    /// it: the rows, or for products over codes (`coded`) their token tiles, which are half the bytes.
+    fn sourced(&self, coded: bool) -> io::Result<Option<Dispatch>> {
+        if self.sent() {
             return Ok(None);
+        }
+        if !coded {
+            let words = self.rows() * STREAM_WORDS;
+            return copied_quads(self.own(1).row, self.own(0).row, words / 4).map(Some);
         }
         let bytes = self.rows().div_ceil(TILE_ROWS) * WIDTH.tile_bytes(STREAM_WORDS);
         copied_quads(self.own(1).tiles, self.own(0).tiles, bytes / 16).map(Some)
@@ -1272,9 +1388,14 @@ impl StepBench<'_> {
         .packet()
     }
 
-    /// The delta rule of a card's heads, and its gate with the norm. A coded step has the normed rows as token tiles of the
-    /// card's own, and an exact one in FP32 on the first card.
-    fn stepping(&self, rank: usize, home: &RecurrentHome) -> io::Result<[Dispatch; 2]> {
+    /// The delta rule of a card's heads, and its gate with the norm. Where the output product is `parted`, the normed rows are
+    /// token tiles of the card's own, and else FP32 rows on the first card.
+    fn stepping(
+        &self,
+        rank: usize,
+        home: &RecurrentHome,
+        parted: bool,
+    ) -> io::Result<[Dispatch; 2]> {
         let (home, planes, to) = self.home(rank, home)?;
         let step = StepDelta {
             mixed: past(home.planes, planes.convolved.first),
@@ -1300,7 +1421,7 @@ impl StepBench<'_> {
             None => step.packet()?,
         };
         let own = home.heads.len();
-        let (first, tiles, heads) = if self.parted() {
+        let (first, tiles, heads) = if parted {
             (0, self.own(rank).normed, 0..own)
         } else {
             (to.first, 0, home.heads)
@@ -1330,7 +1451,7 @@ impl StepBench<'_> {
             .ok_or_else(|| refused("a card without its part of an output product"))?;
         let Range { start, end } = home.heads;
         let own = output.of_columns(start * HEAD_WORDS..end * HEAD_WORDS)?;
-        let to = close(self.part(rank), STREAM_WORDS);
+        let to = close(self.part(rank, true), STREAM_WORDS);
         desk.parts
             .over(&[own], self.own(rank).normed, self.rows(), to)
     }
@@ -1343,10 +1464,11 @@ impl StepBench<'_> {
         let stage = self.heads(desk, id, 0, home)?;
         desk.script.stage(stage);
         desk.script.stage(self.mixed(0, home)?);
-        for packet in self.stepping(0, home)? {
+        let parted = self.parts_heads(layer);
+        for packet in self.stepping(0, home, parted)? {
             desk.script.stage([packet]);
         }
-        if self.parted() {
+        if parted {
             let own = self.parted_output(desk, 0, layer)?;
             desk.script.stage(own);
             return desk.script.wait(self.signal(id, StepEvent::Headed));
@@ -1356,8 +1478,8 @@ impl StepBench<'_> {
         }
         let output = layer.outputs.first();
         let output = *output.ok_or_else(|| refused("a layer without its output"))?;
-        let normed = HeadPlanes::over(&self.heads[0], self.planes[0].capacity).normed;
-        let normed = close(past(self.own(0).heads, normed.first), DELTA_WORDS);
+        let (planes, HeadPlanes { normed, .. }) = self.head_planes(0, home.ordinal);
+        let normed = close(past(planes, normed.first), DELTA_WORDS);
         let update = close(self.near().update, STREAM_WORDS);
         let output = self.exact(desk, &[output], normed, update)?;
         desk.script.stage(output);
@@ -1398,7 +1520,9 @@ impl StepBench<'_> {
             let from = close(own.row, STREAM_WORDS);
             let to = close(choice.weights, NANO_INDEX_HEADS);
             stage.extend(self.exact(desk, &[layer.weights], from, to)?);
-            stage.extend(self.coded(near.asking, STREAM_WORDS, near.asking_tiles)?);
+            if self.codes(&layer.asked) {
+                stage.extend(self.coded(near.asking, STREAM_WORDS, near.asking_tiles)?);
+            }
         }
         desk.script.stage(stage);
         let shape = (HEADS, QUERY_WORDS / HEADS);
@@ -1509,13 +1633,14 @@ impl StepBench<'_> {
 
     /// A dense pair on the first card, and what the next visit adds to its answer.
     fn dense(&self, desk: &mut Desk, id: usize, pairs: &[ProductPair]) -> io::Result<Beside> {
-        if self.parted() {
+        let parted = self.parted(pairs);
+        if parted {
             desk.script.step_post(self.signal(id, StepEvent::Shared))?;
         }
         for packet in self.pair(desk, 0, pairs)? {
             desk.script.stage(packet);
         }
-        if !self.parted() {
+        if !parted {
             return Ok(Beside::default());
         }
         desk.script.wait(self.signal(id, StepEvent::Reduced))?;
@@ -1577,14 +1702,14 @@ impl StepBench<'_> {
         desk.aside.step_post(self.signal(id, StepEvent::Widened))
     }
 
-    /// The shared pair of a routed layer, of which the first card has its part in a coded step or alone. The answer is what the
-    /// next visit adds to it.
+    /// The shared pair of a routed layer, of which the first card has its part where it is parted, or all of it alone. The
+    /// answer is what the next visit adds to it.
     fn routed(&self, desk: &mut Desk, id: usize, layer: &ExpertLayer) -> io::Result<Beside> {
-        let near = self.near();
+        let (near, parted) = (self.near(), self.parted(&layer.shared));
         if self.paired() {
             desk.script.step_post(self.signal(id, StepEvent::Shared))?;
         }
-        if self.parted() || !self.paired() {
+        if parted || !self.paired() {
             for packet in self.pair(desk, 0, &layer.shared)? {
                 desk.script.stage(packet);
             }
@@ -1593,7 +1718,7 @@ impl StepBench<'_> {
             desk.script.wait(self.signal(id, StepEvent::Reduced))?;
         }
         desk.script.wait(self.signal(id, StepEvent::Widened))?;
-        Ok(if self.parted() {
+        Ok(if parted {
             Beside {
                 second: Some(near.second),
                 third: Some(near.wide),
@@ -1622,14 +1747,15 @@ impl StepBench<'_> {
                 TokenMixer::Recurrent(layer) => {
                     if let Some(home) = layer.homes.get(1) {
                         desk.script.wait(self.signal(id, StepEvent::Read))?;
-                        self.received(&mut desk)?;
+                        self.received(&mut desk, home)?;
                         let stage = self.heads(&mut desk, id, 1, home)?;
                         desk.script.stage(stage);
                         desk.script.stage(self.mixed(1, home)?);
-                        for packet in self.stepping(1, home)? {
+                        let parted = self.parts_heads(layer);
+                        for packet in self.stepping(1, home, parted)? {
                             desk.script.stage([packet]);
                         }
-                        if self.parted() {
+                        if parted {
                             let own = self.parted_output(&mut desk, 1, layer)?;
                             desk.script.stage(own);
                         }
@@ -1647,20 +1773,20 @@ impl StepBench<'_> {
                     self.second_experts(&mut desk, id, layer)?;
                     &layer.shared
                 }
-                Forward::Dense(pairs) if self.parted() => pairs,
+                Forward::Dense(pairs) if self.parted(pairs) => pairs,
                 _ => continue,
             };
             desk.script.wait(self.signal(id, StepEvent::Shared))?;
-            desk.script.stage(self.sourced()?);
+            desk.script.stage(self.sourced(self.parted(pairs))?);
             for packet in self.pair(&mut desk, 1, pairs)? {
                 desk.script.stage(packet);
             }
             desk.script.step_post(self.signal(id, StepEvent::Reduced))?;
         }
-        if self.readout.len() > 1 {
+        if let Some(own) = self.readout.get(1) {
             desk.script
                 .wait(self.signal(NANO.layers, StepEvent::Read))?;
-            desk.script.stage(self.sourced()?);
+            desk.script.stage(self.sourced(self.codes(own))?);
             self.read_out(&mut desk, 1)?;
             desk.script
                 .step_post(self.signal(NANO.layers, StepEvent::Headed))?;
@@ -1702,13 +1828,15 @@ impl StepBench<'_> {
     /// The second card's part of a sparse layer: the positions' codes, the choice for both cards, and its own positions.
     fn second_sparse(&self, desk: &mut Desk, id: usize, layer: &SparseLayer) -> io::Result<()> {
         let (own, near, choice) = (self.own(1), self.near(), self.choice()?);
+        // A query whose matrix stays in FP32 asks as it is, as in an exact step.
+        let coded = self.codes(&layer.asked);
         let shape = (HEADS, QUERY_WORDS / HEADS);
         let mut stage = vec![
             self.store(id, 1, layer)?,
             turned(near.queries, own.queries, shape, self.rows())?,
         ];
         if let Some(choice) = &choice {
-            let sought = choice.sought(self.kind.coded);
+            let sought = choice.sought(coded);
             stage.push(sought.packet(near.asked, choice.weights, self.rows())?);
         }
         desk.script.stage(stage);
@@ -1721,7 +1849,7 @@ impl StepBench<'_> {
                     index: layer.index,
                     entries: round.entries + (first * ENTRY_BYTES) as u64,
                     seen: SeatsSeen::SeatEach,
-                    sought: planes.sought(self.kind.coded).behind(first),
+                    sought: planes.sought(coded).behind(first),
                     scores: planes.scores,
                     stride,
                     visible: past(round.visible, first),
