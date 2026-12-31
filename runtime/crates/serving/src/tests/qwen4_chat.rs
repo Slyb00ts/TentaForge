@@ -163,6 +163,7 @@ fn template() -> ModelDeclaredTemplate {
 
 fn render(template: &ModelDeclaredTemplate, conversation: &Conversation) -> PromptText {
     let context = RenderContext {
+        response_format: None,
         tools: &conversation.tools,
         variables: &conversation.variables,
     };
@@ -225,12 +226,14 @@ fn qwen4s_format_refuses_what_its_encoder_refuses() {
         ),
     ];
     let context = RenderContext {
+        response_format: None,
         tools: &[],
         variables: &variables,
     };
     assert!(template.render_with(&turns, &context).is_err());
     let unknown = [("add_vision_id".to_owned(), TemplateData::Bool(true))];
     let context = RenderContext {
+        response_format: None,
         tools: &[],
         variables: &unknown,
     };

@@ -9053,7 +9053,20 @@ impl ServingHost {
 
                 let answers_span = tenta_serving::hot_trace::Span::start();
                 for mut answer in drivers[index].take_answers() {
-                    answer.set_speculation(runtime.take_request_speculation(answer.request()));
+                    // A disabled runtime keeps no tallies. Distinguish that
+                    // decision from a missing record on an enabled runtime.
+                    let speculation =
+                        runtime
+                            .take_request_speculation(answer.request())
+                            .or_else(|| {
+                                runtime.speculation_counts().is_none().then_some(
+                                    tenta_serving::execute::RequestSpeculation {
+                                        off_reason: Some("disabled for this model"),
+                                        ..Default::default()
+                                    },
+                                )
+                            });
+                    answer.set_speculation(speculation);
                     if let Some(reason) = answer.capacity_stop() {
                         eprintln!(
                             "tenta kv request={} ended early: finish_reason=length generated={} \
@@ -16240,6 +16253,8 @@ pub(crate) mod tests {
             "{with}"
         );
         assert!(usage.contains("\"completion_tokens\":3"), "{with}");
+        let disabled = r#""speculation":{"mode":"off","reason":"disabled for this model"}"#;
+        assert!(closing.contains(disabled), "{with}");
         assert!(
             closing.contains("\"finish_reason\":\"length\"") && closing.contains("\"usage\":null"),
             "{with}"
@@ -16248,6 +16263,7 @@ pub(crate) mod tests {
             assert!(frame.contains("\"usage\":null"), "{frame}");
         }
         let without = streamed("");
+        assert!(without.contains(disabled), "{without}");
         assert!(!without.contains("\"usage\":null"), "{without}");
         assert!(!without.contains("\"choices\":[]"), "{without}");
     }

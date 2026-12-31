@@ -1,0 +1,37 @@
+[
+  {
+    "length": 1024,
+    "first": "{\"model\":\"nano\",\"messages\":[{\"role\":\"user\",\"content\":\"Record @MARK@. A field station is reporting its observations.\\n",
+    "repeat": 18,
+    "record": "Each morning the crew measures rainfall at the dock and salinity at the river mouth. The evening crew inspects the boat, records the tide and replaces the air filter. Cold weather can delay the morning trip. A second reading is made if the sample is cloudy.\\n",
+    "last": " A A A A A A A A A A A A A A A\\nWrite a detailed report of at least 600 words on this procedure. Discuss scientific uncertainty, equipment failures and how to improve the quality of the data.\"}],\"temperature\":0.0,\"max_tokens\":256,\"stream\":true,\"stream_options\":{\"include_usage\":true},\"reasoning_effort\":\"high\"}"
+  },
+  {
+    "length": 8192,
+    "first": "{\"model\":\"nano\",\"messages\":[{\"role\":\"user\",\"content\":\"Record @MARK@. A field station is reporting its observations.\\n",
+    "repeat": 156,
+    "record": "Each morning the crew measures rainfall at the dock and salinity at the river mouth. The evening crew inspects the boat, records the tide and replaces the air filter. Cold weather can delay the morning trip. A second reading is made if the sample is cloudy.\\n",
+    "last": " A A A A A A A\\nWrite a detailed report of at least 600 words on this procedure. Discuss scientific uncertainty, equipment failures and how to improve the quality of the data.\"}],\"temperature\":0.0,\"max_tokens\":256,\"stream\":true,\"stream_options\":{\"include_usage\":true},\"reasoning_effort\":\"high\"}"
+  },
+  {
+    "length": 32768,
+    "first": "{\"model\":\"nano\",\"messages\":[{\"role\":\"user\",\"content\":\"Record @MARK@. A field station is reporting its observations.\\n",
+    "repeat": 628,
+    "record": "Each morning the crew measures rainfall at the dock and salinity at the river mouth. The evening crew inspects the boat, records the tide and replaces the air filter. Cold weather can delay the morning trip. A second reading is made if the sample is cloudy.\\n",
+    "last": " A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A\\nWrite a detailed report of at least 600 words on this procedure. Discuss scientific uncertainty, equipment failures and how to improve the quality of the data.\"}],\"temperature\":0.0,\"max_tokens\":256,\"stream\":true,\"stream_options\":{\"include_usage\":true},\"reasoning_effort\":\"high\"}"
+  },
+  {
+    "length": 131072,
+    "first": "{\"model\":\"nano\",\"messages\":[{\"role\":\"user\",\"content\":\"Record @MARK@. A field station is reporting its observations.\\n",
+    "repeat": 2519,
+    "record": "Each morning the crew measures rainfall at the dock and salinity at the river mouth. The evening crew inspects the boat, records the tide and replaces the air filter. Cold weather can delay the morning trip. A second reading is made if the sample is cloudy.\\n",
+    "last": " A A A A A A A A A A A\\nWrite a detailed report of at least 600 words on this procedure. Discuss scientific uncertainty, equipment failures and how to improve the quality of the data.\"}],\"temperature\":0.0,\"max_tokens\":256,\"stream\":true,\"stream_options\":{\"include_usage\":true},\"reasoning_effort\":\"high\"}"
+  },
+  {
+    "length": 260000,
+    "first": "{\"model\":\"nano\",\"messages\":[{\"role\":\"user\",\"content\":\"Record @MARK@. A field station is reporting its observations.\\nThe crew also recorded water clarity at each site as a letter from A to H.\\n",
+    "repeat": 594,
+    "record": "Each morning the crew measures rainfall at the dock and salinity at the river mouth. The evening crew inspects the boat, records the tide and replaces the air filter. Cold weather can delay the morning trip. A second reading is made if the sample is cloudy.\\n A D B C B H G A F E C A B D H B A D B C B H G A F E C A B D H B A D B C B H G A F E C A B D H B A D B C B H G A F E C A B D H B A D B C B H G A F E C A B D H B A D B C B H G A F E C A B D H B A D B C B H G A F E C A B D H B A D B C B H G A F E C A B D H B A D B C B H G A F E C A B D H B A D B C B H G A F E C A B D H B A D B C B H G A F E C A B D H B A D B C B H G A F E C A B D H B A D B C B H G A F E C A B D H B A D B C B H G A F E C A B D H B A D B C B H G A F E C A B D H B A D B C B H G A F E C A B D H B A D B C B H G A F E C A B D H B A D B C B H G A F E C A B D H B A D B C B H G A F E C A B D H B A D B C B H G A F E C A B D H B A D B C B H G A F E C A B D H B A D B C B H G A F E C A B D H B A D B C B H G A F E C A B D H B A D B C B H G A F E C A B D H B\\n",
+    "last": " A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A A\\nWrite a detailed report of at least 600 words on this procedure. Discuss scientific uncertainty, equipment failures and how to improve the quality of the data.\"}],\"temperature\":0.0,\"max_tokens\":256,\"stream\":true,\"stream_options\":{\"include_usage\":true},\"reasoning_effort\":\"high\"}"
+  }
+]

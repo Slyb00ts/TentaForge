@@ -22260,6 +22260,7 @@ fn precision_of(
     let scores_a_plan = arguments.command == Command::Quality && arguments.precision.any();
     let takes = (matches!(arguments.command, Command::Run | Command::Serve) || scores_a_plan)
         && arguments.backend.takes_precision();
+    let mut native_nano = false;
     let mut classes = Vec::new();
     let mut may_stream = false;
     // the files' lengths and the least host room the prediction read, for the card's word on it later
@@ -22278,9 +22279,10 @@ fn precision_of(
         };
         // the file's class, read from its header alone (ADR-0070); a file its metadata does not recognise is no
         // class here, and admission refuses it by name later
-        let class = tenta_serving::ModelClass::read(&declared.path)
+        let class = tenta_serving::ModelClass::read_with_source(&declared.path)
             .ok()
-            .map(|class| {
+            .map(|(class, release)| {
+                native_nano |= release && class.family == tenta_serving::ModelFamily::NemoChonkNano;
                 // (a tensor group serves an MLX release exact: its group's FP8 prompt is not measured)
                 class.served_by(
                     arguments.backend.computes_class_prompt_fp8()
@@ -22319,7 +22321,17 @@ fn precision_of(
         &classes,
         takes,
         arguments.backend.fp8_is_the_cache_alone(),
-    )?;
+    )
+    .map_err(|why| {
+        if native_nano {
+            format!("Cannot use this precision setting with Nano safetensors. {why}")
+        } else {
+            why
+        }
+    })?;
+    if native_nano {
+        precision::check_nano_release(&resolved, arguments.mmproj.is_some())?;
+    }
     // the operator's `--decode-precision q8-copy` is NVIDIA's dense Gemma 4 program's on one card (the owner's word of
     // 2026-12-12): refused by name anywhere else, before any load
     precision::q8_copy_refusal(
@@ -22365,13 +22377,15 @@ fn precision_of(
         resolved.prompt = (precision::Prompt::Bf16, precision::Chooser::Model);
     }
     // NemoChonk Nano's prompt runs the backend's matrix units under the same rule
-    if precision::a_listed_default_may_replace(resolved.prompt)
+    if !native_nano
+        && precision::a_listed_default_may_replace(resolved.prompt)
         && let Some(prompt) = backend::nano_prompt(arguments.backend.as_str(), &classes)
     {
         resolved.prompt = (prompt, precision::Chooser::Model);
     }
     // and so do its decode rows
-    if precision::a_listed_decode_may_replace(&resolved)
+    if !native_nano
+        && precision::a_listed_decode_may_replace(&resolved)
         && let Some(decode) = backend::nano_decode(
             backend::NANO_DECODE_ROWS,
             arguments.backend.as_str(),
@@ -22482,7 +22496,8 @@ fn precision_of(
         // a decoder's decode tokens and head take the integer product by default where the backend's row for this
         // architecture says it is the faster one (the CPU; owner, 2026-11-25); an encoder has one product and is asked
         // nothing about a decode
-        if arguments.backend.decodes_in_integers_by_default()
+        if !native_nano
+            && arguments.backend.decodes_in_integers_by_default()
             && !all_encoders
             && let Some(entry) = precision::integer_decode_entry(&resolved, &plan)
         {
@@ -22512,7 +22527,8 @@ fn precision_of(
         // a release's 16-bit matrices are read from a `Q8_0` copy made at load where a row of the table lists its layout on
         // this target (the owner, 2026-12-12; ADR-0050 amendment of 2026-12-12), and the operator's exact decode keeps them;
         // the operator's `--decode-precision q8-copy` asks the whole copy whatever the table names
-        if !all_encoders
+        if !native_nano
+            && !all_encoders
             && let Some(entry) = precision::weight_copy_entry(
                 &resolved,
                 backend::weight_copy_scope(arguments.backend, &classes),
@@ -22521,7 +22537,8 @@ fn precision_of(
             precision::insert_in_role_order(&mut plan, entry);
         }
         // Nano's prompts read their dense projections from a copy with one scale for 128 columns on the cards of the table
-        if arguments.member.is_none()
+        if !native_nano
+            && arguments.member.is_none()
             && arguments.devices.len() <= 1
             && backend::nano_copies_spans(arguments.backend, &classes)
             && let Some(entry) = precision::span_copy_entry(&plan)
@@ -23926,6 +23943,74 @@ mod tests {
     }
 
     use super::*;
+
+    /// Exercise the ordinary argument parser and the device-independent plan
+    /// on real metadata. No GPU, network fetch, payload upload or listener.
+    #[test]
+    #[ignore = "needs the original Nano safetensors release under whole/release"]
+    fn nano_release_keeps_original_weights_and_skips_gguf_defaults() {
+        let path = tenta_test_models::path("whole/release");
+        let model = format!("nano={path}");
+        let args = |backend: &str, extra: &[&str]| {
+            let words = [
+                "serve",
+                "--no-download",
+                "--no-ui",
+                "--backend",
+                backend,
+                "--model",
+                &model,
+            ];
+            parsed_arguments(words.iter().chain(extra.iter()).copied().map(str::to_owned))
+        };
+        let check_plan = |backend: &str| {
+            let a = args(backend, &[]).expect("a local text model");
+            let (_, start, withdrawn) = precision_of(&a, &a.models).expect("the release plan");
+            assert!(withdrawn.is_none());
+            assert_eq!(start.models.len(), 1);
+            assert_eq!(
+                start.models[0].family,
+                tenta_serving::ModelFamily::NemoChonkNano
+            );
+            assert_eq!(start.resolved.kv_cache.0, precision::KvCache::Fp8);
+            assert_eq!(start.resolved.prompt.0, precision::Prompt::Exact);
+            assert_eq!(start.resolved.decode.0, precision::Decode::Exact);
+            assert_eq!(precision::weight_copy_word(&start.plan), "native");
+            assert_eq!(
+                precision::decode_activation_word(&start.resolved, &start.plan),
+                "native"
+            );
+        };
+        check_plan("cpu");
+        check_plan("amd");
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        check_plan("nvidia");
+        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+        check_plan("apple-gpu");
+
+        for (flag, value) in [
+            ("--prompt-precision", "q8"),
+            ("--prompt-precision", "fp8"),
+            ("--decode-activation-precision", "q8"),
+            ("--decode-activation-precision", "fp8"),
+            ("--decode-precision", "q8-copy"),
+            ("--decode-precision", "fp8"),
+            ("--decode-precision", "fp8-exchange"),
+            ("--precision", "fp8"),
+            ("--mmproj", "unused.gguf"),
+        ] {
+            let a = args("cpu", &[flag, value]).expect("the flag itself is legal");
+            let reason = precision_of(&a, &a.models)
+                .map(|_| ())
+                .expect_err("release refused");
+            assert!(
+                reason.contains(flag)
+                    && reason.contains("safetensors")
+                    && !reason.contains("ModelClass"),
+                "{reason}"
+            );
+        }
+    }
 
     /// The served name of a bare path, as a table.
     #[test]

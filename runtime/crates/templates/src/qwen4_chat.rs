@@ -34,9 +34,8 @@
 
 use crate::chat::{ChatRole, Conversation, MessageSegment, RoleSet, TemplateData};
 use crate::error::{TemplateRefusal, TemplateResult};
-use crate::provenance::Provenance;
+use crate::segments::{Rendered, SegmentWriter, write_json};
 use crate::template::RenderOptions;
-use std::ops::Range;
 use tenta_processors::SandboxSession;
 
 /// The template names this format reads: a request's tools and its thinking controls.
@@ -59,46 +58,6 @@ const THINK_OPEN: &str = "<think>";
 const THINK_CLOSE: &str = "</think>";
 const TOOL_CALL_OPEN: &str = "<tool_call>";
 const TOOL_CALL_CLOSE: &str = "</tool_call>";
-
-/// What a rendering answers beside the session's output: the client's byte ranges and the cuts.
-pub(crate) struct Rendered {
-    pub(crate) content: Vec<Range<usize>>,
-    pub(crate) cuts: Vec<usize>,
-}
-
-/// The session's output under construction, a segment at a time.
-struct Writer<'s> {
-    session: &'s mut SandboxSession,
-    content: Provenance,
-    cuts: Vec<usize>,
-}
-
-impl Writer<'_> {
-    /// One segment: its parts, each the template's (`false`) or a client's (`true`). An empty segment is skipped, as
-    /// the encoder skips it.
-    fn segment(&mut self, parts: &[(&str, bool)]) -> TemplateResult<()> {
-        if parts.iter().all(|(text, _)| text.is_empty()) {
-            return Ok(());
-        }
-        let at = self.session.output().len();
-        if at > 0 && self.cuts.last() != Some(&at) {
-            self.cuts.push(at);
-        }
-        for (text, client) in parts {
-            let offset = self.session.output().len();
-            self.session.emit(text)?;
-            if *client && !text.is_empty() {
-                self.content.append(&Provenance::whole(text.len()), offset);
-            }
-        }
-        Ok(())
-    }
-
-    /// A scaffolding segment, the template's text.
-    fn markup(&mut self, text: &str) -> TemplateResult<()> {
-        self.segment(&[(text, false)])
-    }
-}
 
 /// One turn as the encoder sees it.
 struct Turn<'a> {
@@ -184,13 +143,9 @@ pub(crate) fn evaluate(
     let held: u64 = tools.iter().map(|json| json.len() as u64).sum();
     session.hold(held)?;
 
-    let mut writer = Writer {
-        session,
-        content: Provenance::none(),
-        cuts: Vec::new(),
-    };
+    let mut writer = SegmentWriter::new(session);
     for (index, turn) in turns.iter().enumerate() {
-        writer.session.step()?;
+        writer.step()?;
         match turn.role {
             ChatRole::System => {
                 writer.markup(&format!("{IM_START}system\n"))?;
@@ -229,12 +184,9 @@ pub(crate) fn evaluate(
             writer.markup(THINK_CLOSE)?;
         }
     }
-    let Writer { content, cuts, .. } = writer;
+    let rendered = writer.finish();
     session.release(held);
-    Ok(Rendered {
-        content: content.ranges().to_vec(),
-        cuts,
-    })
+    Ok(rendered)
 }
 
 /// The effective effort of the request's thinking controls (`normalize_thinking_controls`).
@@ -298,7 +250,7 @@ fn normalized_tool(tool: &TemplateData) -> TemplateResult<TemplateData> {
 }
 
 /// The tools block of the first system turn (`_render_tools_block`).
-fn tools_block(writer: &mut Writer<'_>, tools: &[String]) -> TemplateResult<()> {
+fn tools_block(writer: &mut SegmentWriter<'_>, tools: &[String]) -> TemplateResult<()> {
     writer.markup(concat!(
         "# Tools\n\n",
         "You may call one or more functions to assist with the user query.\n\n",
@@ -325,7 +277,7 @@ fn tools_block(writer: &mut Writer<'_>, tools: &[String]) -> TemplateResult<()> 
 }
 
 /// An assistant turn (`_render_assistant`).
-fn assistant(writer: &mut Writer<'_>, turn: &Turn<'_>) -> TemplateResult<()> {
+fn assistant(writer: &mut SegmentWriter<'_>, turn: &Turn<'_>) -> TemplateResult<()> {
     writer.markup(&format!("{IM_START}assistant\n"))?;
     // the outer whitespace of the content's first and last text, as Python's `str.strip` reads whitespace
     let mut texts = turn.texts.clone();
@@ -414,61 +366,6 @@ fn text_of(value: &TemplateData) -> String {
 /// Python's `str.isspace`: Unicode's white space and the separators `\x1c`..`\x1f`.
 fn is_python_space(character: char) -> bool {
     character.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&character)
-}
-
-/// `json.dumps(value, ensure_ascii=False)`: `", "` between items, `": "` after a key, a map's keys in order.
-fn write_json(out: &mut String, value: &TemplateData) {
-    match value {
-        TemplateData::Text(text) => write_json_string(out, text),
-        TemplateData::Integer(number) => out.push_str(&number.to_string()),
-        TemplateData::Decimal(number) => out.push_str(number),
-        TemplateData::Bool(flag) => out.push_str(if *flag { "true" } else { "false" }),
-        TemplateData::Null => out.push_str("null"),
-        TemplateData::List(items) => {
-            out.push('[');
-            for (index, item) in items.iter().enumerate() {
-                if index > 0 {
-                    out.push_str(", ");
-                }
-                write_json(out, item);
-            }
-            out.push(']');
-        }
-        TemplateData::Map(entries) => {
-            out.push('{');
-            for (index, (key, item)) in entries.iter().enumerate() {
-                if index > 0 {
-                    out.push_str(", ");
-                }
-                write_json_string(out, key);
-                out.push_str(": ");
-                write_json(out, item);
-            }
-            out.push('}');
-        }
-    }
-}
-
-/// One string as Python's `json` writes it without `ensure_ascii`: `"`, `\`, `\b`, `\f`, `\n`, `\r`, `\t` escaped by
-/// name, every other control character as `\u00xx`, everything else itself.
-fn write_json_string(out: &mut String, text: &str) {
-    out.push('"');
-    for character in text.chars() {
-        match character {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{8}' => out.push_str("\\b"),
-            '\u{c}' => out.push_str("\\f"),
-            control if (control as u32) < 0x20 => {
-                out.push_str(&format!("\\u{:04x}", control as u32));
-            }
-            other => out.push(other),
-        }
-    }
-    out.push('"');
 }
 
 #[cfg(test)]

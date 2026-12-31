@@ -435,6 +435,29 @@ fn template_data(value: &JsonValue) -> tenta_templates::TemplateData {
     numbered_data(value, &mut std::iter::empty())
 }
 
+/// A declarative chat encoder can include the same schema the sampler enforces.
+/// Keep the original order of keys and the written precision of integer values.
+pub(crate) fn prompt_schema(
+    format: &ResponseFormat,
+) -> ServingResult<Option<tenta_templates::TemplateData>> {
+    let source = match format {
+        ResponseFormat::JsonObject => r#"{"anyOf":[{"type":"object"},{"type":"array"}]}"#,
+        ResponseFormat::JsonSchema { document } => document.as_str(),
+        _ => return Ok(None),
+    };
+    let value = parse_json(source, &GrammarLimits::strict())?;
+    if !matches!(&value, JsonValue::Object(_)) {
+        return Err(ServingRefusal::RequestFieldWrongType {
+            field: "response_format.json_schema.schema",
+            expected: "a JSON object",
+        });
+    }
+    Ok(Some(numbered_data(
+        &value,
+        &mut written_numbers(source).into_iter(),
+    )))
+}
+
 /// [`template_data`], its numbers read off `written`, the document's own spellings in its order, where the text is at
 /// hand: the digits of a long identifier in a call's arguments are the client's, past what an `f64` holds, and `16.0`
 /// stays a decimal, as `json.dumps` writes it again.

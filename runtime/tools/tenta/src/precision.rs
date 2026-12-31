@@ -1932,6 +1932,101 @@ pub(crate) fn only_cache(models: &[ModelClass]) -> Option<KvCache> {
         .then_some(KvCache::Fp8)
 }
 
+/// Keep the text release separate from GGUF sidecars and products.
+/// A requested conversion must fail before placement or attachment.
+pub(crate) fn check_nano_release(plan: &Resolved, tower: bool) -> Result<(), String> {
+    if tower {
+        return Err("The Nano safetensors release serves text only. Remove --mmproj.".to_owned());
+    }
+    if plan.prompt.0 == Prompt::Q8 {
+        return Err(
+            "Nano safetensors does not use Q8 prompt blocks. Remove --prompt-precision q8."
+                .to_owned(),
+        );
+    }
+    if matches!(plan.prompt.0, Prompt::W8a8 | Prompt::Int8Token) {
+        return Err(
+            "Nano safetensors keeps the original matrices. Use --prompt-precision exact."
+                .to_owned(),
+        );
+    }
+    if plan.decode_activation == Some(DecodeActivationFormat::Q8) {
+        return Err(
+            "Nano safetensors does not use Q8 decoding. Remove --decode-activation-precision q8."
+                .to_owned(),
+        );
+    }
+    if matches!(
+        plan.decode.0,
+        Decode::Q8Copy | Decode::Fp8 | Decode::Fp8Exchange | Decode::Int8Token
+    ) {
+        return Err(
+            "Nano safetensors keeps the original BF16 head. Use --decode-precision exact."
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn original_nano_keeps_its_head_cache_and_matrix_types_separate() {
+    let source = Resolved {
+        kv_cache: (KvCache::Fp8, Chooser::Only),
+        ..Resolved::EXACT
+    };
+    assert!(check_nano_release(&source, false).is_ok());
+    assert!(
+        check_nano_release(&source, true)
+            .unwrap_err()
+            .contains("--mmproj")
+    );
+    let prompt = Resolved {
+        prompt: (Prompt::Q8, Chooser::Option),
+        ..source
+    };
+    assert!(
+        check_nano_release(&prompt, false)
+            .unwrap_err()
+            .contains("--prompt-precision")
+    );
+    for mode in [Prompt::W8a8, Prompt::Int8Token] {
+        let prompt = Resolved {
+            prompt: (mode, Chooser::Option),
+            ..source
+        };
+        assert!(
+            check_nano_release(&prompt, false)
+                .unwrap_err()
+                .contains("--prompt-precision")
+        );
+    }
+    let decode = Resolved {
+        decode_activation: Some(DecodeActivationFormat::Q8),
+        ..source
+    };
+    assert!(
+        check_nano_release(&decode, false)
+            .unwrap_err()
+            .contains("--decode-activation-precision")
+    );
+    for mode in [
+        Decode::Q8Copy,
+        Decode::Fp8,
+        Decode::Fp8Exchange,
+        Decode::Int8Token,
+    ] {
+        let head = Resolved {
+            decode: (mode, Chooser::Option),
+            ..source
+        };
+        assert!(
+            check_nano_release(&head, false)
+                .unwrap_err()
+                .contains("BF16")
+        );
+    }
+}
+
 /// [`resolve_parts`], with the cache of a model that has one form alone ([`only_cache`]): it is served where nothing is written,
 /// `--precision exact` included, and another one written is refused by name.
 ///
@@ -2046,7 +2141,8 @@ fn resolve_parts(
                 .find(|model| model.activation != ActivationFormat::Mxfp4Block32)
         {
             return Err(format!(
-                "--decode-activation-precision fp8 narrows the MXFP4 products of a W4A4 model, and {model:?} has none"
+                "{} needs W4A4 activations for this option. Remove --decode-activation-precision fp8.",
+                model.family.architecture()
             ));
         }
         return Ok(resolved);
@@ -2169,9 +2265,14 @@ fn resolve_parts(
     if resolved.prompt.0 == Prompt::Fp8
         && let Some(model) = models.iter().find(|model| !model.takes_fp8_prompt())
     {
+        let option = if options.prompt.is_some() {
+            "--prompt-precision fp8"
+        } else {
+            "--precision fp8"
+        };
         return Err(format!(
-            "an FP8 prompt narrows the MXFP4 products of a W4A4 model, or a model class that declares it where this \
-             backend computes it, and {model:?} is neither; serve it with --prompt-precision exact (or --precision auto)"
+            "{} needs MXFP4 activations or model-specific support for FP8 prefill. Remove {option}.",
+            model.family.architecture()
         ));
     }
     if narrows_products
@@ -2179,9 +2280,16 @@ fn resolve_parts(
             .iter()
             .find(|model| model.activation != ActivationFormat::Mxfp4Block32)
     {
+        let option = if resolved.decode_activation == Some(DecodeActivationFormat::Fp8) {
+            "--decode-activation-precision fp8".to_owned()
+        } else if let Some(decode) = options.decode {
+            format!("--decode-precision {}", decode.as_str())
+        } else {
+            "--precision fp8".to_owned()
+        };
         return Err(format!(
-            "FP8 prompt or decode precision narrows the MXFP4 products of a W4A4 model, and \
-             {model:?} has none; serve it with --precision exact (or --precision auto)"
+            "{} needs MXFP4 activations for FP8 decode. Remove {option}.",
+            model.family.architecture()
         ));
     }
     resolved.prompt_products_only = resolved.prompt.0 == Prompt::Fp8
@@ -4553,6 +4661,8 @@ mod tests {
             let refused =
                 resolve(&options(words).unwrap(), &[Q4], true, false).expect_err("refused");
             assert!(refused.contains("MXFP4"), "{refused}");
+            assert!(refused.contains(words[0].0), "{refused}");
+            assert!(!refused.contains("ModelClass"), "{refused}");
             // one model without them on a server of several is enough
             assert!(resolve(&options(words).unwrap(), &[MXFP4, Q4], true, false).is_err());
         }
@@ -5649,13 +5759,14 @@ mod tests {
             side_load_plan(&[prompt, integer_decode], "a-speech-model", false).as_ref(),
             &[prompt, integer_decode]
         );
-        // the site: a decoder, on a backend whose architecture's row is on
+        // Default integer activations require a matching decoder and architecture.
+        // An original Nano release must keep its native input path on every CPU.
         let site: String = include_str!("main.rs")
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
         assert!(site.contains(
-            "if arguments.backend.decodes_in_integers_by_default() && !all_encoders && let Some(entry) = \
+            "if !native_nano && arguments.backend.decodes_in_integers_by_default() && !all_encoders && let Some(entry) = \
              precision::integer_decode_entry(&resolved, &plan) { precision::insert_in_role_order(&mut plan, entry); }"
         ));
         assert!(site.contains("precision::decode_activation_word(&resolved, &plan),"));

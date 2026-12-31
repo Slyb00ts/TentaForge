@@ -676,6 +676,7 @@ impl ServingRequest {
         crate::ports::RenderContext {
             tools: &self.tools,
             variables: &self.template_variables,
+            response_format: Some(&self.response_format),
         }
     }
 

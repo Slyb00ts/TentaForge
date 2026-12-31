@@ -1279,7 +1279,16 @@ fn an_unknown_template_format_spelling_is_refused() {
             spelling: "mustache".to_owned()
         }
     );
-    assert_eq!(TemplateFormat::from_code(3), None);
+    assert_eq!(TemplateFormat::from_code(4), None);
+    assert_eq!(
+        TemplateFormat::from_code(3),
+        Some(TemplateFormat::MistralTekkenV15)
+    );
+    assert_eq!(
+        TemplateFormat::require("mistral-tekken-v15").unwrap(),
+        TemplateFormat::MistralTekkenV15
+    );
+    assert_eq!(TemplateFormat::MistralTekkenV15.code(), 3);
     assert_eq!(
         TemplateFormat::from_code(2),
         Some(TemplateFormat::Qwen4Chat)

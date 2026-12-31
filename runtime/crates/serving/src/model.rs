@@ -1474,14 +1474,24 @@ impl ModelClass {
                     .is_some_and(|lineage| lineage.prompt_fp8))
     }
 
-    /// **The class of the GGUF file at `path`, read from its header and directory alone** (no payload is read or
-    /// hashed, so it answers in milliseconds for a file of any size).
+    /// Recognise a model from its header and tensor directory without reading its payload.
     ///
     /// # Errors
     ///
-    /// A file that does not open or read as GGUF, or that its own metadata does not recognise, by name.
+    /// Returns an error if the model cannot be read or recognised.
     pub fn read(path: &std::path::Path) -> Result<Self, String> {
-        read_header(path).map(|(class, _)| class)
+        Self::read_with_source(path).map(|(class, _)| class)
+    }
+
+    /// Return the model class and whether its source is a safetensors release.
+    /// The same recognised header supplies both values. Names and file
+    /// extensions play no part in this distinction.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the model cannot be read or recognised.
+    pub fn read_with_source(path: &std::path::Path) -> Result<(Self, bool), String> {
+        read_header(path).map(|(class, _, release)| (class, release))
     }
 
     /// **The coarse class a drafter's match reads** (family-free: the architecture is matched beside it).
@@ -1503,7 +1513,7 @@ impl ModelClass {
     pub fn read_draft_target(
         path: &std::path::Path,
     ) -> Result<tenta_speculative::drafter::DraftTarget, String> {
-        read_header(path).map(|(_, target)| target)
+        read_header(path).map(|(_, target, _)| target)
     }
 
     /// **The drafter's view of a file of this class recognised as `model`.**
@@ -1537,8 +1547,12 @@ impl ModelClass {
 const GEMMA4_31B_LAYERS: usize = 60;
 const GEMMA4_31B_HIDDEN: usize = 5_376;
 
-/// What one header read of a file answers: its class and its drafter's view of it.
-type HeaderAnswer = Result<(ModelClass, tenta_speculative::drafter::DraftTarget), String>;
+/// The model class, its drafter's view and the source container share one header read.
+type HeaderAnswer = Result<(ModelClass, tenta_speculative::drafter::DraftTarget, bool), String>;
+
+fn safetensors_source(header: &dyn tenta_model_formats::GgufMetadata) -> bool {
+    header.is_release()
+}
 
 /// **A file's class and drafter view, read from the header of the file as it is opened now**: never remembered by path,
 /// so a decision that bears on a row's bits (the Apple GPU's prompt pass, the precision) reads the bytes it will load,
@@ -1551,13 +1565,17 @@ fn read_header(path: &std::path::Path) -> HeaderAnswer {
         let model = tenta_model_formats::recognise(&header).map_err(|cause| cause.to_string())?;
         let class = ModelClass::of(&model, &header);
         let target = class.draft_target(&model);
-        return Ok((class, target));
+        return Ok((class, target, safetensors_source(&header)));
     }
     if tenta_model_formats::names_two_members(path) {
         let header = GgufHeader::nano_pair(path, GgufLimits::default())?;
         let model = tenta_model_formats::recognise(&header).map_err(|e| e.to_string())?;
         let class = ModelClass::of(&model, &header);
-        return Ok((class, class.draft_target(&model)));
+        return Ok((
+            class,
+            class.draft_target(&model),
+            safetensors_source(&header),
+        ));
     }
     let mut original = GgufReadConstruction::<std::fs::File>::holding(
         GgufReadInput::Path {
@@ -1570,7 +1588,7 @@ fn read_header(path: &std::path::Path) -> HeaderAnswer {
     let model = tenta_model_formats::recognise(&header).map_err(|cause| cause.to_string())?;
     let class = ModelClass::of(&model, &header);
     let target = class.draft_target(&model);
-    Ok((class, target))
+    Ok((class, target, safetensors_source(&header)))
 }
 
 /// **Whether a header carries a release's FP8 cache declaration** ([`ModelClass::release_cache_fp8`]): the release door's
@@ -4652,9 +4670,30 @@ fn nano_original_release() {
         model.declared_shape().unwrap(),
         tenta_core_types::ModelShape::nemochonk_nano()
     );
-    // a conversation is refused by the format's name, and no drafter's file is offered beside the release
-    let why = crate::template::ModelDeclaredTemplate::of(model).unwrap_err();
-    assert!(why.to_string().contains("mistral-tekken-v15"), "{why}");
+    // Exercise the admitted template and its actual framing. An extra
+    // BOS or an ordinary encoding of a marker changes the first token.
+    use crate::ports::ChatTemplateRenderer;
+    let template = crate::template::ModelDeclaredTemplate::of(model).unwrap();
+    assert_eq!(template.tool_calls(), "mistral");
+    let chat = crate::wire::read_chat_completions(
+        br#"{"model":"release","messages":[{"role":"user","content":"Hello"}],"reasoning_effort":"high"}"#,
+        crate::auth::PresentedCredential::presented("test"),
+        &tenta_structured_output::limits::GrammarLimits::strict(),
+    ).unwrap();
+    let request = chat.request();
+    let prompt = template
+        .render_with(request.turns(), &request.render_context())
+        .unwrap();
+    assert_eq!(
+        model
+            .encoder_without_framing()
+            .unwrap()
+            .encode(&prompt)
+            .unwrap(),
+        [
+            1, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418, 34037, 23665, 37, 3, 21424, 4
+        ],
+    );
     let drafters = tenta_speculative::drafter::drafters_for(
         tenta_speculative::drafter::CATALOGUE,
         &model.draft_target(),

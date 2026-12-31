@@ -114,6 +114,9 @@ impl PromptTurn {
 /// the template variables it sets.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RenderContext<'a> {
+    /// Output constraint, for formats that encode the schema in the prompt as well.
+    /// The sampler enforces it independently of the template and its variables.
+    pub response_format: Option<&'a tenta_request_runtime::intake::ResponseFormat>,
     pub tools: &'a [tenta_templates::TemplateData],
     pub variables: &'a [(String, tenta_templates::TemplateData)],
 }

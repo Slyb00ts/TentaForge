@@ -42,7 +42,7 @@ use crate::error::{TemplateRefusal, TemplateResult};
 use crate::jinja::Value;
 use crate::policy::{BosEosPolicy, GenerationPrompt};
 use crate::provenance::Provenance;
-use crate::{chatml, jinja, qwen4_chat};
+use crate::{chatml, jinja, mistral_tekken_v15, qwen4_chat};
 use std::fmt;
 use tenta_core_types::{ContentHash, SchemaId};
 use tenta_processors::{AssertedBundleCoverage, Sandbox, SandboxUsage, SignedComponentRole};
@@ -70,10 +70,17 @@ pub enum TemplateFormat {
     /// declared format named by a release's `tokenizer.chat_format`. It carries no body, writes its own generation
     /// prompt and answers the cuts its encoder tokenizes at ([`RenderedPrompt::cuts`]).
     Qwen4Chat,
+    /// A Mistral release with the v15 Tekken tokenizer and its own control tokens.
+    MistralTekkenV15,
 }
 
 impl TemplateFormat {
-    pub const ALL: &'static [Self] = &[Self::Jinja, Self::ChatMl, Self::Qwen4Chat];
+    pub const ALL: &'static [Self] = &[
+        Self::Jinja,
+        Self::ChatMl,
+        Self::Qwen4Chat,
+        Self::MistralTekkenV15,
+    ];
 
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -81,6 +88,7 @@ impl TemplateFormat {
             Self::Jinja => "jinja",
             Self::ChatMl => "chatml",
             Self::Qwen4Chat => "qwen4-chat",
+            Self::MistralTekkenV15 => "mistral-tekken-v15",
         }
     }
 
@@ -90,6 +98,7 @@ impl TemplateFormat {
             Self::Jinja => 0,
             Self::ChatMl => 1,
             Self::Qwen4Chat => 2,
+            Self::MistralTekkenV15 => 3,
         }
     }
 
@@ -120,7 +129,7 @@ impl TemplateFormat {
     pub const fn carries_body(self) -> bool {
         match self {
             Self::Jinja => true,
-            Self::ChatMl | Self::Qwen4Chat => false,
+            Self::ChatMl | Self::Qwen4Chat | Self::MistralTekkenV15 => false,
         }
     }
 
@@ -139,7 +148,7 @@ impl TemplateFormat {
     #[must_use]
     pub const fn writes_its_own_generation_prompt(self) -> bool {
         match self {
-            Self::Jinja | Self::Qwen4Chat => true,
+            Self::Jinja | Self::Qwen4Chat | Self::MistralTekkenV15 => true,
             Self::ChatMl => false,
         }
     }
@@ -517,6 +526,16 @@ impl ConversationTemplate {
             }
             TemplateFormat::ChatMl => {
                 chatml::evaluate(conversation, &self.permitted_roles, session)?
+            }
+            TemplateFormat::MistralTekkenV15 => {
+                let rendered = mistral_tekken_v15::evaluate(
+                    conversation,
+                    &self.permitted_roles,
+                    options,
+                    session,
+                )?;
+                cuts = rendered.cuts;
+                rendered.content
             }
             TemplateFormat::Qwen4Chat => {
                 let rendered =

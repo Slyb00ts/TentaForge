@@ -144,6 +144,10 @@ impl ModelDeclaredTemplate {
     #[must_use]
     pub fn format_reasoning(chat_format: &str) -> Option<(&'static str, &'static str)> {
         match TemplateFormat::parse(chat_format)? {
+            TemplateFormat::MistralTekkenV15 => Some((
+                "[THINK],[/THINK]",
+                tenta_templates::mistral_tekken_v15::DEFAULT_EFFORT,
+            )),
             TemplateFormat::Qwen4Chat => Some((
                 "<think>,</think>",
                 tenta_templates::qwen4_chat::DEFAULT_EFFORT,
@@ -217,6 +221,7 @@ impl ModelDeclaredTemplate {
         let calls = match format {
             // the encoder's own form, `<tool_call>\n<function=…`
             TemplateFormat::Qwen4Chat => CallFormat::of(CallForm::Qwen),
+            TemplateFormat::MistralTekkenV15 => CallFormat::of(CallForm::Mistral),
             _ => CallFormat::of_template(source),
         };
         let mut rendered = Self {
@@ -340,6 +345,9 @@ impl ModelDeclaredTemplate {
     fn reads(&self, name: &str) -> bool {
         match self.template.format() {
             TemplateFormat::Jinja => {}
+            TemplateFormat::MistralTekkenV15 => {
+                return tenta_templates::mistral_tekken_v15::READS.contains(&name);
+            }
             TemplateFormat::Qwen4Chat => {
                 return tenta_templates::qwen4_chat::READS.contains(&name);
             }
@@ -434,6 +442,14 @@ impl ModelDeclaredTemplate {
                 });
             }
         }
+        let mut schema_bytes = 0;
+        if self.template.format() == TemplateFormat::MistralTekkenV15
+            && let Some(format) = context.response_format
+            && let Some(schema) = crate::wire::prompt_schema(format)?
+        {
+            schema_bytes = schema.text_bytes();
+            variables.push(("json_schema".to_owned(), schema));
+        }
         let (conversation, inputs) = Self::conversation_of(turns)?;
         if !inputs.is_empty() && !self.reads("image") {
             return Err(ServingRefusal::ChatTemplateLacks {
@@ -475,7 +491,7 @@ impl ModelDeclaredTemplate {
             )
             .chain(calls.map(|call| call.arguments.text_bytes()))
             .chain(context.tools.iter().map(TemplateData::text_bytes))
-            .fold(0_u64, u64::saturating_add);
+            .fold(schema_bytes, u64::saturating_add);
         let sandbox = Sandbox::new(SandboxBudget::for_content(sent));
         let rendered = self
             .template
@@ -849,6 +865,7 @@ mod tests {
                                 Vec::new()
                             };
                         let context = RenderContext {
+                            response_format: None,
                             tools: &tools,
                             variables: &variables,
                         };
@@ -1050,6 +1067,7 @@ mod tests {
         ];
         let variables = vec![("current_date".to_owned(), TemplateData::Null)];
         let context = RenderContext {
+            response_format: None,
             tools: &[],
             variables: &variables,
         };
@@ -1097,6 +1115,7 @@ mod tests {
             TemplateData::Text("2026-01-02".to_owned()),
         )];
         let context = RenderContext {
+            response_format: None,
             tools: &[],
             variables: &variables,
         };
@@ -1260,6 +1279,7 @@ mod tests {
         assert_eq!(chats.len(), 14);
         for chat in &chats {
             let context = RenderContext {
+                response_format: None,
                 tools: &chat.tools,
                 variables: &chat.variables,
             };

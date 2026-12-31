@@ -68,8 +68,10 @@ pub mod template;
 
 mod chatml;
 mod jinja;
+pub mod mistral_tekken_v15;
 mod provenance;
 pub mod qwen4_chat;
+mod segments;
 
 #[cfg(test)]
 mod tests;
