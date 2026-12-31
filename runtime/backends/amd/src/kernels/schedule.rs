@@ -6797,6 +6797,7 @@ fn weight_bytes(dispatch: &Dispatch) -> u64 {
         | Program::NanoStepEmbedQ4k
         | Program::NanoStepEmbedQ5k
         | Program::NanoStepEmbedQ6k
+        | Program::NanoStepEmbedBf16
         | Program::NanoSparseNorm
         | Program::NanoSparseTurn
         | Program::NanoSparseScores

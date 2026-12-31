@@ -417,6 +417,7 @@ pub(super) const fn embeds(code: u32) -> Option<Program> {
         12 => Some(Program::NanoStepEmbedQ4k),
         13 => Some(Program::NanoStepEmbedQ5k),
         14 => Some(Program::NanoStepEmbedQ6k),
+        30 => Some(Program::NanoStepEmbedBf16),
         _ => None,
     }
 }

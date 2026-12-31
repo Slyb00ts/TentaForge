@@ -17,7 +17,7 @@
 //! **A readout** is the target's normed hidden row of a position. It lies in host memory, where either card writes it and the
 //! last one reads it. Rows of one pass of a seat have places behind each other, and a place is another's once nobody names it.
 
-use super::coarse::{COPY_BYTES, Vocabulary};
+use super::coarse::{COPY_BYTES, Vocabulary, picked_from};
 use super::head::{
     BEHIND, BEHIND_ROWS, DOT_PLACES, HEAD_SCRIPTS, HeadBehind, HeadBench, HeadForm, HeadLayer,
     HeadPlanes, MOST_ANSWERED, MOST_READ, PASSES, READS, TURNS, WrittenPass,
@@ -462,12 +462,14 @@ pub(super) fn head_bytes(
     Ok(([mapped(&own)?, mapped(&host)?], scratch + (ONES * 4) as u64))
 }
 
+/// The bytes of a copied row of the output matrix in [`head_room`].
+pub(super) const COPIED_ROW_BYTES: usize = STREAM_WORDS / 32 * 34;
+
 /// What a head takes of the last card beside its image, and of the host, for a target of two cards that nobody has loaded
 /// yet: what it copies of the first card's half of the output matrix is priced as `Q8_0`, the widest type its coarse pick
 /// reads.
 pub(crate) fn head_room(seats: usize) -> io::Result<[u64; 2]> {
-    let row = STREAM_WORDS / 32 * 34;
-    let copied = copied_rows(NANO.vocabulary / 2) * row;
+    let copied = copied_rows(NANO.vocabulary / 2) * COPIED_ROW_BYTES;
     Ok(head_bytes((seats, WINDOW), (copied + READ_BEHIND) as u64)?.0)
 }
 
@@ -482,6 +484,8 @@ fn vocabulary(
         .ok_or_else(|| refused("a head without the output matrix"))?;
     let stride = first.stride();
     let code = first.storage.code;
+    // Before the copies are allocated, whose rows a type the pick does not read would make wider than [`head_room`] says.
+    picked_from(code)?;
     let decoder = StoredRowDecoder::of(code)?;
     let decoder = decoder.ok_or_else(|| {
         refused(&format!(

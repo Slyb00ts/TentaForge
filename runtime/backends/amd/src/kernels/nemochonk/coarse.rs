@@ -47,6 +47,22 @@ pub(super) struct Vocabulary {
     storage: u64,
 }
 
+/// The number the exact rows' program has for an output matrix stored in the type `code`.
+///
+/// # Errors
+///
+/// A type the program does not read, by its number.
+pub(super) fn picked_from(code: u32) -> io::Result<u64> {
+    match code {
+        8 => Ok(0),
+        13 => Ok(1),
+        14 => Ok(2),
+        code => Err(refused(&format!(
+            "the head picks its tokens from an output matrix of type 8, 13 or 14, not of type {code}"
+        ))),
+    }
+}
+
 impl Vocabulary {
     /// # Errors
     ///
@@ -61,16 +77,7 @@ impl Vocabulary {
         if rows != NANO.vocabulary || !parts.iter().all(alike) {
             return Err(refused("an output matrix that is not the target's"));
         }
-        let storage = match first.storage.code {
-            8 => 0,
-            13 => 1,
-            14 => 2,
-            code => {
-                return Err(refused(&format!(
-                    "the head picks its tokens from an output matrix of type 8, 13 or 14, not of type {code}"
-                )));
-            }
-        };
+        let storage = picked_from(first.storage.code)?;
         let last = parts.len() - 1;
         let base = |at: usize| {
             let before = parts[..at].iter().map(|part| part.rows).sum::<usize>();

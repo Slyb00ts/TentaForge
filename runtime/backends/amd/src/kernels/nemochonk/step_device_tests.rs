@@ -22,11 +22,13 @@ use super::step::{
     SLOTS_BYTES, StepGather, StepNorm, StepRates, StepRoute, StepStore, embedded, embeds, gathered,
     gathered_downs,
 };
-use super::{GATES, LATENT_WORDS, PAIR_CARDS, PAIR_WORDS, STREAM_WORDS, own_experts};
+use super::{GATES, LATENT_WORDS, NANO, PAIR_CARDS, PAIR_WORDS, STREAM_WORDS, own_experts};
+use crate::discovery::Device;
 use crate::kernels::program::{Dispatch, Program};
 use crate::kernels::qwen::{DispatchRunner, ElementwiseOp, elementwise_flat};
 use crate::kernels::stream::{self, NormStrides};
 use crate::memory::MemoryBuffer;
+use crate::submit::NativeContext;
 use tenta_execution_artifact::NEMOCHONK_EXPERTS;
 use tenta_schedule::nemochonk::{expert_route, normalized_latent, read_streams, write_streams};
 
@@ -141,6 +143,71 @@ fn embeddings_have_the_bits_of_the_host() {
                 }
             }
             assert!(card[count * STREAM_WORDS..].iter().all(|v| v.is_nan()));
+        }
+    }
+}
+
+/// Every value a BF16 word can be, zeros of both signs, the ends of the range and what is no number among them, on every card.
+/// The table lies in host memory at its whole length, as a target's does, and the last rows of it are read too.
+#[test]
+#[ignore = "runs on every card"]
+fn bf16_embeddings_have_every_stored_bit_on_every_card() {
+    const TOKENS: usize = NANO.vocabulary;
+    const STRIDE: usize = STREAM_WORDS * 2;
+    /// The rows that hold every word once, and then some again.
+    const FULL: usize = (1usize << 16).div_ceil(STREAM_WORDS);
+    const GUARD: u32 = 0x7fc0_1234;
+    let program = embeds(30).expect("a program for BF16");
+    let decoder = StoredRowDecoder::of(30).unwrap().unwrap();
+    let made = |row: usize| {
+        let words = (0..STREAM_WORDS).map(move |column| (row * STREAM_WORDS + column) as u16);
+        words.flat_map(u16::to_le_bytes).collect::<Vec<_>>()
+    };
+    let cards = Device::present();
+    assert!(!cards.is_empty());
+    for card in cards {
+        println!("every word on {card:?}");
+        let mut runner =
+            DispatchRunner::open_unprobed_on(NativeContext::open(card).unwrap()).unwrap();
+        let mut table = runner.allocate((TOKENS * STRIDE) as u64).unwrap();
+        // The first rows of the table and the last ones, each with every word.
+        let kept = (0..FULL).chain(TOKENS - FULL..TOKENS).collect::<Vec<_>>();
+        for &token in &kept {
+            table.write(token * STRIDE, &made(token % FULL)).unwrap();
+        }
+        for count in COUNTS {
+            for first in (0..kept.len()).step_by(count) {
+                let tokens =
+                    (0..count).map(|row| kept[kept.len() - 1 - (first + row) % kept.len()]);
+                let tokens = tokens.map(|token| token as u32).collect::<Vec<_>>();
+                let ids = words_on_card(&runner, &tokens);
+                let guarded = vec![GUARD; (count + 2) * STREAM_WORDS];
+                let to = words_on_card(&runner, &guarded);
+                let rows = to.va() + (STREAM_WORDS * 4) as u64;
+                let packet = embedded(program, ids.va(), (table.va(), STRIDE), rows, count);
+                runner.submit(&[packet.unwrap()]).unwrap();
+                let card = words(&read(&mut runner, &to, guarded.len() * 4));
+                let (before, rest) = card.split_at(STREAM_WORDS);
+                let (rows, behind) = rest.split_at(count * STREAM_WORDS);
+                assert!(before.iter().chain(behind).all(|&word| word == GUARD));
+                let mut host = vec![0.; STREAM_WORDS];
+                for (row, &token) in rows.chunks(STREAM_WORDS).zip(&tokens) {
+                    let stored = made(token as usize % FULL);
+                    // The host refuses a row with a value that is no number. On the card the row's first visit meets it.
+                    let mut words = stored.as_chunks::<2>().0.iter();
+                    let numbers = words.all(|&word| u16::from_le_bytes(word) & 0x7f80 != 0x7f80);
+                    assert_eq!(decoder.decode(&stored, &mut host).is_some(), numbers);
+                    for (column, (&card, host)) in row.iter().zip(&host).enumerate() {
+                        let word = u16::from_le_bytes([stored[column * 2], stored[column * 2 + 1]]);
+                        assert_eq!(
+                            card,
+                            u32::from(word) << 16,
+                            "{count} rows, {token}, {column}"
+                        );
+                        assert_eq!(card, host.to_bits(), "{count} rows, {token}, {column}");
+                    }
+                }
+            }
         }
     }
 }

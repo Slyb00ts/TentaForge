@@ -25,7 +25,7 @@ Kernels: rms-row, l2-row, elementwise, copy-flat, rotary-half, rotary-partial, r
          nano-int8-{quantize,q8,mxfp4,q6k,q5k,q4k,iq4xs,iq3s,iq3xxs,iq2s,iq2xs,iq2xxs,iq1s},
          nano-int8-{q8,mxfp4,q6k,q5k,q4k,iq4xs,iq2xs,iq2xxs}-up, nano-int16-{the same twenty-one},
          nano-rows-{visit,combine,mix,fold}, nano-step-{route,rates,store,visit,combine,mix,delta,norm,order,gather,
-         embed-q8,embed-q4k,embed-q5k,embed-q6k}, delta-rule,
+         embed-q8,embed-q4k,embed-q5k,embed-q6k,embed-bf16}, delta-rule,
          nano-sparse-{norm,turn,scores,select,dots,shares,sums,join},
          attention-wide, attention-wide-tiled, attention-wide-rows, attention-flash,
          attention-decode-fused, attention-decode-rows, gemm-q4, gemm-q6,
@@ -603,6 +603,10 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
         "nano-step-embed-q6k" => (
             kernels::nano_step::embed(kernels::nano_step::NanoEmbedded::Q6K),
             "nano_step_embed_q6k_gfx1201_v1.s",
+        ),
+        "nano-step-embed-bf16" => (
+            kernels::nano_step::embed(kernels::nano_step::NanoEmbedded::Bf16),
+            "nano_step_embed_bf16_gfx1201_v1.s",
         ),
         "nano-sparse-norm" => (
             kernels::nano_sparse::norm(),
@@ -1989,6 +1993,7 @@ const EVERY: &[(&str, &str)] = &[
     ("nano-step-embed-q4k", "nano_step_embed_q4k"),
     ("nano-step-embed-q5k", "nano_step_embed_q5k"),
     ("nano-step-embed-q6k", "nano_step_embed_q6k"),
+    ("nano-step-embed-bf16", "nano_step_embed_bf16"),
     ("nano-sparse-norm", "nano_sparse_norm"),
     ("nano-sparse-turn", "nano_sparse_turn"),
     ("nano-sparse-scores", "nano_sparse_scores"),

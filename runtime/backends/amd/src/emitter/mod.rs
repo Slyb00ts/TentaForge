@@ -421,6 +421,7 @@ mod nano_sparse_turn;
 mod nano_sparse_weigh;
 mod nano_step_combine;
 mod nano_step_delta;
+mod nano_step_embed_bf16;
 mod nano_step_embed_q4k;
 mod nano_step_embed_q5k;
 mod nano_step_embed_q6k;
@@ -1016,6 +1017,7 @@ pub enum Instruction {
     NanoStepEmbedQ4kProgram,
     NanoStepEmbedQ5kProgram,
     NanoStepEmbedQ6kProgram,
+    NanoStepEmbedBf16Program,
     NanoSparseNormProgram,
     NanoSparseTurnProgram,
     NanoSparseScoresProgram,
@@ -9954,6 +9956,10 @@ impl Emitter {
                 output.extend_from_slice(&nano_step_embed_q6k::program());
                 return Ok(());
             }
+            Instruction::NanoStepEmbedBf16Program => {
+                output.extend_from_slice(&nano_step_embed_bf16::program());
+                return Ok(());
+            }
             Instruction::NanoSparseNormProgram => {
                 output.extend_from_slice(&nano_sparse_norm::program());
                 return Ok(());
@@ -12534,6 +12540,9 @@ impl Emitter {
     pub fn emit_nano_step_embed_q6k(self) -> Result<NativeModule, EmitterError> {
         object::build_nano_step_embed_q6k(self)
     }
+    pub fn emit_nano_step_embed_bf16(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_step_embed_bf16(self)
+    }
     pub fn emit_nano_sparse_norm(self) -> Result<NativeModule, EmitterError> {
         object::build_nano_sparse_norm(self)
     }
@@ -14742,6 +14751,9 @@ fn nano_step_embed_q5k_program() -> [Instruction; 1] {
 }
 fn nano_step_embed_q6k_program() -> [Instruction; 1] {
     [Instruction::NanoStepEmbedQ6kProgram]
+}
+fn nano_step_embed_bf16_program() -> [Instruction; 1] {
+    [Instruction::NanoStepEmbedBf16Program]
 }
 fn nano_sparse_norm_program() -> [Instruction; 1] {
     [Instruction::NanoSparseNormProgram]

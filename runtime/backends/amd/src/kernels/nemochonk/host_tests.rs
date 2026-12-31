@@ -4,6 +4,8 @@
 // Example: cargo test -p tenta-backend-amd --features amd --lib kernels::nemochonk::host_tests
 // =============================================================================
 
+use super::coarse::picked_from;
+use super::drafts::COPIED_ROW_BYTES;
 use super::host::{
     Blocks, Decays, IndexNorm, Landed, StoredRowDecoder, Team, abreast, abreast_into, add_rows,
     blend, blend_plain, finite_block, route_block,
@@ -19,7 +21,7 @@ use super::price::{
 use super::script::clear_waves;
 use super::seats::{BLOCK_POSITIONS, STANDING_RECORDS, SeatRoomShape};
 use super::sparse::NANO_CHOSEN_POSITIONS;
-use super::step::{GatheredRecords, MOST_STEP_ROWS, StepGather, gathered, gathered_downs};
+use super::step::{GatheredRecords, MOST_STEP_ROWS, StepGather, embeds, gathered, gathered_downs};
 use super::target::{Twin, layer_key, twin_parts};
 use super::{GATES, LATENT_WORDS, NANO, PAIR_CARDS, STREAM_WORDS, WINDOW, own_experts};
 use crate::memory::PAGE_BYTES;
@@ -588,6 +590,89 @@ fn quote_of(positions: usize, units: bool) -> NemochonkQuote {
         price,
         room: SeatRoomShape::whole(1, positions),
     }
+}
+
+/// Every type a file may store the embeddings in has the program that reads it or none, and a BF16 table and output matrix are
+/// priced at their own rows on the host and on both cards.
+#[test]
+fn bf16_ends_are_priced_at_their_own_rows() {
+    let programs =
+        [8, 12, 13, 14, 30].map(|code| embeds(code).map(|program| format!("{program:?}")));
+    let named =
+        ["Q8", "Q4k", "Q5k", "Q6k", "Bf16"].map(|name| Some(format!("NanoStepEmbed{name}")));
+    assert_eq!(programs, named);
+    assert!([0, 23, 39].into_iter().all(|code| embeds(code).is_none()));
+    let plan = cache_plan();
+    let price = |code: u32| {
+        let ends = [TOKEN_ROWS.0, READOUT.0];
+        let directory = directory_of(|name| {
+            if ends.contains(&name) {
+                code
+            } else {
+                mxfp4_release(name)
+            }
+        });
+        // The matrix units take the layers whatever the two ends are stored in.
+        assert!(directory.takes_units().unwrap());
+        let row = |name: &str| {
+            let stored = directory.shaped(name, NANO.vocabulary, STREAM_WORDS);
+            stored.unwrap().geometry.stride
+        };
+        let half = NANO.vocabulary as u64 / 2 * row(READOUT.0);
+        let seat = NemochonkSeats {
+            units: true,
+            coded: true,
+            tries: true,
+            count: 1,
+            whole: 1,
+            positions: 4096,
+            requested: &plan,
+            effective: &plan,
+        };
+        let room = NemochonkAllowance {
+            cards: vec![u64::MAX; 2],
+            weights: None,
+            host: u64::MAX,
+        };
+        let laid = laid(&[2 * half, 0], Some(&[half, half]));
+        let price = Price::admitted(&directory, &laid, &seat, &room, 2).unwrap();
+        assert!(price.is_halved() && price.tries());
+        (price, NANO.vocabulary as u64 * row(TOKEN_ROWS.0))
+    };
+    let [(eights, eight_bytes), (halves, half_bytes)] = [8, 30].map(price);
+    assert_eq!(half_bytes, 262_144 * 6_144);
+    assert_eq!(eights.tokens, eight_bytes.next_multiple_of(4096));
+    assert_eq!(halves.tokens, half_bytes.next_multiple_of(4096));
+    assert_eq!(halves.host - eights.host, halves.tokens - eights.tokens);
+    for (eights, halves) in eights.cards.iter().zip(&halves.cards) {
+        let [eights, halves] = [eights, halves].map(|card| card.holding().unwrap());
+        assert_eq!(
+            halves.weights - eights.weights,
+            (half_bytes - eight_bytes) / 2
+        );
+        assert_eq!(
+            (halves.seats, halves.working),
+            (eights.seats, eights.working)
+        );
+    }
+}
+
+/// The room a head asks for holds the copied rows of every output matrix its pick reads. Any other type is refused by its
+/// number, which [`super::drafts`] asks for before it allocates.
+#[test]
+fn a_head_is_priced_for_every_output_matrix_it_reads() {
+    for storage in STORAGES {
+        let row = STREAM_WORDS * storage.bytes / storage.elements;
+        match picked_from(storage.code) {
+            Ok(_) => assert!(row <= COPIED_ROW_BYTES, "type {}", storage.code),
+            Err(error) => {
+                let named = format!("not of type {}", storage.code);
+                assert!(error.to_string().contains(&named), "{error}");
+                assert!(![8, 13, 14].contains(&storage.code));
+            }
+        }
+    }
+    assert!(picked_from(30).is_err());
 }
 
 /// A start is priced whole before it takes anything, and one byte less than its price refuses it.

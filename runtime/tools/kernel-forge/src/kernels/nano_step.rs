@@ -2536,18 +2536,20 @@ pub(crate) enum NanoEmbedded {
     Q4K,
     Q5K,
     Q6K,
+    Bf16,
 }
 
 /// **The embedding of a row's token.** Arguments: `0x00` a token number a row, `0x08` the table, `0x10` the rows of 3,072,
 /// `0x18` the bytes of a stored row. Workgroup `row * 12 + part` is 256 columns, a thread each. A value is computed as the
 /// registry's scalar definition computes it, `(scale * code)`, or `(scale * code) - (minimum * step)`, each product
-/// rounded once.
+/// rounded once. A BF16 value is its stored bits above sixteen zeros.
 pub(crate) fn embed(stored: NanoEmbedded) -> String {
     let (name, bytes) = match stored {
         NanoEmbedded::Q8 => ("q8", 8 * 34),
         NanoEmbedded::Q4K => ("q4k", 144),
         NanoEmbedded::Q5K => ("q5k", 176),
         NanoEmbedded::Q6K => ("q6k", 210),
+        NanoEmbedded::Bf16 => ("bf16", 512),
     };
     let mut out = Source::new(
         &format!("nano_step_embed_{name}_gfx1201_v1.s"),
@@ -2577,15 +2579,27 @@ s_mul_i32 s19, s15, s10
 s_add_u32 s19, s19, s17
 s_addc_u32 s18, s18, 0
 s_add_u32 s6, s6, s19
-s_addc_u32 s7, s7, s18
-v_and_b32 v2, 31, v0
-v_lshrrev_b32 v3, 5, v0",
+s_addc_u32 s7, s7, s18",
             (1_u64 << 32).div_ceil(u64::from(parts)),
             WIDTH * 4
         ),
     );
-    out.comment("v2 the column in its 32, v3 the 32 columns it is in");
+    if stored != NanoEmbedded::Bf16 {
+        ops(
+            &mut out,
+            "v_and_b32 v2, 31, v0
+v_lshrrev_b32 v3, 5, v0",
+        );
+        out.comment("v2 the column in its 32, v3 the 32 columns it is in");
+    }
     match stored {
+        NanoEmbedded::Bf16 => ops(
+            &mut out,
+            "v_lshlrev_b32 v4, 1, v0
+global_load_u16 v6, v4, s[6:7]
+s_waitcnt vmcnt(0)
+v_lshlrev_b32 v6, 16, v6",
+        ),
         NanoEmbedded::Q8 => ops(
             &mut out,
             "v_mul_u32_u24 v4, 34, v3

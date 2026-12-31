@@ -233,7 +233,7 @@ pub const MODULE_BYTES: u64 = 36_864;
 /// Allocation and
 /// placement both read this constant; [`load_every_program`] refuses a list that outgrows it rather
 /// than writing past its end.
-pub const CODE_BYTES: u64 = 250 * 65_536; // Includes Nano sampling and the 48-token products, 443 slots.
+pub const CODE_BYTES: u64 = 250 * 65_536; // Includes Nano sampling and the 48-token products, 444 slots.
 
 const _: () = assert!(
     MODULE_BYTES * Program::COUNT as u64 <= CODE_BYTES,
@@ -1280,6 +1280,8 @@ pub enum Program {
     NanoStepEmbedQ5k,
     /// Token embeddings from `Q6_K` rows.
     NanoStepEmbedQ6k,
+    /// Token embeddings from BF16 rows.
+    NanoStepEmbedBf16,
     /// The norm of a residual row in front of the index's query matrix.
     NanoSparseNorm,
     /// Rows of query heads with the heads of a column together.
@@ -1317,7 +1319,7 @@ pub enum Program {
 
 impl Program {
     /// How many programs there are. A forty-seventh joins [`Self::ALL`] or the count refuses to match.
-    pub const COUNT: usize = 443;
+    pub const COUNT: usize = 444;
 
     /// Every program, in the order their code objects sit in the shared buffer.
     ///
@@ -1746,6 +1748,7 @@ impl Program {
         Self::NanoStepEmbedQ4k,
         Self::NanoStepEmbedQ5k,
         Self::NanoStepEmbedQ6k,
+        Self::NanoStepEmbedBf16,
         Self::NanoSparseNorm,
         Self::NanoSparseTurn,
         Self::NanoSparseScores,
@@ -2016,6 +2019,7 @@ impl Program {
             Self::NanoStepEmbedQ4k => "emit_nano_step_embed_q4k",
             Self::NanoStepEmbedQ5k => "emit_nano_step_embed_q5k",
             Self::NanoStepEmbedQ6k => "emit_nano_step_embed_q6k",
+            Self::NanoStepEmbedBf16 => "emit_nano_step_embed_bf16",
             Self::NanoSparseNorm => "emit_nano_sparse_norm",
             Self::NanoSparseTurn => "emit_nano_sparse_turn",
             Self::NanoSparseScores => "emit_nano_sparse_scores",
@@ -2513,6 +2517,7 @@ impl Program {
             Self::NanoStepEmbedQ4k => emitter.emit_nano_step_embed_q4k(),
             Self::NanoStepEmbedQ5k => emitter.emit_nano_step_embed_q5k(),
             Self::NanoStepEmbedQ6k => emitter.emit_nano_step_embed_q6k(),
+            Self::NanoStepEmbedBf16 => emitter.emit_nano_step_embed_bf16(),
             Self::NanoSparseNorm => emitter.emit_nano_sparse_norm(),
             Self::NanoSparseTurn => emitter.emit_nano_sparse_turn(),
             Self::NanoSparseScores => emitter.emit_nano_sparse_scores(),
@@ -3020,6 +3025,7 @@ impl Program {
             Self::NanoStepEmbedQ4k => Some("nano_step_embed_q4k_gfx1201_v1.s"),
             Self::NanoStepEmbedQ5k => Some("nano_step_embed_q5k_gfx1201_v1.s"),
             Self::NanoStepEmbedQ6k => Some("nano_step_embed_q6k_gfx1201_v1.s"),
+            Self::NanoStepEmbedBf16 => Some("nano_step_embed_bf16_gfx1201_v1.s"),
             Self::NanoSparseNorm => Some("nano_sparse_norm_gfx1201_v1.s"),
             Self::NanoSparseTurn => Some("nano_sparse_turn_gfx1201_v1.s"),
             Self::NanoSparseScores => Some("nano_sparse_scores_gfx1201_v1.s"),
@@ -3528,6 +3534,7 @@ impl Program {
             Self::NanoStepEmbedQ4k => NANO_STEP_EMBED_THREADS,
             Self::NanoStepEmbedQ5k => NANO_STEP_EMBED_THREADS,
             Self::NanoStepEmbedQ6k => NANO_STEP_EMBED_THREADS,
+            Self::NanoStepEmbedBf16 => NANO_STEP_EMBED_THREADS,
             Self::NanoSparseNorm => 32,
             Self::NanoSparseTurn => 32,
             Self::NanoSparseScores => 32,
@@ -3989,6 +3996,7 @@ impl Program {
             Self::NanoStepEmbedQ4k => 0,
             Self::NanoStepEmbedQ5k => 0,
             Self::NanoStepEmbedQ6k => 0,
+            Self::NanoStepEmbedBf16 => 0,
             Self::NanoSparseNorm => 0,
             Self::NanoSparseTurn => 0,
             Self::NanoSparseScores => 0,
