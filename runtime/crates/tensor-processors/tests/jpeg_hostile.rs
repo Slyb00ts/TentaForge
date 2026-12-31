@@ -121,6 +121,9 @@ fn spec(
 
 /// The seed files: every decoding mode, with restarts and subsampling.
 fn corpus() -> Vec<Vec<u8>> {
+    // Pool startup allocates on the calling thread. Finish it before counting or failing
+    // individual decode allocations, even when either test runs alone.
+    let _ = tenta_cpu_simd::WorkerPool::global();
     let three = vec![0, 1, 2];
     let specs = [
         spec(
