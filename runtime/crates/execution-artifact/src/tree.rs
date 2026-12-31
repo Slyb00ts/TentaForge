@@ -25,6 +25,7 @@
 //! source/2 digest  = SHA-256("tentaforge-model-source/2\0" || len:u64 || L:u64 || n:u64 || leaf*)
 //! file/2 digest    = SHA-256("gguf-artifact/2\0" || file:u64 || L:u64 || m:u64 || beside* || t:u64 ||
 //!                            (offset:u64 || length:u64 || source/2 digest)* in offset order)
+//! release file/1   = the same words under "nemochonk-release-file/1\0" (ADR-0016 amendment of 2026-12-31)
 //! ```
 //!
 //! **A model file's own digests are over the same leaves** (ADR-0035 amendment of 2026-12-25). A source tensor's is the
@@ -55,6 +56,7 @@ pub(crate) const SPAN_TREE_DOMAIN: &[u8] = b"tentaforge-model-span/2\0";
 const WRITE_TREE_DOMAIN: &[u8] = b"tentaforge-model-chunk/2\0";
 const SOURCE_TREE_DOMAIN: &[u8] = b"tentaforge-model-source/2\0";
 const FILE_TREE_DOMAIN: &[u8] = b"gguf-artifact/2\0";
+const RELEASE_FILE_TREE_DOMAIN: &[u8] = b"nemochonk-release-file/1\0";
 
 /// How many leaves `length` bytes are cut into.
 ///
@@ -225,6 +227,28 @@ pub fn file_tree_digest(
     beside: &[ChunkDigest],
     tensors: &[SourceExtent],
 ) -> ExecutionArtifactResult<[u8; 32]> {
+    file_node(FILE_TREE_DOMAIN, length, beside, tensors)
+}
+
+/// The digest of one file of NemoChonk Nano's original release, `nemochonk-release-file`/1: [`file_tree_digest`]'s words under
+/// a domain of their own. A file without tensors is one run of leaves.
+///
+/// # Errors
+/// As [`file_tree_digest`].
+pub fn nemochonk_release_file_digest(
+    length: u64,
+    beside: &[ChunkDigest],
+    tensors: &[SourceExtent],
+) -> ExecutionArtifactResult<[u8; 32]> {
+    file_node(RELEASE_FILE_TREE_DOMAIN, length, beside, tensors)
+}
+
+fn file_node(
+    domain: &[u8],
+    length: u64,
+    beside: &[ChunkDigest],
+    tensors: &[SourceExtent],
+) -> ExecutionArtifactResult<[u8; 32]> {
     let (mut end, mut runs) = (0_u64, 0_usize);
     for tensor in tensors {
         if tensor.length > 0 || tensor.offset > end {
@@ -244,7 +268,7 @@ pub fn file_tree_digest(
         ));
     }
     let mut hasher = Sha256::new();
-    hasher.update(FILE_TREE_DOMAIN);
+    hasher.update(domain);
     hasher.update(length.to_le_bytes());
     hasher.update(TREE_CHUNK_BYTES.to_le_bytes());
     hasher.update((beside.len() as u64).to_le_bytes());

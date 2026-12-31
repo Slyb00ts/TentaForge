@@ -118,14 +118,8 @@ pub(super) fn tiktoken_tokenizer(
         })
         .collect();
 
-    let mut by_bytes: HashMap<&[u8], u32> = HashMap::with_capacity(ranks.len());
-    for (rank, token) in ranks.iter().enumerate() {
-        if by_bytes.insert(token.as_slice(), rank as u32).is_some() {
-            return Err(refused(format!(
-                "tiktoken.model spells rank {rank}'s bytes twice"
-            )));
-        }
-    }
+    let merges = merges_of(&ranks)
+        .map_err(|rank| refused(format!("tiktoken.model spells rank {rank}'s bytes twice")))?;
     let mut tokens: Vec<Box<[u8]>> = ranks
         .iter()
         .map(|token| alphabet_spelling(token).into_boxed_slice())
@@ -150,29 +144,6 @@ pub(super) fn tiktoken_tokenizer(
             } else {
                 TOKEN_CONTROL
             }
-        })
-        .collect();
-
-    // every split of a token into two tokens, `TikTokenConverter`'s order: the token's rank, the left's, the right's
-    let mut merges: Vec<(u32, u32, u32)> = Vec::new();
-    for (rank, token) in ranks.iter().enumerate() {
-        let mut local: Vec<(u32, u32, u32)> = (1..token.len())
-            .filter_map(|at| {
-                let left = *by_bytes.get(&token[..at])?;
-                let right = *by_bytes.get(&token[at..])?;
-                Some((rank as u32, left, right))
-            })
-            .collect();
-        local.sort_unstable();
-        merges.extend(local);
-    }
-    let merges: Vec<Box<[u8]>> = merges
-        .into_iter()
-        .map(|(_, left, right)| {
-            let mut rule = tokens[left as usize].to_vec();
-            rule.push(b' ');
-            rule.extend_from_slice(&tokens[right as usize]);
-            rule.into_boxed_slice()
         })
         .collect();
 
@@ -238,6 +209,35 @@ pub(super) fn tiktoken_tokenizer(
     ])
 }
 
+/// **Every split of a token into two tokens**, `TikTokenConverter`'s merges in its order: the token's rank, the left's, the
+/// right's. Refused with the rank of a token whose bytes an earlier one spells.
+pub(super) fn merges_of(ranks: &[Vec<u8>]) -> Result<Vec<Box<[u8]>>, usize> {
+    let mut by_bytes: HashMap<&[u8], u32> = HashMap::with_capacity(ranks.len());
+    for (rank, token) in ranks.iter().enumerate() {
+        if by_bytes.insert(token.as_slice(), rank as u32).is_some() {
+            return Err(rank);
+        }
+    }
+    let mut merges = Vec::new();
+    for token in ranks {
+        let mut splits: Vec<(u32, u32, usize)> = (1..token.len())
+            .filter_map(|at| {
+                let left = *by_bytes.get(&token[..at])?;
+                let right = *by_bytes.get(&token[at..])?;
+                Some((left, right, at))
+            })
+            .collect();
+        splits.sort_unstable();
+        merges.extend(splits.into_iter().map(|(_, _, at)| {
+            let mut rule = alphabet_spelling(&token[..at]);
+            rule.push(b' ');
+            rule.extend_from_slice(&alphabet_spelling(&token[at..]));
+            rule.into_boxed_slice()
+        }));
+    }
+    Ok(merges)
+}
+
 /// The rank file's tokens by rank: a line `<base64> <rank>`, the ranks `0..n` in order.
 fn ranks_of(bytes: &[u8]) -> Result<Vec<Vec<u8>>, ReleaseError> {
     let text = std::str::from_utf8(bytes).map_err(|_| refused("tiktoken.model is not text"))?;
@@ -276,7 +276,7 @@ fn ranks_of(bytes: &[u8]) -> Result<Vec<Vec<u8>>, ReleaseError> {
 }
 
 /// Standard base64 with its padding, refusing anything else.
-fn base64(text: &str) -> Option<Vec<u8>> {
+pub(super) fn base64(text: &str) -> Option<Vec<u8>> {
     let bytes = text.as_bytes();
     if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
         return None;
@@ -311,7 +311,7 @@ fn base64(text: &str) -> Option<Vec<u8>> {
 
 /// A token's bytes spelled in the byte-level alphabet (GPT-2's `bytes_to_unicode`, as `tenta_tokenizer` reads it):
 /// a printable ASCII or Latin-1 byte stands for itself, the 68 others are lifted to U+0100 and up in byte order.
-fn alphabet_spelling(token: &[u8]) -> Vec<u8> {
+pub(super) fn alphabet_spelling(token: &[u8]) -> Vec<u8> {
     let mut spelled = String::with_capacity(token.len() * 2);
     for byte in token {
         let direct = matches!(byte, 0x21..=0x7E | 0xA1..=0xAC | 0xAE..=0xFF);

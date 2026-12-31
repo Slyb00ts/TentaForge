@@ -3016,9 +3016,11 @@ mod tests {
         .unwrap();
         nano.admit().unwrap();
         assert!(nano.shape.admit().is_err());
+        nano.source_artifact_hash = canonical_hash("nemochonk-release", 1, 3);
+        nano.admit().unwrap();
         nano.source_artifact_hash = canonical_hash("gguf-set", 2, 3);
         nano.admit().unwrap();
-        for field in 0..9 {
+        for field in 0..10 {
             let mut bad = nano;
             match field {
                 0 => bad.profile.version += 1,
@@ -3029,6 +3031,7 @@ mod tests {
                 5 => bad.shape_hash = canonical_hash("model-shape", 1, 4),
                 6 => bad.snapshot_hash = canonical_hash("model-snapshot", 1, 8),
                 7 => bad.shape_hash = nano.snapshot_hash,
+                8 => bad.source_artifact_hash = canonical_hash("nemochonk-release", 2, 3),
                 _ => bad.snapshot_hash = nano.shape_hash,
             }
             assert!(bad.admit().is_err(), "field {field}");

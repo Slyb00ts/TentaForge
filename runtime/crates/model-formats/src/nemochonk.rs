@@ -1,10 +1,10 @@
 // =============================================================================
 // File: nemochonk.rs
-// Description: Nano Preview GGUF directory checks and authenticated tensor ranges.
+// Description: Nano Preview directory checks and authenticated tensor ranges, of GGUF members or the original release.
 // Example: validate_nemochonk_directory("target", &[&first, &second])?;
 // =============================================================================
 
-use crate::{GgufByteOrder, GgufReadReady};
+use crate::{GgufByteOrder, GgufReadReady, ReleaseFiles};
 use crate::{GgufMetadata, MetadataValue as Value, QuantizationType as Q, TensorDescriptor};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -12,16 +12,16 @@ use std::fs::File;
 #[cfg(test)]
 use std::io::{Seek, SeekFrom};
 use tenta_core_types::{ContentHash, SchemaId};
-use tenta_execution_artifact::ChunkDigest;
+use tenta_execution_artifact::{ChunkDigest, NemoChonkMetadata, release_storage};
 #[cfg(test)]
 use tenta_execution_artifact::{chunk_leaves, source_tree_digest};
 use tenta_ngram::PositionalRead;
 
-const LEAF_BYTES: usize = 1024 * 1024;
+pub(crate) const LEAF_BYTES: usize = 1024 * 1024;
 
 type Layout = BTreeMap<String, Vec<u64>>;
 
-fn layer_widths(layer: usize) -> [i32; 3] {
+pub(crate) fn layer_widths(layer: usize) -> [i32; 3] {
     let kv = i32::from(matches!(layer, 3 | 7 | 12 | 17 | 22 | 27 | 32 | 36 | 40));
     let (dense, expert) = match layer {
         0 | 1 | 38 | 39 => (12288, 0),
@@ -42,7 +42,7 @@ pub(crate) fn target_rule(name: &str) -> Option<(Option<usize>, &'static str)> {
     }
 }
 
-fn layout(role: &str) -> Layout {
+pub(crate) fn layout(role: &str) -> Layout {
     let mut result = Layout::new();
     let mut add = |prefix: &str, names: &str, shape: &[u64]| {
         for name in names.split_whitespace() {
@@ -426,8 +426,8 @@ pub fn validate_nemochonk_directory(
     let mut expected = layout(role);
     let total = expected.len();
     for (i, &h) in members.iter().enumerate() {
-        if h.is_release() {
-            return Err("expected GGUF member".into());
+        if h.is_release() && role != "target" {
+            return Err("a Nano sidecar is a GGUF file".into());
         }
         if i == 0 {
             check_role(h, role)?;
@@ -439,13 +439,23 @@ pub fn validate_nemochonk_directory(
         }) {
             return Err("unexpected metadata in continuation shard".into());
         }
-        check_split(i, members.len(), total, |key| h.metadata(key))?;
+        if !h.is_release() {
+            check_split(i, members.len(), total, |key| h.metadata(key))?;
+        } else if members.len() != 1 {
+            return Err("a release is one member".into());
+        }
         if h.tensors().is_empty() {
             return Err(format!("empty shard {i}"));
         }
         for t in h.tensors() {
             consume(&mut expected, &t.name, &t.dimensions)?;
             check_storage(t)?;
+            let columns = t.dimensions.first().copied().unwrap_or(0);
+            if h.is_release()
+                && t.quantization as u32 != release_storage(&t.name, t.dimensions.len(), columns)
+            {
+                return Err(format!("{:?} is not stored as a release gives it", t.name));
+            }
         }
     }
     if let Some((name, _)) = expected.first_key_value() {
@@ -514,14 +524,43 @@ fn range(base: u64, len: u64, data: u64, relative: u64, size: u64) -> Result<(u6
     Ok((local, global))
 }
 
-/// A complete target or sidecar directory. Only whole-file reads supply the
-/// per-tensor digests. The caller retains the original files and owns cleanup.
-pub struct NanoGgufSet<'a> {
+/// A complete target or sidecar directory, from GGUF members or from the original
+/// release. Only whole-file reads supply the per-tensor digests. The caller
+/// retains the original files and owns cleanup.
+pub struct NanoTargetSource<'a> {
     length: u64,
     digest: ContentHash,
-    members: Vec<(u64, [u8; 32])>,
-    inputs: Vec<(&'a File, u64)>,
+    origin: NemoChonkMetadata,
+    inputs: Inputs<'a>,
     entries: BTreeMap<&'a str, NanoTensorSource<'a>>,
+}
+
+/// The retained files: GGUF members with their lengths, or a release's shards.
+enum Inputs<'a> {
+    Members(Vec<(&'a File, u64)>),
+    Release(&'a ReleaseFiles),
+}
+
+impl Inputs<'_> {
+    fn check_lengths(&self) -> Result<(), String> {
+        match self {
+            Self::Members(members) => members
+                .iter()
+                .try_for_each(|(input, length)| check_length(input, *length)),
+            Self::Release(files) => files.check_lengths().map_err(|e| e.to_string()),
+        }
+    }
+
+    fn read(&self, member: usize, offset: u64, data: &mut [u8]) -> Result<(), String> {
+        match self {
+            Self::Members(members) => {
+                let (input, _) = members.get(member).ok_or("missing Nano member")?;
+                input.read_exact_at(data, offset)
+            }
+            Self::Release(files) => files.read_exact_at(data, offset),
+        }
+        .map_err(|e| e.to_string())
+    }
 }
 
 /// The two offsets name the same bytes. Only the local one is a seek offset.
@@ -535,7 +574,7 @@ pub struct NanoTensorSource<'a> {
     leaves: &'a [ChunkDigest],
 }
 
-impl<'a> NanoGgufSet<'a> {
+impl<'a> NanoTargetSource<'a> {
     pub fn from_files(role: &str, owners: &'a mut [GgufReadReady<File>]) -> Result<Self, String> {
         if !(1..=2).contains(&owners.len()) {
             return Err("unexpected member count".into());
@@ -617,20 +656,59 @@ impl<'a> NanoGgufSet<'a> {
                 .map_err(|e| e.to_string())?,
                 digest,
             ),
-            members: descriptors,
-            inputs,
+            origin: NemoChonkMetadata::Gguf(descriptors),
+            inputs: Inputs::Members(inputs),
             entries,
         })
     }
 
-    /// The domain is gguf-artifact/1 for one member and gguf-set/1 for two.
+    /// The target of an admitted release. Its tensors lie in the release's
+    /// stream, whose offsets are both the local and the aggregate ones.
+    pub(crate) fn from_release(
+        document: &'a crate::GgufDocument,
+        files: &'a ReleaseFiles,
+    ) -> Result<Self, String> {
+        let release = files.nano().ok_or("the release was not admitted as Nano")?;
+        validate_nemochonk_directory("target", &[document])?;
+        let identity = release.identity().map_err(|e| e.to_string())?;
+        let own = (document.file_len(), document.digest());
+        if own != (identity.length, *identity.identity.digest()) {
+            return Err("the document is not the release's".into());
+        }
+        let mut entries = BTreeMap::new();
+        for (index, tensor) in document.tensors().iter().enumerate() {
+            let entry = NanoTensorSource {
+                tensor,
+                member: 0,
+                local: tensor.relative_offset,
+                global: tensor.relative_offset,
+                digest: document
+                    .tensor_digest(index)
+                    .ok_or("missing tensor digest")?,
+                leaves: document
+                    .tensor_leaves(index)
+                    .ok_or("missing tensor leaves")?,
+            };
+            entries.insert(tensor.name.as_str(), entry);
+        }
+        Ok(Self {
+            length: identity.length,
+            digest: identity.identity,
+            origin: NemoChonkMetadata::Release(release.clone()),
+            inputs: Inputs::Release(files),
+            entries,
+        })
+    }
+
+    /// The domain is gguf-artifact for one member, gguf-set for two and
+    /// nemochonk-release for the original release.
     pub fn identity(&self) -> (u64, &ContentHash) {
         (self.length, &self.digest)
     }
 
-    /// Original lengths and file digests, in authenticated member order.
-    pub fn members(&self) -> &[(u64, [u8; 32])] {
-        &self.members
+    /// The authenticated files, as the resident metadata carries them.
+    pub fn origin(&self) -> &NemoChonkMetadata {
+        &self.origin
     }
 
     pub fn tensors(&self) -> impl ExactSizeIterator<Item = &NanoTensorSource<'a>> {
@@ -674,14 +752,8 @@ impl<'a> NanoGgufSet<'a> {
         let buffer = scratch
             .get_mut(..LEAF_BYTES)
             .ok_or("Nano requires a one-MiB leaf buffer")?;
-        for (input, length) in &self.inputs {
-            check_length(input, *length)?;
-        }
+        self.inputs.check_lengths()?;
         for entry in self.entries.values() {
-            let (input, _) = self
-                .inputs
-                .get_mut(entry.member)
-                .ok_or("missing Nano member")?;
             if cancelled() {
                 return Err("Nano upload cancelled".into());
             }
@@ -700,9 +772,7 @@ impl<'a> NanoGgufSet<'a> {
                     return Err("Nano upload cancelled".into());
                 }
                 let data = &mut buffer[..take];
-                input
-                    .read_exact_at(data, entry.local + offset)
-                    .map_err(|e| e.to_string())?;
+                self.inputs.read(entry.member, entry.local + offset, data)?;
                 if <[u8; 32]>::from(Sha256::digest(&*data)) != *expected {
                     return Err("Nano upload source changed".into());
                 }
@@ -716,9 +786,7 @@ impl<'a> NanoGgufSet<'a> {
                 return Err("incomplete Nano leaf sequence".into());
             }
         }
-        for (input, length) in &self.inputs {
-            check_length(input, *length)?;
-        }
+        self.inputs.check_lengths()?;
         if cancelled() {
             return Err("Nano upload cancelled".into());
         }
@@ -766,16 +834,16 @@ impl<'a> NanoTensorSource<'a> {
 fn retained_member_length_must_still_match() {
     let file = File::open(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")).unwrap();
     let len = file.metadata().unwrap().len();
-    let mut set = NanoGgufSet {
-        members: vec![(len, [0; 32])],
+    let mut set = NanoTargetSource {
+        origin: NemoChonkMetadata::Gguf(vec![(len, [0; 32])]),
         length: len,
         digest: ContentHash::new(SchemaId::of_source("gguf-artifact").unwrap(), [0; 32]),
-        inputs: vec![(&file, len)],
+        inputs: Inputs::Members(vec![(&file, len)]),
         entries: BTreeMap::new(),
     };
     set.verify_all(&mut vec![0; LEAF_BYTES]).unwrap();
     for wrong in [len - 1, len + 1] {
-        set.inputs[0].1 = wrong;
+        set.inputs = Inputs::Members(vec![(&file, wrong)]);
         let why = set.verify_all(&mut vec![0; LEAF_BYTES]).unwrap_err();
         assert_eq!(why, "member length changed");
     }
@@ -824,11 +892,11 @@ fn virtual_binding_requires_the_exact_tensor_and_original_digest() {
         digest: source_tree_digest(4, &leaves).unwrap(),
         leaves: &leaves,
     };
-    let set = NanoGgufSet {
-        members: vec![(6, [1; 32]), (6, [2; 32])],
+    let set = NanoTargetSource {
+        origin: NemoChonkMetadata::Gguf(vec![(6, [1; 32]), (6, [2; 32])]),
         length: 12,
         digest: ContentHash::new(SchemaId::of_source("gguf-set").unwrap(), [7; 32]),
-        inputs: Vec::new(),
+        inputs: Inputs::Members(Vec::new()),
         entries: BTreeMap::from([("x", entry)]),
     };
     let id = set.identity();
@@ -904,11 +972,11 @@ fn upload_rechecks_the_bytes_and_stops_before_a_changed_second_leaf() {
     };
     let first = File::open(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")).unwrap();
     let first_len = first.metadata().unwrap().len();
-    let mut set = NanoGgufSet {
-        members: vec![(first_len, [1; 32]), (len + 4, [2; 32])],
+    let mut set = NanoTargetSource {
+        origin: NemoChonkMetadata::Gguf(vec![(first_len, [1; 32]), (len + 4, [2; 32])]),
         length: first_len + len + 4,
         digest: ContentHash::new(SchemaId::of_source("gguf-set").unwrap(), [7; 32]),
-        inputs: vec![(&first, first_len), (&input, len + 4)],
+        inputs: Inputs::Members(vec![(&first, first_len), (&input, len + 4)]),
         entries: BTreeMap::from([(
             "x",
             NanoTensorSource {

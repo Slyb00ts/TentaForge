@@ -8,7 +8,7 @@ use crate::{
     AddedTokens, DecodeOptions, EncodeOptions, SpecialTokenParsing, Tokenizer,
     TokenizerConstruction, TokenizerConstructionPurpose, TokenizerOpenInput, VocabularyLimits,
 };
-use tenta_model_formats::{GgufLimits, read_hf_json};
+use tenta_model_formats::{GgufLimits, read_hf_json, read_release_tokenizer, vocabulary_digest};
 
 #[test]
 #[ignore = "reads the Nano Preview GGUF vocabulary"]
@@ -25,7 +25,40 @@ fn tekken_ordinary_ids_match_the_upstream_byte_ranks() {
         "{:?}",
         source.refusal()
     );
+    answers_the_upstream_ids(source.tokenizer().unwrap());
+}
+
+/// The original release's `tekken.json` gives the ids its GGUF files give, the vocabulary they declare, and a chat
+/// format in place of a template.
+#[test]
+#[ignore = "reads the tokenizer of NemoChonk Nano's original release"]
+fn the_original_releases_tokenizer_is_the_files() {
+    let release = tenta_test_models::path("whole/release");
+    let document = read_release_tokenizer(std::path::Path::new(release)).unwrap();
+    let vocabulary = vocabulary_digest(&document).map(|byte| format!("{byte:02x}"));
+    // what `tenta-speculative` knows every file of the model by
+    assert_eq!(
+        vocabulary.concat(),
+        "2fc8d80c260b029acb031b49ba5c9d76eeb332476f0cee891ee7bb5fb41f5fa0"
+    );
+    let mut source = TokenizerConstruction::prepare(
+        document,
+        TokenizerConstructionPurpose::Tokenizer {
+            vocabulary_limits: VocabularyLimits::default(),
+        },
+    );
+    assert!(
+        Tokenizer::from_admitted_document(&mut source),
+        "{:?}",
+        source.refusal()
+    );
     let t = source.tokenizer().unwrap();
+    assert_eq!(t.contract().chat_format, "mistral-tekken-v15");
+    assert_eq!(t.contract().chat_template, "");
+    answers_the_upstream_ids(t);
+}
+
+fn answers_the_upstream_ids(t: &Tokenizer) {
     assert_eq!(t.token_count(), 262144);
     let options = EncodeOptions {
         special_tokens: SpecialTokenParsing::AsText,

@@ -6,7 +6,8 @@
 
 use std::{collections::BTreeMap, fs::File};
 use tenta_model_formats::{
-    GgufDocument, GgufLimits, GgufReadConstruction, GgufReadInput, GgufReadOutcome, NanoGgufSet,
+    GgufDocument, GgufLimits, GgufReadConstruction, GgufReadInput, GgufReadOutcome,
+    NanoTargetSource,
 };
 
 fn hex(bytes: [u8; 32]) -> String {
@@ -46,7 +47,7 @@ pub(super) fn check(args: &[String]) -> Result<(), String> {
         .iter()
         .map(|d| (d.file_len(), d.digest()))
         .collect::<Vec<_>>();
-    let mut set = NanoGgufSet::from_files(role, &mut owners)?;
+    let mut set = NanoTargetSource::from_files(role, &mut owners)?;
     set.verify_all(&mut vec![0; 1 << 20])?;
     let (length, digest) = set.identity();
     let mut directory = BTreeMap::new();

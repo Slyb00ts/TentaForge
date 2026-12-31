@@ -120,6 +120,10 @@ pub use muse_glimmer::*;
 mod nemochonk;
 pub use nemochonk::*;
 /// NemoChonk Nano's vision tower's metadata version 15 (ADR-0016 amendment of 2026-12-23).
+#[path = "nemochonk_release.rs"]
+mod nemochonk_release;
+pub use nemochonk_release::*;
+
 #[path = "nemochonk_vision.rs"]
 mod nemochonk_vision;
 pub use nemochonk_vision::*;
@@ -316,6 +320,7 @@ impl ResidentMetadata {
             VOX_METADATA_VERSION => VOX_METADATA_DOMAIN,
             MUSE_GLIMMER_METADATA_VERSION => MUSE_GLIMMER_METADATA_DOMAIN,
             NEMOCHONK_METADATA_VERSION => NEMOCHONK_METADATA_DOMAIN,
+            NEMOCHONK_RELEASE_METADATA_VERSION => NEMOCHONK_RELEASE_METADATA_DOMAIN,
             NEMOCHONK_VISION_METADATA_VERSION => NEMOCHONK_VISION_METADATA_DOMAIN,
             2 => GEMMA_METADATA_DOMAIN,
             3 => SPEECH_METADATA_DOMAIN,
@@ -562,6 +567,13 @@ impl ResidentMetadata {
                 reader.take(1)?;
                 NEMOCHONK_VISION_METADATA_VERSION
             }
+            domain
+                if domain == RESIDENT_METADATA_DOMAIN
+                    && reader.bytes.get(reader.pos) == NEMOCHONK_RELEASE_METADATA_DOMAIN.last() =>
+            {
+                reader.take(1)?;
+                NEMOCHONK_RELEASE_METADATA_VERSION
+            }
             domain if domain == RESIDENT_METADATA_DOMAIN => 1,
             domain if domain == GEMMA_METADATA_DOMAIN => 2,
             domain if domain == SPEECH_METADATA_DOMAIN => 3,
@@ -674,8 +686,11 @@ impl ResidentMetadata {
         } else {
             None
         };
-        let nemochonk = if metadata_version == NEMOCHONK_METADATA_VERSION {
-            let block = NemoChonkMetadata::decode(&mut reader)?;
+        let nemochonk = if matches!(
+            metadata_version,
+            NEMOCHONK_METADATA_VERSION | NEMOCHONK_RELEASE_METADATA_VERSION
+        ) {
+            let block = NemoChonkMetadata::decode(&mut reader, metadata_version)?;
             recurrence
                 .as_mut()
                 .ok_or_else(|| refusal("missing Nano recurrence"))?
@@ -803,7 +818,10 @@ impl ResidentMetadata {
             return nemochonk::validate(self, context);
         }
         if self.nemochonk.is_some()
-            || self.metadata_version == NEMOCHONK_METADATA_VERSION
+            || matches!(
+                self.metadata_version,
+                NEMOCHONK_METADATA_VERSION | NEMOCHONK_RELEASE_METADATA_VERSION
+            )
             || self.shape.recurrence.is_some_and(|r| r.gdp.is_some())
         {
             return Err(refusal("periodic metadata cannot encode GDP"));
@@ -1037,8 +1055,13 @@ fn validate_external_context(
 ) -> ExecutionArtifactResult<()> {
     // A Whisper GGML file is not a GGUF: it is admitted under its own domain.
     let nano = profile == ResidentProfileKind::NemoChonkNano;
-    let source_domain = if nano && context.admitted_source.identity.domain().name() == "gguf-set" {
-        "gguf-set"
+    let admitted = context.admitted_source.identity.domain().name();
+    let nano_domains = ["gguf-set", NEMOCHONK_RELEASE_SOURCE];
+    let own = nano_domains
+        .into_iter()
+        .find(|own| nano && *own == admitted);
+    let source_domain = if let Some(own) = own {
+        own
     } else if profile == ResidentProfileKind::WhisperEncoderDecoder {
         WHISPER_SOURCE_DOMAIN
     } else if profile == ResidentProfileKind::PiperVits {

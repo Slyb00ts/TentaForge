@@ -8,7 +8,8 @@ use sha2::{Digest, Sha256};
 use std::fs::File;
 use tenta_core_types::{ContentHash, SchemaId};
 use tenta_model_formats::{
-    GgufDocument, GgufLimits, GgufReadConstruction, GgufReadInput, GgufReadOutcome, NanoGgufSet,
+    GgufDocument, GgufLimits, GgufReadConstruction, GgufReadInput, GgufReadOutcome,
+    NanoTargetSource,
 };
 use tenta_request_runtime::intake::PinnedVersions;
 
@@ -36,7 +37,7 @@ fn main() -> Result<(), String> {
         owners.push(owner);
     }
 
-    let mut set = NanoGgufSet::from_files("target", &mut owners)?;
+    let mut set = NanoTargetSource::from_files("target", &mut owners)?;
     let pin = |name: &str| {
         SchemaId::new(name, 1)
             .map(|id| ContentHash::new(id, *set.identity().1.digest()))
@@ -240,9 +241,12 @@ fn main() -> Result<(), String> {
     eprintln!(
         "writes={leaves} source_leaves={source_leaves} transferred={transferred} arenas={limits:?}"
     );
+    let members = match set.origin() {
+        tenta_execution_artifact::NemoChonkMetadata::Gguf(members) => members.len(),
+        tenta_execution_artifact::NemoChonkMetadata::Release(release) => release.files().len(),
+    };
     println!(
-        "members={} bytes={} tensors={} manifest_bytes={} manifest_sha256={}",
-        set.members().len(),
+        "members={members} bytes={} tensors={} manifest_bytes={} manifest_sha256={}",
         set.identity().0,
         set.tensors().len(),
         bytes.len(),

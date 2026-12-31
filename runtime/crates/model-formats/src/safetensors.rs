@@ -844,15 +844,22 @@ pub fn read_safetensors_directory(
     limits: SafetensorsLimits,
 ) -> Result<(u64, u64, Vec<SafetensorsTensor>), SafetensorsError> {
     let file = File::open(path).map_err(SafetensorsError::Io)?;
+    let (file_len, header, tensors) = read_retained_directory(&file, limits)?;
+    Ok((file_len, header.len() as u64, tensors))
+}
+
+/// [`read_safetensors_directory`] of a file the caller keeps open, at its first byte: its length, every byte before its
+/// data (the header with its length prefix) and its tensors.
+pub(crate) fn read_retained_directory(
+    mut file: &File,
+    limits: SafetensorsLimits,
+) -> Result<(u64, Vec<u8>, Vec<SafetensorsTensor>), SafetensorsError> {
     let file_len = file.metadata().map_err(SafetensorsError::Io)?.len();
     if file_len < HEADER_LENGTH_BYTES {
         return Err(SafetensorsError::Truncated);
     }
-    let mut reader = BufReader::new(file);
     let mut prefix = [0u8; 8];
-    reader
-        .read_exact(&mut prefix)
-        .map_err(SafetensorsError::Io)?;
+    file.read_exact(&mut prefix).map_err(SafetensorsError::Io)?;
     let header_len = u64::from_le_bytes(prefix);
     enforce_limit("header bytes", header_len, limits.header_bytes)?;
     let data_offset = HEADER_LENGTH_BYTES
@@ -865,13 +872,13 @@ pub fn read_safetensors_directory(
         });
     }
     let mut header =
-        vec![0u8; usize::try_from(header_len).map_err(|_| SafetensorsError::ArithmeticOverflow)?];
-    reader
-        .read_exact(&mut header)
-        .map_err(SafetensorsError::Io)?;
+        vec![0u8; usize::try_from(data_offset).map_err(|_| SafetensorsError::ArithmeticOverflow)?];
+    let (length, body) = header.split_at_mut(prefix.len());
+    length.copy_from_slice(&prefix);
+    file.read_exact(body).map_err(SafetensorsError::Io)?;
     let mut budget = SafetensorsBudget::single_file(limits)?;
     let value =
-        json::read_json(&header, json_limits(limits)?, &mut budget.json).map_err(json_error)?;
+        json::read_json(body, json_limits(limits)?, &mut budget.json).map_err(json_error)?;
     let JsonValue::Object(members) = value else {
         return Err(json_error(json::JsonError::NotAnObject));
     };
@@ -881,7 +888,7 @@ pub fn read_safetensors_directory(
             "tensor extents do not cover data",
         ));
     }
-    Ok((file_len, data_offset, tensors))
+    Ok((file_len, header, tensors))
 }
 
 /// **An index and its member files, read from disk**: the same association as

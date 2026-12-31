@@ -42,6 +42,10 @@
 //! **Towers.** A release of a model with towers (Gemma 4's vision and audio encoders) is served as its text model:
 //! the towers' tensors are named and set aside, never read.
 //!
+//! **NemoChonk Nano's original release** has no `config.json`: `params.json`, `tekken.json` and
+//! `consolidated.safetensors.index.json` make a directory a candidate, and it has an identity of its own
+//! ([`nemochonk`]'s documentation).
+//!
 //! **Families.** Gemma 4 (`gemma4_text`), as released in 16 bits, by MLX or by Quark; Qwen4 MoE (`qwen4_moe_text`,
 //! profile kind 14), as released in 16 bits or by MLX ([`qwen4`]'s documentation); VoxCPM2 (`"architecture":
 //! "voxcpm2"`, ADR-0071), as released by MLX ([`voxcpm2`]'s documentation). Another family's configuration is refused by
@@ -53,7 +57,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use sha2::{Digest, Sha256};
-use tenta_execution_artifact::{ChunkDigest, chunk_leaves, leaf_threads, source_tree_digest};
+use tenta_execution_artifact::{
+    ChunkDigest, NanoRelease, chunk_leaves, leaf_threads, source_tree_digest,
+};
 
 use crate::gguf::{
     GgufDocument, GgufHeader, MetadataArray, MetadataEntry, MetadataValue, QuantizationType,
@@ -222,14 +228,28 @@ fn refused(reason: impl Into<String>) -> ReleaseError {
     ReleaseError::Refused(reason.into())
 }
 
-/// **Whether a path names a release directory**: a directory holding a `config.json`.
+/// **Whether a path names a release directory**: a directory holding a `config.json`, or NemoChonk Nano's three files
+/// beside its shards.
 #[must_use]
 pub fn is_release_directory(path: &Path) -> bool {
-    path.is_dir() && path.join("config.json").is_file()
+    path.is_dir() && holds_a_release(path).unwrap_or(false)
+}
+
+/// Whether a directory holds a release's configuration; only a file that is not there answers no.
+pub(crate) fn holds_a_release(directory: &Path) -> io::Result<bool> {
+    Ok(holds_file(directory, "config.json")? || nemochonk::is_candidate(directory)?)
+}
+
+fn holds_file(directory: &Path, name: &str) -> io::Result<bool> {
+    match directory.join(name).metadata() {
+        Ok(metadata) => Ok(metadata.is_file()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 /// Where one segment of the virtual stream reads from.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum Backing {
     /// A range of a shard: the shard's index and the range's first byte in the file.
     Shard { shard: usize, offset: u64 },
@@ -245,6 +265,17 @@ enum Backing {
     /// **Ranges of shards read back to back as one tensor**: each piece's shard, first byte and length (a release's
     /// n-gram table stored as row shards, read as the one table it is; no byte moved or changed).
     Joined(Vec<(usize, u64, u64)>),
+    /// **F32 values computed from the BF16 numbers of these ranges**, read back to back (NemoChonk Nano's release).
+    Values {
+        rule: nemochonk_values::Rule,
+        pieces: Vec<(usize, u64, u64)>,
+    },
+}
+
+/// What a segment's shard ranges are read from: the files, or the source tensors an admission holds in memory.
+trait ShardBytes {
+    /// `destination.len()` bytes of shard `shard` from `offset`.
+    fn shard_read(&self, shard: usize, destination: &mut [u8], offset: u64) -> io::Result<()>;
 }
 
 /// **A release's four-bit block kind**: Quark's MXFP4 (a block of 32 under one E8M0 scale) or ModelOpt's NVFP4 (a
@@ -372,7 +403,7 @@ pub fn ggml_nvfp4_blocks(codes: &[u8], scales: &[u8], out: &mut Vec<u8>) -> Resu
     Ok(())
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Segment {
     start: u64,
     length: u64,
@@ -393,6 +424,8 @@ pub struct ReleaseFiles {
     shards: Vec<Shard>,
     segments: Vec<Segment>,
     total: u64,
+    /// The files and the directory [`read_release`] admitted, of NemoChonk Nano's original release.
+    nano: Option<NanoRelease>,
 }
 
 /// **A stretch of a stream that lies in a file as it is**: the stream's bytes `start .. start + length` are the bytes of
@@ -438,10 +471,21 @@ impl ReleaseFiles {
                         start += length;
                     }
                 }
-                Backing::Bytes(_) | Backing::FourBit { .. } => {}
+                Backing::Bytes(_) | Backing::FourBit { .. } | Backing::Values { .. } => {}
             }
         }
         stretches
+    }
+
+    /// **The admitted files of NemoChonk Nano's original release**; none for another release or one that was only opened.
+    #[must_use]
+    pub const fn nano(&self) -> Option<&NanoRelease> {
+        self.nano.as_ref()
+    }
+
+    /// Holds every shard to the length it had when it was opened.
+    pub(crate) fn check_lengths(&self) -> io::Result<()> {
+        self.shards.iter().try_for_each(Shard::check_length)
     }
 
     /// The virtual stream's length.
@@ -484,26 +528,7 @@ impl ReleaseFiles {
                     let target = rest
                         .get_mut(..count)
                         .ok_or_else(|| io::Error::other("a read past its buffer"))?;
-                    match &segment.backing {
-                        Backing::Shard { shard, offset } => {
-                            self.shard_read(*shard, target, offset + within)?;
-                        }
-                        Backing::FourBit {
-                            kind,
-                            codes,
-                            scales,
-                        } => {
-                            self.four_bit_read(*kind, *codes, *scales, target, within)?;
-                        }
-                        Backing::Joined(pieces) => self.joined_read(pieces, target, within)?,
-                        Backing::Bytes(bytes) => {
-                            let from = usize::try_from(within)
-                                .map_err(|_| io::Error::other("a derived segment too long"))?;
-                            target.copy_from_slice(bytes.get(from..from + count).ok_or_else(
-                                || io::Error::other("a derived segment shorter than declared"),
-                            )?);
-                        }
-                    }
+                    backing_read(self, &segment.backing, target, within)?;
                     count
                 }
                 next => {
@@ -529,58 +554,33 @@ impl tenta_ngram::PositionalRead for ReleaseFiles {
     }
 }
 
-impl ReleaseFiles {
-    /// `destination.len()` bytes of shard `shard` from `offset`, the shard's length held to the one it had when read.
+impl Shard {
+    fn check_length(&self) -> io::Result<()> {
+        let now = self.file.metadata()?.len();
+        if now != self.length {
+            return Err(io::Error::other(format!(
+                "{} is {now} bytes, {} when the release was read",
+                self.path.display(),
+                self.length
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl ShardBytes for ReleaseFiles {
+    /// The shard's length held to the one it had when read.
     fn shard_read(&self, shard: usize, destination: &mut [u8], offset: u64) -> io::Result<()> {
         let shard = self
             .shards
             .get(shard)
             .ok_or_else(|| io::Error::other("a segment names no shard"))?;
-        let now = shard.file.metadata()?.len();
-        if now != shard.length {
-            return Err(io::Error::other(format!(
-                "{} is {now} bytes, {} when the release was read",
-                shard.path.display(),
-                shard.length
-            )));
-        }
+        shard.check_length()?;
         shard.file.read_exact_at(destination, offset)
     }
+}
 
-    /// **Bytes `within ..` of a joined tensor** ([`Backing::Joined`]): each piece the read reaches, read where it lies.
-    fn joined_read(
-        &self,
-        pieces: &[(usize, u64, u64)],
-        destination: &mut [u8],
-        within: u64,
-    ) -> io::Result<()> {
-        let (mut start, mut written) = (0_u64, 0_usize);
-        for (shard, offset, length) in pieces {
-            let at = within + written as u64;
-            if written == destination.len() {
-                break;
-            }
-            if at < start + length {
-                let skip = at - start;
-                let count =
-                    usize::try_from((length - skip).min((destination.len() - written) as u64))
-                        .map_err(|_| io::Error::other("a joined read past the address space"))?;
-                self.shard_read(
-                    *shard,
-                    &mut destination[written..written + count],
-                    offset + skip,
-                )?;
-                written += count;
-            }
-            start += length;
-        }
-        if written == destination.len() {
-            Ok(())
-        } else {
-            Err(io::Error::other("a joined read past its pieces"))
-        }
-    }
-
+impl ReleaseFiles {
     /// **An independent reader of the same stream**: each shard opened anew from its descriptor, its admitted length
     /// still held at every read (a reader on threads of its own: a routed-stream model's n-gram table, ABI 78).
     ///
@@ -600,87 +600,167 @@ impl ReleaseFiles {
                     })
                 })
                 .collect::<io::Result<_>>()?,
-            segments: self
-                .segments
-                .iter()
-                .map(|segment| Segment {
-                    start: segment.start,
-                    length: segment.length,
-                    backing: match &segment.backing {
-                        Backing::Shard { shard, offset } => Backing::Shard {
-                            shard: *shard,
-                            offset: *offset,
-                        },
-                        Backing::Bytes(bytes) => Backing::Bytes(bytes.clone()),
-                        Backing::FourBit {
-                            kind,
-                            codes,
-                            scales,
-                        } => Backing::FourBit {
-                            kind: *kind,
-                            codes: *codes,
-                            scales: *scales,
-                        },
-                        Backing::Joined(pieces) => Backing::Joined(pieces.clone()),
-                    },
-                })
-                .collect(),
+            segments: self.segments.clone(),
             total: self.total,
+            nano: self.nano.clone(),
         })
     }
+}
 
-    /// **Bytes `within ..` of a four-bit matrix's ggml blocks** ([`Backing::FourBit`]): the blocks they fall in read
-    /// from the codes and the scales, [`FOUR_BIT_BLOCKS_A_READ`] at a time, re-laid, and the asked bytes copied out.
-    fn four_bit_read(
-        &self,
-        kind: FourBit,
-        (codes_shard, codes_at): (usize, u64),
-        (scales_shard, scales_at): (usize, u64),
-        destination: &mut [u8],
-        within: u64,
-    ) -> io::Result<()> {
-        let block_bytes = kind.block_bytes();
-        let code_bytes = kind.block_elements() / 2;
-        let scale_bytes = kind.block_elements() / kind.group_elements();
-        let end = within + destination.len() as u64;
-        let mut block = within / block_bytes;
-        let (mut codes, mut scales, mut blocks) = (Vec::new(), Vec::new(), Vec::new());
-        while block * block_bytes < end {
-            let count = (end.div_ceil(block_bytes) - block).min(FOUR_BIT_BLOCKS_A_READ);
-            let count_usize = usize::try_from(count)
-                .map_err(|_| io::Error::other("a four-bit read past the address space"))?;
-            let at = |bytes: u64| usize::try_from(bytes).map_err(io::Error::other);
-            codes.resize(at(count * code_bytes)?, 0);
-            scales.resize(at(count * scale_bytes)?, 0);
-            self.shard_read(codes_shard, &mut codes, codes_at + block * code_bytes)?;
-            self.shard_read(scales_shard, &mut scales, scales_at + block * scale_bytes)?;
-            match kind {
-                FourBit::Mxfp4 => {
-                    blocks.resize(count_usize * MXFP4_BLOCK_BYTES as usize, 0);
-                    quark_mxfp4_blocks(&codes, &scales, &mut blocks);
-                }
-                FourBit::Nvfp4 => {
-                    blocks.clear();
-                    ggml_nvfp4_blocks(&codes, &scales, &mut blocks).map_err(io::Error::other)?;
-                }
-            }
-            // the part of these blocks the read asks for, and where it lands
-            let first = block * block_bytes;
-            let from = within.max(first);
-            let to = end.min(first + count * block_bytes);
-            let source = blocks
-                .get(at(from - first)?..)
-                .and_then(|rest| rest.get(..usize::try_from(to - from).ok()?))
-                .ok_or_else(|| io::Error::other("a four-bit read past its blocks"))?;
-            destination
-                .get_mut(at(from - within)?..)
-                .and_then(|rest| rest.get_mut(..source.len()))
-                .ok_or_else(|| io::Error::other("a four-bit read past its buffer"))?
-                .copy_from_slice(source);
-            block += count;
+/// Bytes `within ..` of a segment, its shard ranges read from `source`.
+fn backing_read(
+    source: &impl ShardBytes,
+    backing: &Backing,
+    destination: &mut [u8],
+    within: u64,
+) -> io::Result<()> {
+    match backing {
+        Backing::Shard { shard, offset } => source.shard_read(*shard, destination, offset + within),
+        Backing::FourBit {
+            kind,
+            codes,
+            scales,
+        } => four_bit_read(source, *kind, *codes, *scales, destination, within),
+        Backing::Joined(pieces) => joined_read(source, pieces, destination, within),
+        Backing::Values { rule, pieces } => values_read(source, *rule, pieces, destination, within),
+        Backing::Bytes(bytes) => {
+            let from = usize::try_from(within)
+                .map_err(|_| io::Error::other("a derived segment too long"))?;
+            let held = bytes
+                .get(from..)
+                .and_then(|rest| rest.get(..destination.len()))
+                .ok_or_else(|| io::Error::other("a derived segment shorter than declared"))?;
+            destination.copy_from_slice(held);
+            Ok(())
         }
-        Ok(())
     }
+}
+
+/// **Bytes `within ..` of computed values** ([`Backing::Values`]): only the numbers they come from are read. The retention's
+/// are the diagonal of a square matrix, zero elsewhere.
+fn values_read(
+    source: &impl ShardBytes,
+    rule: nemochonk_values::Rule,
+    pieces: &[(usize, u64, u64)],
+    destination: &mut [u8],
+    within: u64,
+) -> io::Result<()> {
+    let refused =
+        || io::Error::other("a stored number, or the value derived from it, is not finite");
+    let stored = pieces.iter().map(|piece| piece.2).sum::<u64>() / 2;
+    let square = rule == nemochonk_values::Rule::Retention;
+    let end = within + destination.len() as u64;
+    let (first, last) = if square {
+        (0, stored)
+    } else {
+        (within / 4, end.div_ceil(4))
+    };
+    let count = usize::try_from(last - first).map_err(io::Error::other)?;
+    let mut numbers = vec![0_u8; count * 2];
+    joined_read(source, pieces, &mut numbers, first * 2)?;
+    let mut values = Vec::with_capacity(count * 4);
+    for (at, number) in numbers.as_chunks::<2>().0.iter().enumerate() {
+        let value = rule
+            .value(u16::from_le_bytes(*number))
+            .ok_or_else(refused)?;
+        if square {
+            values.resize(at * (count + 1) * 4, 0);
+        }
+        values.extend_from_slice(&value.to_le_bytes());
+    }
+    let from =
+        usize::try_from(within - if square { 0 } else { first * 4 }).map_err(io::Error::other)?;
+    let held = values
+        .get(from..)
+        .and_then(|rest| rest.get(..destination.len()));
+    destination.copy_from_slice(held.ok_or_else(|| io::Error::other("a read past the values"))?);
+    Ok(())
+}
+
+/// **Bytes `within ..` of a joined tensor** ([`Backing::Joined`]): each piece the read reaches, read where it lies.
+fn joined_read(
+    source: &impl ShardBytes,
+    pieces: &[(usize, u64, u64)],
+    destination: &mut [u8],
+    within: u64,
+) -> io::Result<()> {
+    let (mut start, mut written) = (0_u64, 0_usize);
+    for (shard, offset, length) in pieces {
+        let at = within + written as u64;
+        if written == destination.len() {
+            break;
+        }
+        if at < start + length {
+            let skip = at - start;
+            let count = usize::try_from((length - skip).min((destination.len() - written) as u64))
+                .map_err(|_| io::Error::other("a joined read past the address space"))?;
+            source.shard_read(
+                *shard,
+                &mut destination[written..written + count],
+                offset + skip,
+            )?;
+            written += count;
+        }
+        start += length;
+    }
+    if written == destination.len() {
+        Ok(())
+    } else {
+        Err(io::Error::other("a joined read past its pieces"))
+    }
+}
+
+/// **Bytes `within ..` of a four-bit matrix's ggml blocks** ([`Backing::FourBit`]): the blocks they fall in read
+/// from the codes and the scales, [`FOUR_BIT_BLOCKS_A_READ`] at a time, re-laid, and the asked bytes copied out.
+fn four_bit_read(
+    source: &impl ShardBytes,
+    kind: FourBit,
+    (codes_shard, codes_at): (usize, u64),
+    (scales_shard, scales_at): (usize, u64),
+    destination: &mut [u8],
+    within: u64,
+) -> io::Result<()> {
+    let block_bytes = kind.block_bytes();
+    let code_bytes = kind.block_elements() / 2;
+    let scale_bytes = kind.block_elements() / kind.group_elements();
+    let end = within + destination.len() as u64;
+    let mut block = within / block_bytes;
+    let (mut codes, mut scales, mut blocks) = (Vec::new(), Vec::new(), Vec::new());
+    while block * block_bytes < end {
+        let count = (end.div_ceil(block_bytes) - block).min(FOUR_BIT_BLOCKS_A_READ);
+        let count_usize = usize::try_from(count)
+            .map_err(|_| io::Error::other("a four-bit read past the address space"))?;
+        let at = |bytes: u64| usize::try_from(bytes).map_err(io::Error::other);
+        codes.resize(at(count * code_bytes)?, 0);
+        scales.resize(at(count * scale_bytes)?, 0);
+        source.shard_read(codes_shard, &mut codes, codes_at + block * code_bytes)?;
+        source.shard_read(scales_shard, &mut scales, scales_at + block * scale_bytes)?;
+        match kind {
+            FourBit::Mxfp4 => {
+                blocks.resize(count_usize * MXFP4_BLOCK_BYTES as usize, 0);
+                quark_mxfp4_blocks(&codes, &scales, &mut blocks);
+            }
+            FourBit::Nvfp4 => {
+                blocks.clear();
+                ggml_nvfp4_blocks(&codes, &scales, &mut blocks).map_err(io::Error::other)?;
+            }
+        }
+        // the part of these blocks the read asks for, and where it lands
+        let first = block * block_bytes;
+        let from = within.max(first);
+        let to = end.min(first + count * block_bytes);
+        let relaid = blocks
+            .get(at(from - first)?..)
+            .and_then(|rest| rest.get(..usize::try_from(to - from).ok()?))
+            .ok_or_else(|| io::Error::other("a four-bit read past its blocks"))?;
+        destination
+            .get_mut(at(from - within)?..)
+            .and_then(|rest| rest.get_mut(..relaid.len()))
+            .ok_or_else(|| io::Error::other("a four-bit read past its buffer"))?
+            .copy_from_slice(relaid);
+        block += count;
+    }
+    Ok(())
 }
 
 /// The most bytes of a model card the door reads for its front matter.
@@ -1482,6 +1562,9 @@ fn shard_names(directory: &Path) -> Result<Vec<(String, Vec<String>)>, ReleaseEr
 ///
 /// The first file that cannot be read, or the first thing the door does not read, by name.
 pub fn read_release(directory: &Path) -> Result<(GgufDocument, ReleaseFiles), ReleaseError> {
+    if nemochonk::is_release(directory)? {
+        return nemochonk::read(directory);
+    }
     let parts = release_parts(directory)?;
     let ReleaseParts {
         sources,
@@ -1518,14 +1601,25 @@ pub fn read_release(directory: &Path) -> Result<(GgufDocument, ReleaseFiles), Re
 }
 
 /// **A release directory's tokenizer alone**, as the document [`read_release`] gives it holds it: the keys the
-/// tiktoken road reads from `tiktoken.model`, `tokenizer_config.json` and `config.json`'s `vocab_size`, no tensor and
-/// no shard read; the digest is SHA-256 over the files it read. For a check of the vocabulary that needs no weight
+/// tiktoken road reads from `tiktoken.model`, `tokenizer_config.json` and `config.json`'s `vocab_size`, or those of
+/// NemoChonk Nano's `tekken.json`, no tensor and no shard read; the digest is SHA-256 over the files it read. For a check of the vocabulary that needs no weight
 /// (the tokenizer's differential tests against the release's own encoder).
 ///
 /// # Errors
 ///
 /// A directory with no rank file, and every refusal of the tiktoken road.
 pub fn read_release_tokenizer(directory: &Path) -> Result<GgufDocument, ReleaseError> {
+    if nemochonk::is_release(directory)? {
+        let (metadata, bytes) = nemochonk::tokenizer(directory)?;
+        return Ok(GgufDocument::of_release(
+            0,
+            Sha256::digest(&bytes).into(),
+            (Vec::new(), Vec::new()),
+            metadata.entries,
+            metadata.arrays,
+            Vec::new(),
+        ));
+    }
     let config_bytes = read_file(directory, "config.json")?;
     let config = json_of(&config_bytes, "config.json")?;
     let config = object(&config, "config.json")?;
@@ -1578,18 +1672,27 @@ pub fn read_release_header(directory: &Path) -> Result<GgufHeader, ReleaseError>
 ///
 /// As [`read_release`], but for the hashing it does not do.
 pub fn open_release(directory: &Path) -> Result<(GgufHeader, ReleaseFiles), ReleaseError> {
+    if nemochonk::is_release(directory)? {
+        return nemochonk::open(directory);
+    }
     let parts = release_parts(directory)?;
-    Ok((
-        GgufHeader {
-            version: 3,
-            file_len: parts.files.total,
-            data_offset: 0,
-            metadata: parts.metadata.entries,
-            arrays: parts.metadata.arrays,
-            tensors: parts.tensors,
-        },
-        parts.files,
-    ))
+    let header = header_of(parts.metadata, parts.tensors, &parts.files);
+    Ok((header, parts.files))
+}
+
+fn header_of(
+    metadata: Metadata,
+    tensors: Vec<TensorDescriptor>,
+    files: &ReleaseFiles,
+) -> GgufHeader {
+    GgufHeader {
+        version: 3,
+        file_len: files.total,
+        data_offset: 0,
+        metadata: metadata.entries,
+        arrays: metadata.arrays,
+        tensors,
+    }
 }
 
 /// What a release directory holds before any tensor is hashed.
@@ -1876,6 +1979,7 @@ fn lay_out(mut placed: Vec<Placed>, shards: Vec<Shard>) -> (Vec<TensorDescriptor
             shards,
             segments,
             total: at,
+            nano: None,
         },
     )
 }
@@ -2274,6 +2378,10 @@ fn hash_tensors(
     Ok((digests, leaves))
 }
 
+#[path = "release_nemochonk.rs"]
+mod nemochonk;
+#[path = "release_nemochonk_values.rs"]
+mod nemochonk_values;
 #[path = "release_qwen4.rs"]
 mod qwen4;
 #[path = "release_tiktoken.rs"]
@@ -2745,6 +2853,7 @@ mod quark_tests {
                 },
             }],
             total: want.len() as u64,
+            nano: None,
         };
         for split in [0, 1, 35, 36, 37, 71, want.len() - 1] {
             let mut got = vec![0_u8; want.len() - split];

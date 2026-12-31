@@ -698,20 +698,18 @@ impl AdmittedModel {
         )
     }
 
-    /// The complete content identity of the admitted GGUF source.
+    /// The complete content identity of the admitted source.
     ///
-    /// This is the retained document's hash under the shared `gguf-artifact`/2 domain. It is a
+    /// This is the retained document's hash under its source's domain: `gguf-artifact`/2, `gguf-set`/2 for a split
+    /// Nano or `nemochonk-release`/1 for its original release. It is a
     /// source identity only; snapshot, binding-schema and publication identities are supplied by
     /// their respective owners in a later integration step.
     pub fn source_artifact_hash(&self) -> ServingResult<ContentHash> {
-        let domain = SchemaId::of_source(if self.source().is_nano_pair() {
-            "gguf-set"
-        } else {
-            "gguf-artifact"
-        })
-        .map_err(|error| ServingRefusal::ModelAdmissionRefused {
-            subject: "GGUF artifact identity schema",
-            reason: error.to_string(),
+        let domain = SchemaId::of_source(self.source().source_domain()).map_err(|error| {
+            ServingRefusal::ModelAdmissionRefused {
+                subject: "source artifact identity schema",
+                reason: error.to_string(),
+            }
         })?;
         Ok(ContentHash::new(domain, self.source().digest()))
     }
@@ -1781,7 +1779,7 @@ impl NanoRankUpload<'_> {
     /// consumer requires zero padding.
     pub fn upload(
         &self,
-        set: &mut tenta_model_formats::NanoGgufSet<'_>,
+        set: &mut tenta_model_formats::NanoTargetSource<'_>,
         scratch: &mut [u8],
         mut cancelled: impl FnMut() -> bool,
         mut put: impl FnMut(usize, u64, &[u8]) -> Result<(), String>,
@@ -1854,7 +1852,7 @@ impl NanoPreparedTarget {
     /// above are supplied separately from tensor uploads.
     pub fn upload(
         &self,
-        set: &mut tenta_model_formats::NanoGgufSet<'_>,
+        set: &mut tenta_model_formats::NanoTargetSource<'_>,
         scratch: &mut [u8],
         cancelled: impl FnMut() -> bool,
         mut put: impl FnMut(u32, u64, &[u8], &ContentHash) -> Result<(), String>,
@@ -1918,7 +1916,7 @@ impl NanoPreparedTarget {
 }
 
 fn check_nano_pins(
-    set: &tenta_model_formats::NanoGgufSet<'_>,
+    set: &tenta_model_formats::NanoTargetSource<'_>,
     pins: &PinnedVersions,
 ) -> ServingResult<()> {
     let (_, source) = set.identity();
@@ -1937,13 +1935,12 @@ fn check_nano_pins(
 
 /// Prepare a bound Nano target without publishing it to any backend.
 pub fn prepare_nano_target(
-    set: &mut tenta_model_formats::NanoGgufSet<'_>,
+    set: &mut tenta_model_formats::NanoTargetSource<'_>,
     pins: &PinnedVersions,
 ) -> ServingResult<NanoPreparedTarget> {
     use tenta_execution_artifact::{
         BindingSchemaExpectation, ExecutionManifest, NEMOCHONK_BINDING_ID, NanoSourceSpan,
-        NemoChonkMetadata, ResidentMetadata, ResidentMetadataContext, nemochonk_manifest,
-        nemochonk_resident_metadata,
+        ResidentMetadata, ResidentMetadataContext, nemochonk_manifest, nemochonk_resident_metadata,
     };
     let shape = tenta_core_types::ModelShape::nemochonk_nano();
     validate_snapshot_shape(&shape)?;
@@ -1951,9 +1948,7 @@ pub fn prepare_nano_target(
     check_nano_pins(set, pins)?;
     let profile = resident_profile(ResidentProfileKind::NemoChonkNano)?;
     let snapshot = hash_snapshot(source, length, &profile, &shape, &hash_shape(&shape)?, pins)?;
-    let block = NemoChonkMetadata {
-        members: set.members().to_vec(),
-    };
+    let block = set.origin().clone();
     let admitted = block
         .identity()
         .map_err(|e| model_identity_refusal(e.to_string()))?;
@@ -4579,7 +4574,10 @@ fn nano_ordered_pair() {
     crate::template::ModelDeclaredTemplate::of(model).unwrap();
     let set = model.source().nano_target().unwrap();
     assert_eq!(set.identity().1, &identity);
-    let boundary = set.members()[0].0;
+    let tenta_execution_artifact::NemoChonkMetadata::Gguf(members) = set.origin() else {
+        panic!("two GGUF members");
+    };
+    let boundary = members[0].0;
     for offset in [0, boundary - 1, boundary] {
         assert!(model.read_into(offset, &mut [0; 2]).is_err());
     }
@@ -4612,6 +4610,70 @@ fn nano_ordered_pair() {
     );
     eprintln!(
         "pair boundary={boundary} first_end={last} second_start={first} weights={bytes} constants={constants} metadata={metadata} writes={}",
+        report.chunks
+    );
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "reads NemoChonk Nano's original release and verifies every transfer"]
+fn nano_original_release() {
+    use crate::producer::{ManifestProducer, OriginalModelProduction};
+    let path = Path::new(tenta_test_models::path("whole/release"));
+    let class = ModelClass::read(path).unwrap();
+    assert_eq!(class.kind, ResidentProfileKind::NemoChonkNano);
+    assert_eq!(class.bulk, QuantizationType::Mxfp4);
+    assert!(!class.release_cache_fp8 && !class.predicts);
+    let schema = ManifestProducer::decoder_binding_schema().unwrap();
+    let mut body = OriginalModelProduction::prepare(
+        crate::moe_artifact::RoutedEngine::Declared,
+        crate::products::ProductTable::of_backend(
+            crate::graph::AMD_REALIZATION_ID,
+            crate::producer::WeightBridges::NONE,
+        ),
+    );
+    assert!(
+        ManifestProducer::admit_and_produce(&mut body, path, &schema),
+        "{:?}",
+        body.refusal().map(|e| e.to_string())
+    );
+    let model = body.model().unwrap();
+    let identity = model.source_artifact_hash().unwrap();
+    assert_eq!(identity.domain().name(), "nemochonk-release");
+    assert_eq!(identity.domain().version(), 1);
+    assert_eq!(
+        model
+            .source_digest()
+            .map(|byte| format!("{byte:02x}"))
+            .concat(),
+        "3edadc5155e296bd5823bb41b4cdaa3a1965bebfcd586efc78f94c42042c411c"
+    );
+    assert_eq!(
+        model.declared_shape().unwrap(),
+        tenta_core_types::ModelShape::nemochonk_nano()
+    );
+    // a conversation is refused by the format's name, and no drafter's file is offered beside the release
+    let why = crate::template::ModelDeclaredTemplate::of(model).unwrap_err();
+    assert!(why.to_string().contains("mistral-tekken-v15"), "{why}");
+    let drafters = tenta_speculative::drafter::drafters_for(
+        tenta_speculative::drafter::CATALOGUE,
+        &model.draft_target(),
+    );
+    assert!(drafters.is_empty(), "{drafters:?}");
+
+    let set = model.source().nano_target().unwrap();
+    assert_eq!(set.identity().1, &identity);
+    let produced = body.produced().unwrap();
+    assert_eq!(produced.manifest().schedule_class, 7);
+    let ([metadata, bytes, constants], report) = receive_nano_target(model, produced);
+    assert_eq!(bytes, report.weight_bytes);
+    assert_eq!(metadata, produced.metadata().len() as u64);
+    assert_eq!(
+        bytes + constants,
+        set.tensors().map(|t| t.tensor().byte_len).sum::<u64>()
+    );
+    eprintln!(
+        "release weights={bytes} constants={constants} metadata={metadata} writes={}",
         report.chunks
     );
 }

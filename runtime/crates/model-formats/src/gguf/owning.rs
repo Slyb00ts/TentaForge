@@ -423,11 +423,7 @@ impl<R: Read> GgufReadConstruction<R> {
                 return Ok(super::nano_pair::names_two_members(&path.path)
                     .then(|| (path.path.clone(), self.limits, false)));
             }
-            let release = match path.path.join("config.json").metadata() {
-                Ok(metadata) => metadata.is_file(),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => false,
-                Err(e) => return Err(e),
-            };
+            let release = crate::release::holds_a_release(&path.path)?;
             Ok(Some((path.path.clone(), self.limits, release)))
         })();
         result.map_err(|cause| {

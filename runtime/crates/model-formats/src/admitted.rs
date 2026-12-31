@@ -234,15 +234,18 @@ pub struct FrozenPayloadSource<'owner> {
 }
 
 impl FrozenGguf {
-    /// Borrow the authenticated Nano directory and original handle for a verified transfer.
-    pub fn nano_target(&self) -> Result<crate::NanoGgufSet<'_>, String> {
+    /// Borrow the authenticated Nano directory and original handles for a verified transfer.
+    pub fn nano_target(&self) -> Result<crate::NanoTargetSource<'_>, String> {
         if let FrozenRead::Pair(pair, _) = &self.original.read {
             return pair.target();
         }
+        if let FrozenRead::Release { document, files } = &self.original.read {
+            return crate::NanoTargetSource::from_release(document, files);
+        }
         let FrozenRead::Path(read) = &self.original.read else {
-            return Err("expected a retained Nano GGUF".into());
+            return Err("expected a retained Nano source".into());
         };
-        crate::NanoGgufSet::from_retained("target", vec![(read.document(), read.file())])
+        crate::NanoTargetSource::from_retained("target", vec![(read.document(), read.file())])
     }
 }
 
@@ -811,11 +814,18 @@ impl FrozenGguf {
     pub const fn document(&self) -> &GgufDocument {
         self.original.read.document()
     }
-    /// Whether the model was admitted from a release directory rather than a GGUF file.
-    /// Only the original two-member owner has a set identity.
-    pub const fn is_nano_pair(&self) -> bool {
-        matches!(self.original.read, FrozenRead::Pair(..))
+    /// The domain of the source's content identity. Only the original two-member owner has a set's, and only NemoChonk
+    /// Nano's original release one of its own; every other release is identified as an artifact.
+    pub const fn source_domain(&self) -> &'static str {
+        match &self.original.read {
+            FrozenRead::Pair(..) => "gguf-set",
+            FrozenRead::Release { files, .. } if files.nano().is_some() => {
+                tenta_execution_artifact::NEMOCHONK_RELEASE_SOURCE
+            }
+            FrozenRead::Path(_) | FrozenRead::Release { .. } => "gguf-artifact",
+        }
     }
+    /// Whether the model was admitted from a release directory rather than a GGUF file.
     pub const fn is_release(&self) -> bool {
         matches!(self.original.read, FrozenRead::Release { .. })
     }

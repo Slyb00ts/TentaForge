@@ -1157,9 +1157,14 @@ impl ModelSnapshotRepr {
         // This checks the wire envelope only. The receiver still authenticates
         // the profile and reconstructs the member identities from metadata.
         if self.profile.name().map_err(|_| malformed())? == "nemochonk-nano" {
+            let source_version = match source.domain().name() {
+                "gguf-artifact" | "gguf-set" => tenta_core_types::SchemaId::SOURCE_DIGEST_VERSION,
+                // the original safetensors release (ADR-0016 amendment of 2026-12-31)
+                "nemochonk-release" => 1,
+                _ => return Err(malformed()),
+            };
             if self.profile.version != 1
-                || !matches!(source.domain().name(), "gguf-artifact" | "gguf-set")
-                || source.domain().version() != tenta_core_types::SchemaId::SOURCE_DIGEST_VERSION
+                || source.domain().version() != source_version
                 || shape.domain().name() != "model-shape"
                 || shape.domain().version() != 2
                 || snapshot.domain().name() != "model-snapshot"

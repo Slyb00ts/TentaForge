@@ -68,7 +68,7 @@ pub use hf::{
     read_hf_unigram_tokenizer,
 };
 pub use json::{JsonError, JsonNumber, JsonValue};
-pub use nemochonk::{NanoGgufSet, NanoTensorSource, validate_nemochonk_directory};
+pub use nemochonk::{NanoTargetSource, NanoTensorSource, validate_nemochonk_directory};
 pub use nemochonk_draft::{validate_nemochonk_draft_config, validate_nemochonk_draft_tensors};
 pub use profile::{
     ProfileError, declared_rms_norm_epsilon, declared_rope_frequency_base, validate_frozen,

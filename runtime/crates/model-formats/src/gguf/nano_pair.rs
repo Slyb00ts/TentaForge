@@ -8,7 +8,7 @@ use super::{
     GgufDocument, GgufHeader, GgufLimits, GgufMetadata, GgufReadConstruction, GgufReadInput,
     GgufReadOutcome, GgufReadReady, MetadataEntry, TensorDescriptor,
 };
-use crate::{NanoGgufSet, PayloadError, validate_nemochonk_directory};
+use crate::{NanoTargetSource, PayloadError, validate_nemochonk_directory};
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -300,7 +300,7 @@ impl NanoPair {
         Ok(result)
     }
 
-    pub(crate) fn target(&self) -> Result<NanoGgufSet<'_>, String> {
+    pub(crate) fn target(&self) -> Result<NanoTargetSource<'_>, String> {
         let mut retained = Vec::with_capacity(2);
         for member in &self.completed {
             retained.push((
@@ -308,7 +308,7 @@ impl NanoPair {
                 member.path_file().ok_or("missing Nano file")?,
             ));
         }
-        NanoGgufSet::from_retained("target", retained)
+        NanoTargetSource::from_retained("target", retained)
     }
 
     pub(crate) const fn view(&self) -> View<'_> {
