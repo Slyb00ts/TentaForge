@@ -568,6 +568,88 @@ kernel void nano_plain_rows(device const uchar *raw [[buffer(0)]],
     }
 }
 
+// **One job of a bank turned by columns**, by the lines its codes lie in: the chain and the pairs of nano_block_product.
+// There a lane loads every code as a byte of its own. Here a word has one column's codes of eight neighbouring rows, a
+// lane four columns, and a word's shift and masks place the codes of two rows. The loads of four blocks are under way
+// before the first is waited for: one block at a time took 62 us where four take 43 and eight, out of registers, 78.
+constant uint nano_ahead = 4;
+kernel void nano_line_rows(device const uchar *raw [[buffer(0)]],
+                           device const float4 *x [[buffer(1)]],
+                           device float *y [[buffer(2)]],
+                           constant NanoBlock &shape [[buffer(3)]],
+                           device const NanoTile *tiles [[buffer(4), function_constant(nano_listed)]],
+                           uint2 group [[threadgroup_position_in_grid]],
+                           uint lane [[thread_index_in_simdgroup]]) {
+    const uint k = lane & 7;
+    const uint first = 8 * (4 * group.x + (lane >> 3));
+    const uint place = first % 64;
+    device const NanoTile &tile = tiles[shape.first + group.y];
+    device const float4 *own = x + (shape.picks == 1 ? tile.slot[0] : tile.slot[0] / 10) * 64 * shape.units + k;
+    device const uchar *band = raw + shape.base + tile.expert * shape.matrix + nano_begins(first, shape.units, 0);
+    // columns c and 16 + c stand beside one another
+    device const uint *codes = reinterpret_cast<device const uint *>(band + 256 * (k & 3) + 32 * (k / 4) + place / 2);
+    device const uchar4 *scales = reinterpret_cast<device const uchar4 *>(band + 1024 + place);
+    // of a column, the rows 0 to 3 and 4 to 7
+    float4 sum[4][2];
+    NANO_WHOLE
+    for (uint c = 0; c < 4; ++c) sum[c][0] = sum[c][1] = 0.0f;
+    for (uint b = 0; b < 8 * shape.units; b += nano_ahead) {
+        float4 v[nano_ahead];
+        uint word[nano_ahead][4];
+        uchar4 size[nano_ahead][2];
+        NANO_WHOLE
+        for (uint n = 0; n < nano_ahead; ++n) {
+            const uint at = NANO_BAND_BLOCK / 4 * (b + n);
+            NANO_WHOLE
+            for (uint c = 0; c < 4; ++c) word[n][c] = codes[at + 16 * c];
+            size[n][0] = scales[at];
+            size[n][1] = scales[at + 1];
+            v[n] = own[8 * (b + n)];
+        }
+        NANO_WHOLE
+        for (uint n = 0; n < nano_ahead; ++n) {
+            float4 power[2];
+            NANO_WHOLE
+            for (uint i = 0; i < 2; ++i) {
+                // nano_round's: 2^-127 and no number have the same bit beside their exponents
+                const uint4 e = uint4(size[n][i]);
+                power[i] = as_type<float4>(e << 23 | select(uint4(0), uint4(0x00400000u), e == 0 || e == 255));
+            }
+            NANO_WHOLE
+            for (uint c = 0; c < 4; ++c) {
+                // nano_round's digits: those of rows r and 4 + r end the halves of one word
+                const uint4 placed = uint4(word[n][c]) << uint4(12, 8, 4, 0);
+                const uint4 bits = (placed & 0x80008000u) | ((placed >> 3) & 0x0e000e00u);
+                const half2 r0 = as_type<half2>(bits.x), r1 = as_type<half2>(bits.y);
+                const half2 r2 = as_type<half2>(bits.z), r3 = as_type<half2>(bits.w);
+                const float4 low = float4(half4(r0.x, r1.x, r2.x, r3.x) * 16384.0h) * power[0];
+                const float4 high = float4(half4(r0.y, r1.y, r2.y, r3.y) * 16384.0h) * power[1];
+                sum[c][0] = fma(low, float4(v[n][c]), sum[c][0]);
+                sum[c][1] = fma(high, float4(v[n][c]), sum[c][1]);
+            }
+        }
+    }
+    NANO_WHOLE
+    for (uint i = 0; i < 2; ++i) {
+        // Distances 16, 8 and 4 cross lanes, 2 and 1 stay in the lane.
+        float4 total[4];
+        NANO_WHOLE
+        for (uint c = 0; c < 4; ++c) {
+            total[c] = sum[c][i];
+            total[c] += simd_shuffle_xor(total[c], ushort(4));
+            total[c] += simd_shuffle_xor(total[c], ushort(2));
+            total[c] += simd_shuffle_xor(total[c], ushort(1));
+        }
+        const float4 answer = (total[0] + total[2]) + (total[1] + total[3]);
+        if (k != 0) continue;
+        NANO_WHOLE
+        for (uint r = 0; r < 4; ++r) {
+            y[tile.slot[0] * shape.pitch + first + 4 * i + r] =
+                shape.square != 0 ? nano_positive_square(answer[r]) : answer[r];
+        }
+    }
+}
+
 // Input tiles of a band. Consecutive rows are taken a band of input tiles at a
 // time with the matrix rows running across it, so a stored row is read from
 // memory once a band and not once a tile. Only which threadgroup computes a

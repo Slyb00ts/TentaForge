@@ -41,6 +41,7 @@ impl TileKind {
     }
 
     /// The job that multiplies such a matrix.
+    #[cfg(any(test, target_os = "linux", target_os = "windows"))]
     pub(super) const fn op(self) -> Op {
         match self {
             Self::Q8 => Op::ProductQ8,

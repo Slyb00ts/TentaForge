@@ -49,6 +49,7 @@ mod scores;
 mod select;
 mod sparse;
 mod turn;
+#[cfg(any(test, target_os = "linux", target_os = "windows"))]
 pub(crate) use arrange::nano_chain_arrange;
 pub use arrange::{nano_chain_arrange_bf16, nano_chain_arrange_grid};
 pub use heads::{CONSTANTS, HEAD, STATE};

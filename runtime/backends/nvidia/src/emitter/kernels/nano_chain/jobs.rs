@@ -4,7 +4,7 @@
 // Example: let job = Job::product(TileKind::Fp4, &product).behind(0, counter, 96).counts(done);
 // =============================================================================
 
-use super::{JOB, Op, TileKind, field};
+use super::{JOB, Op, field};
 
 /// One line of a chain's table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -227,8 +227,9 @@ impl Job {
         self
     }
 
+    #[cfg(any(test, target_os = "linux", target_os = "windows"))]
     #[must_use]
-    pub(crate) fn product(kind: TileKind, p: &Product) -> Self {
+    pub(crate) fn product(kind: super::TileKind, p: &Product) -> Self {
         use super::leave;
         let (mode, to, step, second, first, each) = match p.leaves {
             Leaves::Rows { to, step } => (leave::ROWS, to, step, 0, 0, 0),

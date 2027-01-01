@@ -32,6 +32,7 @@ struct Placed {
     from: Reg,
     to: Reg,
     /// The row of the matrix, among eight of them, and whether it is of the tile's second eight.
+    #[cfg(any(test, target_os = "linux", target_os = "windows"))]
     row: Reg,
     side: Reg,
     half: Reg,
@@ -72,6 +73,7 @@ fn placed(
     Ok(Placed {
         from,
         to,
+        #[cfg(any(test, target_os = "linux", target_os = "windows"))]
         row,
         side,
         half,
@@ -83,6 +85,7 @@ fn placed(
 ///
 /// # Errors
 /// Invalid PTX program.
+#[cfg(any(test, target_os = "linux", target_os = "windows"))]
 pub(crate) fn nano_chain_arrange(target: Target, form: RowForm) -> Result<PtxKernel, EmitError> {
     let name = match form {
         RowForm::Codes => "nano_chain_arrange_fp4",
@@ -138,7 +141,7 @@ pub(crate) fn nano_chain_arrange(target: Target, form: RowForm) -> Result<PtxKer
     builder.finish()
 }
 
-/// Lay a matrix of `BF16` anew, by the bindings of [`nano_chain_arrange`].
+/// Lay a BF16 matrix into tiles with the same five arguments as the MXFP4 program.
 ///
 /// # Errors
 /// Invalid PTX program.

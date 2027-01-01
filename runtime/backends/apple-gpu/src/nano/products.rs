@@ -15,7 +15,9 @@ use crate::device::{
     MetalBinding, MetalBuffer, MetalDevice, MetalDispatch, MetalPipeline, MetalView, MetalViewMut,
 };
 use crate::error::MetalError;
-use crate::nano_price::{BOOKED, EXPERTS, ROUTE_PICKS, SHARED_JOBS, TILE_WORDS, TILED, unit_types};
+use crate::nano_price::{
+    BOOKED, COLUMNS, EXPERTS, ROUTE_PICKS, SHARED_JOBS, TILE_WORDS, TILED, unit_types,
+};
 
 use super::plan::NanoPlace;
 
@@ -82,6 +84,8 @@ enum Kernel {
     Matrix,
     /// A SIMD group sums one matrix row of plain values, BF16 or F32, for every input row.
     Plain,
+    /// A lane decodes four neighbouring columns of a bank turned by columns, several rows a word.
+    Lines,
 }
 
 /// **A form of the product**: a kernel, the matrix rows of a lane (of a threadgroup, for [`Kernel::Matrix`]) and the
@@ -97,6 +101,12 @@ impl Form {
     /// One input row, and one listed job.
     const ROW: Self = Self::block(1);
     const JOB: Self = Self::block(2);
+    /// One job of a bank turned by columns.
+    const LINES: Self = Self {
+        kernel: Kernel::Lines,
+        rows: 8,
+        inputs: 1,
+    };
     const MATRIX: Self = Self::matrix(RECORD);
     /// Sixteen input rows a decode: half the weights read and decoded a multiply-add of [`Self::MATRIX`].
     const WIDE: Self = Self::matrix(WIDEST);
@@ -150,9 +160,14 @@ impl Form {
         }
     }
 
-    /// The form of a tile of `jobs` jobs of one expert.
-    const fn of_jobs(jobs: usize) -> Self {
+    /// The form of a tile of `jobs` jobs of one expert. A bank turned by columns has each code of a row in another line,
+    /// so the kernels that walk a row wait longest there: ten experts of the release's down bank, one job each, took 80 us
+    /// by [`Self::JOB`] and 43 by [`Self::LINES`], two to six jobs each 122 to 163 by [`Self::shared`] and 65 to 71 by
+    /// [`Self::MATRIX`]. The up bank's stay as they are, 37 us and 44 to 74 (M5 Max, 2027-01-01, diagnostic).
+    const fn of_jobs(code: u32, jobs: usize) -> Self {
         match jobs {
+            1 if code == COLUMNS => Self::LINES,
+            2..=RECORD if code == COLUMNS => Self::MATRIX,
             1 => Self::JOB,
             2..=6 => Self::shared(jobs),
             7..=RECORD => Self::MATRIX,
@@ -160,22 +175,17 @@ impl Form {
         }
     }
 
-    /// Records a listed tile reads.
-    const fn records(self) -> usize {
-        self.inputs.div_ceil(RECORD)
-    }
-
     /// Matrix rows of a threadgroup.
     const fn tall(self) -> usize {
         match self.kernel {
-            Kernel::Block => 4 * self.rows,
+            Kernel::Block | Kernel::Lines => 4 * self.rows,
             Kernel::Shared | Kernel::Matrix | Kernel::Plain => self.rows,
         }
     }
 
     const fn threads(self) -> usize {
         match self.kernel {
-            Kernel::Block | Kernel::Shared | Kernel::Plain => 32,
+            Kernel::Block | Kernel::Shared | Kernel::Plain | Kernel::Lines => 32,
             Kernel::Matrix => 256,
         }
     }
@@ -186,6 +196,7 @@ impl Form {
             Kernel::Shared => "nano_shared_four",
             Kernel::Matrix => "nano_matrix",
             Kernel::Plain => "nano_plain_rows",
+            Kernel::Lines => "nano_line_rows",
         }
     }
 }
@@ -193,10 +204,11 @@ impl Form {
 /// A pipeline's key: the GGUF type, whether its inputs are listed, and its form.
 type Key = (u32, bool, Form);
 
-/// **Tiles of one form**, behind one another in the pass's list.
+/// **Tiles of one height**, behind one another in the pass's list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Run {
-    form: Form,
+    /// The most jobs one of its tiles holds ([`height_of`]).
+    height: usize,
     /// Its first record in the list.
     first: usize,
     tiles: usize,
@@ -206,7 +218,7 @@ impl Run {
     /// `jobs` tiles of one job each, from the list's first record on.
     pub(super) const fn single(jobs: usize) -> Self {
         Self {
-            form: Form::JOB,
+            height: 1,
             first: 0,
             tiles: jobs,
         }
@@ -216,7 +228,7 @@ impl Run {
     /// most as many as there are jobs.
     pub(super) const fn shared(jobs: usize, height: usize) -> Self {
         Self {
-            form: Form::of_jobs(SHARED_JOBS[height]),
+            height: SHARED_JOBS[height],
             first: height * jobs,
             tiles: jobs,
         }
@@ -224,7 +236,22 @@ impl Run {
 
     /// The threadgroups across one matrix of the expert bank `part`.
     pub(super) const fn across(self, part: NanoPlace) -> usize {
-        (part.rows / EXPERTS).div_ceil(self.form.tall())
+        let form = Form::of_jobs(part.code, self.height);
+        (part.rows / EXPERTS).div_ceil(form.tall())
+    }
+
+    /// The records each of its tiles has in the list.
+    const fn records(self) -> usize {
+        self.height.div_ceil(RECORD)
+    }
+}
+
+/// The height a tile of `jobs` jobs is listed under: its own where every form has one for it, else a record or two.
+const fn height_of(jobs: usize) -> usize {
+    match jobs {
+        ..=6 => jobs,
+        7..=RECORD => RECORD,
+        _ => WIDEST,
     }
 }
 
@@ -238,7 +265,7 @@ fn next_tile(left: usize) -> usize {
 
 /// **The expert jobs of a pass as tiles**: up to sixteen jobs of one expert decode its matrix once. A job's slot is its
 /// row times ten plus the expert's place in that row's gate order, so its answer lies where the sum over the row's
-/// experts reads it, whatever the tiles' order. Answers the list's words and its runs, a run a form.
+/// experts reads it, whatever the tiles' order. Answers the list's words and its runs, a run a height.
 ///
 /// # Errors
 ///
@@ -254,23 +281,20 @@ pub(super) fn pack(orders: &[[usize; ROUTE_PICKS]]) -> Result<(Vec<u32>, Vec<Run
         }
     }
     jobs.sort_unstable();
-    let mut classes = BTreeMap::<Form, Vec<&[(usize, usize)]>>::new();
+    let mut classes = BTreeMap::<usize, Vec<&[(usize, usize)]>>::new();
     for own in jobs.chunk_by(|a, b| a.0 == b.0) {
         let mut left = own;
         while !left.is_empty() {
             let (tile, rest) = left.split_at(next_tile(left.len()));
-            classes
-                .entry(Form::of_jobs(tile.len()))
-                .or_default()
-                .push(tile);
+            classes.entry(height_of(tile.len())).or_default().push(tile);
             left = rest;
         }
     }
     let mut words = Vec::with_capacity(jobs.len() * TILE_WORDS);
     let mut runs = Vec::with_capacity(classes.len());
-    for (form, tiles) in classes {
+    for (height, tiles) in classes {
         runs.push(Run {
-            form,
+            height,
             first: words.len() / TILE_WORDS,
             tiles: tiles.len(),
         });
@@ -301,6 +325,23 @@ pub(super) enum Inputs<'a> {
     },
 }
 
+/// The pipelines a load needs for `parts`, a part and whether its inputs are listed. Some are named more than once.
+fn keys_of(parts: &[(NanoPlace, bool)]) -> Vec<Key> {
+    let own = parts.iter().flat_map(|&(part, listed)| {
+        let forms = if listed {
+            let forms = (1..=WIDEST).map(|jobs| Form::of_jobs(part.code, jobs));
+            forms.collect::<Vec<_>>()
+        } else {
+            let few = [1, 2, 3, 4].map(|rows| Form::of_rows(part.code, rows));
+            few.into_iter().chain([Form::MATRIX, Form::WIDE]).collect()
+        };
+        forms.into_iter().map(move |form| (part.code, listed, form))
+    });
+    // the known questions' own
+    let asked = [Form::MATRIX, Form::WIDE].map(|form| (0, false, form));
+    own.chain(asked).collect()
+}
+
 /// The compiled products of one load.
 pub(super) struct NanoTiles {
     pipelines: BTreeMap<Key, MetalPipeline>,
@@ -320,22 +361,8 @@ impl NanoTiles {
         parts: &[(NanoPlace, bool)],
     ) -> Result<Self, MetalError> {
         let library = device.compile(include_str!("../nano_tiles.metal"))?;
-        let mut keys = parts
-            .iter()
-            .flat_map(|&(part, listed)| {
-                let forms = if listed {
-                    (1..=WIDEST).map(Form::of_jobs).collect::<Vec<_>>()
-                } else {
-                    let few = [1, 4].map(|rows| Form::of_rows(part.code, rows));
-                    few.into_iter().chain([Form::MATRIX, Form::WIDE]).collect()
-                };
-                forms.into_iter().map(move |form| (part.code, listed, form))
-            })
-            .collect::<Vec<Key>>();
-        // the known questions' own
-        keys.extend([Form::MATRIX, Form::WIDE].map(|form| (0, false, form)));
         let mut pipelines = BTreeMap::new();
-        for key in keys {
+        for key in keys_of(parts) {
             if pipelines.contains_key(&key) {
                 continue;
             }
@@ -420,7 +447,10 @@ impl NanoTiles {
                 let form = Form::of_rows(part.code, *rows);
                 (false, form, rows.div_ceil(form.inputs), 1)
             }
-            Inputs::Jobs { run, .. } => (true, run.form, run.tiles, EXPERTS),
+            Inputs::Jobs { run, .. } => {
+                let form = Form::of_jobs(part.code, run.height);
+                (true, form, run.tiles, EXPERTS)
+            }
         };
         let (count, first, picks, walked, answers) = match &from {
             Inputs::Rows(rows) => (*rows, 0, 1, Self::walked(part, *rows), *rows),
@@ -434,7 +464,7 @@ impl NanoTiles {
                 admit_experts(part).map_err(refused)?;
                 // the kernels divide a slot by one or by ten
                 if !matches!(*picks, 1 | ROUTE_PICKS)
-                    || list.byte_len() < (run.first + tiles * form.records()) * TILE_WORDS * 4
+                    || list.byte_len() < (run.first + tiles * run.records()) * TILE_WORDS * 4
                 {
                     return Err(refused(format!(
                         "{tiles} tiles from {} on, {picks} slots a row",
@@ -601,8 +631,48 @@ pub(super) fn chained(row: &[f32], x: &[f32]) -> f32 {
 }
 
 #[cfg(test)]
+mod device_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::nano_price::{BANDED, DECODED};
+
+    /// **Mutation:** compile the forms of one and four rows alone while one and two rows have forms of their own: the
+    /// product of two is refused on the device.
+    #[test]
+    fn a_load_compiles_every_form_a_product_asks_for() {
+        let codes = DECODED.map(|own| own.0).into_iter();
+        for code in codes.chain([BANDED, COLUMNS, TILED]) {
+            let part = NanoPlace {
+                at: 0,
+                code,
+                width: 4096,
+                rows: 768 * EXPERTS,
+                stride: 0,
+            };
+            let keys = keys_of(&[(part, false), (part, true)]);
+            for rows in 1..=crate::nano_price::ROWS {
+                let key = (code, false, Form::of_rows(code, rows));
+                assert!(keys.contains(&key), "{rows} rows of type {code}");
+            }
+            let (single, shared) = (
+                Run::single(1),
+                (0..SHARED_JOBS.len()).map(|at| Run::shared(1, at)),
+            );
+            let heights = shared.chain([single]).map(|run| run.height);
+            for jobs in heights.chain((1..=WIDEST).map(height_of)) {
+                let form = Form::of_jobs(code, jobs);
+                assert!(
+                    keys.contains(&(code, true, form)),
+                    "{jobs} jobs of type {code}"
+                );
+                assert!(form.inputs >= jobs);
+                // a form of whole words of eight rows, of the one order that has them
+                assert_eq!(form.kernel == Kernel::Lines, code == COLUMNS && jobs == 1);
+            }
+        }
+    }
 
     #[test]
     fn every_job_lies_in_one_tile_of_its_expert_and_padding_only_repeats() {
@@ -615,12 +685,17 @@ mod tests {
             let mut next = 0;
             for run in &runs {
                 assert_eq!(run.first, next);
-                let records = run.form.records();
+                let records = run.records();
                 next += run.tiles * records;
                 for tile in tiles[run.first..next].chunks(records) {
                     let count = tile.iter().map(|record| record[1] as usize).sum();
-                    assert!((1..=run.form.inputs).contains(&count));
-                    assert_eq!(run.form, Form::of_jobs(count));
+                    assert!((1..=run.height).contains(&count));
+                    // the run's form answers as many inputs as the tile's own would
+                    for code in [39, BANDED, COLUMNS] {
+                        let form = Form::of_jobs(code, run.height);
+                        assert_eq!(form, Form::of_jobs(code, count));
+                        assert!((count..=records * RECORD).contains(&form.inputs));
+                    }
                     // the kernel takes a tile's expert from its first record
                     assert!(tile.iter().all(|record| record[0] == tile[0][0]));
                     for record in tile {

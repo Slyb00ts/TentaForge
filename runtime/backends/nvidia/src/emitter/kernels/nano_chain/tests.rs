@@ -28,6 +28,14 @@ fn the_chain_is_one_kernel_of_whole_jobs() {
             assert_eq!(count, usize::from(op.in_form(form)), "{op:?} of {form:?}");
         }
         nano_chain_scores(target).unwrap();
+        let timed = nano_chain_timed(target, form).unwrap();
+        for op in Op::ALL {
+            let label = format!("\nop_{}:", op as u32);
+            assert_eq!(
+                timed.image.text().matches(&label).count(),
+                text.matches(&label).count()
+            );
+        }
         nano_chain_arrange(target, form).unwrap();
         nano_chain_arrange_bf16(target).unwrap();
     }
@@ -63,6 +71,36 @@ fn a_launch_has_a_block_a_job_and_an_arrangement_every_tile() {
     assert!(nano_chain_grid(0).is_none());
     assert_eq!(nano_chain_arrange_grid(32, 24).unwrap().grid, [3, 1, 1]);
     assert!(nano_chain_arrange_grid(24, 24).is_none() && nano_chain_arrange_grid(0, 3).is_none());
+}
+
+#[test]
+fn the_product_job_selects_an_opcode_present_in_its_chain() {
+    use jobs::{Job, Leaves, Product, Steps};
+    let product = Product {
+        weights: 0,
+        unit: 4096,
+        tiles: 4,
+        codes: 0,
+        scales: 0,
+        steps: Steps {
+            codes: 128,
+            scales: 16,
+        },
+        pick: 0,
+        expert: 0,
+        row: None,
+        leaves: Leaves::Rows { to: 0, step: 64 },
+    };
+    for (tile, op, codes, numbers) in [
+        (TileKind::Q8, Op::ProductQ8, true, false),
+        (TileKind::Fp4, Op::ProductFp4, true, true),
+        (TileKind::Bf16, Op::ProductBf16, false, true),
+    ] {
+        let job = Job::product(tile, &product);
+        assert_eq!(job.word(field::OP), op as u32);
+        assert_eq!(op.in_form(RowForm::Codes), codes);
+        assert_eq!(op.in_form(RowForm::Numbers), numbers);
+    }
 }
 
 #[test]

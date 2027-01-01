@@ -11,10 +11,11 @@
 
 use super::nemochonk_group31::{
     CHUNK, Cut, END, PROMPT, Report, VOCABULARY, WINDOW, extended, open_on_half_units, pick,
-    prompt, prompt_clock_of, rows_keep_their_bits, step, with_nano,
+    prompt, prompt_clock_of, ran, rows_keep_their_bits, step, with_nano,
 };
 use super::*;
 use crate::nano_price::{PromptUnits, working_set};
+use std::time::Instant;
 use tenta_device::plugin::repr::precision_role;
 
 /// The release's directory, its seven files together.
@@ -342,9 +343,73 @@ pub(super) fn half_beside_exact() {
     executor::reset();
 }
 
-/// A diagnostic of the prompt's passes over the release, not a served speed.
-pub(super) fn half_prompt_clock() {
-    prompt_clock_of(Cut::Served, |window| {
-        open_on_half_units(&directory(), window)
-    });
+/// A diagnostic of the prompt's passes and the decode steps behind them over the release, not a served speed.
+pub(super) fn half_prompt_clock(cut: Cut) {
+    prompt_clock_of(cut, |window| open_on_half_units(&directory(), window));
+}
+
+/// **What a decode step of one to four seats costs over the release** (diagnostic, prints `NANODECODE`), each seat behind
+/// a prompt of its own and following its greedy text. That text is read first, and the digest is of its every row, so two
+/// builds that print the same one answered the same bits. The timed steps then run behind one another and the device picks:
+/// with a row's digest and pick on the host between them the device idled and a lone step took 34 ms in place of 19.
+pub(super) fn decode_clock() {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    const STEPS: usize = 64;
+    const ROUNDS: usize = 5;
+    const SEATS: usize = 4;
+    let _plugin = executor::plugin_lock();
+    let _device = DEVICE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    executor::reset();
+    let mut stepping = open_on_half_units(&directory(), WINDOW);
+    let prompts: [_; SEATS] = std::array::from_fn(|seat| extended(200 + 61 * seat));
+    let started_over = |stepping: &mut Stepping, seats: usize| {
+        let prompts = prompts[..seats].iter().zip(0..);
+        let rows = prompts.map(|(own, seat)| prompt(stepping, seat, own, CHUNK));
+        rows.collect::<Vec<_>>()
+    };
+    let asked = |seats: usize, at: usize, tokens: &[Vec<u32>]| {
+        let held = prompts[..seats].iter().zip(tokens).zip(0..);
+        let asked = held.map(|((own, tokens), seat)| (seat, tokens[at], (own.len() + at) as u64));
+        asked.collect::<Vec<_>>()
+    };
+    let mut rows = started_over(&mut stepping, SEATS);
+    let mut texts = vec![Vec::new(); SEATS];
+    for at in 0..STEPS {
+        for (text, row) in texts.iter_mut().zip(&rows) {
+            text.push(pick(row));
+        }
+        rows = ran("a decode step", stepping.rows_of(&asked(SEATS, at, &texts)));
+    }
+    for seats in 1..=SEATS {
+        started_over(&mut stepping, seats);
+        let mut digest = DefaultHasher::new();
+        for at in 0..STEPS {
+            ran("a decode step", stepping.rows_of(&asked(seats, at, &texts))).hash(&mut digest);
+        }
+        eprintln!("NANODECODE seats={seats} digest={:016x}", digest.finish());
+    }
+    for round in 0..ROUNDS {
+        for seats in 1..=SEATS {
+            started_over(&mut stepping, seats);
+            let steps = (0..STEPS).map(|at| {
+                let asked = asked(seats, at, &texts);
+                let started = Instant::now();
+                ran(
+                    "a decode step",
+                    stepping.greedy_of(&asked, &[1; SEATS][..seats]),
+                );
+                started.elapsed().as_secs_f64() * 1e3
+            });
+            let mut spent = steps.collect::<Vec<_>>();
+            spent.sort_by(f64::total_cmp);
+            let (middle, mean) = (spent[STEPS / 2], spent.iter().sum::<f64>() / STEPS as f64);
+            eprintln!(
+                "NANODECODE round={round} seats={seats} median_ms={middle:.3} mean_ms={mean:.3}"
+            );
+        }
+    }
+    drop(stepping);
+    executor::reset();
 }
