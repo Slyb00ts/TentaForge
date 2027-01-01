@@ -118,6 +118,25 @@ pub(crate) enum PromptUnits {
     HalfAndShort,
 }
 
+/// **What the rows of a prompt on the matrix units are, by the word that asks them** (plan role `prompt-activation`). The source
+/// decides which one it is: a matrix is read as the file stores it under both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UnitRows {
+    /// INT8 rows beside a GGUF's `Q8_0` trunk and FP16 ones beside its other matrices (`q8`).
+    Q8,
+    /// FP16 rows beside the BF16 and MXFP4 matrices of the original safetensors release (`fp16`, ADR-0050 amendment of
+    /// 2027-01-01).
+    Half,
+}
+
+/// What NemoChonk Nano's weights are read from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NanoSource {
+    Gguf,
+    /// The original safetensors release.
+    Release,
+}
+
 /// **What a plan asks of NemoChonk Nano beside its exact passes**, each with whether it is required.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct NanoAsked {
@@ -163,6 +182,14 @@ pub(crate) fn units_read(manifest: &tenta_execution_artifact::ExecutionManifest)
         };
         let geometry = tensor.nano_row_geometry().map(|own| own.ggml_type);
         geometry.is_ok_and(|code| packed.contains(&code) || beside.contains(&code))
+    })
+}
+
+/// Whether `manifest` stores every tensor in a type of the original release: BF16, F32 and MXFP4, none of them packed again.
+pub(crate) fn stores_the_release(manifest: &tenta_execution_artifact::ExecutionManifest) -> bool {
+    manifest.tensors.iter().all(|tensor| {
+        let code = tensor.nano_row_geometry().map(|own| own.ggml_type);
+        code.is_ok_and(|code| matches!(code, 0 | 30 | 39))
     })
 }
 

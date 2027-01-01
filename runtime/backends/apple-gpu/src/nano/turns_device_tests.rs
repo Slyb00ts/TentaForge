@@ -19,6 +19,7 @@ use super::coded::{CodedAnswer, CodedForm, CodedRows, NanoCoded};
 use super::floats;
 use super::plan::{NanoPlace, StreamsWrite};
 use super::products::{Inputs, NanoTiles, Run, chained, pack};
+use super::rows::NanoRows;
 use super::turns::picked::{self, attended, share, total};
 use super::turns::{
     Advanced, DECODE_ROOM, NanoTurns, PLACES, PassSpan, PickStep, ResidualReading, RowKind, Stated,
@@ -1633,5 +1634,119 @@ fn the_streams_advance_and_are_read_as_defined() {
         let job = turns.advance((0, 3), &mut own, &mut status, None, vec![reading], kind);
         run(device, job);
         assert_eq!(words_of(&status), [u32::MAX, 5, u32::MAX], "{kind:?}");
+    }
+}
+
+/// **A prompt row whose value fits `f32` and not FP16 reports its site, to its own word**, wherever a row is rounded for the
+/// matrix units: a block's input, an expert's, the merged experts' and the recurrent output's. The greatest value that rounds
+/// into FP16 reports nothing, and a decode row, which stays `f32`, nothing at either.
+///
+/// **Mutation:** test the value before it is rounded: an infinite input reaches the activation, whose clip hides it.
+#[test]
+#[ignore = "opens the Apple GPU"]
+fn a_prompt_row_past_fp16_reports_where_it_was_rounded() {
+    const ROWS: usize = 3;
+    let Some(opened) = open() else { return };
+    let device = &opened.device;
+    let turns = NanoTurns::compile(device).expect("the kernels");
+    let rows = NanoRows::compile(device).expect("the kernels");
+    // the middle row holds ones, so that its norm leaves the gain, less five parts in a million, and the others nothing
+    let middle = |width: usize| {
+        let mut own = vec![0f32; ROWS * width];
+        own[width..2 * width].fill(1.);
+        own
+    };
+    for (value, past) in [(65_519f32, false), (65_521., true)] {
+        let wanted = |kind: RowKind| {
+            let site = if past && kind == RowKind::Prompt {
+                5
+            } else {
+                u32::MAX
+            };
+            [u32::MAX, site, u32::MAX]
+        };
+        // the norm's epsilon given back
+        let gain = value * (1. + 1e-5f32).sqrt();
+        let gains = floats_of(device, &vec![gain; MODEL_WIDTH]);
+        let view = |width: usize| MetalView::new(&gains, 0, width * 4).expect("a view");
+        for kind in [RowKind::Prompt, RowKind::Decode] {
+            let mut streams = floats_of(device, &middle(STREAMS * MODEL_WIDTH));
+            let mut out = empty(device, ROWS * MODEL_WIDTH * 4);
+            let mut status = silent(device, ROWS);
+            let reading = ResidualReading {
+                mix: [1., 0., 0.],
+                gain: view(MODEL_WIDTH),
+                out: &mut out,
+                at: 0,
+                site: 5,
+                codes: None,
+            };
+            let reading = vec![reading];
+            let job = turns.advance((0, ROWS), &mut streams, &mut status, None, reading, kind);
+            run(device, job);
+            assert_eq!(words_of(&status), wanted(kind), "a block's input, {kind:?}");
+
+            let mut answers = vec![0f32; ROWS * ROUTE_PICKS * LATENT_CHANNELS];
+            answers[ROUTE_PICKS * LATENT_CHANNELS..][..ROUTE_PICKS * LATENT_CHANNELS].fill(1.);
+            // one expert's answer whole, so that the sum is one to the bit
+            let mut shares = [0f32; ROUTE_PICKS];
+            shares[0] = 1.;
+            let answers = floats_of(device, &answers);
+            let shares = floats_of(device, &shares.repeat(ROWS));
+            let places: Vec<u8> = (0..(ROWS * ROUTE_PICKS) as u32)
+                .flat_map(u32::to_le_bytes)
+                .collect();
+            let places = held(device, &places).expect("the places");
+            let mut merged = empty(device, ROWS * LATENT_CHANNELS * 4);
+            let mut status = silent(device, ROWS);
+            let out = [&mut merged, &mut status];
+            let from = [&answers, &shares];
+            let job = turns.merge(ROWS, from, &places, view(LATENT_CHANNELS), out, 5, kind);
+            run(device, job);
+            assert_eq!(words_of(&status), wanted(kind), "merged, {kind:?}");
+        }
+
+        let width = MODEL_WIDTH / 2;
+        let row = floats_of(device, &middle(width));
+        let gate = floats_of(device, &vec![40f32; ROWS * width]);
+        let mut out = empty(device, ROWS * width * 2);
+        let mut status = silent(device, ROWS);
+        let watch = Some((&mut status, 5));
+        run(
+            device,
+            rows.gate(ROWS, [&row, &gate], view(width), &mut out, watch),
+        );
+        assert_eq!(words_of(&status), wanted(RowKind::Prompt), "the gated row");
+
+        let mut latent = middle(LATENT_CHANNELS);
+        latent[LATENT_CHANNELS + 700] = value;
+        let latent = floats_of(device, &latent);
+        let words = |own: Vec<u32>| {
+            let own: Vec<u8> = own.into_iter().flat_map(u32::to_le_bytes).collect();
+            held(device, &own).expect("the words")
+        };
+        let order = words((0..ROWS).flat_map(|_| 0..ROUTE_PICKS as u32).collect());
+        let experts = 0..EXPERTS as u32;
+        let used = |expert: u32| (expert as usize) < ROUTE_PICKS;
+        let counts = experts
+            .clone()
+            .map(|own| if used(own) { ROWS as u32 } else { 0 });
+        let mut counts = words(counts.collect());
+        let starts = experts.map(|own| if used(own) { own * ROWS as u32 } else { 0 });
+        let starts = words(starts.collect());
+        let mut inputs = empty(device, ROWS * ROUTE_PICKS * LATENT_CHANNELS * 2);
+        let mut places = empty(device, ROWS * ROUTE_PICKS * 4);
+        let mut status = silent(device, ROWS);
+        let out = [&mut counts, &mut inputs, &mut places, &mut status];
+        let up = matrix_of(BANDED, EXPERTS * WIDE);
+        run(
+            device,
+            turns.lay(ROWS, [&order, &starts, &latent], out, up, 5),
+        );
+        assert_eq!(
+            words_of(&status),
+            wanted(RowKind::Prompt),
+            "an expert's input"
+        );
     }
 }

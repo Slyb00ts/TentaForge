@@ -40,6 +40,7 @@
 //! advertised either.
 
 use crate::load_check::{Leaf, LeafCrew, MOST_BEHIND, Wrong};
+use crate::nano_price::NanoSource;
 use crate::refusal::{AppleRefusal, AppleResult};
 use std::collections::BTreeMap;
 use tenta_device::plugin::repr::{
@@ -369,6 +370,31 @@ pub(crate) fn admit_nano_types(
         }
     }
     Ok(())
+}
+
+impl NanoSource {
+    /// The source a snapshot's domain names (ADR-0016 amendment of 2026-12-31), none where it is neither's. A load is held to it
+    /// by its metadata before it is sealed.
+    pub(crate) fn of_snapshot(snapshot: &ModelSnapshotRepr) -> Option<Self> {
+        let source = snapshot.source_artifact_hash.to_hash().ok()?;
+        match source.domain().name() {
+            tenta_execution_artifact::NEMOCHONK_RELEASE_SOURCE => Some(Self::Release),
+            "gguf-set" | "gguf-artifact" => Some(Self::Gguf),
+            _ => None,
+        }
+    }
+
+    /// The same of resident metadata, for a price asked before a load: none where they do not decode beside `manifest` or
+    /// are another model's.
+    pub(crate) fn of_metadata(metadata: &[u8], manifest: &ExecutionManifest) -> Option<Self> {
+        match ResidentMetadata::decode_named(metadata, manifest)
+            .ok()?
+            .nemochonk?
+        {
+            tenta_execution_artifact::NemoChonkMetadata::Release(_) => Some(Self::Release),
+            tenta_execution_artifact::NemoChonkMetadata::Gguf(_) => Some(Self::Gguf),
+        }
+    }
 }
 
 /// The weights and constants span ordinals of ADR-0016's arena.

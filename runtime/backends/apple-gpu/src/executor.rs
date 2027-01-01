@@ -1061,7 +1061,8 @@ impl AppleBackend {
                 Err(why) => return Ok(Err(why)),
             };
         let session = self.load_mut(load, context, GroupFunction::SetPrecisionPlan)?;
-        if let Err(why) = precision.decide_nano(session.manifest()) {
+        let source = crate::nano_price::NanoSource::of_snapshot(session.snapshot());
+        if let Err(why) = precision.decide_nano(session.manifest(), source) {
             return Ok(Err(why));
         }
         if let Some(pass) = precision.pass
@@ -1127,12 +1128,18 @@ impl AppleBackend {
                 Ok(precision) => precision,
                 Err(why) => return Ok(Err(why)),
             };
-        if precision.prompt_units
-            && let Some((manifest, _)) = model
-            && let Ok(manifest) = tenta_execution_artifact::ExecutionManifest::decode(manifest)
-            && let Err(why) = precision.decide_nano(&manifest)
+        if precision.prompt_units.is_some()
+            && let Some((manifest, metadata)) = model
         {
-            return Ok(Err(why));
+            let decided = tenta_execution_artifact::ExecutionManifest::decode(manifest)
+                .map_err(|error| error.to_string())
+                .and_then(|manifest| {
+                    let source = crate::nano_price::NanoSource::of_metadata(metadata, &manifest);
+                    precision.decide_nano(&manifest, source)
+                });
+            if let Err(why) = decided {
+                return Ok(Err(why));
+            }
         }
         // **A vision tower holds its largest window and its own tables** (kinds 10 and 20, `crate::vision`): asked beside
         // its manifest, it is priced from the vision block and by nothing below, for it offers no prompt word
@@ -1187,7 +1194,7 @@ impl AppleBackend {
             chunk,
         )?;
         // **NemoChonk Nano's prompt on the matrix units** holds a wide pass's rows beside its decode rows'
-        if precision.prompt_units {
+        if precision.prompt_units.is_some() {
             let page = self
                 .figures(self.record(device)?)
                 .page
@@ -4086,6 +4093,38 @@ mod step_payload_tests {
 #[cfg(test)]
 mod backend_front_tests {
     use super::*;
+
+    /// A named source is required even for a preferred plan. A corrupt manifest must not
+    /// be mistaken for a shape-only price inquiry. The handle deliberately names no device.
+    #[test]
+    fn nano_prompt_pricing_refuses_bad_manifests_before_touching_the_device() {
+        use tenta_core_types::encoding_code::{PLAN_FP16, PLAN_Q8_BLOCKS};
+        use tenta_device::plugin::repr::{
+            ModelShapeRepr, PrecisionRoleRepr as Role, precision_role as role,
+        };
+        use tenta_execution_artifact::ExecutionManifest;
+
+        let mut backend = AppleBackend::new();
+        let shape = ModelShapeRepr::nemochonk_nano();
+        let device = DeviceHandle::new(1, 1);
+        for bytes in [&[][..], &[0; 64]] {
+            let expected = ExecutionManifest::decode(bytes).expect_err("bad manifest");
+            for (format, terms) in [(PLAN_FP16, 1), (PLAN_Q8_BLOCKS, 0)] {
+                for requirement in [Role::PREFERRED, Role::REQUIRED] {
+                    let plan = [Role::request(
+                        role::PROMPT_ACTIVATION,
+                        requirement,
+                        format,
+                        [terms, 0, 0, 0],
+                    )];
+                    let price = backend
+                        .plan_working_set_bytes(device, &shape, 1, 2048, &plan, Some((bytes, &[])))
+                        .expect("the manifest is checked before the device");
+                    assert_eq!(price.expect_err("bad source"), expected.to_string());
+                }
+            }
+        }
+    }
 
     /// **The report moves by exactly what the backend holds, and memory another process takes after the baseline is
     /// refused by name where the next request is admitted** (ADR-0069 step 2a, slice (d)). The report's free figure is

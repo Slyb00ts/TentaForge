@@ -6143,36 +6143,47 @@ mod tests {
     /// without a row takes none, and `--prompt-precision exact` and `--precision exact` keep the exact products.
     #[test]
     fn nanos_matrix_unit_prompt_is_preferred_and_an_option_replaces_it() {
-        use crate::backend::{NANO_PROMPT_ROWS, nano_prompt};
+        use crate::backend::{NANO_PROMPT_ROWS, NANO_RELEASE_PROMPT_ROWS, nano_prompt};
         let nano = tenta_serving::ModelClass {
             family: tenta_serving::ModelFamily::NemoChonkNano,
             ..DENSE
         };
-        for (name, prompt) in NANO_PROMPT_ROWS {
-            assert_eq!(nano_prompt(name, &[nano]), Some(*prompt));
-            assert_eq!(nano_prompt(name, &[nano, Q4]), None);
-            assert_eq!(nano_prompt(name, &[]), None);
-            for (words, replaced) in [
-                (&[][..], true),
-                (&[("--kv-cache", "fp8")][..], true),
-                (&[("--prompt-precision", "exact")][..], false),
-                (&[("--precision", "exact")][..], false),
-            ] {
-                let mut resolved = resolve(&options(words).unwrap(), &[nano], true, true).unwrap();
-                assert_eq!(a_listed_default_may_replace(resolved.prompt), replaced);
-                if replaced {
-                    resolved.prompt = (*prompt, Chooser::Model);
-                }
-                let plan = plan_of(&resolved, pass_of(&resolved, None), false, false);
-                let asked = plan.iter().find(|it| it.role == role::PROMPT_ACTIVATION);
-                let asked = asked.expect("role");
-                assert_eq!(asked.encoding != Role::NATIVE, replaced, "{words:?}");
-                if replaced {
-                    assert_eq!(asked.requirement, Role::PREFERRED);
+        for rows in [NANO_PROMPT_ROWS, NANO_RELEASE_PROMPT_ROWS] {
+            for (name, prompt) in rows {
+                assert_eq!(nano_prompt(rows, name, &[nano]), Some(*prompt));
+                assert_eq!(nano_prompt(rows, name, &[nano, Q4]), None);
+                assert_eq!(nano_prompt(rows, name, &[]), None);
+                for (words, replaced) in [
+                    (&[][..], true),
+                    (&[("--kv-cache", "fp8")][..], true),
+                    (&[("--prompt-precision", "exact")][..], false),
+                    (&[("--precision", "exact")][..], false),
+                ] {
+                    let mut resolved =
+                        resolve(&options(words).unwrap(), &[nano], true, true).unwrap();
+                    assert_eq!(a_listed_default_may_replace(resolved.prompt), replaced);
+                    if replaced {
+                        resolved.prompt = (*prompt, Chooser::Model);
+                    }
+                    let plan = plan_of(&resolved, pass_of(&resolved, None), false, false);
+                    let asked = plan.iter().find(|it| it.role == role::PROMPT_ACTIVATION);
+                    let asked = asked.expect("role");
+                    assert_eq!(asked.encoding != Role::NATIVE, replaced, "{words:?}");
+                    if replaced {
+                        assert_eq!(asked.requirement, Role::PREFERRED);
+                        if *prompt == Prompt::Fp16 {
+                            assert_eq!(asked.encoding, FP16);
+                            assert_eq!(asked.parameters, [1, 0, 0, 0]);
+                        }
+                    }
                 }
             }
+            assert_eq!(nano_prompt(rows, "cpu", &[nano]), None);
         }
-        assert_eq!(nano_prompt("cpu", &[nano]), None);
+        let release = |name| nano_prompt(NANO_RELEASE_PROMPT_ROWS, name, &[nano]);
+        assert_eq!(release("apple-gpu"), Some(Prompt::Fp16));
+        assert_eq!(release("nvidia"), None);
+        assert_eq!(release("amd"), None);
     }
 
     /// **Nano's 16-bit decode is a table's preferred entry or an option's required one** (`backend::NANO_DECODE_ROWS`,

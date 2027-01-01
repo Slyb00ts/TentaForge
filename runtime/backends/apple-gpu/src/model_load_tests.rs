@@ -10,6 +10,7 @@ use crate::model_load::{
     self, AdmittedManifest, COMPUTED_DESTINATIONS, ModelLoad, admit_manifest, capability_row,
     computed_profile,
 };
+use crate::nano_price::NanoSource;
 use crate::refusal::AppleRefusal;
 use tenta_core_types::{ContentHash, SchemaId};
 use tenta_device::plugin::repr::{
@@ -538,7 +539,7 @@ fn a_nano_prompt_runs_on_the_units_only_over_the_types_they_read() {
         let blocks = tenta_core_types::encoding_code::PLAN_Q8_BLOCKS;
         let entry = Role::request(role::PROMPT_ACTIVATION, requirement, blocks, [0; 4]);
         let mut plan = resolve_plan(&[entry], Some(&shape)).expect("an entry the kernels have");
-        plan.decide_nano(&manifest)
+        plan.decide_nano(&manifest, Some(NanoSource::Gguf))
             .map(|()| (plan.nano_asked().units, plan.answers[0]))
     };
     // the wide word a seat is offered goes with the units, and an entry that offered none keeps its answer
@@ -559,7 +560,8 @@ fn a_nano_prompt_runs_on_the_units_only_over_the_types_they_read() {
             Role::request(role::PROMPT_ACTIVATION, Role::PREFERRED, blocks, [0; 4]),
         ];
         let mut plan = resolve_plan(&asked, Some(&shape)).expect("an entry the kernels have");
-        plan.decide_nano(&manifest).expect("a preferred entry");
+        plan.decide_nano(&manifest, Some(NanoSource::Gguf))
+            .expect("a preferred entry");
         let class = crate::model_load::NANO_SCHEDULE_CLASS;
         let pass = plan.answers[0];
         (
@@ -602,6 +604,146 @@ fn a_nano_prompt_runs_on_the_units_only_over_the_types_they_read() {
         assert_eq!((answer.encoding, answer.parameters), (Role::NATIVE, [0; 4]));
         assert_eq!(answer.reason, Role::REASON_NOT_COMPUTED);
         let refused = decided(Role::REQUIRED, Some(swapped)).expect_err("a required entry");
+        assert!(refused.contains("prompt-activation"), "{refused}");
+    }
+}
+
+/// **FP16 prompt rows are the word of NemoChonk Nano's original release and of nothing else**: `fp16` of the release with one
+/// term an operand is honoured, the wide word with it, and the effective plan says it. `q8` of the release, `fp16` of a GGUF,
+/// even one of the release's types, of a release with a matrix packed again, of another model and of any other parameters are
+/// declined where they are preferred and refused by name where they are required. Codes of decode rows are not the release's.
+///
+/// **Mutation:** decide by the types alone: a GGUF of BF16 and MXFP4 runs under the release's word.
+#[test]
+fn fp16_prompt_rows_are_the_word_of_the_nano_release_alone() {
+    use crate::precision::{PromptProduct, resolve_plan};
+    use tenta_core_types::encoding_code::{PLAN_FP16, PLAN_INT16, PLAN_Q8_BLOCKS};
+    use tenta_device::plugin::repr::{
+        ModelShapeRepr, PrecisionRoleRepr as Role, precision_role as role,
+    };
+    // the registry's encodings, and the bytes of 256 columns
+    const F32: (u32, usize) = (0, 1024);
+    const BF16: (u32, usize) = (1, 512);
+    const MXFP4: (u32, usize) = (180, 136);
+    const Q8_0: (u32, usize) = (9, 272);
+    let read = [
+        ("blk.0.attn_k.weight", BF16),
+        ("blk.4.ffn_latent_down.weight", BF16),
+        ("blk.4.ffn_up_exps.weight", MXFP4),
+        ("blk.4.ffn_down_exps.weight", MXFP4),
+        ("blk.4.ffn_gate_inp.weight", F32),
+        ("blk.0.ssm_alpha.weight", BF16),
+        ("output.weight", BF16),
+    ];
+    let nano = ModelShapeRepr::nemochonk_nano();
+    let word = crate::nano_price::PROMPT_ROWS as u64;
+    let half = (PLAN_FP16, [1, 0, 0, 0]);
+    let (release, gguf) = (Some(NanoSource::Release), Some(NanoSource::Gguf));
+    // what is asked and required, whether of the release, and the tensor stored as Q8_0 instead
+    let decided = |(encoding, parameters): (u32, [u64; 4]),
+                   requirement: u32,
+                   source: Option<NanoSource>,
+                   packed: Option<usize>| {
+        let mut manifest = a_manifest("nemochonk-nano", &[], &[]);
+        let tensors = read.iter().enumerate().map(|(at, &(name, own))| {
+            let (encoding, stride) = if packed == Some(at) { Q8_0 } else { own };
+            let mut own = tensor(name, encoding, 0, 0, &vec![0; 2 * stride]);
+            own.dimensions = vec![256, 2];
+            own
+        });
+        manifest.tensors = tensors.collect();
+        let asked = [
+            Role::request(
+                role::PROMPT_PASS,
+                Role::PREFERRED,
+                Role::NATIVE,
+                [256, 0, word, 0],
+            ),
+            Role::request(role::PROMPT_ACTIVATION, requirement, encoding, parameters),
+            Role::request(role::DECODE_ACTIVATION, Role::PREFERRED, PLAN_INT16, [0; 4]),
+        ];
+        let mut plan = resolve_plan(&asked, Some(&nano))?;
+        plan.decide_nano(&manifest, source)?;
+        Ok::<_, String>(plan)
+    };
+    for (requirement, required) in [(Role::PREFERRED, false), (Role::REQUIRED, true)] {
+        let plan = decided(half, requirement, release, None).expect("the release's word");
+        let asked = plan.nano_asked();
+        assert_eq!((asked.units, asked.codes), (Some(required), None));
+        assert_eq!(plan.offered, Some(word));
+        assert!(plan.runs_offered(crate::model_load::NANO_SCHEDULE_CLASS));
+        let own = plan.answers[1];
+        assert!(own.honoured());
+        assert_eq!((own.encoding, own.parameters), half);
+        assert_eq!(plan.answers[2].reason, Role::REASON_NOT_COMPUTED);
+        let effective = |prompt| {
+            let entries = plan.effective(256, prompt, None);
+            [role::PROMPT_ACTIVATION, role::DECODE_ACTIVATION].map(|id| {
+                let own = entries.iter().find(|entry| entry.role == id);
+                own.map(|own| (own.encoding, own.parameters, own.reason))
+                    .expect("the entry")
+            })
+        };
+        let native = (Role::NATIVE, [0; 4], Role::REASON_NOT_COMPUTED);
+        assert_eq!(
+            effective(PromptProduct::Units { codes: false }),
+            [(half.0, half.1, Role::REASON_HONOURED), native]
+        );
+        assert_eq!(effective(PromptProduct::Native), [native; 2]);
+    }
+    let others = [
+        ((PLAN_Q8_BLOCKS, [0; 4]), release, None),
+        (half, gguf, None),
+        (half, release, Some(0)),
+        ((PLAN_FP16, [0; 4]), release, None),
+        ((PLAN_FP16, [2, 0, 0, 0]), release, None),
+        ((PLAN_FP16, [1, 1, 0, 0]), release, None),
+    ];
+    for (asked, source, packed) in others {
+        let plan = decided(asked, Role::PREFERRED, source, packed).expect("a declined entry");
+        let own = plan.answers[1];
+        assert_eq!(plan.nano_asked().units, None, "{asked:?}");
+        assert_eq!((own.encoding, own.parameters), (Role::NATIVE, [0; 4]));
+        assert_eq!(own.reason, Role::REASON_NOT_COMPUTED);
+        let refused = decided(asked, Role::REQUIRED, source, packed);
+        let refused = refused.map(|_| ()).expect_err("a required entry");
+        assert!(refused.contains("prompt-activation"), "{refused}");
+    }
+    // a source nothing names is refused before a word is chosen for it, preferred or not
+    for asked in [half, (PLAN_Q8_BLOCKS, [0; 4])] {
+        for requirement in [Role::PREFERRED, Role::REQUIRED] {
+            let refused = decided(asked, requirement, None, None).map(|_| ());
+            let refused = refused.expect_err("a file of no source");
+            assert!(refused.contains("source of its weights"), "{refused}");
+        }
+    }
+    let manifest = a_manifest("nemochonk-nano", &[], &[]);
+    for bytes in [&[][..], &[0; 64]] {
+        assert_eq!(NanoSource::of_metadata(bytes, &manifest), None);
+    }
+    let mut snapshot = a_snapshot(&manifest, "nemochonk-nano");
+    let mut named = |domain: &str| {
+        let domain = tenta_core_types::SchemaId::new(domain, 1).expect("a domain");
+        snapshot.source_artifact_hash = repr(&ContentHash::new(domain, [7; 32]));
+        NanoSource::of_snapshot(&snapshot)
+    };
+    assert_eq!(named("nemochonk-release"), release);
+    assert_eq!([named("gguf-set"), named("gguf-artifact")], [gguf; 2]);
+    assert_eq!(named("model-snapshot"), None);
+    // no other model computes it, whoever asks
+    let hybrid = crate::plugin_tests::qwen35_shape(24, 1_024, 3_584, 8, 2, 16);
+    let muse = crate::dspine::muse_glimmer_30b_shape();
+    for shape in [None, Some(hybrid), Some(muse)] {
+        let ask = |requirement| {
+            let entry = Role::request(role::PROMPT_ACTIVATION, requirement, half.0, half.1);
+            resolve_plan(&[entry], shape.as_ref())
+        };
+        let plan = ask(Role::PREFERRED).expect("a declined entry");
+        assert_eq!(plan.answers[0].reason, Role::REASON_NOT_COMPUTED);
+        assert!(plan.prompt_units.is_none());
+        let refused = ask(Role::REQUIRED)
+            .map(|_| ())
+            .expect_err("a required entry");
         assert!(refused.contains("prompt-activation"), "{refused}");
     }
 }
@@ -649,9 +791,9 @@ fn a_nano_decode_row_is_coded_over_the_types_its_kernels_are_faster_in() {
         let codes = Role::request(role::DECODE_ACTIVATION, requirement, PLAN_INT16, [0; 4]);
         let asked = [units, codes];
         let mut plan = resolve_plan(&asked[usize::from(!prompt)..], Some(&shape))?;
-        plan.decide_nano(&manifest)?;
+        plan.decide_nano(&manifest, Some(NanoSource::Gguf))?;
         let ran = |codes: bool| {
-            let effective = plan.effective(256, PromptProduct::Q8 { codes }, None);
+            let effective = plan.effective(256, PromptProduct::Units { codes }, None);
             let own = effective
                 .iter()
                 .find(|entry| entry.role == role::DECODE_ACTIVATION);

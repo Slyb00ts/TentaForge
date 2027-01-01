@@ -16359,11 +16359,42 @@ fn nemochonk_nano_iq2_xxs_prompt_profile_by_step() {
     nemochonk_group31::prompt_clock(&nemochonk_group31::IQ2_XXS, nemochonk_group31::Cut::Step);
 }
 
+#[test]
+#[ignore = "opens the Metal device and loads the 63 GB original NemoChonk Nano release through the plugin's words"]
+fn nemochonk_nano_release_exact_answers_the_cpu_controls() {
+    nemochonk_release::exact_answers_the_controls();
+}
+
+#[test]
+#[ignore = "opens the Metal device and loads the 63 GB original NemoChonk Nano release through the plugin's words; run it alone"]
+fn nemochonk_nano_release_fp16_prompt_answers_the_cpu_controls() {
+    nemochonk_release::half_answers_the_controls();
+}
+
+#[test]
+#[ignore = "opens the Metal device and loads the 63 GB original NemoChonk Nano release through the plugin's words; run it alone"]
+fn nemochonk_nano_release_fp16_prompt_has_one_rows_bits() {
+    nemochonk_release::half_rows_keep_their_bits();
+}
+
+#[test]
+#[ignore = "opens the Metal device and loads the 63 GB original NemoChonk Nano release through the plugin's words; run it alone"]
+fn nemochonk_nano_release_fp16_prompt_beside_the_exact_plan() {
+    nemochonk_release::half_beside_exact();
+}
+
+#[test]
+#[ignore = "opens the Metal device and loads the 63 GB original NemoChonk Nano release through the plugin's words; run it alone"]
+fn nemochonk_nano_release_fp16_prompt_clock() {
+    nemochonk_release::half_prompt_clock();
+}
+
 mod dspine_draft;
 mod dspine_serve;
 mod nemochonk_drafts;
 mod nemochonk_group31;
 mod nemochonk_pictures;
+mod nemochonk_release;
 mod nemochonk_runs;
 mod nemochonk_snapshots;
 mod piper_group34;

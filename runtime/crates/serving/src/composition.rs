@@ -63,6 +63,8 @@ const COMPOSED_CONFIGURATION_DOMAIN: &str = "composed-configuration";
 const COMPOSITION_VERSION: u32 = 17;
 /// The domain a configuration pin recorded against an encoder's activation format is hashed under.
 const ACTIVATION_DOMAIN: &str = "encoder-activation";
+/// One FP16 term per prompt operand has different logits from exact and paired products.
+const SINGLE_HALF_PROMPT_DOMAIN: &str = "single-half-prompt";
 /// The domain a graph's configuration pin recorded against the format its convolutions multiply in is hashed under.
 const GRAPH_CONV_DOMAIN: &str = "graph-conv-operands";
 
@@ -211,14 +213,13 @@ pub fn composed_versions(
     ))
 }
 
-/// **`pins` recorded against the format an encoder computes in, and against half-precision attention accumulators** (the `prompt-activation`, `decode-activation`,
-/// `attention-qk` and `attention-pv` roles of its effective plan, ABI 22): a model whose products multiply Q8 activation
-/// blocks or `int8` activations (the Apple GPU's W8A8 prompt product) answers other bits than one that rounds its activations
-/// to half or `f32` precision, and an encoder whose
-/// attention runs in half precision answers other bits than one on the `f32` kernels, so the configuration pin is replaced
-/// by the hash of the old one and the four roles' encodings, and nothing keyed by the pins (a request's `still_current`,
-/// a result cache) mixes the formats. A model with no activation format of its own (a decoder), and an encoder on half or
-/// `f32` activations with an `f32` attention, keeps the pins it always had, byte for byte.
+/// **Bind the configuration to the effective activation and attention plan** (ABI 22).
+/// Integer products, FP8 decode, half attention with typed activations and distinct
+/// accumulation rules can change a row's bits. Hash the existing configuration and
+/// the effective roles so a cached result can only serve the matching plan.
+///
+/// The one-term FP16 prompt has a separate domain. Its encoding alone would collide
+/// with a two-term FP16 product. Plans outside these cases keep their original pins.
 ///
 /// # Errors
 ///
@@ -242,6 +243,11 @@ pub fn activation_versions(
     );
     let has_format =
         |encoding: Option<u32>| encoding.is_some_and(|e| e != PrecisionRoleRepr::NATIVE);
+    let single_half_prompt = plan.iter().any(|entry| {
+        entry.role == precision_role::PROMPT_ACTIVATION
+            && entry.encoding == tenta_core_types::encoding_code::PLAN_FP16
+            && entry.parameters == [1, 0, 0, 0]
+    });
     let half_attention =
         [query_key, probability_value].contains(&Some(tenta_core_types::encoding_code::PLAN_FP16));
     // integer products: Q8 activation blocks (the CPU), `int8` activations under a scale a token (the Apple GPU's W8A8
@@ -266,6 +272,7 @@ pub fn activation_versions(
     // row answers other bits than the native MXFP4 activations do
     let fp8_decode = decode == Some(tenta_core_types::encoding_code::PLAN_FP8_E4M3);
     if !integer
+        && !single_half_prompt
         && !half_accumulate
         && !fp8_decode
         && !((has_format(prompt) || has_format(decode)) && half_attention)
@@ -273,7 +280,12 @@ pub fn activation_versions(
         return Ok(pins.clone());
     }
     let mut writer = CanonicalWriter::new();
-    writer.text(ACTIVATION_DOMAIN);
+    let domain = if single_half_prompt {
+        SINGLE_HALF_PROMPT_DOMAIN
+    } else {
+        ACTIVATION_DOMAIN
+    };
+    writer.text(domain);
     writer.digest(pins.configuration());
     for encoding in [prompt, decode, query_key, probability_value] {
         writer.u32(encoding.unwrap_or(PrecisionRoleRepr::NATIVE));
@@ -282,7 +294,7 @@ pub fn activation_versions(
         writer.u32(entry.encoding);
         writer.u32(u32::try_from(entry.parameters[0]).unwrap_or(u32::MAX));
     }
-    let schema = SchemaId::new(ACTIVATION_DOMAIN, COMPOSITION_VERSION).map_err(hashing)?;
+    let schema = SchemaId::new(domain, COMPOSITION_VERSION).map_err(hashing)?;
     let configuration = writer.hash(schema).map_err(hashing)?;
     Ok(PinnedVersions::pin(
         pins.model().clone(),
@@ -480,6 +492,50 @@ mod tests {
             chunk_exchange: Composition::EXCHANGE_TWO_SHOT,
             ..pair()
         }
+    }
+
+    /// One binary16 term on a prompt cannot reuse an exact prefix. The old paired encoder
+    /// form, a declined preference and an unqualified decode entry keep their original pins.
+    #[test]
+    fn one_fp16_term_binds_the_effective_prompt_to_its_configuration() {
+        use crate::prefix_cache::{PrefixScope, root_key};
+        use crate::prefix_tiers::pins_digest;
+        use PrecisionRoleRepr as Role;
+        use tenta_core_types::encoding_code::{PLAN_FP16, PLAN_Q8_BLOCKS};
+
+        let base = pins();
+        let request =
+            |which, format, terms| Role::request(which, Role::PREFERRED, format, [terms, 0, 0, 0]);
+        let prompt = precision_role::PROMPT_ACTIVATION;
+        let wanted = request(prompt, PLAN_FP16, 1);
+        let half = Role::answer(&wanted, PLAN_FP16, [1, 0, 0, 0], Role::REASON_HONOURED);
+        let declined = Role::answer(&wanted, Role::NATIVE, [0; 4], Role::REASON_NOT_COMPUTED);
+        let pin = |plan: &[Role]| activation_versions(&base, plan).expect("pins");
+        let word = pin(&[half]);
+        assert_ne!(word.configuration(), base.configuration());
+        let scope = PrefixScope::Context {
+            tenant: 1,
+            context: 7,
+        };
+        assert_ne!(root_key(&word, scope), root_key(&base, scope));
+        assert_ne!(pins_digest(&word, &[0; 32]), pins_digest(&base, &[0; 32]));
+        assert_eq!(word.model(), base.model());
+        assert_eq!(word.processors(), base.processors());
+        assert_eq!(word.context_window(), base.context_window());
+        assert_eq!(pin(&[declined]), base);
+        assert_eq!(pin(&[request(prompt, PLAN_FP16, 0)]), base);
+        assert_ne!(pin(&[request(prompt, PLAN_Q8_BLOCKS, 0)]), word);
+
+        let decode = request(precision_role::DECODE_ACTIVATION, Role::NATIVE, 0);
+        assert_eq!(pin(&[decode, half]), word);
+        assert_eq!(pin(&[half, decode]), word);
+        // Half attention already hashed both forms by their encodings alone.
+        let qk = request(precision_role::ATTENTION_QK, PLAN_FP16, 0);
+        let paired = request(prompt, PLAN_FP16, 0);
+        assert_ne!(pin(&[qk, half]), pin(&[qk, paired]));
+        assert_ne!(pin(&[qk, half]), word);
+        let group = composed_versions(&base, &pair()).expect("group");
+        assert_ne!(activation_versions(&group, &[half]).expect("pins"), word);
     }
 
     /// **An encoder on Q8 activation blocks has pins of its own**; every other format keeps the pins it always had.

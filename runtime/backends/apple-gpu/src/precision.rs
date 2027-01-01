@@ -36,6 +36,9 @@
 //!   for the Apple GPU): its `Q8_0` trunk over INT8 rows of one scale each, every other matrix on FP16 rows, where the
 //!   units read every matrix of the file it names; a file they do not read, and every other model, answers a preferred
 //!   entry `not-computed` and refuses a required one;
+//!   **`fp16` with `parameters[0] = 1` is the same prompt over NemoChonk Nano's original safetensors release** (ADR-0050
+//!   amendment of 2027-01-01): every matrix on FP16 rows, the BF16 and MXFP4 weights as released. Of a GGUF, and of every
+//!   other model, a preferred entry is answered `not-computed` and a required one refused, and so is `q8` of the release;
 //! - `decode-activation`: native, or `int8` preferred on a Muse Glimmer load (the per-token road above); a required one
 //!   is refused; **`int16` is NemoChonk Nano's** (`crate::nano::coded`, ADR-0050 amendment of 2026-12-23 on its 16-bit
 //!   decode), in the passes its prompt on the matrix units is cut with, over the matrices of the types they are faster in
@@ -66,6 +69,7 @@
 //! The plan is the only road to the cache pair: INT4 keys are not computed (the developer road
 //! was deleted 2026-11-09).
 
+use crate::nano_price::{NanoSource, UnitRows};
 use crate::placement::{CacheKind, METAL_BLOCK_POSITIONS, METAL_PROMPT_PASS, PoolMode};
 use tenta_core_types::encoding_code::{
     PLAN_BF16 as BF16, PLAN_FP8_E4M3 as FP8_E4M3, PLAN_FP16 as FP16, PLAN_INT8 as INT8,
@@ -90,6 +94,7 @@ pub(crate) fn capability_rows() -> Vec<Row> {
         Row::native(role::PROMPT_ACTIVATION)
             .with(INT8)
             .with(BF16)
+            .with(FP16)
             .with(PLAN_Q8_BLOCKS),
         // Muse Glimmer's per-token INT8 road in its steps and verifies (ADR-0050 amendment of 2026-12-19), and NemoChonk
         // Nano's 16-bit codes (amendment of 2026-12-23)
@@ -125,9 +130,28 @@ pub(crate) enum PromptProduct {
     Int8,
     /// The Stream program's prompt expert tiles on bf16 operands (its default; `--prompt-precision exact` is `Native`).
     Bf16,
-    /// NemoChonk Nano's prompt on the matrix units, its `Q8_0` trunk over INT8 rows of one scale each and the rest on FP16
-    /// rows, and whether its decode rows are 16-bit codes.
-    Q8 { codes: bool },
+    /// NemoChonk Nano's prompt on the matrix units, its rows what the plan's word says ([`UnitRows`]), and whether its decode
+    /// rows are 16-bit codes.
+    Units { codes: bool },
+}
+
+impl UnitRows {
+    /// The word `entry` asks, where it asks one in its one spelling.
+    fn asked(entry: &Role) -> Option<Self> {
+        match (entry.encoding, entry.parameters) {
+            (PLAN_Q8_BLOCKS, [0, 0, 0, 0]) => Some(Self::Q8),
+            // one binary16 term an operand
+            (FP16, [1, 0, 0, 0]) => Some(Self::Half),
+            _ => None,
+        }
+    }
+
+    const fn encoding(self) -> u32 {
+        match self {
+            Self::Q8 => PLAN_Q8_BLOCKS,
+            Self::Half => FP16,
+        }
+    }
 }
 
 /// **What a plan chose for one model**: the cache its engine is cut in and the rows of a prompt
@@ -178,9 +202,9 @@ pub(crate) struct LoadPrecision {
     /// any other schedule, beside the FP8 cache, and once the load's metadata is read for a model the road does not run
     /// ([`Self::decide_stream_road`]): there a preferred entry is answered not computed and a required one refused.
     pub(crate) prompt_bf16: bool,
-    /// **Whether the plan asks NemoChonk Nano's prompt on the matrix units** (a `Q8` blocks `prompt-activation` entry),
-    /// until the file's own tensors say otherwise ([`Self::decide_nano`]).
-    pub(crate) prompt_units: bool,
+    /// **Whether the plan asks NemoChonk Nano's prompt on the matrix units**, and by which `prompt-activation` word, until
+    /// the file's own source and tensors say otherwise ([`Self::decide_nano`]).
+    pub(crate) prompt_units: Option<UnitRows>,
     /// **Whether the plan asks NemoChonk Nano's decode rows over 16-bit codes** (an `INT16` `decode-activation` entry beside
     /// that prompt), until the file's own tensors say otherwise.
     pub(crate) decode_int16: bool,
@@ -243,9 +267,10 @@ impl LoadPrecision {
         Ok(())
     }
 
-    /// **What NemoChonk Nano's plan asks, decided by the types of the file's tensors** (`crate::nano_price::units_read`,
-    /// `codes_read`): where the kernels read them not, a preferred entry is answered not computed, before anything is priced
-    /// or cut.
+    /// **What NemoChonk Nano's plan asks, decided by the file's source and the types of its tensors**
+    /// (`crate::nano_price::units_read`, `codes_read`): where the kernels read them not, or the word is the other source's, a
+    /// preferred entry is answered not computed, before anything is priced or cut. A plan that asks the units of a file whose
+    /// source nothing says is refused, required or not: no word is guessed for it.
     ///
     /// # Errors
     ///
@@ -253,9 +278,33 @@ impl LoadPrecision {
     pub(crate) fn decide_nano(
         &mut self,
         manifest: &tenta_execution_artifact::ExecutionManifest,
+        source: Option<NanoSource>,
     ) -> Result<(), String> {
-        if self.prompt_units && !crate::nano_price::units_read(manifest) {
-            self.prompt_units = false;
+        if self.prompt_units.is_some() && source.is_none() {
+            return Err(
+                "the prompt-activation entry asks NemoChonk Nano's prompt on the matrix units, and neither a GGUF nor the \
+                 original safetensors release is named as the source of its weights"
+                    .to_owned(),
+            );
+        }
+        let released = source == Some(NanoSource::Release);
+        let refused = self.prompt_units.and_then(|rows| {
+            let why = if !crate::nano_price::units_read(manifest) {
+                "the matrix units read NemoChonk Nano's block matrices in Q8_0, BF16, Q4_K, Q5_K, Q6_K and the IQ types, \
+                 its experts in MXFP4 and those but BF16, and its rates in Q8_0 and BF16"
+            } else if rows == UnitRows::Q8 && released {
+                "NemoChonk Nano's original safetensors release has no Q8_0 matrix; its prompt on the matrix units is fp16"
+            } else if rows == UnitRows::Half
+                && !(released && crate::nano_price::stores_the_release(manifest))
+            {
+                "FP16 prompt rows are the plan of NemoChonk Nano's original safetensors release; a GGUF's is q8"
+            } else {
+                return None;
+            };
+            Some((rows.encoding(), why))
+        });
+        if let Some((encoding, why)) = refused {
+            self.prompt_units = None;
             // the exact passes hold a seat's own chunk, so the wide word goes with the units
             if self.offered.take().is_some() {
                 let pass = self.answers.iter_mut();
@@ -264,13 +313,11 @@ impl LoadPrecision {
                     answer.reason = Role::REASON_NOT_COMPUTED;
                 }
             }
-            self.decline(
-                (role::PROMPT_ACTIVATION, PLAN_Q8_BLOCKS),
-                "the matrix units read NemoChonk Nano's block matrices in Q8_0, BF16, Q4_K, Q5_K, Q6_K and the IQ types, \
-                 its experts in MXFP4 and those but BF16, and its rates in Q8_0 and BF16",
-            )?;
+            self.decline((role::PROMPT_ACTIVATION, encoding), why)?;
         }
-        if self.decode_int16 && !(self.prompt_units && crate::nano_price::codes_read(manifest)) {
+        if self.decode_int16
+            && !(self.prompt_units.is_some() && crate::nano_price::codes_read(manifest))
+        {
             self.decode_int16 = false;
             self.decline(
                 (role::DECODE_ACTIVATION, INT16),
@@ -303,7 +350,8 @@ impl LoadPrecision {
     /// any of its words, NemoChonk Nano the longest pass of its prompt on the units.
     #[must_use]
     pub(crate) fn runs_offered(&self, schedule_class: u32) -> bool {
-        let nano = schedule_class == crate::model_load::NANO_SCHEDULE_CLASS && self.prompt_units;
+        let nano =
+            schedule_class == crate::model_load::NANO_SCHEDULE_CLASS && self.prompt_units.is_some();
         self.offered.is_none_or(|word| {
             schedule_class == tenta_execution_artifact::STREAM_SCHEDULE_CLASS
                 || (nano && word == crate::nano_price::PROMPT_ROWS as u64)
@@ -318,7 +366,7 @@ impl LoadPrecision {
             answers.any(|answer| answer.role == id && answer.requirement == Role::REQUIRED)
         };
         crate::nano_price::NanoAsked {
-            units: (self.prompt_units).then(|| required(role::PROMPT_ACTIVATION)),
+            units: (self.prompt_units).map(|_| required(role::PROMPT_ACTIVATION)),
             codes: (self.decode_int16).then(|| required(role::DECODE_ACTIVATION)),
         }
     }
@@ -374,10 +422,14 @@ impl LoadPrecision {
                         entry.encoding = match prompt {
                             PromptProduct::Int8 => INT8,
                             PromptProduct::Bf16 => BF16,
-                            PromptProduct::Q8 { .. } => PLAN_Q8_BLOCKS,
+                            PromptProduct::Units { .. } => {
+                                self.prompt_units.map_or(Role::NATIVE, UnitRows::encoding)
+                            }
                             PromptProduct::Native => Role::NATIVE,
                         };
-                        if self.prompt_units && !matches!(prompt, PromptProduct::Q8 { .. }) {
+                        if self.prompt_units.is_some()
+                            && !matches!(prompt, PromptProduct::Units { .. })
+                        {
                             entry.parameters = [0; 4];
                             entry.reason = Role::REASON_NOT_COMPUTED;
                         }
@@ -392,7 +444,8 @@ impl LoadPrecision {
                         }
                     }
                     role::DECODE_ACTIVATION
-                        if self.decode_int16 && prompt != (PromptProduct::Q8 { codes: true }) =>
+                        if self.decode_int16
+                            && prompt != (PromptProduct::Units { codes: true }) =>
                     {
                         entry.encoding = Role::NATIVE;
                         entry.reason = Role::REASON_NOT_COMPUTED;
@@ -870,14 +923,14 @@ pub(crate) fn resolve_plan_of(
         }
         _ => false,
     };
-    // **NemoChonk Nano's prompt on the matrix units** (ADR-0050 amendment of 2026-12-23 for the Apple GPU)
-    let prompt_units = named(role::PROMPT_ACTIVATION).is_some_and(|entry| {
-        entry.encoding == PLAN_Q8_BLOCKS
-            && entry.parameters == [0; 4]
-            && shape.is_some_and(crate::nano_price::is_nano)
-    });
-    // **Its decode rows over 16-bit codes** (ADR-0050 amendment of 2026-12-23 on the 16-bit decode), in the same passes
-    let decode_int16 = prompt_units
+    // **NemoChonk Nano's prompt on the matrix units** (ADR-0050 amendment of 2026-12-23 for the Apple GPU), and the word of
+    // its original release (amendment of 2027-01-01)
+    let prompt_units = named(role::PROMPT_ACTIVATION)
+        .filter(|_| shape.is_some_and(crate::nano_price::is_nano))
+        .and_then(UnitRows::asked);
+    // **Its decode rows over 16-bit codes** (ADR-0050 amendment of 2026-12-23 on the 16-bit decode), in the same passes of a
+    // GGUF: the release's decode rows keep the exact products
+    let decode_int16 = prompt_units == Some(UnitRows::Q8)
         && named(role::DECODE_ACTIVATION)
             .is_some_and(|entry| entry.encoding == INT16 && entry.parameters == [0; 4]);
     // **The answer to each entry.**
@@ -903,7 +956,7 @@ pub(crate) fn resolve_plan_of(
                 cache,
                 (pass, offered),
                 not_in_model,
-                (prompt_int8, prompt_bf16, prompt_units),
+                (prompt_int8, prompt_bf16, prompt_units.is_some()),
                 (decode_int8, decode_int16),
             ),
         };
@@ -961,9 +1014,14 @@ fn planned_answer(
                 Role::answer(entry, Role::NATIVE, [0; 4], Role::REASON_NOT_COMPUTED)
             }
         }
-        role::PROMPT_ACTIVATION if entry.encoding == PLAN_Q8_BLOCKS => {
+        role::PROMPT_ACTIVATION if matches!(entry.encoding, PLAN_Q8_BLOCKS | FP16) => {
             if prompt_units {
-                Role::answer(entry, PLAN_Q8_BLOCKS, [0; 4], Role::REASON_HONOURED)
+                Role::answer(
+                    entry,
+                    entry.encoding,
+                    entry.parameters,
+                    Role::REASON_HONOURED,
+                )
             } else {
                 Role::answer(entry, Role::NATIVE, [0; 4], Role::REASON_NOT_COMPUTED)
             }

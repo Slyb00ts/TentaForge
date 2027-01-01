@@ -22376,14 +22376,20 @@ fn precision_of(
     {
         resolved.prompt = (precision::Prompt::Bf16, precision::Chooser::Model);
     }
-    // NemoChonk Nano's prompt runs the backend's matrix units under the same rule
-    if !native_nano
-        && precision::a_listed_default_may_replace(resolved.prompt)
-        && let Some(prompt) = backend::nano_prompt(arguments.backend.as_str(), &classes)
+    // Only the table for this source can supply a default. In particular, a backend without a
+    // release row keeps exact products even if it runs GGUF prompts on integer units.
+    let prompt_rows = if native_nano {
+        backend::NANO_RELEASE_PROMPT_ROWS
+    } else {
+        backend::NANO_PROMPT_ROWS
+    };
+    if precision::a_listed_default_may_replace(resolved.prompt)
+        && let Some(prompt) =
+            backend::nano_prompt(prompt_rows, arguments.backend.as_str(), &classes)
     {
         resolved.prompt = (prompt, precision::Chooser::Model);
     }
-    // and so do its decode rows
+    // Coded decode defaults apply only to GGUF.
     if !native_nano
         && precision::a_listed_decode_may_replace(&resolved)
         && let Some(decode) = backend::nano_decode(
@@ -23963,8 +23969,8 @@ mod tests {
             ];
             parsed_arguments(words.iter().chain(extra.iter()).copied().map(str::to_owned))
         };
-        let check_plan = |backend: &str| {
-            let a = args(backend, &[]).expect("a local text model");
+        let check_plan = |backend: &str, extra: &[&str], expected: precision::Prompt| {
+            let a = args(backend, extra).expect("a local text model");
             let (_, start, withdrawn) = precision_of(&a, &a.models).expect("the release plan");
             assert!(withdrawn.is_none());
             assert_eq!(start.models.len(), 1);
@@ -23973,7 +23979,7 @@ mod tests {
                 tenta_serving::ModelFamily::NemoChonkNano
             );
             assert_eq!(start.resolved.kv_cache.0, precision::KvCache::Fp8);
-            assert_eq!(start.resolved.prompt.0, precision::Prompt::Exact);
+            assert_eq!(start.resolved.prompt.0, expected);
             assert_eq!(start.resolved.decode.0, precision::Decode::Exact);
             assert_eq!(precision::weight_copy_word(&start.plan), "native");
             assert_eq!(
@@ -23981,12 +23987,24 @@ mod tests {
                 "native"
             );
         };
-        check_plan("cpu");
-        check_plan("amd");
+        check_plan("cpu", &[], precision::Prompt::Exact);
+        check_plan("amd", &[], precision::Prompt::Exact);
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
-        check_plan("nvidia");
+        check_plan("nvidia", &[], precision::Prompt::Exact);
         #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
-        check_plan("apple-gpu");
+        {
+            check_plan("apple-gpu", &[], precision::Prompt::Fp16);
+            check_plan(
+                "apple-gpu",
+                &["--prompt-precision", "fp16"],
+                precision::Prompt::Fp16,
+            );
+            check_plan(
+                "apple-gpu",
+                &["--prompt-precision", "exact"],
+                precision::Prompt::Exact,
+            );
+        }
 
         for (flag, value) in [
             ("--prompt-precision", "q8"),

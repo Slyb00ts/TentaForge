@@ -9832,12 +9832,11 @@ impl PluginSession {
             .map_err(|refusal| refused("reading what the model is composed as", &refusal))
     }
 
-    /// **`versions` recorded against what this model is composed as** (ABI 24 group 26) and the activation format it
-    /// computes in (ABI 22 group 24): a tensor group's pins carry its composition's identity, a model on Q8 activation
-    /// blocks the format ([`tenta_serving::composition::activation_versions`]), one card's on any other format are
-    /// unchanged ([`tenta_serving::composition::composed_versions`]). Every road that pins a sealed model —
-    /// the serving composition and the diagnostic instruments — pins it through here, so its ports
-    /// and its executor hold the same pins.
+    /// **Pin the loaded model to its actual composition and arithmetic.**
+    /// Apply [tensor composition](tenta_serving::composition::composed_versions)
+    /// (ABI 24 group 26) first. Then apply the [effective precision plan](tenta_serving::composition::activation_versions)
+    /// (ABI 22 group 24), including single-card plans such as a one-term FP16 prompt.
+    /// Serving and diagnostics use this same identity.
     pub(crate) fn composed_versions(
         &self,
         versions: &tenta_serving::PinnedVersions,

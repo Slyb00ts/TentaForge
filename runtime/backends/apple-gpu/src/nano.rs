@@ -1902,6 +1902,14 @@ impl NanoEngine {
         (0..self.pool.held(seat)).map(row).collect()
     }
 
+    /// The types the matrices lie in, the embedding's among them.
+    #[cfg(test)]
+    pub(crate) fn stored_types(&self) -> std::collections::BTreeSet<u32> {
+        let plan = &self.parts.plan;
+        let parts = plan.matrices().into_iter().map(|(part, _)| part.code);
+        parts.chain([plan.embedding.code]).collect()
+    }
+
     /// Makes the first matrix of `seat` one with no number.
     #[cfg(test)]
     pub(crate) fn spoil(&mut self, seat: usize) {

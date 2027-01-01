@@ -325,6 +325,11 @@ fn open(path: &Path, lone: bool) -> Stepping {
     open_with(path, lone, &[], (WINDOW, BUDGET))
 }
 
+/// [`open`] under the exact plan, with the window and the pool of the other runs.
+pub(super) fn open_exact(path: &Path) -> Stepping {
+    open(path, true)
+}
+
 /// What a decode row's matrices read beside prompts on the matrix units.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum DecodeRows {
@@ -337,6 +342,17 @@ pub(super) enum DecodeRows {
 /// The same with its prompts on the matrix units, the trunk over INT8 blocks.
 pub(super) fn open_on_units(path: &Path, decode: DecodeRows, window: u64) -> Stepping {
     open_on_units_in(path, decode, (window, BUDGET))
+}
+
+/// The original release bound with its prompt required on FP16 rows of the matrix units and its decode rows exact.
+pub(super) fn open_on_half_units(path: &Path, window: u64) -> Stepping {
+    let half = PrecisionRoleRepr::request(
+        precision_role::PROMPT_ACTIVATION,
+        PrecisionRoleRepr::REQUIRED,
+        tenta_core_types::encoding_code::PLAN_FP16,
+        [1, 0, 0, 0],
+    );
+    open_with(path, true, &[half], (window, BUDGET))
 }
 
 /// [`open_on_units`] with a pool of so many bytes.
@@ -849,42 +865,36 @@ pub(super) fn prompts_on_the_matrix_units(release: &Release, decode: DecodeRows)
         format!("the greeting's answer does not end in {TEXT_ANSWERS} tokens")
     });
 
+    rows_keep_their_bits(&mut stepping, &mut report);
+    drop(stepping);
+    executor::reset();
+    report.end(release.file);
+}
+
+/// **A row on the matrix units has its own bits**: however its prompt is cut, on any seat, beside other seats' steps and
+/// prompts, among short ones and in a verify, on both sides of [`LIMIT`] positions.
+pub(super) fn rows_keep_their_bits(stepping: &mut Stepping, report: &mut Report) {
     let prompts = [PROMPT.to_vec(), extended(700), extended(LIMIT + 90)];
     let alone = prompts
         .each_ref()
-        .map(|tokens| Alone::of(&mut stepping, 0, tokens, STEPS));
+        .map(|tokens| Alone::of(stepping, 0, tokens, STEPS));
     for (one, cuts) in alone
         .iter()
         .zip([&[1, 7][..], &[33, 256], &[511, WINDOW as usize]])
     {
         for &cut in cuts {
             let what = format!("cut every {cut}");
-            one.again(&mut stepping, &mut report, 1, cut, &what);
+            one.again(stepping, report, 1, cut, &what);
         }
     }
-    together(&mut stepping, &mut report, &alone.each_ref(), &[3, 0, 2]);
+    together(stepping, report, &alone.each_ref(), &[3, 0, 2]);
     let [short, middle, long] = alone.each_ref();
     // its steps begin where every position is attended to and end where the index picks
-    let crossing = Alone::of(&mut stepping, 0, &extended(LIMIT - 3), STEPS);
-    several_seats_a_pass(
-        &mut stepping,
-        &mut report,
-        &[short, middle, long, &crossing],
-    );
-    long_rows_among_short(&mut stepping, &mut report);
-    several_prompts_a_pass(
-        &mut stepping,
-        &mut report,
-        &[short, middle, long, &crossing],
-    );
-    verified_rows(
-        &mut stepping,
-        &mut report,
-        &[short, middle, long, &crossing],
-    );
-    drop(stepping);
-    executor::reset();
-    report.end(release.file);
+    let crossing = Alone::of(stepping, 0, &extended(LIMIT - 3), STEPS);
+    several_seats_a_pass(stepping, report, &[short, middle, long, &crossing]);
+    long_rows_among_short(stepping, report);
+    several_prompts_a_pass(stepping, report, &[short, middle, long, &crossing]);
+    verified_rows(stepping, report, &[short, middle, long, &crossing]);
 }
 
 /// Lends the engine behind `stepping`.
@@ -1539,6 +1549,13 @@ pub(super) enum Cut {
 /// (diagnostic, `sustained`, never a gate). A `cut` by kernel or by step prints the device time of each behind each word;
 /// without one a word's wall time is the served pass's.
 pub(super) fn prompt_clock(release: &Release, cut: Cut) {
+    prompt_clock_of(cut, |window| {
+        open_on_units(&model(release), DecodeRows::Exact, window)
+    });
+}
+
+/// [`prompt_clock`] of the load `open` makes for a window.
+pub(super) fn prompt_clock_of(cut: Cut, open: impl FnOnce(u64) -> Stepping) {
     const TOKENS: usize = 8_192;
     const WORD: usize = 2_048;
     const STEPS: usize = 64;
@@ -1553,7 +1570,7 @@ pub(super) fn prompt_clock(release: &Release, cut: Cut) {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     executor::reset();
-    let mut stepping = open_on_units(&model(release), DecodeRows::Exact, 2 * TOKENS as u64);
+    let mut stepping = open(2 * TOKENS as u64);
     // a repeated text asks few experts for many rows, the spread tokens many for few
     let spread = (0..TOKENS as u32).map(|at| 1_000 + at.wrapping_mul(7_919) % 60_000);
     let texts = [

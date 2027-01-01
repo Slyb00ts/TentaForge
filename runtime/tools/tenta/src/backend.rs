@@ -4658,7 +4658,8 @@ pub(crate) struct NanoCut {
 /// - NVIDIA: the engine's whole block on one card, and 1,024 rows on a span, whose calls carry several blocks.
 /// - AMD: the pair's whole block where the prompt runs on the matrix units. The exact products have no wide block, and no
 ///   pass of theirs stops at a layer's end.
-/// - The Apple GPU: a word of the longest pass, where the prompt runs on the matrix units
+/// - The Apple GPU: a word of the longest pass for GGUF's Q8 or the original release's FP16
+///   matrix products. Admission checks that the requested plan matches the source
 ///   (`real_model_tests::nemochonk_nano_mxfp4_prompts_on_the_matrix_units_have_one_rows_bits`).
 pub(crate) fn nano_cut(
     backend: Backend,
@@ -4666,6 +4667,8 @@ pub(crate) fn nano_cut(
     prompt: crate::precision::Prompt,
     classes: &[tenta_serving::ModelClass],
 ) -> NanoCut {
+    use crate::precision::Prompt;
+
     let _ = one_card;
     if !matches!(classes, [class] if class.family == tenta_serving::ModelFamily::NemoChonkNano) {
         return NanoCut::default();
@@ -4680,12 +4683,12 @@ pub(crate) fn nano_cut(
             }),
             word: None,
         },
-        Backend::Amd if prompt == crate::precision::Prompt::Q8 => NanoCut {
+        Backend::Amd if prompt == Prompt::Q8 => NanoCut {
             chunk: Some(tenta_backend_amd::plugin::NANO_BLOCK_ROWS),
             word: None,
         },
         #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
-        Backend::AppleGpu if prompt == crate::precision::Prompt::Q8 => NanoCut {
+        Backend::AppleGpu if matches!(prompt, Prompt::Q8 | Prompt::Fp16) => NanoCut {
             chunk: None,
             word: Some(tenta_backend_apple_gpu::capability::NANO_PROMPT_ROWS),
         },
@@ -4830,7 +4833,7 @@ pub(crate) fn int8_activation_listed(classes: &[tenta_serving::ModelClass]) -> b
             .all(|class| INT8_ACTIVATION_ROWS.contains(&class.kind))
 }
 
-/// **What NemoChonk Nano's prompt runs on each backend where nothing was written** (the owner's order of 2026-12-23,
+/// **What a GGUF NemoChonk Nano prompt runs on each backend where nothing was written** (the owner's order of 2026-12-23,
 /// ADR-0050 amendment of 2026-12-23): the fastest product of the device's matrix units for the encodings the file stores.
 /// Asked preferred, so an engine without the product answers exact; `--prompt-precision exact` keeps the ordered `f32`
 /// chain. A row lands with the kernels it names, after they held the amendment's guard; a backend without one is asked the
@@ -4847,13 +4850,21 @@ pub(crate) const NANO_PROMPT_ROWS: &[(&str, crate::precision::Prompt)] = &[
     ("apple-gpu", crate::precision::Prompt::Q8),
 ];
 
-/// The row of [`NANO_PROMPT_ROWS`] a load of NemoChonk Nano alone takes on `backend`, named by its CLI name.
+/// Defaults verified on the original release, with its own weight formats and quality checks.
+/// ADR-0050 amendment of 2027-01-01. Exact prompt products remain available on request.
+pub(crate) const NANO_RELEASE_PROMPT_ROWS: &[(&str, crate::precision::Prompt)] =
+    &[("apple-gpu", crate::precision::Prompt::Fp16)];
+
+/// Select a row only for a single Nano target on the given backend.
 pub(crate) fn nano_prompt(
+    rows: &[(&str, crate::precision::Prompt)],
     backend: &str,
     classes: &[tenta_serving::ModelClass],
 ) -> Option<crate::precision::Prompt> {
-    let mut rows = NANO_PROMPT_ROWS.iter().filter(|_| nano_alone(classes));
-    rows.find(|row| row.0 == backend).map(|row| row.1)
+    if !nano_alone(classes) {
+        return None;
+    }
+    rows.iter().find(|row| row.0 == backend).map(|row| row.1)
 }
 
 /// **The backends whose NemoChonk Nano decodes over 16-bit codes where nothing was written**, by their CLI names (ADR-0050
@@ -8785,6 +8796,12 @@ pub(crate) mod drafter_sizing_tests {
                     word: Some(2_048),
                 };
                 assert_eq!(cut(Backend::AppleGpu, Prompt::Q8, &[nano]), word);
+                assert_eq!(cut(Backend::AppleGpu, Prompt::Fp16, &[nano]), word);
+                assert_eq!(cut(Backend::AppleGpu, Prompt::Bf16, &[nano]), none);
+                assert_eq!(cut(Backend::AppleGpu, Prompt::Fp16, &[C::GEMMA4_E2B]), none);
+                assert_eq!(cut(Backend::AppleGpu, Prompt::Fp16, &[nano, nano]), none);
+                assert_eq!(cut(Backend::Cpu, Prompt::Fp16, &[nano]), none);
+                assert_eq!(cut(Backend::Amd, Prompt::Fp16, &[nano]), none);
                 assert_eq!(cut(Backend::AppleGpu, Prompt::Exact, &[nano]), none);
             }
         }

@@ -167,6 +167,11 @@ requests reference arithmetic. It cannot restore information already
 lost when a file was quantized. Individual controls override the preset.
 Use only settings supported by the loaded backend and model.
 
+For the original Nano safetensors release on Apple GPU, the default prompt
+plan uses FP16 operands and FP32 accumulation. The weights stay in BF16
+and MXFP4. Use `--prompt-precision exact` for ordered products while
+keeping the model's FP8 cache. The GGUF prompt policy is separate.
+
 ```text
   --precision <p>                   auto, exact or fp8
   --prompt-precision <p>            exact, fp16, bf16, fp8, q8 or w8a8
