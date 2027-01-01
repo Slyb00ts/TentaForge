@@ -9,6 +9,9 @@ use super::graph_program::{emit_tenta_exp, emit_tenta_softplus};
 use crate::emitter::{EmitError, KernelBuilder, PtxKernel, Reg, RegClass};
 use crate::kernel::{ArgKind, LaunchConfig, Target};
 
+// No load launches these before the plan of ADR-0050's amendment of 2027-01-01 names them.
+#[cfg(test)]
+pub(crate) mod bf16;
 pub mod block;
 pub mod int8;
 #[cfg(any(test, target_os = "linux", target_os = "windows"))]
@@ -731,7 +734,7 @@ mod tests {
         use crate::emitter::kernels::{nano_prefill, nano_product};
         use sparse::partial::{units as attend, whole};
         const COLUMNS: u32 = 3072;
-        let plain: [fn(Target) -> Result<PtxKernel, EmitError>; 38] = [
+        let plain: [fn(Target) -> Result<PtxKernel, EmitError>; 40] = [
             nano_rates,
             nano_opening,
             nano_gate,
@@ -752,6 +755,8 @@ mod tests {
             residual::nano_latent_share,
             |target| residual::nano_residual(target, residual::TurnRows::Coded),
             router::nano_router_rows,
+            bf16::nano_bf16_rows,
+            |target| bf16::nano_bf16_product(target, bf16::Stored::Sums, bf16::Lift::Exponents),
             |target| small::nano_small_rows(target, small::SmallRows::Rates),
             |target| small::nano_small_rows(target, small::SmallRows::One),
             sparse::index_mean,
