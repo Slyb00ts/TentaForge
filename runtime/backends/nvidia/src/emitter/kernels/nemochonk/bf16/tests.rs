@@ -5,7 +5,6 @@
 // =============================================================================
 
 use super::*;
-use crate::emitter::kernels::bf16_gemm::f32_to_bf16_bits;
 use crate::emitter::kernels::k_slices::k_slices;
 
 /// The BF16 matrices that a prompt pass multiplies, rows before columns.
@@ -200,6 +199,8 @@ fn a_weight_of_the_domain_is_below_its_limit() {
     }
     assert!(!bf16_weights_fit(&[0]));
 }
+
+mod experts;
 
 /// Hardware runs. Every other GPU process of the card must be stopped first.
 #[cfg(any(target_os = "linux", target_os = "windows"))]

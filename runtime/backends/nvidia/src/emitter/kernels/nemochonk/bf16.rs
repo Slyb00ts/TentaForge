@@ -31,6 +31,8 @@ use super::router::regs;
 use super::*;
 use crate::emitter::kernels::nano_prefill::activated;
 
+pub mod experts;
+
 /// Weight rows and tokens of a block, and columns that it holds of them at a time.
 const ROWS_A_BLOCK: u32 = 64;
 const TOKENS_A_BLOCK: u32 = 128;

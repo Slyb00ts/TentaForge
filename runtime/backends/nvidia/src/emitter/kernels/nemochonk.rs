@@ -839,6 +839,9 @@ mod tests {
             for (columns, up) in [(768, true), (4096, false)] {
                 holds(nano_prefill::experts::expert_tiles(target, 39, columns, up));
             }
+            for (expert, lay) in bf16::experts::FORMS {
+                holds(bf16::experts::nano_bf16_experts(target, expert, lay));
+            }
         }
     }
 

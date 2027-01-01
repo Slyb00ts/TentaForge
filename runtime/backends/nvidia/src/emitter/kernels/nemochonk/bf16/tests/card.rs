@@ -6,11 +6,14 @@
 
 use super::*;
 use crate::driver::{Arg, Card, DeviceBuffer, Driver, LoadedKernel, ModuleMap};
+use crate::emitter::kernels::bf16_gemm::f32_to_bf16_bits;
 use crate::emitter::kernels::nano_prefill::prefill_product;
 use std::collections::BTreeSet;
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::sync::Arc;
 use std::time::Instant;
+
+mod experts;
 
 const KINDS: [(Stored, Lift); 4] = [
     (Stored::Sums, Lift::None),
