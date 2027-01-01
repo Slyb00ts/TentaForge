@@ -20,11 +20,11 @@
 //! neither the groups nor the walks change a row.
 
 use super::super::STREAMS;
-use super::super::products::PromptShape;
+use super::super::products::{PromptShape, handoff_bytes};
 use super::passes::{Piece, packed};
-use super::session::{Leaves, PassEnd, PromptRead, StateKept, slices};
+use super::session::{Leaves, PassEnd, PromptRead, REGION, StateKept, slices};
 use super::{Answers, MODEL, NanoSession, NanoTurn, RowToken, SeatRows, UNSURE_ROWS};
-use crate::driver::{Card, DeviceBuffer, Event, PinnedBuffer, Stream, StreamKind};
+use crate::driver::{Card, DeviceBuffer, Event, HOST_PAGE, PinnedBuffer, Stream, StreamKind};
 use crate::emitter::kernels::nemochonk::int8::INT8_RING_FAULT;
 use crate::emitter::kernels::sampled_pick::{PARAMS_BYTES, SAMPLED_RECORD_BYTES};
 use crate::engine::pages::PageTake;
@@ -104,9 +104,22 @@ pub(in crate::nano_arena) fn beside(first: bool, last: bool) -> impl Iterator<It
     held.map(|(_, bytes)| bytes as u64)
 }
 
-/// The page-locked bytes that a stage of prompt passes up to `rows` rows registers.
-pub(in crate::nano_arena) const fn pinned_bytes(rows: usize) -> usize {
-    FAULT_SLOTS * 4 * if rows > GROUP_ROWS { rows } else { GROUP_ROWS } + RECORD_BYTES + DRAWN_BYTES
+/// **The page-locked host buffers that a stage registers for passes of `prompt`**, one entry a registration, each in the
+/// whole host pages that its allocation takes: the router's hand-off, the two regions of the uploads and the fault words,
+/// and with the `last` stage the records and what the rounds draw under. The host budget of a session and the card's page
+/// tables both read it.
+pub(in crate::nano_arena) fn pinned(prompt: PromptShape, last: bool) -> impl Iterator<Item = u64> {
+    let region = REGION * prompt.slices;
+    let bytes = [
+        (true, handoff_bytes(prompt.rows)),
+        (true, region),
+        (true, region),
+        (true, FAULT_SLOTS * 4 * prompt.most().max(GROUP_ROWS)),
+        (last, RECORD_BYTES),
+        (last, DRAWN_BYTES),
+    ];
+    let held = bytes.into_iter().filter(|(held, _)| *held);
+    held.map(|(_, bytes)| bytes.next_multiple_of(HOST_PAGE) as u64)
 }
 
 fn invalid() -> EngineError {

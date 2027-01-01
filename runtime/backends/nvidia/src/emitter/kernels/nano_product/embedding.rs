@@ -22,8 +22,15 @@ fn encoding(ggml: u32) -> Option<[usize; 3]> {
         8 => Some([34, 32, 0]),
         12 => Some([144, 256, 4224]),
         14 => Some([210, 256, 0]),
+        30 => Some([64, 32, 0]),
         _ => None,
     }
+}
+
+/// Whether the embedding has a program for a matrix of this type.
+#[must_use]
+pub fn nano_embedding_reads(ggml: u32) -> bool {
+    encoding(ggml).is_some()
 }
 
 /// The launch over `rows` rows of a pass. The bytes are those of a row of the matrix, of the table of sources, of the
@@ -85,7 +92,7 @@ pub fn nano_embedding(target: Target, ggml: u32) -> Result<PtxKernel, EmitError>
     k.line(format!("mad.wide.u32 {w}, {token}, {stride}, {w};"));
     k.line(format!("mad.wide.u32 {w}, {at}, {block}, {w};"));
     match ggml {
-        8 => {
+        8 | 30 => {
             let at = column(&mut k, ggml, w, lane);
             let raw = direct_load(&mut k, ggml, w, at, 0);
             let value = direct_weight(&mut k, ggml, lane, raw);
@@ -118,11 +125,11 @@ mod tests {
 
     #[test]
     fn a_launch_takes_whole_rows_of_its_own_encoding() {
-        for (ggml, row, table) in [(8, 3264, 0), (12, 1728, 4224), (14, 2520, 0)] {
+        for (ggml, row, table) in [(8, 3264, 0), (12, 1728, 4224), (14, 2520, 0), (30, 6144, 0)] {
             let sizes = |rows: usize| [row, 8 * rows, 12_288 * rows, table];
             for rows in [1, 32, 2048] {
                 let launch = nano_embedding_grid(ggml, rows, sizes(rows)).unwrap();
-                let blocks = if ggml == 8 { 96 } else { 12 };
+                let blocks = if matches!(ggml, 8 | 30) { 96 } else { 12 };
                 assert_eq!(
                     (launch.grid, launch.block),
                     ([blocks, rows as u32, 1], [32, 1, 1])
@@ -145,7 +152,7 @@ mod tests {
     fn a_placed_row_is_the_halves_that_lie_there() {
         use crate::emitter::kernels::interpreter::{Memory, run};
         const TOKENS: usize = 3;
-        for ggml in [8, 12, 14] {
+        for ggml in [8, 12, 14, 30] {
             let [block, values, table] = encoding(ggml).unwrap();
             let stride = WIDTH / values * block;
             let noise = |n: usize| ((n * 2_654_435_761) >> 13) as u8 & 0x3f;
@@ -204,10 +211,113 @@ mod tests {
         }
     }
 
+    /// Rows of the matrix of [`every_word`].
+    const WORD_ROWS: usize = (1_usize << 16).div_ceil(WIDTH);
+
+    /// A BF16 matrix that holds every word of 16 bits.
+    fn every_word() -> Vec<u8> {
+        let words = (0..WORD_ROWS * WIDTH).map(|at| (at as u16).to_le_bytes());
+        words.collect::<Vec<_>>().concat()
+    }
+
+    /// The tokens of a pass over it: its last row, its first, one past its end and then any.
+    fn tokens(rows: usize) -> Vec<u32> {
+        let of = |row| match row {
+            0 => WORD_ROWS as u32 - 1,
+            1 => 0,
+            2 => u32::MAX,
+            _ => ((row - 2) % WORD_ROWS) as u32,
+        };
+        (0..rows).map(of).collect()
+    }
+
+    /// The bits of the stored words above sixteen zeros.
+    fn widened(tokens: &[u32]) -> Vec<u8> {
+        let row = |&token: &u32| {
+            let first = (token as usize).min(WORD_ROWS - 1) * WIDTH;
+            (first..first + WIDTH).map(|at| u32::from(at as u16) << 16)
+        };
+        tokens
+            .iter()
+            .flat_map(row)
+            .flat_map(u32::to_le_bytes)
+            .collect()
+    }
+
+    /// Every stored word of a BF16 matrix comes out with its own bits, numbers or not.
+    #[test]
+    fn a_raw_row_is_its_stored_words() {
+        use crate::emitter::kernels::interpreter::{Memory, run};
+        for target in [Target::Sm86, Target::Sm121a] {
+            let rows = WORD_ROWS + 3;
+            let tokens = tokens(rows);
+            let mut memory = Memory::default();
+            let matrix = memory.add(every_word());
+            let ids = memory.add(tokens.iter().flat_map(|id| id.to_le_bytes()).collect());
+            let sources = (0..rows as u64).flat_map(|row| (ids + 4 * row).to_le_bytes());
+            let sources = memory.add(sources.collect());
+            let out = memory.add(vec![0xa5; rows * 4 * WIDTH]);
+            let bytes = [2 * WIDTH, TOKEN_SOURCE * rows, rows * 4 * WIDTH, 0];
+            let grid = nano_embedding_grid(30, rows, bytes).unwrap();
+            let kernel = nano_embedding(target, 30).unwrap();
+            let args = [matrix, sources, out, WORD_ROWS as u64];
+            run(&kernel, &grid, &args, &mut memory);
+            assert!(memory.bytes(out) == widened(&tokens), "{target:?}");
+        }
+    }
+
+    /// The same on a card, in passes of 1 to 33 rows and of a prompt's, which write nothing beside their rows.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    #[ignore = "opens card 0"]
+    fn a_raw_row_is_its_stored_words_on_a_card() {
+        use crate::driver::{Arg, Driver, ModuleMap};
+        const GUARD: usize = 256;
+        let card = Driver::load().unwrap().open(0).unwrap();
+        let kernel = nano_embedding(crate::engine::target_of(&card).unwrap(), 30).unwrap();
+        let modules = ModuleMap::new();
+        let kernel = modules
+            .load(&card, &kernel.descriptor, &kernel.image)
+            .unwrap();
+        let place = |bytes: &[u8]| {
+            let buffer = card.alloc(bytes.len()).unwrap();
+            buffer.write(bytes).unwrap();
+            buffer
+        };
+        let matrix = place(&every_word());
+        for rows in (1..=33).chain([256, 2048]) {
+            let tokens = tokens(rows);
+            let ids = place(
+                &tokens
+                    .iter()
+                    .flat_map(|id| id.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            );
+            let at = ids.view(0, 4 * rows).unwrap().address();
+            let sources = (0..rows as u64).flat_map(|row| (at + 4 * row).to_le_bytes());
+            let sources = place(&sources.collect::<Vec<_>>());
+            let bytes = rows * 4 * WIDTH;
+            let all = place(&vec![0xa5; bytes + 2 * GUARD]);
+            let out = all.view(GUARD, bytes).unwrap();
+            let grid = [2 * WIDTH, TOKEN_SOURCE * rows, bytes, 0];
+            let grid = nano_embedding_grid(30, rows, grid).unwrap();
+            let args = [Arg::Ptr(&matrix), Arg::Ptr(&sources), Arg::View(&out)];
+            let args = args.into_iter().chain([Arg::U32(WORD_ROWS as u32)]);
+            kernel
+                .launch(&grid, &args.collect::<Vec<_>>(), None)
+                .unwrap();
+            let mut found = vec![0; bytes + 2 * GUARD];
+            all.read(&mut found).unwrap();
+            let guard = [0xa5; GUARD];
+            let expected = [&guard[..], &widened(&tokens), &guard].concat();
+            assert!(found == expected, "{rows} rows");
+        }
+    }
+
     #[test]
     fn a_token_past_the_matrix_reads_its_last_row() {
         for target in [Target::Sm86, Target::Sm121a] {
-            for ggml in [8, 12, 14] {
+            for ggml in [8, 12, 14, 30] {
                 let kernel = nano_embedding(target, ggml).unwrap();
                 let names: Vec<_> = kernel
                     .descriptor

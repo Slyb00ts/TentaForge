@@ -453,6 +453,85 @@ fn a_run_is_as_wide_as_the_word_its_plan_offers() {
     );
 }
 
+/// **A plan's answers name what the file has.** The BF16 trunk of the release has no program over codes and no copy: of its
+/// plan the experts' codes stand, the copy is not in the model, and a required one is refused. The same plan over a `Q8_0` trunk
+/// keeps every answer.
+///
+/// **Mutation caught:** the copy answered as computed from the plan alone, which reported one that the load never made.
+#[test]
+fn a_raw_trunk_is_never_answered_with_a_copy_or_with_codes_it_does_not_read() {
+    use tenta_model_formats::QuantizationType;
+    let of = |kind: QuantizationType| {
+        let manifest = crate::nano_arena::raw_tests::made_manifest(kind.ggml_type());
+        let coded = NanoCodeReach::of(&manifest.tensors);
+        (manifest, coded)
+    };
+    let [raw, blocks] = [QuantizationType::Bf16, QuantizationType::Q8_0].map(of);
+    assert_eq!((raw.1.projections, raw.1.spans, raw.1.turns), (0, 0, 0));
+    assert_eq!(raw.1.experts, 28);
+    assert!(blocks.1.projections >= blocks.1.spans && blocks.1.spans > 0);
+    assert_eq!(blocks.1.experts, 28);
+
+    let prompt = |need| Role::request(role::PROMPT_ACTIVATION, need, PLAN_Q8_BLOCKS, [0; 4]);
+    let copied = [u64::from(PLAN_Q8_BLOCKS), role::WEIGHT_COPY_PROMPT, 0, 0];
+    let copy = |need| Role::request(role::WEIGHT_COPY, need, PLAN_Q8_BLOCKS, copied);
+    let turns = |need| Role::request(role::DECODE_ACTIVATION, need, PLAN_INT16, [0; 4]);
+    let gb10 = Some((12, 1));
+    let load = CudaNanoLoad::default();
+    let answer = |file: &ExecutionManifest, more: &[Role], target| {
+        let answers = load.resolve(file, &plan_with(more), target)?;
+        Ok::<_, String>(answers[2..].to_vec())
+    };
+    let words = |file: &(ExecutionManifest, NanoCodeReach), more: &[Role], target| {
+        let mut load = CudaNanoLoad::default();
+        let answers = load.resolve(&file.0, &plan_with(more), target).unwrap();
+        load.plan(&answers);
+        let seat = seat_plan(NanoSeatPlaces::alone(BLOCK), (&answers, target), None);
+        assert_eq!(seat.copies.spans, load.copies_spans());
+        let held = NanoHolding::of(&file.0, &seat, (&[u64::MAX], u64::MAX)).unwrap()[0];
+        let target = target.and_then(|c| crate::engine::target_of_capability(c).ok());
+        activation_words((&held, load.copies_spans()), &file.1, target)
+    };
+
+    let preferred = [prompt(Role::PREFERRED), copy(Role::PREFERRED)];
+    for target in [gb10, RTX_3090] {
+        let own = answer(&raw.0, &preferred, target).unwrap();
+        assert_eq!(
+            (own[0].encoding, own[0].reason),
+            (PLAN_Q8_BLOCKS, Role::REASON_HONOURED)
+        );
+        assert_eq!((own[1].encoding, own[1].parameters), (Role::NATIVE, [0; 4]));
+        assert_eq!(own[1].reason, Role::REASON_NOT_IN_MODEL);
+        let required = [prompt(Role::PREFERRED), copy(Role::REQUIRED)];
+        let why = answer(&raw.0, &required, target).unwrap_err();
+        assert!(why.contains("weight-copy"), "{why}");
+        assert_eq!(
+            words(&raw, &preferred, target),
+            ("int8-experts", "exact", 0)
+        );
+
+        let own = answer(&blocks.0, &required, target).unwrap();
+        assert!(own.iter().all(|own| own.reason == Role::REASON_HONOURED));
+        assert_eq!(own[1].parameters, copied);
+        let said = words(&blocks, &preferred, target);
+        assert_eq!(said, ("int8", "exact", blocks.1.spans));
+    }
+    // only the RTX cards read a decode row's experts in codes
+    let turns = [turns(Role::REQUIRED)];
+    assert_eq!(words(&raw, &turns, RTX_3090), ("exact", "int16-experts", 0));
+    assert!(
+        answer(&raw.0, &turns, gb10)
+            .unwrap_err()
+            .contains("decode-activation")
+    );
+    assert_eq!(words(&blocks, &turns, RTX_3090), ("exact", "int16", 0));
+    assert_eq!(
+        words(&blocks, &turns, gb10),
+        ("exact", "int16-projections", 0)
+    );
+    assert_eq!(words(&raw, &[], gb10), ("exact", "exact", 0));
+}
+
 /// Only the GB10 keeps copies turned by columns, for decode rows whose products are exact.
 #[test]
 fn the_turned_copies_are_those_of_exact_decode_rows_on_the_gb10() {

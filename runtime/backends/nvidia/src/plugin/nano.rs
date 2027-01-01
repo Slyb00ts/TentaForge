@@ -38,9 +38,10 @@ use crate::engine::{
     CUDA_POOL_BLOCK_POSITIONS, CardStepFlight, ChainPlan, EngineError, EngineLimits, EngineShape,
     MixedRun, NO_STATE_PAGE, NO_STATE_PAGE_ROOM, POOL_FULL, PromptReturn, SpeculativeRun, StepRow,
 };
+use crate::kernel::Target;
 use crate::nano_arena::{
-    NanoCopies, NanoSeatPlan, NanoTargetUpload, ROUND_ROWS, RowToken, SeatRows, SpanRow, SpanRun,
-    SpanToken, turns_downs,
+    NanoCodeReach, NanoCopies, NanoSeatPlan, NanoTargetUpload, ROUND_ROWS, RowToken, SeatRows,
+    SpanRow, SpanRun, SpanToken, turns_downs,
 };
 use crate::nano_cards::NanoCards;
 use crate::nano_group::{GroupLoad, NanoGroup};
@@ -403,6 +404,74 @@ fn resolve_entries(
         .collect()
 }
 
+/// **What `answers` come to for a file**: codes that no matrix of it reads and a copy that nothing is made for are not in the
+/// model, so they are answered native and never as computed. Codes that the experts alone read stand.
+///
+/// # Errors
+/// A required entry that the file has no matrix for.
+fn within_the_file(
+    (plan, answers): (&[Role], Vec<Role>),
+    coded: &NanoCodeReach,
+    target: Option<(u32, u32)>,
+) -> Result<Vec<Role>, String> {
+    let target = target.and_then(|c| crate::engine::target_of_capability(c).ok());
+    let reaches = |answer: &Role| {
+        if codes_a_prompt(answer) {
+            coded.projections + coded.experts > 0
+        } else if codes_a_turn(answer) {
+            coded.turns > 0 || coded.turns_experts(target)
+        } else {
+            !copies_spans(answer) || coded.spans > 0
+        }
+    };
+    plan.iter()
+        .zip(answers)
+        .map(|(entry, answer)| {
+            if reaches(&answer) {
+                return Ok(answer);
+            }
+            if entry.requirement == Role::REQUIRED {
+                return Err(format!(
+                    "the plan requires {} in encoding {}, and NemoChonk Nano has no matrix in this file that it is computed \
+                     for on this card",
+                    role::name(entry.role).unwrap_or("an unknown role"),
+                    entry.encoding,
+                ));
+            }
+            Ok(Role::answer(
+                entry,
+                Role::NATIVE,
+                [0; 4],
+                Role::REASON_NOT_IN_MODEL,
+            ))
+        })
+        .collect()
+}
+
+/// The words of the line under `--diagnostics nvidia-memory-audit` for what the rows of a load read: which prompt rows read INT8 codes, which decode rows 16-bit ones, and
+/// the matrices that it copied for a prompt. The plan has one encoding for all matrices of a role, so the line alone says where
+/// the experts read codes and the projections do not.
+fn activation_words(
+    (held, copied): (&NanoHolding, bool),
+    coded: &NanoCodeReach,
+    target: Option<Target>,
+) -> (&'static str, &'static str, usize) {
+    let prompt = match (held.coded_prompt, coded.projections, coded.experts) {
+        (false, ..) | (_, 0, 0) => "exact",
+        (_, 0, _) => "int8-experts",
+        (_, _, 0) => "int8-projections",
+        _ => "int8",
+    };
+    let decode = match (held.coded_turns, coded.turns, coded.turns_experts(target)) {
+        (false, ..) | (_, 0, false) => "exact",
+        (_, 0, true) => "int16-experts",
+        (_, _, false) => "int16-projections",
+        _ => "int16",
+    };
+    let copies = if copied { coded.spans } else { 0 };
+    (prompt, decode, copies)
+}
+
 /// Compute capabilities whose decode rows read 16-bit codes where a plan leaves them the choice. A round of 32 rows takes
 /// 42 % less on the RTX 3090, whose products are bound by arithmetic, and one row takes the same. The GB10 waits for memory
 /// up to eight rows, where the codes cost it time.
@@ -687,7 +756,9 @@ pub(crate) fn working_parts(query: &placement::NvidiaCardQuery) -> NvidiaResult<
     let beside = query.beside.as_ref().ok_or_else(|| {
         unanswered("its working set is priced from its manifest, and none was handed over")
     })?;
+    let coded = NanoCodeReach::of(&beside.manifest.tensors);
     let answers = resolve_working_set(&beside.plan, query.compute_capability, query.integrated)
+        .and_then(|own| within_the_file((&beside.plan, own), &coded, query.compute_capability))
         .map_err(NvidiaRefusal::NotComputed)?;
     let seat = seat_plan(places, (&answers, query.compute_capability), None);
     let held = NanoHolding::of(&beside.manifest, &seat, (&[u64::MAX], u64::MAX))?;
@@ -705,7 +776,7 @@ pub(crate) fn working_parts(query: &placement::NvidiaCardQuery) -> NvidiaResult<
         unattributed: state,
         host_held: held.host,
         tables: tables(
-            vec![seat.registered_bytes()],
+            seat.registered_pieces(),
             &beside.plan,
             query.compute_capability,
         ),
@@ -787,8 +858,10 @@ pub(crate) fn stage_working_parts(
     let beside = query.beside.as_ref().ok_or_else(|| {
         unanswered("its working set is priced from its manifest, and none was handed over")
     })?;
-    let answers =
-        resolve_plan(&beside.plan, query.compute_capability).map_err(NvidiaRefusal::NotComputed)?;
+    let coded = NanoCodeReach::of(&beside.manifest.tensors);
+    let answers = resolve_plan(&beside.plan, query.compute_capability)
+        .and_then(|own| within_the_file((&beside.plan, own), &coded, query.compute_capability))
+        .map_err(NvidiaRefusal::NotComputed)?;
     let seat = seat_plan(places, (&answers, query.compute_capability), Some(ends));
     let cards = vec![u64::MAX; ends.len()];
     let held = NanoHolding::of(&beside.manifest, &seat, (&cards, u64::MAX))?;
@@ -810,7 +883,7 @@ pub(crate) fn stage_working_parts(
                 unattributed: vec![held.state, held.weights.saturating_sub(charged)],
                 host_held: held.host,
                 tables: tables(
-                    vec![seat.registered_bytes()],
+                    seat.registered_pieces(),
                     &beside.plan,
                     query.compute_capability,
                 ),
@@ -909,24 +982,36 @@ impl CudaNanoLoad {
         self.plan = Some(answers.to_vec());
     }
 
+    /// Whether the load copies projections of its file for the prompt with one scale a span. [`Self::resolve`] answers the
+    /// copy only where the file has such a projection.
+    pub(crate) fn copies_spans(&self) -> bool {
+        self.plan.iter().flatten().any(copies_spans)
+    }
+
     /// Whether the load runs over several cards.
     pub(crate) const fn spans(&self) -> bool {
         self.span.is_some() || self.group.is_some()
     }
 
-    /// What the load computes of `plan` on cards of `target`.
+    /// What the load of `manifest` computes of `plan` on cards of `target`.
     ///
     /// # Errors
     /// A required entry that it does not compute.
     pub(crate) fn resolve(
         &self,
+        manifest: &ExecutionManifest,
         plan: &[Role],
         target: Option<(u32, u32)>,
     ) -> Result<Vec<Role>, String> {
         if self.group.is_some() {
             resolve_group_plan(plan)
         } else {
-            resolve_plan(plan, target)
+            let answers = resolve_plan(plan, target)?;
+            within_the_file(
+                (plan, answers),
+                &NanoCodeReach::of(&manifest.tensors),
+                target,
+            )
         }
     }
 
@@ -1032,6 +1117,18 @@ impl CudaNanoLoad {
                 held.weights, held.cache, held.state, held.scratch, held.host, room.card
             );
             room.hold(held)?;
+        }
+        if let Some(held) = held
+            .first()
+            .filter(|_| crate::diagnostics::memory_audit_on())
+        {
+            let coded = NanoCodeReach::of(&manifest.tensors);
+            let target = capability.and_then(|c| crate::engine::target_of_capability(c).ok());
+            let (prompt, decode, copies) =
+                activation_words((held, self.copies_spans()), &coded, target);
+            eprintln!(
+                "tenta-backend-nvidia memory_audit nano prompt={prompt} decode={decode} prompt_copies={copies}"
+            );
         }
         let address = manifest.content_address().map_err(refused)?;
         audit_stages("before-the-target", &cards);

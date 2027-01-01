@@ -2370,6 +2370,7 @@ impl Models {
         }
         let shape = crate::plugin::nano::engine_shape(&session.snapshot().shape)?;
         let suppressed = session.snapshot().shape.suppressed;
+        let copied = nano.copies_spans();
         let engine = nano.finish(session.manifest(), &limits, suppressed.ids())?;
         // a span's own words answer its later stages
         let held = *engine
@@ -2402,7 +2403,12 @@ impl Models {
                 state: crate::emitter::kernels::recurrence::StateFormat::F32,
                 half_prompt: false,
                 kv_e4m3: true,
-                weight_copy: 0,
+                // what the load copied, never what the plan asked, as every other model's record says
+                weight_copy: if copied {
+                    tenta_device::plugin::repr::precision_role::WEIGHT_COPY_PROMPT
+                } else {
+                    0
+                },
                 one_budget,
                 kv_host_store: None,
                 kv_disk_store: None,
@@ -2633,7 +2639,11 @@ impl Models {
         }
         if let Some(nano) = record.nano.as_mut() {
             let target = Some(record.card.info().compute_capability);
-            let answers = match nano.resolve(plan, target) {
+            let session = record
+                .session
+                .as_ref()
+                .ok_or(NvidiaRefusal::ModelLoadPoisoned)?;
+            let answers = match nano.resolve(session.manifest(), plan, target) {
                 Ok(answers) => answers,
                 Err(why) => return Ok(Err(why)),
             };

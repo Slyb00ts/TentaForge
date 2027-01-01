@@ -326,7 +326,7 @@ const UNROUTED: &str = "no Nano row is routed here";
 
 /// Whether the picks of a decode pass are read in codes where its plan has them. Their arithmetic is most of the time on the
 /// RTX 3090, and on the GB10 the reads of the weights are.
-const fn codes_picks(target: Target) -> bool {
+pub(super) const fn codes_picks(target: Target) -> bool {
     matches!(target, Target::Sm86 | Target::Sm89)
 }
 /// The codes of a decode pass's picks.

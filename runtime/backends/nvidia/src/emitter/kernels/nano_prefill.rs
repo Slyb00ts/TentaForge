@@ -227,6 +227,11 @@ fn encoding(ggml: u32) -> Option<(u32, u64)> {
     }
 }
 
+/// Whether [`prefill_product`] has a program for an encoding.
+pub fn reads(ggml: u32) -> bool {
+    encoding(ggml).is_some()
+}
+
 fn row_bytes(ggml: u32, width: u32) -> Option<u32> {
     if width == 0 || width > WIDEST || !width.is_multiple_of(TURN) {
         return None;

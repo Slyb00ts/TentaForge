@@ -6,7 +6,7 @@
 
 use super::super::{
     NanoArenas, NanoScope, branches, error,
-    products::{NanoTurn, PromptShape, ROWS_WORK, handoff_bytes},
+    products::{NanoTurn, PromptShape, ROWS_WORK},
     spanned, tables, turned_down,
 };
 use super::{
@@ -83,7 +83,7 @@ pub(super) struct StateKept {
 
 /// Bytes of a region of staged uploads for each slice of a pass: what a pass of the most rows names, and the blocks that its
 /// seats gained.
-const REGION: usize = 256 << 10;
+pub(super) const REGION: usize = 256 << 10;
 
 /// What a pass leaves on its card until the next one is queued.
 pub(super) struct PassEnd {
@@ -153,7 +153,7 @@ impl NanoSession {
         places: &NanoSeatPlaces,
         prompt: PromptShape,
     ) -> Result<(Vec<u64>, u64), EngineError> {
-        use super::{Lookup, debit, gain, picks, recurrence, short};
+        use super::{Lookup, debit, gain, picks, pinned, readable, recurrence, short};
 
         let part = scope.part;
         let &[mut left] = device else {
@@ -163,13 +163,14 @@ impl NanoSession {
             return Err(invalid());
         }
         host = host
-            .checked_sub(handoff_bytes(prompt.rows) as u64)
+            .checked_sub(pinned(prompt, part.last()).sum())
             .ok_or("Nano host budget exhausted")?;
         for t in scope.tensors {
             if !scope.holds(t.span, t.offset) {
                 continue;
             }
             let shape = t.nano_row_geometry().map_err(error)?;
+            readable(&t.name, &shape)?;
             if gain(shape.rows, &t.name) {
                 let bytes = shape
                     .rows
@@ -244,9 +245,10 @@ impl NanoSession {
         let expected = Self::workspace(weights.scope(&m.tensors), (device, host), &places, prompt)?;
         let card = Arc::clone(weights.buffers[0].card());
         let layers = weights.layers();
+        let pinned = super::pinned(prompt, weights.part.last());
         let (mut ops, mut left, host) = NanoOperators::bind(weights, &m.tensors, device, host)?;
         let host = host
-            .checked_sub(handoff_bytes(prompt.rows) as u64)
+            .checked_sub(pinned.sum())
             .ok_or("Nano host budget exhausted")?;
         let shape = attention(&places, prompt);
         let sparse = SparseContext::bind(&ops, shape, &mut left[0])?;

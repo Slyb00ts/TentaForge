@@ -12,7 +12,8 @@ use crate::driver::{
     Arg, CLASS_GRANULE, DeviceBuffer, DeviceView, DriverError, LoadedKernel, ModuleMap, Stream,
 };
 use crate::emitter::kernels::nano_product::{
-    PLACED_ROW, TOKEN_SOURCE, nano_embedding, nano_embedding_grid,
+    PLACED_ROW, TOKEN_SOURCE, nano_bank_reads, nano_embedding, nano_embedding_grid,
+    nano_embedding_reads, nano_matrix_reads,
 };
 use crate::emitter::kernels::nemochonk::residual::NANO_PACKET_HEAD;
 use crate::engine::{EngineError, target_of};
@@ -20,7 +21,7 @@ use crate::row_staging::Uploads;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use tenta_core_types::ModelShape;
-use tenta_execution_artifact::ManifestTensorDescriptor;
+use tenta_execution_artifact::{ManifestTensorDescriptor, NanoRowGeometry};
 
 #[path = "nano_recurrence.rs"]
 mod recurrence;
@@ -230,6 +231,32 @@ pub struct NanoOperators {
 
 pub(super) fn gain(rows: u64, name: &str) -> bool {
     rows == 1 || name.ends_with(".hc_attn_mix.weight") || name.ends_with(".hc_ffn_mix.weight")
+}
+
+/// Refuse a tensor whose type no program of its place reads. The price of a target asks this of every tensor, so that such a
+/// file is refused before the card or the host has given any memory for it.
+pub(super) fn readable(name: &str, shape: &NanoRowGeometry) -> Result<(), EngineError> {
+    let code = shape.ggml_type;
+    // The norms of the index and the convolution are read in the file's FP32, where the other vectors are decoded first.
+    let raw =
+        name.ends_with(".ssm_conv1d.weight") || (shape.rows == 1 && name.contains(".indexer."));
+    let read = if raw {
+        code == 0
+    } else if gain(shape.rows, name) {
+        matches!(code, 0 | 30)
+    } else if name == "token_embd.weight" {
+        nano_embedding_reads(code)
+    } else if name.ends_with("_exps.weight") {
+        nano_bank_reads(code)
+    } else {
+        nano_matrix_reads(code)
+    };
+    if read {
+        return Ok(());
+    }
+    Err(EngineError(format!(
+        "no Nano program on this card reads {name} in type {code}"
+    )))
 }
 
 fn vector<'a>(gains: &'a Gains, index: usize, key: &str) -> Result<&'a [f32], EngineError> {
@@ -624,7 +651,7 @@ mod span;
 pub(crate) use span::PageCopy;
 pub(crate) use span::{Drafts, READOUT};
 pub use span::{GROUP_ROWS, HeadInput, NanoSpan, ROUND_ROWS, Readout, SpanRow, SpanRun, SpanToken};
-pub(super) use span::{GROUP_SLOTS, beside, pinned_bytes};
+pub(super) use span::{GROUP_SLOTS, beside, pinned};
 
 impl NanoOperators {
     /// Queue the router of a routed layer's block, whose rows are there before its attention operator. The host then

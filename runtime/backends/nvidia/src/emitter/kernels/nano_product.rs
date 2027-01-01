@@ -10,7 +10,9 @@ use crate::kernel::{ArgKind, LaunchConfig, Target};
 #[cfg(any(test, target_os = "linux", target_os = "windows"))]
 mod embedding;
 #[cfg(any(test, target_os = "linux", target_os = "windows"))]
-pub use embedding::{PLACED_ROW, TOKEN_SOURCE, nano_embedding, nano_embedding_grid};
+pub use embedding::{
+    PLACED_ROW, TOKEN_SOURCE, nano_embedding, nano_embedding_grid, nano_embedding_reads,
+};
 #[cfg(any(test, target_os = "linux", target_os = "windows"))]
 mod expert_rows;
 mod grid_rows;
@@ -63,6 +65,18 @@ pub fn product_grid(ggml: u32, width: u32, rows: u32, bytes: u64) -> Option<Laun
         block: [32, 1, 1],
         dynamic_shared_bytes: 0,
     })
+}
+
+/// Whether a matrix of the coordinator has its programs in this type: the one-row product and the one of a prompt block.
+#[must_use]
+pub fn nano_matrix_reads(ggml: u32) -> bool {
+    step(ggml).is_some() && super::nano_prefill::reads(ggml)
+}
+
+/// Whether a bank of experts has its programs in this type.
+#[must_use]
+pub const fn nano_bank_reads(ggml: u32) -> bool {
+    ggml == 39 || grid_rows::reads(ggml)
 }
 
 /// Rows that a warp of any form adds at once.
@@ -1811,7 +1825,7 @@ mod tests {
             seed
         };
         const LEVELS: [f32; 8] = [0., 0.5, 1., 1.5, 2., 3., 4., 6.];
-        for code in [8, 39] {
+        for code in [8, 30, 39] {
             let kernel = nano_product(target, code).unwrap();
             let loaded = modules.load(&card, &kernel.descriptor, &kernel.image);
             let loaded = loaded.unwrap();
@@ -1829,6 +1843,14 @@ mod tests {
                             let value = next() as i8;
                             file.push(value.cast_unsigned());
                             weights.push(f32::from(value) * scale);
+                        }
+                    } else if code == 30 {
+                        for _ in 0..32 {
+                            // Numbers of either sign from 2^-12 up to 16.
+                            let word = next() as u16;
+                            let word = word & 0x807f | (0x73 + (word >> 7 & 0xff) % 16) << 7;
+                            file.extend(word.to_le_bytes());
+                            weights.push(f32::from_bits(u32::from(word) << 16));
                         }
                     } else {
                         let scale = [0, 1, 90, 160, 120][(bits % 9).min(4) as usize]

@@ -8,7 +8,7 @@ use crate::driver::{
     CLASS_GRANULE, Card, CardInfo, DeviceBuffer, PinnedBuffer, host_available_memory,
 };
 use crate::emitter::kernels::nano_product::q8_columns::q8_turns;
-use crate::emitter::kernels::nemochonk::int8::{int8_spans_grid, int8_threads_grid};
+use crate::emitter::kernels::nemochonk::int8::{Int8Weights, int8_spans_grid, int8_threads_grid};
 use crate::engine::{EngineError, target_of};
 use crate::kernel::Target;
 use crate::nano_cache::{CachedArenaLayout, Home, Interval, Unbound, sole_card};
@@ -232,17 +232,66 @@ pub(crate) fn threaded(name: &str, shape: &NanoRowGeometry) -> bool {
     coded(name, shape).is_some_and(|grid| int8_threads_grid(grid).is_some())
 }
 
-/// The columns and rows of a `Q8_0` projection of a layer of the target that a prompt reads in codes.
-fn coded(name: &str, shape: &NanoRowGeometry) -> Option<[u32; 2]> {
+/// Whether a matrix is a projection of a layer of the target that a prompt may read in codes.
+fn projects(name: &str) -> bool {
     let own = |rest: &str| {
         let (layer, matrix) = rest.split_once('.')?;
         let layer = layer.parse::<usize>().ok()?;
         let matrix = matrix.strip_suffix(".weight")?;
         Some(layer < HEAD_LAYER && products::codes(matrix))
     };
+    name.strip_prefix("blk.").and_then(own).unwrap_or(false)
+}
+
+/// The columns and rows of a `Q8_0` projection of a layer of the target that a prompt reads in codes.
+fn coded(name: &str, shape: &NanoRowGeometry) -> Option<[u32; 2]> {
     let grid = [shape.columns, shape.rows].map(|n| u32::try_from(n).unwrap_or(0));
-    let reads = name.strip_prefix("blk.").and_then(own).unwrap_or(false);
-    (reads && shape.ggml_type == 8).then_some(grid)
+    (projects(name) && shape.ggml_type == 8).then_some(grid)
+}
+
+/// **The matrices of a file that the codes of a plan reach.** Only some encodings have a program over rows of codes
+/// ([`Int8Weights`]). The BF16 matrices of a release have none, so of such a file the experts alone read codes, and nothing is
+/// copied for a prompt.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct NanoCodeReach {
+    /// The projections that a prompt reads in INT8 codes.
+    pub(crate) projections: usize,
+    /// Those of them that a load may copy with one scale a span.
+    pub(crate) spans: usize,
+    /// The layers whose experts read codes, in both banks.
+    pub(crate) experts: usize,
+    /// The matrices beside the experts that a decode row reads in 16-bit codes.
+    pub(crate) turns: usize,
+}
+
+impl NanoCodeReach {
+    pub(crate) fn of(tensors: &[ManifestTensorDescriptor]) -> Self {
+        let shape = |t: &ManifestTensorDescriptor| {
+            let shape = t.nano_row_geometry().ok()?;
+            Int8Weights::of(shape.ggml_type).map(|_| shape)
+        };
+        let reads = |name: &str| tensors.iter().any(|t| t.name == name && shape(t).is_some());
+        let mut own = Self::default();
+        for t in tensors {
+            let Some(shape) = shape(t).filter(|_| t.name != "token_embd.weight") else {
+                continue;
+            };
+            if t.name.contains("_exps.") {
+                let up = t.name.contains("_up_exps.");
+                own.experts += usize::from(up && reads(&t.name.replace("_up_", "_down_")));
+                continue;
+            }
+            own.turns += 1;
+            own.projections += usize::from(projects(&t.name));
+            own.spans += usize::from(spanned(&t.name, &shape));
+        }
+        own
+    }
+
+    /// Whether a decode row reads 16-bit codes of the experts on a card of `target`.
+    pub(crate) fn turns_experts(&self, target: Option<Target>) -> bool {
+        self.experts > 0 && target.is_some_and(routed::codes_picks)
+    }
 }
 
 /// Whether a matrix is one that such a card copies: the `Q8_0` down projection of a dense layer or of a shared branch. The
@@ -661,8 +710,14 @@ mod tests {
 
     /// The host's own reading of the target's file in the encoding of that name.
     pub(super) fn retained_target(encoding: &str) -> OriginalModelProduction {
-        let path = format!("whole/NemoChonk-Nano-95B-A7B-Preview-{encoding}.gguf");
-        let path = std::path::Path::new(tenta_test_models::path(&path));
+        read_target(&format!(
+            "whole/NemoChonk-Nano-95B-A7B-Preview-{encoding}.gguf"
+        ))
+    }
+
+    /// The host's own reading of the target at that place among the test models: a file, or the directory of the release.
+    pub(super) fn read_target(place: &str) -> OriginalModelProduction {
+        let path = std::path::Path::new(tenta_test_models::path(place));
         let schema = ManifestProducer::decoder_binding_schema().unwrap();
         let mut original = OriginalModelProduction::prepare(
             tenta_serving::moe_artifact::RoutedEngine::Declared,
@@ -728,7 +783,7 @@ mod tests {
         };
         let price = |slots, card: &CardInfo, limit, host| seen(1, slots, card, limit, host);
         let (device, host) = price(182, &card, u64::MAX, u64::MAX).unwrap();
-        assert_eq!((device, host), (20_868_759_552, 45_527_781_372));
+        assert_eq!((device, host), (20_868_759_552, 45_528_342_524));
         assert_eq!(price(182, &card, device, host).unwrap(), (device, host));
         assert!(price(182, &card, device - 1, host).is_err());
         assert!(price(182, &card, device, host - 1).is_err());
@@ -805,6 +860,10 @@ mod tests {
         assert!(debit(&sizes, &[3 * g]).is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "nano_raw_tests.rs"]
+pub(crate) mod raw_tests;
 
 #[path = "nano_products.rs"]
 mod products;
@@ -971,11 +1030,14 @@ impl NanoSeatPlan {
             .collect()
     }
 
-    /// Host bytes that the seat registers with a card.
-    pub(crate) fn registered_bytes(&self) -> u64 {
-        let prompt = self.prompt();
-        let handoff = handoff_bytes(prompt.rows);
-        (handoff + operators::pinned_bytes(prompt.most())) as u64
+    /// The host buffers that the target registers, one entry a registration. Every card maps them all, those of the other
+    /// stages of a span too, so each owes the page tables of the whole list.
+    pub(crate) fn registered_pieces(&self) -> Vec<u64> {
+        let cards = self.ends.as_ref().map_or(1, Vec::len);
+        NanoPart::of(cards, self.ends.as_deref())
+            .iter()
+            .flat_map(|part| operators::pinned(self.prompt(), part.last()))
+            .collect()
     }
 
     /// Estimate per-rank device bytes and host vector and sparse workspace bytes for this target and seat.
