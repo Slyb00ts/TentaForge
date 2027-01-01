@@ -98,6 +98,11 @@ pub const NANO_BF16_ROWS: usize = 128;
 /// columns.
 pub const NANO_BF16_THREADS: u16 = 128;
 pub const NANO_BF16_SEGMENT: u32 = 16_384;
+/// Matrix rows of a workgroup of `NanoBf16Expert`, its threads, and its local memory, where the eight waves share the token rows of
+/// two spans of 128 columns.
+pub const NANO_BF16_EXPERT_ROWS: usize = 256;
+pub const NANO_BF16_EXPERT_THREADS: u16 = 256;
+pub const NANO_BF16_EXPERT_SEGMENT: u32 = 32_768;
 /// Of the products that read live columns: the local memory of a wave, where the places of a record's neurons lie, the bytes
 /// of a record's list, and those of a matrix's codes, behind which its scales lie.
 pub const NANO_LIVE_SEGMENT: u32 = 4_096;
@@ -236,11 +241,12 @@ pub const MODULE_BYTES: u64 = 36_864;
 /// drafter's attention, whole and a pair rank's (ADR-0016 amendment of 2026-12-19), 334 in a hundred and eighty-eight.
 /// Compact `Q4_K` products, NemoChonk Nano's programs (TF-P02-142) and the 48-token products brought it to 444 in two
 /// hundred and fifty by 2026-12-31, which was all those had room for. Nano's two BF16 products by 128 token rows (`NanoBf16Grouped`
-/// and its activated form, 2027-01-01) make it 446 in two hundred and fifty-one: 16,441,344 bytes of slots in 16,449,536.
+/// and its activated form, 2027-01-01) made it 446 in two hundred and fifty-one, and the two for its
+/// experts (`NanoBf16Expert` and its activated form, the same day) 448 in two hundred and fifty-two, which they fill: 16,515,072 bytes.
 /// Allocation and
 /// placement both read this constant, so every AMD load is priced with it, whatever its model; [`load_every_program`] refuses a list that outgrows it rather
 /// than writing past its end.
-pub const CODE_BYTES: u64 = 251 * 65_536; // 446 slots, the last two for Nano's grouped BF16 products.
+pub const CODE_BYTES: u64 = 252 * 65_536; // 448 slots, the last four for Nano's BF16 products by groups.
 
 const _: () = assert!(
     MODULE_BYTES * Program::COUNT as u64 <= CODE_BYTES,
@@ -1302,6 +1308,11 @@ pub enum Program {
     NanoBf16Grouped,
     /// `NanoBf16Grouped` whose sums are activated.
     NanoBf16GroupedUp,
+    /// MXFP4 expert rows by BF16 token rows, up to sixty-four of them by [`NANO_BF16_EXPERT_ROWS`] a workgroup, as FP32 rows. Every block
+    /// of 32 columns is summed on the BF16 matrix unit before its scale.
+    NanoBf16Expert,
+    /// The same by listed FP32 token rows, which it rounds to the nearest even, with its sums activated and left as BF16 rows.
+    NanoBf16ExpertUp,
     /// The index's queries as E4M3 codes, a row a workgroup, and the scores over them on the matrix unit: 512 positions of
     /// 32 rows a wave.
     NanoSparseSeek,
@@ -1331,7 +1342,7 @@ pub enum Program {
 
 impl Program {
     /// How many programs there are. A forty-seventh joins [`Self::ALL`] or the count refuses to match.
-    pub const COUNT: usize = 446;
+    pub const COUNT: usize = 448;
 
     /// Every program, in the order their code objects sit in the shared buffer.
     ///
@@ -1767,6 +1778,8 @@ impl Program {
         Self::NanoBf16Product,
         Self::NanoBf16Grouped,
         Self::NanoBf16GroupedUp,
+        Self::NanoBf16Expert,
+        Self::NanoBf16ExpertUp,
         Self::NanoSparseSeek,
         Self::NanoSparseMatch,
         Self::NanoSparseWeigh,
@@ -2040,6 +2053,8 @@ impl Program {
             Self::NanoBf16Product => "emit_nano_bf16_product",
             Self::NanoBf16Grouped => "emit_nano_bf16_grouped",
             Self::NanoBf16GroupedUp => "emit_nano_bf16_grouped_up",
+            Self::NanoBf16Expert => "emit_nano_bf16_expert",
+            Self::NanoBf16ExpertUp => "emit_nano_bf16_expert_up",
             Self::NanoSparseSeek => "emit_nano_sparse_seek",
             Self::NanoSparseMatch => "emit_nano_sparse_match",
             Self::NanoSparseWeigh => "emit_nano_sparse_weigh",
@@ -2540,6 +2555,8 @@ impl Program {
             Self::NanoBf16Product => emitter.emit_nano_bf16_product(),
             Self::NanoBf16Grouped => emitter.emit_nano_bf16_grouped(),
             Self::NanoBf16GroupedUp => emitter.emit_nano_bf16_grouped_up(),
+            Self::NanoBf16Expert => emitter.emit_nano_bf16_expert(),
+            Self::NanoBf16ExpertUp => emitter.emit_nano_bf16_expert_up(),
             Self::NanoSparseSeek => emitter.emit_nano_sparse_seek(),
             Self::NanoSparseMatch => emitter.emit_nano_sparse_match(),
             Self::NanoSparseWeigh => emitter.emit_nano_sparse_weigh(),
@@ -3050,6 +3067,8 @@ impl Program {
             Self::NanoBf16Product => Some("nano_bf16_product_gfx1201_v1.s"),
             Self::NanoBf16Grouped => Some("nano_bf16_grouped_gfx1201_v1.s"),
             Self::NanoBf16GroupedUp => Some("nano_bf16_grouped_up_gfx1201_v1.s"),
+            Self::NanoBf16Expert => Some("nano_bf16_expert_gfx1201_v1.s"),
+            Self::NanoBf16ExpertUp => Some("nano_bf16_expert_up_gfx1201_v1.s"),
             Self::NanoSparseSeek => Some("nano_sparse_seek_gfx1201_v1.s"),
             Self::NanoSparseMatch => Some("nano_sparse_match_gfx1201_v1.s"),
             Self::NanoSparseWeigh => Some("nano_sparse_weigh_gfx1201_v1.s"),
@@ -3560,6 +3579,7 @@ impl Program {
             Self::NanoSparseScores => 32,
             Self::NanoBf16Product => 32,
             Self::NanoBf16Grouped | Self::NanoBf16GroupedUp => NANO_BF16_THREADS,
+            Self::NanoBf16Expert | Self::NanoBf16ExpertUp => NANO_BF16_EXPERT_THREADS,
             Self::NanoSparseSeek => 32,
             Self::NanoSparseMatch => 32,
             Self::NanoSparseWeigh => NANO_SPARSE_WEIGH_THREADS,
@@ -4023,6 +4043,7 @@ impl Program {
             Self::NanoSparseScores => 0,
             Self::NanoBf16Product => 0,
             Self::NanoBf16Grouped | Self::NanoBf16GroupedUp => NANO_BF16_SEGMENT,
+            Self::NanoBf16Expert | Self::NanoBf16ExpertUp => NANO_BF16_EXPERT_SEGMENT,
             Self::NanoSparseSeek => 0,
             Self::NanoSparseMatch => 0,
             Self::NanoSparseWeigh => NANO_SPARSE_WEIGH_GROUP_SEGMENT,
@@ -5267,6 +5288,42 @@ mod tests {
                 module.image.len() as u64 <= MODULE_BYTES,
                 "{program:?} is a {}-byte image and a slot holds {MODULE_BYTES}",
                 module.image.len()
+            );
+        }
+    }
+
+    /// **The last slot ends within the buffer, and every program ends well before its slot does.** The card fetches code ahead of a wave: as
+    /// many lines of 128 bytes as the descriptor asks for, and some behind the place where it runs. Behind the last program there is no
+    /// other slot, so what it may fetch past its end has to be in its own, and has to be `S_CODE_END`.
+    #[test]
+    fn no_program_reaches_the_end_of_the_buffer() {
+        const LINE: usize = 128;
+        const CODE_END: [u8; 4] = 0xbf9f_0000_u32.to_le_bytes();
+        let last = Program::ALL[Program::COUNT - 1];
+        assert_eq!(last.index(), Program::COUNT - 1);
+        for program in Program::ALL {
+            let module = program.build(Emitter::gfx1201()).unwrap();
+            let image = &module.image;
+            let words = image.as_chunks::<4>().0;
+            let code = words.iter().rposition(|word| *word != CODE_END).unwrap() * 4 + 4;
+            let descriptor = &image[module.descriptor_offset as usize..][..64];
+            let third = u32::from_le_bytes(descriptor[44..48].try_into().unwrap());
+            let fetched = module.code_offset as usize + (third >> 4 & 0xff) as usize * LINE;
+            assert!(fetched > module.code_offset as usize, "{program:?}");
+            assert!(
+                fetched < code + LINE,
+                "{program:?} asks for more than it has"
+            );
+            // the line it ends in and three more
+            let needed = code.next_multiple_of(LINE) + 3 * LINE;
+            let slot = MODULE_BYTES * program.index() as u64;
+            assert!(slot + MODULE_BYTES <= CODE_BYTES, "{program:?}");
+            if program == last {
+                assert!(needed <= image.len(), "{program:?} ends at {code}");
+            }
+            assert!(
+                slot + needed as u64 <= CODE_BYTES,
+                "{program:?} ends at {code}"
             );
         }
     }

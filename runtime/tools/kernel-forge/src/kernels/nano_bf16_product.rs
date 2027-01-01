@@ -279,7 +279,7 @@ const RING: usize = 4;
 const PEAK: usize = SHARED + 4 * STEPS * RING;
 /// Half a step above BF16's largest value, `2^128 - 2^119`: from here on the nearest BF16 value with an even last bit is an
 /// infinity.
-const PAST_BF16: u32 = 0x7f7f_8000;
+pub(super) const PAST_BF16: u32 = 0x7f7f_8000;
 
 const fn total(tile: usize, rows: usize) -> usize {
     TOTALS + 8 * (ROW_TILES * tile + rows)
@@ -323,7 +323,7 @@ fn ask_span(out: &mut Source, set: usize, ahead: usize) {
 /// Eight FP32 values as the nearest BF16 values, of two as near the one whose last bit is even, in the first four of their
 /// registers. `peak` keeps the largest magnitude that was there, and a NaN once it met one: the addition may carry a NaN over
 /// to a zero. Eight registers from `spare` on are overwritten.
-fn evened(out: &mut Source, at: usize, spare: usize, peak: usize) {
+pub(super) fn evened(out: &mut Source, at: usize, spare: usize, peak: usize) {
     for part in 0..2 {
         let v = at + 3 * part;
         out.line(&format!(

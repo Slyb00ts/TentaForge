@@ -335,6 +335,8 @@ mod mxfp4_w4a8_r32_t16;
 mod mxfp4_w4a8_r64_t16;
 mod mxfp4_w4a8_r64_t64;
 mod mxfp4_w4a8_t256;
+mod nano_bf16_expert;
+mod nano_bf16_expert_up;
 mod nano_bf16_grouped;
 mod nano_bf16_grouped_up;
 mod nano_bf16_product;
@@ -1026,6 +1028,8 @@ pub enum Instruction {
     NanoBf16ProductProgram,
     NanoBf16GroupedProgram,
     NanoBf16GroupedUpProgram,
+    NanoBf16ExpertProgram,
+    NanoBf16ExpertUpProgram,
     NanoSparseSeekProgram,
     NanoSparseMatchProgram,
     NanoSparseWeighProgram,
@@ -9984,6 +9988,14 @@ impl Emitter {
                 output.extend_from_slice(&nano_bf16_grouped_up::program());
                 return Ok(());
             }
+            Instruction::NanoBf16ExpertProgram => {
+                output.extend_from_slice(&nano_bf16_expert::program());
+                return Ok(());
+            }
+            Instruction::NanoBf16ExpertUpProgram => {
+                output.extend_from_slice(&nano_bf16_expert_up::program());
+                return Ok(());
+            }
             Instruction::NanoBf16ProductProgram => {
                 output.extend_from_slice(&nano_bf16_product::program());
                 return Ok(());
@@ -12570,6 +12582,12 @@ impl Emitter {
     pub fn emit_nano_bf16_grouped_up(self) -> Result<NativeModule, EmitterError> {
         object::build_nano_bf16_grouped_up(self)
     }
+    pub fn emit_nano_bf16_expert(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_bf16_expert(self)
+    }
+    pub fn emit_nano_bf16_expert_up(self) -> Result<NativeModule, EmitterError> {
+        object::build_nano_bf16_expert_up(self)
+    }
     pub fn emit_nano_bf16_product(self) -> Result<NativeModule, EmitterError> {
         object::build_nano_bf16_product(self)
     }
@@ -14787,6 +14805,12 @@ fn nano_bf16_grouped_program() -> [Instruction; 1] {
 }
 fn nano_bf16_grouped_up_program() -> [Instruction; 1] {
     [Instruction::NanoBf16GroupedUpProgram]
+}
+fn nano_bf16_expert_program() -> [Instruction; 1] {
+    [Instruction::NanoBf16ExpertProgram]
+}
+fn nano_bf16_expert_up_program() -> [Instruction; 1] {
+    [Instruction::NanoBf16ExpertUpProgram]
 }
 fn nano_bf16_product_program() -> [Instruction; 1] {
     [Instruction::NanoBf16ProductProgram]

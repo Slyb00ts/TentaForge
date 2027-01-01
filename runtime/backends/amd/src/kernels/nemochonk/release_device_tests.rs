@@ -14,9 +14,13 @@ use super::decode_device_tests::{
 };
 use super::device_tests::{allowance, cards, digest};
 use super::matrix_device_tests::{
-    Faults, floats, grouped_rows, nearest_halves, read as read_back, runner, storage,
+    ExpertRows, Faults, Stored, digit, expert_answers, expert_records, expert_rows, floats,
+    grouped_rows, nearest_halves, read as read_back, runner, storage,
 };
-use super::plan::{DECAYS, HEAD_BANDS, Lines, NANO_TAPS, ProductMatrix, half_rows, head_runs};
+use super::plan::{
+    DECAYS, HEAD_BANDS, Lines, NANO_TAPS, Product, ProductMatrix, Sheet, half_rows, head_runs,
+    products,
+};
 use super::plan_tests::{Noise, same};
 use super::price::{
     GAIN, MatrixShape, NemochonkAllowance, NemochonkQuote, NemochonkSeats, TAPS, TOKEN_ROWS,
@@ -820,4 +824,344 @@ fn the_releases_matrices_by_groups_have_the_routers_bits() {
         );
     }
     assert!(shapes >= 15, "{shapes} matrices");
+}
+
+/// **The release's numbers below BF16's normal ones count as they are stored.** They are in the dense and the shared pairs alone. Each of those
+/// matrices is multiplied with all its other values taken out, at its own places and by rows of whole numbers from one to seven, so that FP32
+/// holds every exact sum and a single value taken for zero would change one in every row.
+#[test]
+#[ignore = "opens /dev/kfd, the R9700, and needs the original safetensors of NemoChonk-Nano-95B-A7B-Preview"]
+fn the_releases_subnormal_numbers_are_kept() {
+    const ROWS: usize = 128;
+    let (release, blocks) = (Release::open(), blocks());
+    let mut runner = runner();
+    let mut noise = Noise(0x3c6);
+    let mut faults = Faults::of(&mut runner, ROWS);
+    let (mut found, mut values, mut small, mut least) = (0, 0, 0, u16::MAX);
+    for (name, height, columns) in matrices().unwrap() {
+        if name.ends_with("_exps.weight") {
+            continue;
+        }
+        let bytes = tensor(&release, &blocks, &name);
+        if bytes.len() == height * columns * 4 {
+            // the routers, which the cards keep in FP32
+            let mut words = bytes.as_chunks::<4>().0.iter();
+            assert!(
+                words.all(|word| !f32::from_le_bytes(*word).is_subnormal()),
+                "{name}"
+            );
+            continue;
+        }
+        assert_eq!(bytes.len(), height * columns * 2, "{name}");
+        let mut kept = bytes.as_chunks::<2>().0.to_vec();
+        let mut places = Vec::new();
+        for (at, half) in kept.iter_mut().enumerate() {
+            let bits = u16::from_le_bytes(*half);
+            if bits & 0x7f80 == 0 && bits & 0x7f != 0 {
+                places.push((at, f64::from(f32::from_bits(u32::from(bits) << 16))));
+                least = least.min(bits & 0x7f);
+            } else {
+                *half = [0; 2];
+            }
+        }
+        if places.is_empty() {
+            continue;
+        }
+        let pair = name.contains(".ffn_") && (name.contains("_up") || name.contains("_down"));
+        assert!(pair, "{name} has {} of them", places.len());
+        let mut held = runner.allocate_device(bytes.len() as u64 + 256).unwrap();
+        held.write(0, kept.as_flattened()).unwrap();
+        let some = (0..ROWS * columns).map(|_| {
+            let size = (1 + noise.next() % 7) as f32;
+            if noise.next().is_multiple_of(2) {
+                size
+            } else {
+                -size
+            }
+        });
+        let some = some.collect::<Vec<_>>();
+        let mut tokens = runner
+            .allocate_device((ROWS * columns * 4 + 256) as u64)
+            .unwrap();
+        tokens.write_f32(0, &some).unwrap();
+        let mut sums = vec![0_f64; ROWS * height];
+        for &(at, weight) in &places {
+            let (line, column) = (at / columns, at % columns);
+            for row in 0..ROWS {
+                sums[row * height + line] += f64::from(some[row * columns + column]) * weight;
+            }
+        }
+        let out = runner.allocate_device((ROWS * height * 4) as u64).unwrap();
+        let matrix = ProductMatrix {
+            rank: 0,
+            rows: height,
+            columns,
+            weights: held.va(),
+            map: 0,
+            storage: storage(30),
+            skipped: 0,
+        };
+        let from = Lines {
+            first: tokens.va(),
+            stride: columns,
+        };
+        let to = Lines {
+            first: out.va(),
+            stride: height,
+        };
+        let packet = grouped_rows(matrix, ROWS, from, to, false, faults.va());
+        runner.submit(&[packet]).unwrap();
+        let own = floats(&read_back(&mut runner, &out, ROWS * height * 4));
+        assert_eq!(faults.take(), [0; 0], "{name}");
+        for (at, (own, sum)) in own.iter().zip(&sums).enumerate() {
+            let (row, line) = (at / height, at % height);
+            assert!(
+                f64::from(*own) == *sum,
+                "{name}, row {row}, sum {line}: {own:e}, not {sum:e}"
+            );
+            small += usize::from(*sum != 0. && sum.abs() < f64::from(f32::MIN_POSITIVE));
+        }
+        println!(
+            "{name}, {height} rows of {columns}: {} values",
+            places.len()
+        );
+        (found, values) = (found + 1, values + places.len());
+    }
+    println!(
+        "{values} values in {found} matrices, the smallest {least} x 2^-133, {small} sums below the normal numbers"
+    );
+    assert_eq!((found, values), (26, 150_445));
+}
+
+/// Of each file of the release the layer with the most experts in it, and the numbers of those. The fourth file has those of the
+/// prediction head alone.
+fn experts_of_every_file(release: &Release) -> Vec<(String, Vec<usize>)> {
+    let routed = blocks().into_iter().filter_map(|block| block.1);
+    let layers = routed.map(|layer| format!("layers.{layer}"));
+    let layers = layers.chain(["mtp_layers.0".into()]).collect::<Vec<_>>();
+    let files = (0..release.files.len()).map(|file| {
+        let own = layers.iter().map(|layer| {
+            let held = (0..NEMOCHONK_EXPERTS).filter(|expert| {
+                ["w1", "w2"].iter().all(|part| {
+                    let name = format!("{layer}.experts.{expert}.{part}.weight");
+                    release
+                        .tensors
+                        .get(&name)
+                        .is_some_and(|tensor| tensor.0 == file)
+                })
+            });
+            (layer.clone(), held.collect::<Vec<_>>())
+        });
+        let most = own.max_by_key(|(_, experts)| experts.len()).unwrap();
+        assert!(most.1.len() >= 128, "file {} has few experts", file + 1);
+        most
+    });
+    files.collect()
+}
+
+/// Experts of every file of the release by rows of ordinary size and by rows below BF16's normal numbers, against the host's FP64 sums
+/// of the stored digits and scales. A sum keeps to a bound over the rounded activations: eight roundings of a block by the unit and one a block
+/// of its scale, each `2^-24` of the summed sizes. The unit's share is measured, not documented. Against the activations as they
+/// were, a weight's size times `2^-8` of a value or `2^-134`, whichever is more, comes on top.
+#[test]
+#[ignore = "opens /dev/kfd, the R9700, and needs the original safetensors of NemoChonk-Nano-95B-A7B-Preview"]
+fn the_releases_experts_in_bf16_are_near_the_host() {
+    const ROWS: usize = 80;
+    let release = Release::open();
+    let mut runner = runner();
+    let mut noise = Noise(0x3c5);
+    for (file, (layer, experts)) in experts_of_every_file(&release).into_iter().enumerate() {
+        for (part, height, columns) in [
+            ("w1", PAIR_WORDS, LATENT_WORDS),
+            ("w2", LATENT_WORDS, PAIR_WORDS),
+        ] {
+            let (mut worst, mut lost, mut size_of, mut sums_of) = (0_f64, 0_f64, 0_f64, 0);
+            for expert in [0, 1, 2, 3, 4].map(|at| experts[at * (experts.len() - 1) / 4]) {
+                let bytes = release.expert(&format!("{layer}.experts.{expert}.{part}"));
+                let mut tokens = noise.row(ROWS * columns, 3.);
+                let small = 2_f32.powi(-64) * 2_f32.powi(-64);
+                tokens[70 * columns..]
+                    .iter_mut()
+                    .for_each(|value| *value *= small);
+                let matrix = Stored { columns, bytes };
+                let (sums, noted) = expert_answers(&mut runner, &matrix, &tokens, false);
+                assert_eq!(noted, [0; 0]);
+                let rounded = nearest_halves(&tokens);
+                let blocks = columns / 32;
+                for row in 0..ROWS {
+                    let [token, own] =
+                        [&tokens, &rounded].map(|all| &all[row * columns..][..columns]);
+                    for line in (row % 29..height).step_by(29) {
+                        let (mut sum, mut size, mut exact, mut most) = (0_f64, 0_f64, 0_f64, 0_f64);
+                        for block in 0..blocks {
+                            let stored = &matrix.bytes[(line * blocks + block) * BLOCK..][..BLOCK];
+                            let scale = 2_f64.powi(i32::from(stored[0]) - 127);
+                            for at in 0..32 {
+                                let code = stored[1 + at % 16] >> (at / 16 * 4) & 15;
+                                let weight = f64::from(digit(code)) * scale;
+                                let at = block * 32 + at;
+                                let part = f64::from(own[at]) * weight;
+                                (sum, size) = (sum + part, size + part.abs());
+                                let value = f64::from(token[at]);
+                                exact += value * weight;
+                                most += weight.abs()
+                                    * (value.abs() * 2_f64.powi(-8)).max(2_f64.powi(-134));
+                            }
+                        }
+                        let card = f64::from(sums[row * height + line]);
+                        let last = blocks as f64 * 2_f64.powi(-150);
+                        let bound = (8 + blocks) as f64 * 2_f64.powi(-24) * size + last;
+                        let error = (card - sum).abs();
+                        assert!(
+                            error <= bound,
+                            "{part} of {expert}, row {row}, sum {line}: {card:e}, {sum:e}"
+                        );
+                        assert!(
+                            (card - exact).abs() <= bound + most,
+                            "{part} of {expert}, row {row}, sum {line}: {card:e}, {exact:e}"
+                        );
+                        if row < 70 {
+                            worst = worst.max(error / size);
+                            lost += (card - exact).powi(2);
+                            size_of += exact.powi(2);
+                        }
+                        sums_of += 1;
+                    }
+                }
+            }
+            println!(
+                "file {}, {layer}, {part}: {sums_of} sums, at most {:.2} x 2^-24 of the summed sizes from the host, {:.2e} of the sums lost with the activations' rounding",
+                file + 1,
+                worst * 2_f64.powi(24),
+                (lost / size_of).sqrt()
+            );
+        }
+    }
+}
+
+/// The times of a layer's experts from every file of the release, over some rows each: exact and in BF16 in turns, over the same values at the same
+/// steps. The down product in BF16 reads what the up product leaves, half as many bytes a value.
+#[test]
+#[ignore = "a rate: opens /dev/kfd, the R9700, and needs the original safetensors of NemoChonk-Nano-95B-A7B-Preview"]
+fn expert_rates_of_the_release() {
+    const ROUNDS: usize = 12;
+    let release = Release::open();
+    let mut runner = runner();
+    let mut noise = Noise(0x3c);
+    let mut table = runner.allocate_device(4 << 20).unwrap();
+    let parts = [
+        ("w1", PAIR_WORDS, LATENT_WORDS, true),
+        ("w2", LATENT_WORDS, PAIR_WORDS, false),
+    ];
+    let files = experts_of_every_file(&release).into_iter().enumerate();
+    for ((file, (layer, experts)), (part, height, columns, activated)) in
+        files.flat_map(|of| parts.map(|part| (of.clone(), part)))
+    {
+        let bytes = PAIR_WORDS * LATENT_WORDS / 32 * BLOCK;
+        let mut held = runner.allocate_device((128 * bytes) as u64).unwrap();
+        for (at, expert) in experts.into_iter().take(128).enumerate() {
+            let name = format!("{layer}.experts.{expert}.{part}");
+            held.write(at * bytes, &release.expert(&name)).unwrap();
+        }
+        let mut tokens = runner.allocate_device((2560 * columns * 4) as u64).unwrap();
+        let some = noise.row(2560 * columns, 3.);
+        tokens.write_f32(0, &some).unwrap();
+        // the same rows in BF16, each expert's from a token tile on
+        let mut halves = runner.allocate_device((4096 * columns * 2) as u64).unwrap();
+        let some = nearest_halves(&some)
+            .into_iter()
+            .flat_map(|v| v.to_le_bytes()[2..].to_vec());
+        let some = some.collect::<Vec<_>>();
+        halves.write(0, &some).unwrap();
+        halves
+            .write(some.len(), &some[..1536 * columns * 2])
+            .unwrap();
+        let faults = Faults::of(&mut runner, 2560);
+        let out = runner.allocate_device((4096 * height * 4) as u64).unwrap();
+        for (experts, rows) in [
+            (128, 1),
+            (128, 8),
+            (128, 16),
+            (128, 20),
+            (64, 40),
+            (32, 80),
+            (8, 320),
+        ] {
+            let list = (0..experts * rows).map(|at| Product {
+                matrix: ProductMatrix {
+                    rank: 0,
+                    rows: height,
+                    columns,
+                    weights: held.va() + (at / rows * bytes) as u64,
+                    map: 0,
+                    storage: storage(39),
+                    skipped: 0,
+                },
+                input: tokens.va() + (at * columns * 4) as u64,
+                output: out.va() + (at * height * 4) as u64,
+            });
+            let mut sheet = Sheet::at(table.va());
+            let list = list.collect::<Vec<_>>();
+            let exact = products(&mut sheet, &list, activated).unwrap().unwrap();
+            table.write(0, &sheet.bytes()).unwrap();
+            let own = (0..experts).map(|expert| (expert * bytes, rows));
+            let left = height * (if activated { 2 } else { 4 });
+            let words = expert_records(&own.collect::<Vec<_>>(), left);
+            let count = words.len() / 8;
+            let words = words
+                .iter()
+                .flat_map(|w| w.to_le_bytes())
+                .collect::<Vec<_>>();
+            table.write(2 << 20, &words).unwrap();
+            // the slots behind an expert's last row name none
+            let slots = (0..experts).flat_map(|expert| {
+                let own = (0..rows.next_multiple_of(16))
+                    .map(move |row| (expert * rows + row, row < rows));
+                own.map(|(row, live)| if live { row as u32 } else { u32::MAX })
+            });
+            let slots = slots.flat_map(u32::to_le_bytes).collect::<Vec<_>>();
+            table.write(3 << 20, &slots).unwrap();
+            let (from, step) = match activated {
+                true => (tokens.va(), columns * 4),
+                false => (halves.va(), columns * 2),
+            };
+            let grouped = expert_rows(
+                list[0].matrix,
+                &ExpertRows {
+                    records: (table.va() + (2 << 20), count),
+                    from: (from, step),
+                    to: (out.va(), left),
+                    list: table.va() + (3 << 20),
+                    faults: faults.va(),
+                },
+                activated,
+            );
+            let macs = (experts * rows * height * columns) as f64;
+            // each side for fifty milliseconds a round, so that the card's clock is the one of work
+            let mut times = [&exact, &grouped].map(|_| Vec::new());
+            for _ in 0..ROUNDS {
+                for (times, packet) in times.iter_mut().zip([&exact, &grouped]) {
+                    let plan = vec![packet.clone(); 16];
+                    let (mut took, mut launches) = (0., 0);
+                    while took < 0.05 {
+                        took += runner.submit(&plan).unwrap().as_secs_f64();
+                        launches += plan.len();
+                    }
+                    times.push(took / launches as f64);
+                }
+            }
+            for (what, mut times) in ["exact", "BF16"].into_iter().zip(times) {
+                times.sort_by(f64::total_cmp);
+                let middle = f64::midpoint(times[ROUNDS / 2 - 1], times[ROUNDS / 2]);
+                println!(
+                    "file {}, {layer}, {part}, {experts} experts by {rows} rows, {what}: {:.3} ms ({:.3} to {:.3}), {:.1} TMAC/s",
+                    file + 1,
+                    middle * 1e3,
+                    times[0] * 1e3,
+                    times[ROUNDS - 1] * 1e3,
+                    macs / middle / 1e12
+                );
+            }
+        }
+    }
 }
