@@ -2051,6 +2051,23 @@ impl AppleBackend {
             .models
             .get(&model)
             .ok_or(AppleRefusal::UnknownHandle(AppleHandleKind::Model))?;
+        if let crate::model_load::DrafterShape::NanoMixer(shape) = &declared {
+            let metadata = resident
+                .metadata
+                .nemochonk
+                .as_ref()
+                .ok_or(AppleRefusal::NoEngine(
+                    "the Nano mixer draft needs its original safetensors target",
+                ))?;
+            shape
+                .check_target(metadata)
+                .map_err(|error| AppleRefusal::ModelManifest(error.to_string()))?;
+            if resident.precision.prompt_units != Some(crate::nano_price::UnitRows::Half) {
+                return Err(AppleRefusal::NoEngine(
+                    "the Nano mixer draft requires FP16 prompt products",
+                ));
+            }
+        }
         if let crate::model_load::DrafterShape::NanoMtp(head) = &declared {
             let metadata = resident
                 .metadata

@@ -28,6 +28,8 @@ mod drafting;
 mod embed;
 mod extents;
 mod joined;
+mod mixer;
+pub(crate) use mixer::mixer_fixed_bytes;
 mod on_device;
 mod pass;
 mod plan;
@@ -60,8 +62,8 @@ use crate::error::MetalError;
 use crate::kernels::NanoDelta;
 use crate::nano_price::{
     BLOCKS, CUT_SEATS, HISTORY_BYTES, LIMIT, MATRIX_BYTES, MODEL_WIDTH, NanoAsked, PROMPT_ROWS,
-    RECURRENT_BLOCKS, ROWS, STEP_ROWS, STREAMS, VOCABULARY, WAITING_ROWS, drafting_record_bytes,
-    extents, slot, slot_words, state_record_bytes,
+    RECURRENT_BLOCKS, ROWS, STEP_ROWS, STREAMS, VOCABULARY, WAITING_ROWS, extents, slot,
+    slot_words, state_record_bytes,
 };
 use crate::placement::{BatchRoom, CacheKind, METAL_BLOCK_POSITIONS, SeatFigures, SeatPlan};
 use crate::platform::{PackedPrompt, PassAnswers, Pick};
@@ -270,6 +272,7 @@ struct Laid {
 /// A call as a cut pass knows it again. Its image rows are part of it: two pictures of one size have the same tokens, and a
 /// seat cut to nothing keeps its pass.
 struct Awaited {
+    prompt_end: Option<usize>,
     seat: usize,
     first: usize,
     tokens: Vec<u32>,
@@ -282,6 +285,7 @@ impl Awaited {
         let images = call.starts.images;
         Self {
             seat: call.seat,
+            prompt_end: call.prompt_end,
             first: call.first,
             tokens: call.starts.tokens.to_vec(),
             images: images.map(|own| (own.plan.clone(), own.rows.to_vec())),
@@ -316,6 +320,7 @@ impl CutPass {
             && self.calls.iter().zip(calls).all(|(own, call)| {
                 let images = own.images.as_ref().map(|(plan, rows)| (plan, &rows[..]));
                 (own.seat, own.first) == (call.seat, call.first)
+                    && own.prompt_end == call.prompt_end
                     && own.picks == call.picks
                     && own.tokens == call.starts.tokens
                     && images == call.starts.images.map(|own| (own.plan, own.rows))
@@ -538,6 +543,7 @@ pub(crate) struct NanoEngine {
     suppressed: Vec<u32>,
     /// The model's prediction head, where one is attached.
     head: Option<NanoHead>,
+    mixer: Option<Box<mixer::Attachment>>,
     /// What the head has read of new prompts since the last pass of the rows themselves.
     catching_up: CatchingUp,
 }
@@ -670,6 +676,7 @@ impl NanoEngine {
             page,
             suppressed: Vec::new(),
             head: None,
+            mixer: None,
             catching_up: CatchingUp::default(),
         })
     }
@@ -761,7 +768,7 @@ impl NanoEngine {
                 + self.page_bytes_held()
                 + self.loan_bytes()
                 + self.extents.in_use() as u64 * self.extents.charged()
-                + drafting.count() as u64 * drafting_record_bytes(self.page)
+                + drafting.count() as u64 * self.drafting_bytes()
         })
     }
 
@@ -909,6 +916,9 @@ impl NanoEngine {
     /// call.
     fn restart(&mut self, seat: usize) -> AppleResult<()> {
         self.give_up(seat)?;
+        if let Some(own) = &mut self.mixer {
+            own.mixer.clear(seat);
+        }
         let own = &mut self.seats[seat];
         if own.written {
             for buffer in own.state.as_flattened_mut() {
@@ -1160,7 +1170,11 @@ impl NanoEngine {
             )));
         }
         self.own_state(device, seat)?;
-        self.grow(device, seat, end)
+        self.grow(device, seat, end)?;
+        if self.mixer.is_some() && self.seats[seat].promised == 0 && !self.drafting_let_go(seat) {
+            self.takes_drafting(device, seat)?;
+        }
+        Ok(())
     }
 
     const fn kind(&self) -> RowKind {
@@ -1473,6 +1487,9 @@ impl NanoEngine {
             own.waiting.rows = 0;
         }
         own.drafting.head.commit(held, kept);
+        if let Some(own) = &mut self.mixer {
+            own.mixer.commit(seat, held + kept);
+        }
         self.pool.set_held(seat, held + kept);
         self.settle_let_go(seat)
     }
@@ -1485,6 +1502,9 @@ impl NanoEngine {
         crate::platform::count_headless(call.heads().is_empty());
         if let Some(images) = call.starts.images {
             self.seats[call.seat].images = images.plan.after;
+        }
+        if let Some(own) = &mut self.mixer {
+            own.mixer.commit(call.seat, call.end());
         }
         self.pool.set_held(call.seat, call.end());
         self.pool.set_occupancy(call.seat, seconds);
@@ -1580,6 +1600,19 @@ impl NanoEngine {
         for (part, _) in parts.iter().zip(&stores).filter(|own| *own.1) {
             self.show(calls[part.call].seat, part.positions.start);
         }
+        // A skipped prefix needs no follow. Capture all spans in a mixed pass
+        // so their physical row offsets still agree with the target's.
+        let follow = self.mixer.as_ref().is_some_and(|own| {
+            parts.iter().any(|part| {
+                let call = &calls[part.call];
+                // Keep a suspended prompt's taps independent of any seat's
+                // loan or drafting decision between two cuts.
+                (copied || (own.mixer.holds(call.seat) && !self.drafting_let_go(call.seat)))
+                    && !call
+                        .prompt_end
+                        .is_some_and(|end| mixer::outside(&part.positions, end))
+            })
+        });
         // a seat alone in its pass has its next draft in the call of its verify, whatever records idle seats hold; several share
         // the passes of one
         let mut head = self.head.as_mut();
@@ -1652,6 +1685,18 @@ impl NanoEngine {
             (None, None) => HeadFollows::Rests,
         };
         let (mut held, notes): (Vec<_>, Vec<_>) = running.into_iter().unzip();
+        let segments = if follow {
+            held.iter()
+                .zip(&notes)
+                .map(|(own, (seat, ..))| mixer::MixerRows {
+                    seat: *seat,
+                    position: own.span.base,
+                    count: own.span.rows,
+                })
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         let mut lent = LentExtents::default();
         for (own, (seat, ..)) in held.iter_mut().zip(&notes) {
             own.extents = self.extents.lend(*seat, &mut lent);
@@ -1691,6 +1736,11 @@ impl NanoEngine {
                 let behind = Behind {
                     picks,
                     head: behind,
+                    taps: self
+                        .mixer
+                        .as_mut()
+                        .filter(|_| follow)
+                        .map(|own| own.lend(kind)),
                 };
                 let held = (&mut held[..], &mut lent.buffers);
                 let ran = passes.run(device, target, held, behind, kind, stretch);
@@ -1703,7 +1753,13 @@ impl NanoEngine {
             }
         };
         self.extents.take_back(lent);
-        let (seconds, next, places, readouts, drafted) = ran?;
+        let (mut seconds, next, places, readouts, drafted) = ran?;
+        if next == BLOCKS
+            && follow
+            && let Some(own) = &mut self.mixer
+        {
+            seconds += own.record(device, kind, &segments)?;
+        }
         let mut readouts = readouts.into_iter();
         for ((_, lost, kept), place) in notes.into_iter().zip(places) {
             // a block that ran before was the first

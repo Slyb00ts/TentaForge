@@ -71,10 +71,11 @@ pub fn pinned_projections(entry: &tenta_speculative::drafter::DrafterEntry) -> D
 /// speculation crate through this one.
 pub use tenta_speculative::drafter::{
     CATALOGUE, CurlTransport, DraftClass, DraftTarget, DrafterEntry, DrafterError, DrafterKind,
-    EMBEDDED_NEMOCHONK_MTP, GEMMA4_DFLASH, LISTED_BY_BACKEND, SERVING_BIELIK_DFLASH,
-    SERVING_DEFAULT, SERVING_DSPINE, SERVING_DSPINE_STOCK, SERVING_GEMMA4_12B_DFLASH,
-    SERVING_GEMMA4_DFLASH, SERVING_MUSE_GLIMMER_DFLASH, SERVING_MUSE_GLIMMER_EXACT_DFLASH,
-    SERVING_NEMOCHONK_MTP, SERVING_QWEN4_DFLASH, Transport, drafter_by_id, drafters_for, fetch,
+    EMBEDDED_NEMOCHONK_MTP, GEMMA4_DFLASH, LISTED_BY_BACKEND, NANO_MIXER_DFLASH,
+    SERVING_BIELIK_DFLASH, SERVING_DEFAULT, SERVING_DSPINE, SERVING_DSPINE_STOCK,
+    SERVING_GEMMA4_12B_DFLASH, SERVING_GEMMA4_DFLASH, SERVING_MUSE_GLIMMER_DFLASH,
+    SERVING_MUSE_GLIMMER_EXACT_DFLASH, SERVING_NEMOCHONK_MTP, SERVING_QWEN4_DFLASH, Transport,
+    drafter_by_id, drafters_for, fetch,
 };
 
 /// The live counts a row of [`GEMMA4_DFLASH_BLOCK_VERIFY_ROWS`] names.
@@ -138,6 +139,9 @@ pub const DFLASH_BF16_TRANSFORMATION: &str = "hf-bf16-to-q8_0/1";
 pub const DFLASH2_GGUF_Q4K_TRANSFORMATION: &str = "gguf-dflash2-q4_k-kept-bf16-to-q8_0/1";
 
 mod gguf;
+mod nano_mixer;
+
+pub use nano_mixer::NanoMixerImage;
 
 fn refused(reason: impl Into<String>) -> ServingRefusal {
     ServingRefusal::ModelAdmissionRefused {

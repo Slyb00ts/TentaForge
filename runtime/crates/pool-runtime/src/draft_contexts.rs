@@ -188,6 +188,90 @@ pub const fn ring_arena_bytes(kv_width: usize) -> usize {
     RINGS * ring_bytes(kv_width)
 }
 
+/// A causal draft's contiguous KV suffix. A device may write the target's
+/// verification rows before the sampler knows how many it will accept.
+/// Only a committed end can authorize a read. The ring must have room for
+/// the visible past and a whole verification pass at once.
+#[derive(Clone, Copy, Default)]
+pub struct DraftWindow {
+    first: usize,
+    end: usize,
+    written: usize,
+}
+
+impl DraftWindow {
+    /// Whether all positions the next proposal reads are committed, with
+    /// no pending verification. Empty seats have no anchor to follow.
+    #[must_use]
+    pub fn ready(self, position: usize, past: usize) -> bool {
+        position != 0
+            && position == self.end
+            && self.written == self.end
+            && self.first <= position.saturating_sub(past)
+    }
+
+    /// The device wrote these rows. A skip, rewind or restored target
+    /// prefix starts a new suffix. Adjacent runs need no extra commit.
+    pub fn extend(&mut self, positions: std::ops::Range<usize>, capacity: usize) {
+        if positions.is_empty() || positions.len() > capacity {
+            *self = Self::default();
+            return;
+        }
+        if self.written != positions.start {
+            self.first = positions.start;
+            self.end = positions.start;
+        }
+        self.written = positions.end;
+        self.first = self.first.max(self.written.saturating_sub(capacity));
+    }
+
+    /// Publish only the accepted prefix of the written runs. If the
+    /// target resumes somewhere else, it carries no proof of draft rows.
+    pub fn commit(&mut self, position: usize) {
+        if position < self.end || position > self.written || position < self.first {
+            *self = Self::default();
+            return;
+        }
+        self.end = position;
+        self.written = position;
+    }
+}
+
+#[cfg(test)]
+mod draft_window_tests {
+    use super::DraftWindow;
+
+    #[test]
+    fn only_a_committed_contiguous_suffix_can_start_a_proposal() {
+        let mut own = DraftWindow::default();
+        for bad in [2..2, 1..13] {
+            own.extend(0..5, 8);
+            own.commit(5);
+            assert!(own.ready(5, 5));
+            own.extend(bad, 8);
+            assert!(!own.ready(5, 5));
+        }
+        own.extend(5..10, 8);
+        assert!(!own.ready(10, 5));
+        own.commit(10);
+        assert!(own.ready(10, 5));
+        own.extend(10..11, 8);
+        own.extend(11..13, 8);
+        assert!(!own.ready(10, 5));
+        own.commit(10);
+        assert!(own.ready(10, 5));
+        own.extend(10..14, 8);
+        own.commit(10);
+        assert!(!own.ready(10, 5));
+        own.extend(4..5, 8);
+        own.commit(5);
+        assert!(!own.ready(5, 5));
+        own.extend(5..9, 8);
+        own.commit(9);
+        assert!(own.ready(9, 5));
+    }
+}
+
 /// **The bytes of one whole ring of one sliding layer's keys (or values)**, half precision at a key row of `kv_width`.
 #[must_use]
 pub const fn ring_bytes(kv_width: usize) -> usize {

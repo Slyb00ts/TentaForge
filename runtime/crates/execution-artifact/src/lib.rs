@@ -35,8 +35,10 @@ pub mod dspine_walk;
 /// Gemma 4's residual stream layer by layer against another run's (`--diagnostics gemma4-layers`).
 pub mod gemma4_layers;
 mod mtp;
+mod nano_mixer;
 pub mod pass_cost;
 pub use mtp::*;
+pub use nano_mixer::NanoMixer;
 mod onnx_graph;
 mod tree;
 pub use onnx_graph::*;

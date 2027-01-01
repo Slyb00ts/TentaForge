@@ -242,6 +242,7 @@ pub const CATALOGUE: &[DrafterEntry] = &[
     UNSLOTH_NEMOCHONK_NANO_MTP_Q8_0,
     UNSLOTH_NEMOCHONK_NANO_MTP_BF16,
     RELEASE_NEMOCHONK_NANO_MTP,
+    TLWU_NEMOCHONK_DFLASH,
 ];
 
 /// **The entry `tenta serve` drafts with when the operator names none and it drafts for the
@@ -306,11 +307,15 @@ pub const SERVING_NEMOCHONK_MTP: &str = GGML_ORG_NEMOCHONK_NANO_MTP.id;
 /// The head embedded in the Nano release. Select it by name until the backend lists it.
 pub const EMBEDDED_NEMOCHONK_MTP: &str = RELEASE_NEMOCHONK_NANO_MTP.id;
 
+/// The opt-in BF16 variant taking the target's normalized mixer inputs.
+pub const NANO_MIXER_DFLASH: &str = TLWU_NEMOCHONK_DFLASH.id;
+
 /// **The entries a command takes only where its backend's serving preference lists them, or the operator names them**:
 /// never a file's catalogue default elsewhere (the Bielik drafters run on the Apple GPU alone; the Gemma 4 drafter where a
 /// dense engine hosts it; the Qwen4 drafter on NVIDIA's `Stream` engine), so a start on a backend that does not run one
 /// fetches nothing for it.
-pub const LISTED_BY_BACKEND: [&str; 11] = [
+pub const LISTED_BY_BACKEND: [&str; 12] = [
+    TLWU_NEMOCHONK_DFLASH.id,
     EMBEDDED_NEMOCHONK_MTP,
     SPEAKLEASH_BIELIK_MINITRON_7B.id,
     SPEAKLEASH_BIELIK_11B.id,
@@ -845,6 +850,32 @@ const NEMOCHONK_NANO: TargetMatch = TargetMatch {
 /// What the model's publisher and both repositories name its licence.
 const NEMOCHONK_LICENSE: &str = "LicenseRef-mistral-5-ecosystem-open-weight-license";
 
+/// The original causal Nano DFlash2 source, with normalized mixer inputs.
+/// Its files and projections are independent of the TensorFold drafter.
+pub const TLWU_NEMOCHONK_DFLASH: DrafterEntry = DrafterEntry {
+    id: "tlwu-nemochonk-nano-dflash2",
+    kind: DrafterKind::DFlash,
+    target: TargetMatch {
+        classes: &[nemochonk_nano(Encoding::Mxfp4)],
+        ..NEMOCHONK_NANO
+    },
+    repository: "tlwu/NemoChonk-Nano-95B-A7B-DFlash2",
+    revision: "9ab9d4aa5aa89e631f4f2e8b640e96e03943abd6",
+    license: NEMOCHONK_LICENSE,
+    files: &[
+        PinnedFile {
+            path: "config.json",
+            bytes: 1_234,
+            sha256: "4503db6fc925dc2df52ffd43067e93304b526c1e0c46a9d72ca1ab7c77bba2d3",
+        },
+        PinnedFile {
+            path: "model.safetensors",
+            bytes: 1_119_685_744,
+            sha256: "928390b772c95b052c76b27d497ac7e5ba568f4556c11dc439517a38f58bcf53",
+        },
+    ],
+};
+
 const RELEASE_NEMOCHONK_NANO_MTP: DrafterEntry = DrafterEntry {
     id: "nemochonk-nano-mtp",
     kind: DrafterKind::Mtp,
@@ -1106,9 +1137,21 @@ impl DrafterEntry {
         )
     }
 
-    /// **Whether this entry drafts for `target`** ([`TargetMatch`]).
+    /// Whether this entry may be offered without an operator selecting it.
     #[must_use]
     pub fn drafts_for(&self, target: &DraftTarget) -> bool {
+        self.requested_for(target, None)
+    }
+
+    /// Check a possible entry against the target, including an explicit-only
+    /// choice. A backend preference is never an operator's request.
+    #[must_use]
+    pub fn requested_for(&self, target: &DraftTarget, choice: Option<&str>) -> bool {
+        let mixer = self.id == TLWU_NEMOCHONK_DFLASH.id;
+        if mixer && (choice != Some(self.id) || !target.predicts || self != &TLWU_NEMOCHONK_DFLASH)
+        {
+            return false;
+        }
         let matched = &self.target;
         if !matched
             .architecture
@@ -1132,8 +1175,26 @@ impl DrafterEntry {
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect();
-        matched.vocabularies.contains(&vocabulary.as_str())
-            && target.lineage.names_one_of(matched.lineages)
+        if !matched.vocabularies.contains(&vocabulary.as_str()) {
+            return false;
+        }
+        if mixer {
+            // ADR-0070 §4. Only the original safetensors release has a
+            // prediction block in this class. It carries no base name.
+            // A conflicting base or release name still excludes it.
+            let lineage = &target.lineage;
+            return lineage
+                .base_models
+                .iter()
+                .chain(&lineage.names)
+                .all(|name| {
+                    matched
+                        .lineages
+                        .iter()
+                        .any(|known| known.eq_ignore_ascii_case(name))
+                });
+        }
+        target.lineage.names_one_of(matched.lineages)
     }
 }
 
@@ -2103,6 +2164,51 @@ mod drafter_tests {
     ///
     /// **Mutation caught:** another architecture, class, vocabulary or lineage matched, Unsloth's file first, or an entry
     /// left out of the listed ones, so a backend that runs none would fetch it.
+    #[test]
+    fn only_a_written_mixer_id_can_match_the_original_unnamed_nano() {
+        let entry = &TLWU_NEMOCHONK_DFLASH;
+        assert_eq!(drafter_by_id(CATALOGUE, entry.id), Some(entry));
+        assert!(LISTED_BY_BACKEND.contains(&entry.id));
+        let target = DraftTarget {
+            architecture: "nemochonk".to_owned(),
+            class: nemochonk_nano(Encoding::Mxfp4),
+            predicts: true,
+            lineage: tenta_model_formats::Lineage::default(),
+            vocabulary: std::array::from_fn(|i| {
+                u8::from_str_radix(&NEMOCHONK_VOCABULARY[i * 2..i * 2 + 2], 16).expect("hex")
+            }),
+        };
+        let explicit = |target: &DraftTarget| entry.requested_for(target, Some(entry.id));
+        assert_eq!(ids(&target), [EMBEDDED_NEMOCHONK_MTP]);
+        assert!(!entry.requested_for(&target, Some(EMBEDDED_NEMOCHONK_MTP)));
+        assert!(!entry.requested_for(&target, None));
+        assert!(explicit(&target));
+        let mut named = target.clone();
+        named
+            .lineage
+            .names
+            .push(NEMOCHONK_NANO.lineages[1].to_owned());
+        assert!(explicit(&named));
+        assert!(!entry.drafts_for(&named));
+        let mut forged = *entry;
+        forged.files = &[];
+        assert!(!forged.requested_for(&target, Some(entry.id)));
+        for edit in [
+            |t: &mut DraftTarget| t.predicts = false,
+            |t: &mut DraftTarget| t.architecture = "other".to_owned(),
+            |t: &mut DraftTarget| t.vocabulary[31] ^= 1,
+            |t: &mut DraftTarget| t.class.bulk = Encoding::Iq2Xxs,
+            |t: &mut DraftTarget| t.class.decoder_layers -= 1,
+            |t: &mut DraftTarget| t.class.hidden += 1,
+            |t: &mut DraftTarget| t.lineage.base_models.push("other".to_owned()),
+            |t: &mut DraftTarget| t.lineage.names.push("other".to_owned()),
+        ] {
+            let mut other = named.clone();
+            edit(&mut other);
+            assert!(!explicit(&other));
+        }
+    }
+
     #[test]
     fn the_nemochonk_head_drafts_for_every_quantization_of_its_model_alone() {
         let nano = |bulk, base_models: &[&str], names: &[&str]| {

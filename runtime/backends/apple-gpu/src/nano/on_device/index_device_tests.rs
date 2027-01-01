@@ -158,6 +158,7 @@ fn a_prompts_block_picks_by_its_own_queries() {
         kind: span.kind,
         heads: &[],
         stores: false,
+        mixer: None,
     };
     let mut lane = Lane::new();
     pass.sparse(&mut lane, &own, BLOCK, 0);

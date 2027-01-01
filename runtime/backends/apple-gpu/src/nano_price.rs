@@ -466,18 +466,23 @@ pub(crate) const CROSSING: [usize; 12] = [
 pub(crate) const TOGETHER: [usize; 3] = [wide::JOBS_HALF, wide::EXPERT_UP_HALF, wide::EXPERT_DOWN];
 
 /// **The buffers a run of joined blocks borrows from the pool**: a copy of its seat's state, the crossing slots of every block and
-/// those of all together.
-pub(crate) fn joined_buffers() -> Vec<usize> {
+/// those of all together. Optional readouts must survive other seats writing prompts between stretches.
+pub(crate) fn joined_buffers(readouts: &[usize]) -> Vec<usize> {
     let state = [MATRIX_BYTES, HISTORY_BYTES].repeat(RECURRENT_BLOCKS);
     let crossing = CROSSING.map(wide_bytes).repeat(JOINED);
     // a dense branch keeps its codes in the experts' slot
     let together = TOGETHER.map(|slot| wide_bytes(slot).max(JOINED * row_bytes(slot)));
-    state.into_iter().chain(crossing).chain(together).collect()
+    state
+        .into_iter()
+        .chain(crossing)
+        .chain(together)
+        .chain(readouts.iter().copied())
+        .collect()
 }
 
 /// What that loan is charged.
-pub(crate) fn joined_record_bytes(page: u64) -> u64 {
-    let own = joined_buffers().into_iter();
+pub(crate) fn joined_record_bytes(page: u64, readouts: &[usize]) -> u64 {
+    let own = joined_buffers(readouts).into_iter();
     own.map(|bytes| paged(bytes as u64, page)).sum()
 }
 
@@ -654,6 +659,13 @@ pub(crate) const fn extent_record_bytes(page: u64, head: bool) -> u64 {
 /// **What a drafting seat is charged** beside its state and extents, while it drafts: the rows it keeps apart.
 pub(crate) const fn drafting_record_bytes(page: u64) -> u64 {
     paged(WAITING_BYTES as u64, page)
+}
+
+/// Five layers of causal keys and values, including all tentative rows.
+pub(crate) const MIXER_RING_BYTES: usize = 5 * (2047 + WAITING_ROWS) * 2 * 256 * 4;
+
+pub(crate) const fn mixer_record_bytes(page: u64) -> u64 {
+    paged(MIXER_RING_BYTES as u64, page)
 }
 
 /// **What a model that drafts is charged once**, beside the image of its prediction head.

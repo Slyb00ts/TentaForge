@@ -5502,10 +5502,13 @@ fn reserves_drafter_for(
     let several = arguments.models.len() > 1;
     tenta_serving::dflash::CATALOGUE.iter().any(|entry| {
         (several || arguments.drafter_id.is_none_or(|id| entry.id == id))
-            && (entry.id != tenta_serving::dflash::EMBEDDED_NEMOCHONK_MTP
-                || (arguments.backend.is_apple_gpu() && arguments.drafter_id == Some(entry.id)))
+            && (!matches!(
+                entry.id,
+                tenta_serving::dflash::EMBEDDED_NEMOCHONK_MTP
+                    | tenta_serving::dflash::NANO_MIXER_DFLASH
+            ) || (arguments.backend.is_apple_gpu() && arguments.drafter_id == Some(entry.id)))
             && backend::runs_drafter_kind(arguments.backend, entry.kind)
-            && entry.drafts_for(target)
+            && entry.requested_for(target, arguments.drafter_id)
     })
 }
 
@@ -5551,7 +5554,11 @@ fn drafter_id_mismatch(
             known.join(", ")
         ));
     };
-    if entry.id == tenta_serving::dflash::EMBEDDED_NEMOCHONK_MTP && !backend.is_apple_gpu() {
+    if matches!(
+        entry.id,
+        tenta_serving::dflash::EMBEDDED_NEMOCHONK_MTP | tenta_serving::dflash::NANO_MIXER_DFLASH
+    ) && !backend.is_apple_gpu()
+    {
         return Some(format!(
             "--drafter-id {id} needs the Apple GPU and the original Nano safetensors release"
         ));
@@ -5562,8 +5569,13 @@ fn drafter_id_mismatch(
             entry.kind.name()
         ));
     }
-    if target.is_some_and(|target| entry.drafts_for(target)) {
+    if target.is_some_and(|target| entry.requested_for(target, Some(id))) {
         return None;
+    }
+    if id == tenta_serving::dflash::NANO_MIXER_DFLASH {
+        return Some(format!(
+            "--drafter-id {id} needs the original Nano Preview MXFP4 safetensors, its vocabulary and BF16 tables. Remove --drafter-id or select a matching model."
+        ));
     }
     let matching: Vec<&str> = tenta_serving::dflash::CATALOGUE
         .iter()
@@ -5712,7 +5724,7 @@ fn hold_drafter_id_to_the_file(arguments: &Arguments) -> io::Result<()> {
         })
         .collect();
     let drafts_for_one = mismatches.iter().any(|(_, reason, _)| reason.is_none());
-    if arguments.drafter_forced
+    if (arguments.drafter_forced || id == tenta_serving::dflash::NANO_MIXER_DFLASH)
         && !drafts_for_one
         && let Some((_, Some(reason), _)) = mismatches.first()
     {
@@ -22457,11 +22469,17 @@ fn precision_of(
         && arguments.speculation
         && arguments.drafter
         && arguments.command.answers_requests()
-        && arguments.drafter_id == Some(tenta_serving::dflash::EMBEDDED_NEMOCHONK_MTP)
+        && matches!(
+            arguments.drafter_id,
+            Some(
+                tenta_serving::dflash::EMBEDDED_NEMOCHONK_MTP
+                    | tenta_serving::dflash::NANO_MIXER_DFLASH
+            )
+        )
         && resolved.prompt.0 != precision::Prompt::Fp16
     {
         return Err(
-            "The embedded Nano head needs --prompt-precision fp16 on Apple GPU. Remove --drafter-id to use exact prompt products.".into(),
+            "This Nano drafter needs --prompt-precision fp16 on Apple GPU. Remove --drafter-id to use exact prompt products.".into(),
         );
     }
     // Coded decode defaults apply only to GGUF.
@@ -24113,12 +24131,26 @@ mod tests {
         let reason = super::hold_drafter_id_to_the_file(&wrong_backend).expect_err("no Apple GPU");
         assert!(reason.to_string().contains("Apple GPU"));
         assert!(super::drafted_model_rows(&wrong_backend).is_empty());
+        let mixer = tenta_serving::dflash::NANO_MIXER_DFLASH;
+        let rejected = args("amd", &["--drafter-id", mixer]).expect("the release");
+        assert!(super::hold_drafter_id_to_the_file(&rejected).is_err());
+        assert!(super::drafted_model_rows(&rejected).is_empty());
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
         check_plan("nvidia", &[], precision::Prompt::Exact);
         #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
         {
             check_plan("apple-gpu", &[], precision::Prompt::Fp16);
             let apple = |opts: &[&str]| args("apple-gpu", opts).expect("a local Nano model");
+            let selected = apple(&["--drafter", "on", "--drafter-id", mixer]);
+            super::hold_drafter_id_to_the_file(&selected)
+                .expect("the pinned mixer matches this release");
+            super::hold_a_written_drafter_to_the_catalogue(&selected).expect("named drafter");
+            assert_eq!(super::drafted_model_rows(&selected), [0]);
+            let incompatible = apple(&["--drafter-id", mixer, "--prompt-precision", "exact"]);
+            assert!(
+                precision_of(&incompatible, &incompatible.models)
+                    .is_err_and(|reason| reason.contains("--prompt-precision fp16"))
+            );
             let automatic = apple(&[]);
             assert!(super::drafted_model_rows(&automatic).is_empty());
             let unnamed = apple(&["--drafter", "on"]);
@@ -36267,6 +36299,12 @@ mod ",
         for (i, byte) in target.vocabulary.iter_mut().enumerate() {
             *byte = u8::from_str_radix(&gguf.vocabularies[0][i * 2..i * 2 + 2], 16).unwrap();
         }
+        let mixer = tenta_serving::dflash::NANO_MIXER_DFLASH;
+        assert!(
+            drafter_id_mismatch(mixer, apple, Some(&target))
+                .unwrap()
+                .contains("safetensors")
+        );
         let reason = drafter_id_mismatch(EMBEDDED, apple, Some(&target)).unwrap();
         assert!(
             reason.contains("Nano safetensors") && reason.contains(SIDECAR),
@@ -36275,6 +36313,14 @@ mod ",
         assert_eq!(drafter_id_mismatch(SIDECAR, apple, Some(&target)), None);
         target.predicts = true;
         assert_eq!(drafter_id_mismatch(EMBEDDED, apple, Some(&target)), None);
+        assert_eq!(drafter_id_mismatch(mixer, apple, Some(&target)), None);
+        let mut wrong = target.clone();
+        wrong.vocabulary[7] ^= 1;
+        assert!(
+            drafter_id_mismatch(mixer, apple, Some(&wrong))
+                .unwrap()
+                .contains("vocabulary")
+        );
         let reason = drafter_id_mismatch(SIDECAR, apple, Some(&target)).unwrap();
         assert!(reason.contains(EMBEDDED), "{reason}");
     }

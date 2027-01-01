@@ -211,6 +211,12 @@ with the default FP16 prompt plan. No download is needed.
 Leave the ID unset to run without this head. An ID alone lets automatic
 placement skip a drafter to leave room for more users.
 
+For the separate BF16 DFlash2 draft on that release, use
+`--drafter on --drafter-id tlwu-nemochonk-nano-dflash2`. This selects
+`tlwu/NemoChonk-Nano-95B-A7B-DFlash2` and needs the FP16 prompt plan.
+The automatic choice stays unchanged. Use `--no-download` with a
+populated drafter cache for offline operation.
+
 ## Prefix cache
 
 ```text

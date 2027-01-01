@@ -69,7 +69,10 @@ pub use hf::{
 };
 pub use json::{JsonError, JsonNumber, JsonValue};
 pub use nemochonk::{NanoTargetSource, NanoTensorSource, validate_nemochonk_directory};
-pub use nemochonk_draft::{validate_nemochonk_draft_config, validate_nemochonk_draft_tensors};
+pub use nemochonk_draft::{
+    validate_nemochonk_draft_config, validate_nemochonk_draft_tensors,
+    validate_nemochonk_mixer_config, validate_nemochonk_mixer_tensors,
+};
 pub use profile::{
     ProfileError, declared_rms_norm_epsilon, declared_rope_frequency_base, validate_frozen,
 };

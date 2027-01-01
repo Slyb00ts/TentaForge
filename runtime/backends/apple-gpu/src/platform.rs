@@ -3179,7 +3179,8 @@ mod imp {
                                 .to_owned(),
                         ))
                     }
-                    crate::model_load::DrafterShape::NanoMtp(_) => {
+                    crate::model_load::DrafterShape::NanoMtp(_)
+                    | crate::model_load::DrafterShape::NanoMixer(_) => {
                         Err(crate::refusal::AppleRefusal::NoEngine(
                             "NemoChonk Nano's head drafts for NemoChonk Nano alone",
                         ))
@@ -3303,6 +3304,10 @@ mod imp {
                         crate::hybrid::DflashImage::Shared(arena, image),
                         shape,
                     ),
+                (Self::Nano(engine), crate::model_load::DrafterShape::NanoMixer(_)) => {
+                    let view = view_of(target)?;
+                    engine.attach_mixer((device.metal(), view.resident), (arena, image))
+                }
                 (Self::Nano(engine), crate::model_load::DrafterShape::NanoMtp(head)) => {
                     let view = view_of(target)?;
                     engine.attach_head((device.metal(), view.resident), head, (arena, image.0))

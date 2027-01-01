@@ -670,6 +670,7 @@ pub(super) fn draft<'s>(
             kind: RowKind::Decode,
             heads: &[],
             stores: false,
+            mixer: None,
         };
         let asked = seats.iter().filter(|own| own.asks.is_some()).count();
         let ([mut lane, mut beside], last) = pass.head(head, seats, asked);

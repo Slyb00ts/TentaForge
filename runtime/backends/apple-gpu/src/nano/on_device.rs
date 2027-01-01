@@ -394,6 +394,7 @@ struct Picking<'s> {
 pub(super) struct Behind<'a> {
     pub(super) picks: &'a [Pick],
     pub(super) head: HeadFollows<'a>,
+    pub(super) taps: Option<&'a mut Vec<MetalBuffer>>,
 }
 
 /// **What the prediction head does behind a pass**: nothing, the draft that goes on from it, where it is the verify of a seat that
@@ -483,6 +484,7 @@ struct Pass<'s> {
     heads: &'s [Heads],
     /// Whether the last block leaves the readouts of all its rows in [`drafts::READOUTS`], for the prediction head to store.
     stores: bool,
+    mixer: Option<usize>,
 }
 
 /// Rows an operation reads from the streams, into `slot` from its row `at` on.
@@ -496,6 +498,21 @@ struct Asking {
 }
 
 impl<'s> Pass<'s> {
+    // Capture the normalized input from float residual streams. A prompt
+    // may narrow its own input. Neither update the streams nor pack codes.
+    fn mixer_read(self, plan: &NanoPlan, block: usize) -> Option<Build<'s>> {
+        let slot = self.mixer?;
+        let tap = [3, 12, 22, 32].iter().position(|&at| at == block)?;
+        let read = Asking {
+            reading: plan.blocks[block].read,
+            slot,
+            at: tap * self.count,
+            site: site(block, ATTENTION_READ),
+            codes: None,
+        };
+        Some(self.advance(self.rows(), None, vec![read], RowKind::Decode))
+    }
+
     const fn rows(self) -> Rows {
         Rows {
             first: 0,
@@ -505,7 +522,7 @@ impl<'s> Pass<'s> {
 
     /// The rows the last block answers for: from the first whose readout is kept to the last, or all of a prompt the head stores.
     fn deciding(self) -> Option<Rows> {
-        if self.stores {
+        if self.stores || self.mixer.is_some() {
             return Some(self.rows());
         }
         let rows = self.heads.iter().map(|own| own.rows);
@@ -819,6 +836,10 @@ impl<'s> Pass<'s> {
         if let Some(next) = plan.blocks.get(block + 1) {
             let behind = self.asks(next, block + 1);
             return vec![self.advance(asked, Some(wrote), behind, self.kind)];
+        }
+        if let Some(slot) = self.mixer {
+            let own = self.readout(plan, slot, 4 * self.count);
+            return vec![self.advance(asked, Some(wrote), vec![own], RowKind::Decode)];
         }
         if self.stores {
             let own = self.readout(plan, drafts::READOUTS, 0);
@@ -1758,7 +1779,11 @@ impl NanoOnDevice {
         device: &MetalDevice,
         (parts, arena): (&Parts, &MetalBuffer),
         (held, extents_of): (&mut [SeatPass<'_>], &mut Vec<MetalBuffer>),
-        Behind { picks, head }: Behind<'_>,
+        Behind {
+            picks,
+            head,
+            mut taps,
+        }: Behind<'_>,
         kind: RowKind,
         stretch: Stretch,
     ) -> Result<StretchRan, AppleRefusal> {
@@ -1810,6 +1835,9 @@ impl NanoOnDevice {
             || !(picks.is_empty() || picks.len() == asked)
             || held.len() > STEP_ROWS
             || stretch.from >= BLOCKS
+            || taps
+                .as_ref()
+                .is_some_and(|own| own.len() != 1 || ahead.is_some() || stored.is_some())
             || !ahead.as_ref().is_none_or(is_its_verify)
             || { stored.as_ref() }.is_some_and(|own| kind != RowKind::Prompt || !own.fit(held))
         {
@@ -1828,6 +1856,11 @@ impl NanoOnDevice {
             .until
             .map(|until| Clock::begins(Some(until), rows, times, Instant::now()));
         // the seats' buffers stand in the pass's set while it runs, the extents of all of them first
+        let mixer = taps.as_mut().map(|buffers| {
+            let at = room.len();
+            room.append(buffers);
+            at
+        });
         let shared = room.len();
         room.append(extents_of);
         let places = held.iter().map(|own| {
@@ -1897,6 +1930,7 @@ impl NanoOnDevice {
                 kind,
                 heads: &heads_of,
                 stores: stores.is_some(),
+                mixer,
             };
             let picks = picking.as_ref().zip(Some(short));
             let behind = (picks, riding_with, stores);
@@ -1930,6 +1964,9 @@ impl NanoOnDevice {
             }
         }
         extents_of.extend(room.drain(shared..));
+        if let Some((buffers, at)) = taps.zip(mixer) {
+            buffers.extend(room.drain(at..));
+        }
         let sites = held
             .iter()
             .map(|own| Lost::of(sites.get(own.span.placed())?));
@@ -2007,6 +2044,9 @@ fn walk<'s>(
                 break;
             }
         }
+        if let Some(read) = pass.mixer_read(plan, block) {
+            encode(&mut batch, [read])?;
+        }
         let ([mut lane, mut beside], last) = pass.block(plan, block, (recurrent, sparse));
         if is_recurrent(&plan.blocks[block]) {
             recurrent += 1;
@@ -2032,7 +2072,7 @@ fn walk<'s>(
             clock.ends(Instant::now(), None);
         }
     }
-    if next == BLOCKS && pass.stores {
+    if next == BLOCKS && (pass.stores || pass.mixer.is_some()) {
         encode(&mut batch, pass.readouts(plan, |_| None))?;
     }
     if next == BLOCKS && asked > 0 {

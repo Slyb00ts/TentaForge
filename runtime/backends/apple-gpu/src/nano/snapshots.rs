@@ -302,6 +302,9 @@ impl NanoEngine {
         // those it was promised hold nothing
         self.keep(seat, 0)?;
         self.extents.adopt(seat, positions, shared)?;
+        if let Some(own) = &mut self.mixer {
+            own.mixer.clear(seat);
+        }
         let own = &mut self.seats[seat];
         own.forget();
         own.drafting.viewed = positions;

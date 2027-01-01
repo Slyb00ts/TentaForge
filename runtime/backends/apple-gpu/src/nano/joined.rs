@@ -53,6 +53,26 @@ pub(super) struct RunLoan {
 }
 
 impl NanoEngine {
+    fn joined_readouts(&self) -> &'static [usize] {
+        if self.mixer.is_some() {
+            &super::mixer::JOINED_READOUTS
+        } else {
+            &[]
+        }
+    }
+
+    /// The last blocks that intersect the drafter's context. Earlier blocks
+    /// need no copy even when a run crosses several stretches.
+    fn tapped_blocks(&self, parts: &[Part], end: usize) -> Option<usize> {
+        self.mixer.as_ref().map(|_| {
+            parts
+                .iter()
+                .rev()
+                .take_while(|part| !super::mixer::outside(&part.positions, end))
+                .count()
+        })
+    }
+
     /// The parts of a run of `rows` from `first` on, where so many are walked side by side.
     fn joined_parts(first: usize, rows: usize) -> Option<Vec<Part>> {
         let cuts = cuts(first, first + rows, PROMPT_ROWS).into_iter();
@@ -94,7 +114,7 @@ impl NanoEngine {
         positions: &Range<usize>,
         end: usize,
     ) -> AppleResult<()> {
-        let bytes = joined_record_bytes(self.page);
+        let bytes = joined_record_bytes(self.page, self.joined_readouts());
         let lends = self.loan.is_some() || self.pool.record_room(bytes) == RecordRoom::Now;
         if lends && self.joins(seat, positions, end) {
             return Ok(());
@@ -110,8 +130,9 @@ impl NanoEngine {
             (loan.seat, loan.end) = (seat, end);
             return Ok(loan);
         }
-        let bytes = joined_record_bytes(self.page);
-        let mut made = take_record(&mut self.pool, device, bytes, &joined_buffers())?.into_iter();
+        let bytes = joined_record_bytes(self.page, self.joined_readouts());
+        let buffers = joined_buffers(self.joined_readouts());
+        let mut made = take_record(&mut self.pool, device, bytes, &buffers)?.into_iter();
         let state = made.by_ref().take(2 * RECURRENT_BLOCKS).collect::<Vec<_>>();
         let mut state = state.into_iter();
         let mut pairs = Vec::with_capacity(RECURRENT_BLOCKS);
@@ -143,7 +164,7 @@ impl NanoEngine {
     /// **Whether a request of `positions` for `seat` finds no room for a loan where cached prefixes give way to one**: behind what
     /// it attached it has two blocks to write, none is out, and the prefixes alone hold twice the room, so no idle seat goes for it.
     pub(super) fn lacks_a_loan(&self, seat: usize, positions: usize) -> bool {
-        let bytes = joined_record_bytes(self.page);
+        let bytes = joined_record_bytes(self.page, self.joined_readouts());
         let own = self.lacking(seat, positions) as u64 * self.extents.charged();
         self.loan.is_none()
             && self.prompts_on_units()
@@ -168,7 +189,8 @@ impl NanoEngine {
 
     /// The extents a loan's room is.
     pub(super) fn loan_extents(&self) -> usize {
-        let extents = joined_record_bytes(self.page).div_ceil(self.extents.charged());
+        let extents =
+            joined_record_bytes(self.page, self.joined_readouts()).div_ceil(self.extents.charged());
         usize::try_from(extents).unwrap_or(0)
     }
 
@@ -270,6 +292,7 @@ impl NanoEngine {
         if run.next < LAST {
             let spans = run.laid.iter().filter_map(|own| own.span);
             let spans = spans.collect::<Vec<_>>();
+            let readouts = self.tapped_blocks(parts, loan.end);
             let mut lent = LentExtents::default();
             let places = self.extents.lend(call.seat, &mut lent);
             let kept = self.seats[call.seat].kept.as_mut();
@@ -284,6 +307,7 @@ impl NanoEngine {
                 spans: &spans,
                 state: &mut loan.state,
                 loan: &mut loan.room,
+                readouts,
                 extents: (&places, &mut lent.buffers),
                 keeps,
             };
@@ -379,6 +403,9 @@ impl NanoEngine {
             until: None,
         };
         let mut standing = Standing::Whole;
+        let taps = self.tapped_blocks(parts, loan.end).unwrap_or(0);
+        let banks = loan.room.len() - taps;
+        let (slots, readouts) = loan.room.split_at_mut(banks);
         for (at, part) in parts.iter().enumerate() {
             let part = std::slice::from_ref(part);
             let laid = &mut run.laid[at..=at];
@@ -386,9 +413,23 @@ impl NanoEngine {
                 laid[0].span = None;
             }
             std::mem::swap(&mut self.walked[0], &mut loan.state);
-            let ran = self.beside_streams(&mut loan.room[streams_of(at)], |engine| {
+            // Finish this block with the very readouts accumulated in the
+            // loan. Restore the ordinary prompt's bank even after a refusal.
+            let mut exchange = |engine: &mut Self| {
+                if let Some(index) = at.checked_sub(parts.len() - taps)
+                    && let Some(draft) = &mut engine.mixer
+                {
+                    std::mem::swap(
+                        &mut draft.lend(super::RowKind::Prompt)[0],
+                        &mut readouts[index],
+                    );
+                }
+            };
+            exchange(self);
+            let ran = self.beside_streams(&mut slots[streams_of(at)], |engine| {
                 engine.walk(device, arena, calls, part, laid, Way::Copied(stretch))
             });
+            exchange(self);
             std::mem::swap(&mut self.walked[0], &mut loan.state);
             run.seconds += ran?.0;
             self.seats[call.seat].standing = standing;

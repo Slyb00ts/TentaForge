@@ -1,0 +1,231 @@
+// =============================================================================
+// File: nano_mixer.rs
+// Description: Load the pinned BF16 Nano draft without changing a weight.
+// Example: let image = NanoMixerImage::read(directory)?;
+// =============================================================================
+
+//! The draft brings its own mixer projection and codebooks. Word embeddings
+//! and the vocabulary projection belong to the target release. A prefetched
+//! image is unbound until the target is admitted.
+
+use super::{DFlashLoad, ImageLoadParts, image_load, read_verified, refused};
+use crate::{AdmittedModel, ServingResult};
+use sha2::{Digest, Sha256};
+use std::path::Path;
+use tenta_execution_artifact::{NEMOCHONK_RELEASE_SOURCE, NanoMixer};
+use tenta_model_formats::{
+    SafetensorsBudget, SafetensorsDocument, SafetensorsLimits, validate_nemochonk_mixer_config,
+    validate_nemochonk_mixer_tensors,
+};
+use tenta_speculative::drafter::TLWU_NEMOCHONK_DFLASH as ENTRY;
+
+/// A verified payload in file order. Its identity covers both producer files,
+/// including their headers.
+pub struct NanoMixerImage {
+    bytes: Vec<u8>,
+    shape: Option<NanoMixer>,
+}
+
+impl NanoMixerImage {
+    /// Original matrix encoding in the sealed arena.
+    pub const ENCODING: u32 = NanoMixer::ENCODING;
+    /// Description of the pinned, unmodified matrix layout.
+    pub const TRANSFORMATION: &'static str = NanoMixer::TRANSFORMATION;
+
+    /// The retained host buffer still includes capacity for the producer header.
+    /// The receiving arena holds the raw matrix bytes and the binding.
+    #[must_use]
+    pub const fn upload_bytes(page: u64) -> u64 {
+        let [_, model] = ENTRY.files else {
+            return u64::MAX;
+        };
+        let grain = if page == 0 { 1 } else { page };
+        match (
+            model.bytes.checked_next_multiple_of(grain),
+            NanoMixer::ARENA_BYTES.checked_next_multiple_of(grain),
+        ) {
+            (Some(source), Some(arena)) => source.saturating_add(arena),
+            _ => u64::MAX,
+        }
+    }
+
+    /// Check the pins against the same buffers the parsers consume.
+    ///
+    /// # Errors
+    /// The files, the causal schedule or the BF16 matrix geometry differ.
+    pub fn read(directory: &Path) -> ServingResult<Self> {
+        ENTRY.admit().map_err(|error| refused(error.to_string()))?;
+        let [configuration, model] = ENTRY.files else {
+            return Err(refused(
+                "a Nano mixer checkpoint must pin exactly two files",
+            ));
+        };
+        let config = read_verified(directory, configuration)?;
+        validate_nemochonk_mixer_config(&config).map_err(refused)?;
+        let mut bytes = read_verified(directory, model)?;
+        let source: [u8; 32] = Sha256::new()
+            .chain_update(&config)
+            .chain_update(&bytes)
+            .finalize()
+            .into();
+        if source != NanoMixer::SOURCE {
+            return Err(refused(
+                "the supplied Nano DFlash2 files have a different source",
+            ));
+        }
+        let mut budget = SafetensorsBudget::single_file(SafetensorsLimits::default())
+            .map_err(|error| refused(error.to_string()))?;
+        let doc = SafetensorsDocument::read(bytes.as_slice(), model.bytes, &mut budget)
+            .map_err(|error| refused(error.to_string()))?;
+        validate_nemochonk_mixer_tensors(&doc).map_err(refused)?;
+        if doc.data_offset() != 8816
+            || doc.file_len().checked_sub(doc.data_offset()) != Some(NanoMixer::BYTES)
+            || !doc
+                .tensors()
+                .iter()
+                .all(|tensor| tensor.relative_offset.is_multiple_of(256))
+        {
+            return Err(refused("the Nano DFlash2 payload is not in producer order"));
+        }
+        // The pinned length and offset above give the exact range. Keep a single buffer.
+        bytes.drain(..8816);
+        Ok(Self { bytes, shape: None })
+    }
+
+    /// The exact model payload to upload through the plugin.
+    #[must_use]
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// Bind the prefetched draft once, after target admission.
+    ///
+    /// # Errors
+    /// The target is incompatible or this image is already bound.
+    pub fn bind(&mut self, model: &AdmittedModel) -> ServingResult<()> {
+        if self.shape.is_some()
+            || model.source().source_domain() != NEMOCHONK_RELEASE_SOURCE
+            || !ENTRY.requested_for(&model.draft_target(), Some(ENTRY.id))
+        {
+            return Err(refused(
+                "Nano mixer DFlash2 needs its original Nano safetensors target",
+            ));
+        }
+        self.shape = Some(NanoMixer::new(model.source_digest()));
+        Ok(())
+    }
+
+    /// Build the plugin snapshot for a verified release.
+    ///
+    /// # Errors
+    /// The draft is unbound, the context is unsupported or the bytes changed.
+    pub fn load(&self, context: u64) -> ServingResult<DFlashLoad> {
+        let shape = self
+            .shape
+            .ok_or_else(|| refused("bind the Nano DFlash2 draft to its target first"))?;
+        if !(1..=1_048_576).contains(&context) || self.bytes.len() as u64 != NanoMixer::BYTES {
+            return Err(refused("unsupported Nano DFlash2 context or image length"));
+        }
+        image_load(
+            &ImageLoadParts {
+                shape_bytes: &shape.encode(),
+                source_digest: NanoMixer::SOURCE,
+                transformation: NanoMixer::TRANSFORMATION,
+                image: &self.bytes,
+                layers: 5,
+                hidden: 3072,
+                feed_forward: 6144,
+                query_heads: 16,
+                kv_heads: 2,
+                head_dim: 128,
+                rotary_dim: 128,
+                rope_base: 10_000.,
+                epsilon: 1e-6,
+                vocabulary: 262_144,
+                context,
+            },
+            |length, leaves, snapshot, binding| shape.artifact(length, leaves, snapshot, binding),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tenta_core_types::{ContentHash, SchemaId};
+    use tenta_execution_artifact::ExecutionManifest;
+
+    #[test]
+    fn the_native_draft_cannot_load_before_binding_or_outside_its_context() {
+        let mut image = NanoMixerImage {
+            bytes: Vec::new(),
+            shape: None,
+        };
+        assert!(image.load(2048).is_err());
+        image.shape = Some(NanoMixer::new([2; 32]));
+        for context in [0, 2048, 1_048_577] {
+            assert!(image.load(context).is_err());
+        }
+    }
+
+    #[test]
+    #[ignore = "reads the producer's tlwu BF16 draft"]
+    fn only_a_complete_unmodified_payload_seals_for_one_target() {
+        let root = Path::new(tenta_test_models::path(
+            "drafters/tlwu-NemoChonk-Nano-95B-A7B-DFlash2",
+        ));
+        let mut image = NanoMixerImage::read(root).unwrap();
+        let shape = NanoMixer::new([5; 32]);
+        assert!(image.load(2048).is_err());
+        image.shape = Some(shape);
+        assert!(image.load(0).is_err());
+        assert!(image.load(1_048_577).is_err());
+        let load = image.load(1_048_576).unwrap();
+        let manifest = ExecutionManifest::decode(&load.manifest).unwrap();
+        let source = ContentHash::new(
+            SchemaId::of_source("tentaforge-model-source").unwrap(),
+            NanoMixer::SOURCE,
+        );
+        let another = ContentHash::new(
+            SchemaId::of_source("tentaforge-model-source").unwrap(),
+            [7; 32],
+        );
+        let seal = |meta: &[u8], m: &ExecutionManifest| NanoMixer::seal(&source, meta, m);
+        assert_eq!(seal(&load.metadata, &manifest).unwrap(), shape);
+        assert!(NanoMixer::seal(&another, &load.metadata, &manifest).is_err());
+        assert!(seal(&NanoMixer::new([9; 32]).encode(), &manifest).is_err());
+        assert!(seal(&load.metadata[..39], &manifest).is_err());
+        let mut bad = manifest.clone();
+        bad.tensors[0].chunks[7][3] ^= 1;
+        assert!(NanoMixer::admit(&source, &bad).is_err());
+        bad = manifest.clone();
+        bad.spans[0].length -= 256;
+        assert!(NanoMixer::admit(&source, &bad).is_err());
+        bad = manifest.clone();
+        bad.sections[0].length -= 1;
+        assert!(NanoMixer::admit(&source, &bad).is_err());
+        bad = manifest.clone();
+        bad.tensors[0].encoding = 0;
+        assert!(NanoMixer::admit(&source, &bad).is_err());
+        bad = manifest.clone();
+        bad.regions[0].state_role = 2;
+        assert!(NanoMixer::admit(&source, &bad.with_derived_hashes().unwrap()).is_err());
+        bad = manifest.clone();
+        bad.tensors[0].provenance.push('X');
+        assert!(NanoMixer::admit(&source, &bad.with_derived_hashes().unwrap()).is_err());
+        bad = manifest;
+        bad.binding_schema_id.push('X');
+        assert!(NanoMixer::admit(&source, &bad).is_err());
+        assert!(seal(&load.metadata, &bad).is_err());
+        let chunks = load.chunks(image.bytes()).unwrap();
+        assert_eq!(chunks[0].bytes, load.metadata);
+        let mut measured = 0;
+        for chunk in &chunks[1..] {
+            assert_eq!(chunk.offset, measured);
+            measured += chunk.bytes.len() as u64;
+        }
+        assert_eq!(measured, NanoMixer::BYTES);
+        *image.bytes.last_mut().unwrap() ^= 1;
+        assert!(image.load(2048).is_err());
+    }
+}

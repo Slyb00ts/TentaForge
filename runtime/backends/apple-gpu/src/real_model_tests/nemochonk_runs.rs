@@ -80,7 +80,7 @@ fn run(
 /// goes a block at a time by its own word, which goes on from the layer it stopped at. `between` is called at each stop with its
 /// number and whether it is a run's, whose seat others' prompts may go ahead of. The prompt's row, and the stops of runs and of
 /// blocks.
-fn by_runs(
+pub(super) fn by_runs(
     stepping: &mut Stepping,
     tokens: &[u32],
     first: usize,

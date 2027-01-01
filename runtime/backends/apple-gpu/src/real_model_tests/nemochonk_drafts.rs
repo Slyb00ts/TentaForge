@@ -76,6 +76,17 @@ fn attach(stepping: &mut Stepping, image: &NanoMtpImage) -> crate::refusal::Appl
         refused(|s| s.shape.context = 1_048_577);
         refused(|s| s.shape.gdp[1] = 1);
     }
+    attach_draft(stepping, &load, &image.bytes, |shape| {
+        assert!(matches!(shape, DrafterShape::NanoMtp(head) if head == &image.head));
+    })
+}
+
+fn attach_draft(
+    stepping: &mut Stepping,
+    load: &tenta_serving::dflash::DFlashLoad,
+    bytes: &[u8],
+    check: impl FnOnce(&DrafterShape),
+) -> crate::refusal::AppleResult<()> {
     let admitted =
         crate::model_load::admit_drafter_manifest(&load.manifest, load.hash, &load.snapshot);
     let admitted = admitted.expect("the head's profile and its encoding are admitted");
@@ -98,7 +109,7 @@ fn attach(stepping: &mut Stepping, image: &NanoMtpImage) -> crate::refusal::Appl
             admitted,
             Some(arena),
         );
-        for chunk in load.chunks(&image.bytes).expect("the writes") {
+        for chunk in load.chunks(bytes).expect("the writes") {
             writing
                 .write_chunk(chunk.component, chunk.offset, chunk.bytes, chunk.hash)
                 .expect("a verified write");
@@ -107,7 +118,7 @@ fn attach(stepping: &mut Stepping, image: &NanoMtpImage) -> crate::refusal::Appl
             panic!("the head sealed as a model");
         };
         sealed.lay_matrices().expect("whole bands");
-        assert!(matches!(sealed.shape, DrafterShape::NanoMtp(head) if head == image.head));
+        check(&sealed.shape);
         let at = sealed.image;
         let at = (at.0 as usize, at.1 as usize);
         engine.attach_drafter_shared(device, target, &sealed.arena, at, &sealed.shape)
@@ -701,6 +712,242 @@ pub(super) fn with_embedded_head(directory: &std::path::Path) {
         (stepping, image)
     };
     with_head(open, against_embedded_control);
+}
+
+fn attach_mixer(stepping: &mut Stepping, directory: &std::path::Path, window: u64) {
+    use std::path::Path;
+    use tenta_serving::dflash::NanoMixerImage;
+    let mut image = NanoMixerImage::read(Path::new(tenta_test_models::path(
+        "drafters/tlwu-NemoChonk-Nano-95B-A7B-DFlash2",
+    )))
+    .expect("the pinned BF16 draft");
+    {
+        let mut body = tenta_serving::model::ModelAdmissionBody::prepare();
+        assert!(AdmittedModel::admit(&mut body, directory));
+        let original = body.model().expect("the original target");
+        image.bind(original).expect("a native release");
+        assert!(image.bind(original).is_err());
+    }
+    let load = image.load(window).expect("a bound draft");
+    attach_draft(stepping, &load, image.bytes(), |shape| {
+        assert!(matches!(shape, DrafterShape::NanoMixer(_)));
+    })
+    .expect("attach the BF16 draft");
+    drop(image);
+}
+
+fn joined_mixer(directory: &std::path::Path) {
+    use super::nemochonk_group31::{open_on_half_units_in, records};
+    use super::nemochonk_runs::by_runs;
+    let window = WINDOW + 2_048;
+    let mut stepping = open_on_half_units_in(directory, (window, 6 << 30));
+    attach_mixer(&mut stepping, directory, window);
+    // Include output positions in the reservation even at an extent boundary.
+    for slot in 0..=2 {
+        let seat = stepping.seat(slot);
+        let reservation = stepping.adapter.reserve_seat(&seat, window);
+        assert_eq!(ran("a prompt and its drafts", reservation).granted, 1);
+    }
+    // Previous and last block, one aligned block, or no readouts until
+    // the next call. Interleave a different prompt at a layer boundary.
+    for (n, reclaim) in [
+        (2_100, false),
+        (8_192, false),
+        (10_240, false),
+        (2_100, true),
+    ] {
+        let tokens = extended(n);
+        let plain = prompt(&mut stepping, 0, &tokens, CHUNK);
+        let before = records(&mut stepping, 0);
+        let wanted = drafted(&mut stepping, 0, pick(&plain), DEPTH);
+        assert_eq!(
+            wanted.len(),
+            DEPTH,
+            "single blocks at {n}, reclaim={reclaim}"
+        );
+        let seat = stepping.seat(1);
+        ran(
+            "restart before a joined run",
+            stepping.adapter.truncate_seat(&seat, 0),
+        );
+        let mut interrupted = false;
+        let (got, stops) = by_runs(&mut stepping, &tokens, 0, 1, |stepping, stop, joined| {
+            if joined && stop == 18 {
+                assert!(with_nano(stepping, |engine| engine.loans().1));
+                if reclaim {
+                    assert!(with_nano(stepping, |engine| engine.call_in_for_a_test()));
+                } else {
+                    let other = prompt(stepping, 2, &extended(41), CHUNK);
+                    assert_eq!(drafted(stepping, 2, pick(&other), DEPTH).len(), DEPTH);
+                }
+                interrupted = true;
+            }
+        });
+        assert!(
+            interrupted && stops[0] > 18,
+            "expected a suspended loan at {n}, got {stops:?}"
+        );
+        if reclaim {
+            assert!(stops[1] > 0);
+        }
+        assert!(!with_nano(&mut stepping, |engine| engine.loans().1));
+        assert!(plain == got, "prompt row at {n}");
+        assert!(before == records(&mut stepping, 1), "target records at {n}");
+        assert_eq!(
+            drafted(&mut stepping, 1, pick(&got), DEPTH),
+            wanted,
+            "draft at {n}"
+        );
+    }
+    drop(stepping);
+    executor::reset();
+}
+
+// The FP64 control in nano_tlwu_target.py follows the producer's layer numbers.
+// Check the two ends of the pass against every tap. Even at 2% for Metal's
+// reduced precision, a permutation must fail before considering draft tokens.
+fn check_mixer_inputs(stepping: &mut Stepping) {
+    let expected = [
+        [26.279_835, 33.486_359],
+        [22.353_664, 34.106_131],
+        [24.327_947, 30.271_072],
+        [17.845_687, 35.916_571],
+        [168.787_981, 117.253_308],
+    ];
+    let got = with_nano(stepping, |engine| engine.mixer_prompt_norms(GREETING.len()));
+    eprintln!("mixer prompt endpoint norms {got:?}");
+    for (i, pair) in got.iter().enumerate() {
+        for (j, reference) in expected.iter().enumerate() {
+            let matches = pair
+                .iter()
+                .zip(reference)
+                .all(|(value, norm)| (value / norm - 1.0).abs() < 0.02);
+            assert_eq!(
+                matches,
+                i == j,
+                "readout {i} {pair:?} against tap {j} {reference:?}"
+            );
+        }
+    }
+}
+
+/// Exercise the same upload, target, speculative verification, and commit path
+/// as the service. In particular, changing the cut must preserve *proposals*,
+/// not just target tokens after verification.
+pub(super) fn with_mixer(directory: &std::path::Path) {
+    const COUNT: usize = 32;
+    let _plugin = executor::plugin_lock();
+    let _device = DEVICE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    executor::reset();
+    let mut stepping = super::nemochonk_group31::open_on_half_units(directory, WINDOW);
+    attach_mixer(&mut stepping, directory, WINDOW);
+    let prompts = [GREETING.to_vec(), PROMPT.to_vec(), extended(2_100)];
+    let plain = prompts
+        .each_ref()
+        .map(|ts| tell(&mut stepping, 0, ts, COUNT, None).ids);
+    for (tokens, wanted) in prompts.iter().zip(&plain) {
+        let mut first = None;
+        for cut in [CHUNK, if tokens.len() <= CHUNK { 7 } else { 997 }, 2_048] {
+            let row = prompt(&mut stepping, 0, tokens, cut);
+            let seed = pick(&row);
+            assert_eq!(seed, wanted[0]);
+            if tokens.as_slice() == GREETING && cut == CHUNK {
+                check_mixer_inputs(&mut stepping);
+            }
+            let ids = drafted(&mut stepping, 0, seed, DEPTH);
+            if tokens.as_slice() == GREETING {
+                assert_eq!(ids.as_slice(), [1_073, 2_731, 14_852, 1_376, 3_236]);
+            }
+            eprintln!(
+                "mixer prompt={} cut={cut} token={seed} draft={ids:?} target={:?}",
+                tokens.len(),
+                &wanted[1..=DEPTH]
+            );
+            assert_eq!(ids.len(), DEPTH);
+            assert_eq!(&ids, first.get_or_insert_with(|| ids.clone()));
+        }
+    }
+
+    let mut texts: Vec<_> = prompts
+        .iter()
+        .enumerate()
+        .map(|(slot, ts)| Telling::begin(&mut stepping, slot as u32, ts))
+        .collect();
+    while texts.iter().any(|own| own.ids.len() < COUNT) {
+        round(&mut stepping, &mut texts);
+    }
+    let (mut accepted, mut offered) = (0, 0);
+    for (own, wanted) in texts.iter().zip(&plain) {
+        assert_eq!(&own.ids[..COUNT], wanted);
+        assert!(own.proposed.iter().all(|ids| !ids.is_empty()));
+        offered += own.proposed.iter().map(Vec::len).sum::<usize>();
+        accepted += own.ids.len() - 1 - own.rounds;
+    }
+    eprintln!(
+        "mixer greedy seats={} accepted={accepted}/{offered}",
+        texts.len()
+    );
+    assert!(accepted > 0 && accepted < offered);
+    let sampling = SamplingParamsRepr {
+        temperature: 0.7,
+        top_p: 0.95,
+        top_k: 0,
+        soft_cap: 0.,
+        seed: 11,
+        position: 0,
+    };
+    let [plain_drawn, drafted_drawn] = [false, true].map(|drafts| {
+        let mut own = [Telling::begin(&mut stepping, 3, &prompts[1])];
+        own[0].drawn = Some(sampling);
+        own[0].drafts = drafts;
+        while own[0].ids.len() < COUNT {
+            round(&mut stepping, &mut own);
+        }
+        assert!(own[0].proposed.iter().all(|p| p.is_empty() != drafts));
+        if drafts {
+            assert!(with_nano(&mut stepping, |engine| engine.holds_drafting(3)));
+            // A multi-row verify can still own the target's committed recurrent
+            // state. Its next step must fold the kept rows before returning
+            // the loan and must not propose another token in the meantime.
+            with_nano(&mut stepping, |engine| engine.let_go_drafting(3)).expect("let go");
+            round(&mut stepping, &mut own);
+            assert!(own[0].proposed.last().is_some_and(Vec::is_empty));
+        } else {
+            while own[0].ids.len() < COUNT + DEPTH + 1 {
+                round(&mut stepping, &mut own);
+            }
+        }
+        let [own] = own;
+        own.ids
+    });
+    assert_eq!(&plain_drawn[..drafted_drawn.len()], &drafted_drawn);
+    assert!(!with_nano(&mut stepping, |engine| engine.holds_drafting(3)));
+
+    // A snapshot stores the target, not the drafter's private history. Until
+    // the whole attention window comes from this seat, it must not speculate.
+    store(&mut stepping, 1);
+    for slot in 0..4 {
+        let seat = stepping.seat(slot);
+        ran("a cut to nothing", stepping.adapter.truncate_seat(&seat, 0));
+    }
+    let tokens = &prompts[2];
+    let end = tokens.len();
+    part(&mut stepping, 0, tokens, 0..end);
+    assert_eq!(publish(&mut stepping, 0, 1, kept(end)), 1);
+    attach_prefix(&mut stepping, 1, 1, kept(end));
+    let row = part(&mut stepping, 1, tokens, kept(end)..end);
+    let mut own = [Telling::behind(1, end, &row)];
+    while own[0].ids.len() < COUNT {
+        round(&mut stepping, &mut own);
+    }
+    assert!(own[0].proposed.iter().all(Vec::is_empty));
+    assert_eq!(&own[0].ids[..COUNT], &plain[2]);
+    forget(&mut stepping, 1);
+    drop(stepping);
+    executor::reset();
+    joined_mixer(directory);
 }
 
 fn with_head(

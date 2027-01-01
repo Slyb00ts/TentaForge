@@ -346,13 +346,17 @@ pub(super) fn open_on_units(path: &Path, decode: DecodeRows, window: u64) -> Ste
 
 /// The original release bound with its prompt required on FP16 rows of the matrix units and its decode rows exact.
 pub(super) fn open_on_half_units(path: &Path, window: u64) -> Stepping {
+    open_on_half_units_in(path, (window, BUDGET))
+}
+
+pub(super) fn open_on_half_units_in(path: &Path, room: (u64, u64)) -> Stepping {
     let half = PrecisionRoleRepr::request(
         precision_role::PROMPT_ACTIVATION,
         PrecisionRoleRepr::REQUIRED,
         tenta_core_types::encoding_code::PLAN_FP16,
         [1, 0, 0, 0],
     );
-    open_with(path, true, &[half], (window, BUDGET))
+    open_with(path, true, &[half], room)
 }
 
 /// [`open_on_units`] with a pool of so many bytes.

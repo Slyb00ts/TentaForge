@@ -1462,6 +1462,114 @@ fn the_embedded_head_checks_its_snapshot_before_reserving_the_image() {
     }
 }
 
+/// The pinned image uses the BF16 destination only for its own profile.
+#[test]
+#[ignore = "reads the original tlwu BF16 draft"]
+fn the_nano_mixer_checks_its_snapshot_before_reserving_the_image() {
+    use sha2::{Digest, Sha256};
+    use tenta_device::plugin::repr::{
+        KvLayoutRepr, MoeShapeRepr, StreamShapeRepr, SuppressedTokensRepr,
+    };
+    use tenta_execution_artifact::{DFlashBinding, NanoMixer, chunk_leaves_parallel};
+    let root = std::path::Path::new(tenta_test_models::path(
+        "drafters/tlwu-NemoChonk-Nano-95B-A7B-DFlash2",
+    ));
+    let image = tenta_serving::dflash::NanoMixerImage::read(root).unwrap();
+    let source = ContentHash::new(
+        SchemaId::of_source("tentaforge-model-source").unwrap(),
+        NanoMixer::SOURCE,
+    );
+    let hash = |domain: &str, body: &[u8]| {
+        ContentHash::new(
+            SchemaId::new(domain, 1).unwrap(),
+            Sha256::digest(body).into(),
+        )
+    };
+    let config = NanoMixer::TRANSFORMATION.as_bytes();
+    let mixer = NanoMixer::new([11; 32]);
+    let metadata = mixer.encode();
+    let identity = [source.digest().as_slice(), config, &metadata].concat();
+    let snapshot_hash = hash("tentaforge-model-snapshot", &identity);
+    let binding = DFlashBinding {
+        id: "draft-v1".to_owned(),
+        version: 1,
+        hash: hash("tentaforge-binding-schema", b"draft-v1"),
+    };
+    let length = NanoMixer::BYTES;
+    let leaves = chunk_leaves_parallel(image.bytes(), 4);
+    let manifest = mixer
+        .artifact(length, leaves, snapshot_hash.clone(), &binding)
+        .unwrap()
+        .manifest;
+    let manifest_bytes = manifest.encode().unwrap();
+    let address = repr(&manifest.content_address().unwrap());
+    let profile = &manifest.profile;
+    let snapshot = ModelSnapshotRepr {
+        struct_size: std::mem::size_of::<ModelSnapshotRepr>(),
+        source_artifact_hash: repr(&source),
+        source_artifact_length: length,
+        profile: ProfileRefRepr::new(
+            NanoMixer::NAME,
+            1,
+            repr(&profile.body_hash),
+            repr(&profile.schema_ref),
+        )
+        .unwrap(),
+        pinned_model_hash: repr(&source),
+        pinned_processors_hash: repr(&source),
+        pinned_configuration_hash: repr(&hash("tentaforge-configuration", config)),
+        snapshot_hash: repr(&snapshot_hash),
+        shape_hash: repr(&hash("tentaforge-model-shape", &metadata)),
+        shape: ModelShapeRepr {
+            struct_size: std::mem::size_of::<ModelShapeRepr>(),
+            layers: 5,
+            hidden: 3072,
+            feed_forward: 6144,
+            query_heads: 16,
+            kv_heads: 2,
+            head_dim: 128,
+            kv_elements: 256,
+            rotary_dim: 128,
+            rope_base_bits: 10_000_f32.to_bits(),
+            epsilon_bits: 1e-6_f32.to_bits(),
+            context: 8192,
+            vocabulary: 262_144,
+            recurrence_present: 0,
+            recurrence_reserved: 0,
+            recurrence_state: 0,
+            recurrence_key_heads: 0,
+            recurrence_value_heads: 0,
+            recurrence_conv_kernel: 0,
+            recurrence_full_attention_interval: 0,
+            gdp: [0; 4],
+            moe: MoeShapeRepr::NONE,
+            stream: StreamShapeRepr::NONE,
+            kv_layout: KvLayoutRepr::NONE,
+            suppressed: SuppressedTokensRepr::NONE,
+        },
+    };
+    let check = |entry: &ModelSnapshotRepr| {
+        entry.admit().expect("well-formed wire snapshot");
+        model_load::admit_drafter_manifest(&manifest_bytes, address, entry)
+    };
+    assert_eq!(check(&snapshot).unwrap().arena_bytes, length + 256);
+    let reject = |edit: fn(&mut ModelSnapshotRepr)| {
+        let mut changed = snapshot;
+        edit(&mut changed);
+        assert!(check(&changed).is_err());
+    };
+    reject(|s| s.shape.context = 1_048_577);
+    reject(|s| s.shape.layers += 1);
+    reject(|s| s.shape.feed_forward *= 2);
+    reject(|s| s.shape.rope_base_bits += 1);
+    reject(|s| s.profile.version = 2);
+    reject(|s| s.source_artifact_length += 256);
+    reject(|s| s.shape_hash = repr(&a_hash("tentaforge-model-shape", 1, 14)));
+    reject(|s| s.pinned_configuration_hash = repr(&a_hash("tentaforge-configuration", 1, 16)));
+    reject(|s| s.pinned_processors_hash = repr(&a_hash("tentaforge-model-source", 2, 7)));
+    reject(|s| s.pinned_model_hash = repr(&a_hash("tentaforge-model-source", 2, 7)));
+}
+
 /// **A DSpine drafter image loads as a drafter and seals to its shape** (TF-P02-104 Apple port slice
 /// A2): the manifest the shared converter's load writes is admitted under the DSpine profile, every
 /// write of the load verifies, and the seal decodes the metadata into `DrafterShape::DSpine`, the

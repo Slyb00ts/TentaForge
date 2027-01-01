@@ -51,6 +51,8 @@ pub(in crate::nano) struct JoinedRows<'a> {
     pub(in crate::nano) state: &'a mut Vec<[MetalBuffer; 2]>,
     /// The buffers of [`crate::nano_price::joined_buffers`] behind that copy.
     pub(in crate::nano) loan: &'a mut Vec<MetalBuffer>,
+    /// Last blocks that supply the draft. None if the loan has no mixer banks.
+    pub(in crate::nano) readouts: Option<usize>,
     /// The seat's extents, and where each stands among them.
     pub(in crate::nano) extents: (&'a [usize], &'a mut Vec<MetalBuffer>),
     /// The block that keeps the state behind some of its rows, how many, and the page.
@@ -162,6 +164,11 @@ fn walk<'s>(
             }
         }
         let own = &plan.blocks[block];
+        for side in sides {
+            if let Some(read) = side.pass.mixer_read(plan, block) {
+                encode(&mut batch, side.step(vec![read]))?;
+            }
+        }
         let (mut lane, mut last) = (Lane::new(), Vec::new());
         for side in sides {
             let (steps, behind) = side.pass.trunk(plan, block, (recurrent, sparse));
@@ -220,9 +227,12 @@ impl NanoOnDevice {
             spans,
             state,
             loan,
+            readouts,
             extents: (places, borrowed),
             mut keeps,
         } = held;
+        let banks = readouts.map_or(0, |_| crate::nano::mixer::JOINED_READOUTS.len());
+        let live = readouts.unwrap_or(0);
         let fits = |own: &PassSpan| {
             own.kind == RowKind::Prompt
                 && own.first == 0
@@ -236,7 +246,8 @@ impl NanoOnDevice {
             || !follow
             || stretch.from >= LAST
             || state.len() != RECURRENT_BLOCKS
-            || loan.len() != JOINED * CROSSING.len() + TOGETHER.len()
+            || live > banks.min(spans.len())
+            || loan.len() != JOINED * CROSSING.len() + TOGETHER.len() + banks
             || { keeps.as_ref() }.is_some_and(|own| {
                 own.2.len() != 1
                     || spans
@@ -285,22 +296,29 @@ impl NanoOnDevice {
             }]
         });
         let seats = seats.collect::<Vec<_>>();
-        let sides = seats.iter().zip(&maps).map(|(seat, map)| Side {
-            pass: Pass {
-                own: &*kernels,
-                parts,
-                tiles: &parts.tiles,
-                coded: None,
-                arena,
-                seats: seat,
-                count: seat[0].span.rows,
-                laid: seat[0].span.rows,
-                kind: RowKind::Prompt,
-                heads: &[],
-                stores: false,
-            },
-            map,
-        });
+        let sides = seats
+            .iter()
+            .zip(&maps)
+            .enumerate()
+            .map(|(i, (seat, map))| Side {
+                pass: Pass {
+                    own: &*kernels,
+                    parts,
+                    tiles: &parts.tiles,
+                    coded: None,
+                    arena,
+                    seats: seat,
+                    count: seat[0].span.rows,
+                    laid: seat[0].span.rows,
+                    kind: RowKind::Prompt,
+                    heads: &[],
+                    stores: false,
+                    mixer: i
+                        .checked_sub(spans.len() - live)
+                        .map(|at| room.len() - live + at),
+                },
+                map,
+            });
         let sides = sides.collect::<Vec<_>>();
         room[wide::COUNTS].as_bytes_mut().fill(0);
         for map in &maps {

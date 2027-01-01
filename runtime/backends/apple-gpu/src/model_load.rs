@@ -875,6 +875,77 @@ fn check_release_head_snapshot(
     Ok(())
 }
 
+/// Authenticate the two pinned files, their declared shape and the digest
+/// of the target-bound metadata before allocating the weights arena.
+fn check_mixer_snapshot(
+    snapshot: &ModelSnapshotRepr,
+    manifest: &ExecutionManifest,
+) -> AppleResult<()> {
+    use sha2::{Digest, Sha256};
+    use tenta_core_types::{ContentHash, SchemaId};
+    use tenta_device::plugin::repr::{
+        KvLayoutRepr, ModelShapeRepr, MoeShapeRepr, StreamShapeRepr, SuppressedTokensRepr,
+    };
+    use tenta_execution_artifact::NanoMixer;
+
+    let source = snapshot
+        .source_artifact_hash
+        .to_hash()
+        .map_err(|_| AppleRefusal::ArtifactHashMismatch)?;
+    NanoMixer::admit(&source, manifest)
+        .map_err(|error| AppleRefusal::ModelManifest(error.to_string()))?;
+    let [metadata] = manifest.sections.as_slice() else {
+        return Err(AppleRefusal::ArtifactHashMismatch);
+    };
+    let digest = |schema: &str, hash| {
+        let domain = SchemaId::of_source(schema).map_err(|_| AppleRefusal::ArtifactHashMismatch)?;
+        hash_repr(&ContentHash::new(domain, hash))
+    };
+    let config = Sha256::digest(NanoMixer::TRANSFORMATION.as_bytes()).into();
+    if snapshot.source_artifact_length != NanoMixer::BYTES
+        || snapshot.pinned_model_hash != snapshot.source_artifact_hash
+        || snapshot.pinned_processors_hash != snapshot.source_artifact_hash
+        || snapshot.pinned_configuration_hash != digest("tentaforge-configuration", config)?
+        || snapshot.shape_hash != digest("tentaforge-model-shape", *metadata.hash.digest())?
+    {
+        return Err(AppleRefusal::ArtifactHashMismatch);
+    }
+    let context = snapshot.shape.context;
+    let expected = ModelShapeRepr {
+        struct_size: std::mem::size_of::<ModelShapeRepr>(),
+        layers: 5,
+        hidden: 3072,
+        feed_forward: 6144,
+        query_heads: 16,
+        kv_heads: 2,
+        head_dim: 128,
+        kv_elements: 256,
+        rotary_dim: 128,
+        rope_base_bits: 10_000_f32.to_bits(),
+        epsilon_bits: 1e-6_f32.to_bits(),
+        context,
+        vocabulary: 262_144,
+        recurrence_present: 0,
+        recurrence_reserved: 0,
+        gdp: [0; 4],
+        recurrence_state: 0,
+        recurrence_key_heads: 0,
+        recurrence_value_heads: 0,
+        recurrence_conv_kernel: 0,
+        recurrence_full_attention_interval: 0,
+        moe: MoeShapeRepr::NONE,
+        stream: StreamShapeRepr::NONE,
+        kv_layout: KvLayoutRepr::NONE,
+        suppressed: SuppressedTokensRepr::NONE,
+    };
+    if !(1..=1_048_576).contains(&context) || snapshot.shape != expected {
+        return Err(AppleRefusal::ModelManifest(
+            "the declared shape differs from the BF16 Nano mixer draft".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 /// **Admits the manifest of a drafter image** (the model's own MTP head): decoded by the one codec,
 /// its content address equal to `artifact_hash`, its profile the drafter profile the snapshot
 /// declares (by name, version and both hashes) and its model snapshot the one the load declares, a
@@ -903,6 +974,9 @@ pub(crate) fn admit_drafter_manifest(
             .map_err(|error| AppleRefusal::ModelManifest(error.to_string()))?
     } else if declared == tenta_execution_artifact::DSPINE_PROFILE_NAME {
         tenta_execution_artifact::dspine_profile()
+            .map_err(|error| AppleRefusal::ModelManifest(error.to_string()))?
+    } else if declared == tenta_execution_artifact::NanoMixer::NAME {
+        tenta_execution_artifact::NanoMixer::profile()
             .map_err(|error| AppleRefusal::ModelManifest(error.to_string()))?
     } else if declared == tenta_execution_artifact::NANO_MTP_PROFILE_NAME {
         tenta_execution_artifact::nano_mtp_profile_version(snapshot.profile.version)
@@ -936,6 +1010,10 @@ pub(crate) fn admit_drafter_manifest(
     }
     // NemoChonk Nano's head keeps the blocks of its file, as its target does; the attach reads each tensor's own type and
     // refuses one that no product decodes by name
+    let mixer = declared == tenta_execution_artifact::NanoMixer::NAME;
+    if mixer {
+        check_mixer_snapshot(snapshot, &manifest)?;
+    }
     let own_blocks = declared == tenta_execution_artifact::NANO_MTP_PROFILE_NAME;
     if own_blocks
         && manifest.profile.version == tenta_execution_artifact::NANO_RELEASE_MTP_PROFILE_VERSION
@@ -951,6 +1029,7 @@ pub(crate) fn admit_drafter_manifest(
     let admitted = |encoding: u32| {
         computes(encoding)
             || (own_blocks && encoding == tenta_core_types::encoding_code::MXFP4_SOURCE)
+            || (mixer && encoding == tenta_execution_artifact::NanoMixer::ENCODING)
     };
     if let Some(tensor) = manifest
         .tensors
@@ -1233,6 +1312,8 @@ pub(crate) enum DrafterShape {
     DSpine(tenta_execution_artifact::DSpineShape),
     /// NemoChonk Nano's own head: the types its image stores its tensors in, which place every one.
     NanoMtp(tenta_execution_artifact::NanoMtpHead),
+    /// The original BF16 Nano DFlash2 payload and the target it relies on.
+    NanoMixer(tenta_execution_artifact::NanoMixer),
 }
 
 /// A sealed drafter image: its arena, every byte verified, and the head's shape.
@@ -2331,6 +2412,16 @@ impl<A: tenta_pool_runtime::weights::ArenaBuffer> ModelLoad<A> {
         ) {
             DrafterShape::DSpine(
                 tenta_execution_artifact::decode_dspine_shape(&self.metadata)
+                    .map_err(|error| AppleRefusal::ModelManifest(error.to_string()))?,
+            )
+        } else if self.manifest.profile.name == tenta_execution_artifact::NanoMixer::NAME {
+            let source = self
+                .snapshot
+                .source_artifact_hash
+                .to_hash()
+                .map_err(|_| AppleRefusal::ArtifactHashMismatch)?;
+            DrafterShape::NanoMixer(
+                tenta_execution_artifact::NanoMixer::seal(&source, &self.metadata, &self.manifest)
                     .map_err(|error| AppleRefusal::ModelManifest(error.to_string()))?,
             )
         } else if self.manifest.profile.name == tenta_execution_artifact::NANO_MTP_PROFILE_NAME

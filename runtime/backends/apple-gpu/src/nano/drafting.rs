@@ -133,7 +133,7 @@ impl NanoEngine {
                 "NemoChonk Nano drafts under the matrix units' plan alone".to_owned(),
             ));
         }
-        if self.head.is_some() {
+        if self.has_head() {
             return Err(AppleRefusal::NotComputed(
                 "a second prediction head on one model".to_owned(),
             ));
@@ -165,6 +165,14 @@ impl NanoEngine {
     /// until none is.
     pub(crate) fn detach_head(&mut self) -> AppleResult<()> {
         self.head = None;
+        if let Some(mut own) = self.mixer.take() {
+            for seat in 0..self.seats.len() {
+                if own.mixer.remove(seat) {
+                    self.pool
+                        .release_record(crate::nano_price::mixer_record_bytes(self.page))?;
+                }
+            }
+        }
         self.settle_extents();
         (0..self.seats.len()).try_for_each(|seat| {
             self.seats[seat].drafting.head.clear();
@@ -203,7 +211,16 @@ impl NanoEngine {
     }
 
     pub(crate) const fn has_head(&self) -> bool {
-        self.head.is_some()
+        self.head.is_some() || self.mixer.is_some()
+    }
+
+    pub(super) const fn drafting_bytes(&self) -> u64 {
+        let ring = if self.mixer.is_some() {
+            crate::nano_price::mixer_record_bytes(self.page)
+        } else {
+            0
+        };
+        drafting_record_bytes(self.page) + ring
     }
 
     /// The most tokens a draft proposes.
@@ -222,7 +239,8 @@ impl NanoEngine {
     /// **The host's gate let the seat's request go**: the head reads nothing more of it, and its record goes back, with the
     /// next pass where rows still wait in it.
     pub(crate) fn let_go_drafting(&mut self, seat: usize) -> AppleResult<()> {
-        let Some(own) = self.seats.get_mut(seat).filter(|_| self.head.is_some()) else {
+        let drafts = self.has_head();
+        let Some(own) = self.seats.get_mut(seat).filter(|_| drafts) else {
             return Ok(());
         };
         own.drafting.head.let_go();
@@ -247,14 +265,23 @@ impl NanoEngine {
         if !self.seats[seat].waiting.room.is_empty() {
             return Ok(());
         }
-        let bytes = drafting_record_bytes(self.page);
-        self.seats[seat].waiting.room = self.take_from_the_loan(device, bytes, &[WAITING_BYTES])?;
+        let sizes: &[usize] = if self.mixer.is_some() {
+            &[WAITING_BYTES, super::mixer::RING_BYTES]
+        } else {
+            &[WAITING_BYTES]
+        };
+        let mut room = self.take_from_the_loan(device, self.drafting_bytes(), sizes)?;
+        if let Some(own) = &mut self.mixer {
+            own.mixer
+                .install(seat, room.pop().expect("a ring beside the verify room"));
+        }
+        self.seats[seat].waiting.room = room;
         Ok(())
     }
 
     /// Whether `seat` holds no such record though requests verify drafts here, or a head proposes them.
     pub(super) fn lacks_drafting(&self, seat: usize) -> bool {
-        (self.verifies || self.head.is_some()) && self.seats[seat].waiting.room.is_empty()
+        (self.verifies || self.has_head()) && self.seats[seat].waiting.room.is_empty()
     }
 
     /// **Takes it for a request that begins**, whose drafts count again though the seat's last was let go, and answers whether the
@@ -279,7 +306,7 @@ impl NanoEngine {
 
     /// The extents its room is.
     pub(super) const fn drafting_extents(&self) -> usize {
-        drafting_record_bytes(self.page).div_ceil(self.extents.charged()) as usize
+        self.drafting_bytes().div_ceil(self.extents.charged()) as usize
     }
 
     /// Gives back the record of a seat whose rows it holds none of and whose head has read nothing, and answers whether there was one:
@@ -288,7 +315,10 @@ impl NanoEngine {
         let unread = |own: &Seat| {
             let waiting = &own.waiting;
             let idle = waiting.rows == 0 && waiting.pending.is_none();
-            !waiting.room.is_empty() && idle && own.drafting.head.written() == 0
+            let free = self.mixer.is_none()
+                || own.drafting.head.is_let_go()
+                || (own.promised == 0 && !own.written);
+            !waiting.room.is_empty() && idle && free && own.drafting.head.written() == 0
         };
         let Some(seat) = self.seats.iter().position(unread) else {
             return Ok(false);
@@ -303,7 +333,11 @@ impl NanoEngine {
             return Ok(());
         }
         own.waiting.room.clear();
-        self.pool.release_record(drafting_record_bytes(self.page))
+        if let Some(active) = &mut self.mixer {
+            let removed = active.mixer.remove(seat);
+            debug_assert!(removed);
+        }
+        self.pool.release_record(self.drafting_bytes())
     }
 
     /// **The head's rows of `seat` up to `positions` are ones it has read, or say nothing.**
@@ -390,6 +424,14 @@ impl NanoEngine {
 
     /// Whether the head can draft behind the last position of `seat`.
     pub(crate) fn can_draft(&self, seat: usize) -> bool {
+        if self.mixer.is_some() {
+            // A restored seat can request a draft but returns none while its suffix fills.
+            return self.seats.get(seat).is_some_and(|own| {
+                own.waiting.pending.is_none()
+                    && own.standing == Standing::Whole
+                    && self.pool.held(seat) > 0
+            });
+        }
         let own = self.seats.get(seat).filter(|_| self.head.is_some());
         own.is_some_and(|own| own.can_draft(self.pool.held(seat)))
     }
@@ -416,6 +458,22 @@ impl NanoEngine {
         }
         let position = self.pool.held(seat);
         let room = |own: &Self, seat: usize, held: usize| own.extents.reach(seat, held) - held;
+        if let Some(active) = &mut self.mixer {
+            let count = depth.min(self.extents.reach(seat, position).saturating_sub(position));
+            if count == 0 || self.seats[seat].drafting.head.is_let_go() {
+                return Ok(Vec::new());
+            }
+            return active.draft(
+                device,
+                arena,
+                super::mixer::MixerRows {
+                    seat,
+                    position,
+                    count,
+                },
+                token,
+            );
+        }
         let head = &mut self.seats[seat].drafting.head;
         if let Some(kept) = head.asks(position, token, depth) {
             return Ok(kept);

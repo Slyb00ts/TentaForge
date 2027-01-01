@@ -687,6 +687,37 @@ pub const NANO_VERIFY_ROWS: usize = crate::nano_price::WAITING_ROWS;
 ))]
 pub const NANO_DRAFTING_BYTES: u64 = crate::nano_price::drafting_record_bytes(16_384);
 
+/// One verification record and one BF16 mixer's ring, paid when a seat drafts.
+#[cfg(all(
+    feature = "apple-gpu",
+    any(target_os = "macos", target_os = "ios"),
+    target_arch = "aarch64"
+))]
+pub const NANO_MIXER_SEAT_BYTES: u64 =
+    NANO_DRAFTING_BYTES + crate::nano_price::mixer_record_bytes(16_384);
+
+/// The complete fixed device allocation for a Nano mixer besides its target.
+#[cfg(all(
+    feature = "apple-gpu",
+    any(target_os = "macos", target_os = "ios"),
+    target_arch = "aarch64"
+))]
+pub const NANO_MIXER_FIXED_BYTES: u64 = crate::nano::mixer_fixed_bytes(16_384);
+
+/// The mixer's ring replaces the position-wise embedded head cache.
+#[cfg(all(
+    feature = "apple-gpu",
+    any(target_os = "macos", target_os = "ios"),
+    target_arch = "aarch64"
+))]
+#[must_use]
+pub const fn nano_mixer_budget(positions: usize) -> u64 {
+    use crate::nano_price::{extent_record_bytes, extents, state_record_bytes};
+    state_record_bytes(16_384)
+        + extents(positions) as u64 * extent_record_bytes(16_384, false)
+        + NANO_MIXER_SEAT_BYTES
+}
+
 /// **The least of the one budget a lone request of `positions` positions drafts in** on NemoChonk Nano, in whole pages of an Apple GPU:
 /// a pool that holds less serves it only without the prediction head, whose rows lie in the same extents.
 #[cfg(all(
