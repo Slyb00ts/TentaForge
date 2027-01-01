@@ -49,9 +49,9 @@
 use crate::prefix_cache::{ChunkStream, TierBytes};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use tenta_cache::BlockRadix;
@@ -511,14 +511,29 @@ struct ChainFile {
     sealed: (u64, u64),
 }
 
-/// **One window lent to a chain of reads**: its offset in the plaintext, the bytes asked, the chunks it is read into and
-/// when it was lent (its `disk_read` line's wait).
+/// **The answer of one window read**, written once by its reader: the bytes in the lent chunks, or `None` for a read that
+/// failed. The tier holds it while the window is awaited and the reader only points at it, so an answer nobody waits for
+/// ends with the read, its chunks given back, whoever collects the signal and whenever.
+type WindowAnswer = OnceLock<Option<Arc<TierBytes>>>;
+
+/// **One window lent to a chain of reads**: its offset in the plaintext, the bytes asked, the chunks it is read into, when
+/// it was lent (its `disk_read` line's wait) and the answer that waits for it.
 #[derive(Debug)]
 struct LentWindow {
     offset: u64,
     length: u64,
     into: Vec<tenta_device::plugin::ffi::RegionWriter>,
     asked: Instant,
+    awaited: Weak<WindowAnswer>,
+}
+
+/// **Answers a window read**: the bytes go to the read that waits for them, or end here with nobody waiting. Nothing of the
+/// answer is held when this returns, so the signal sent next finds the tier its only holder.
+fn answer_window(awaited: &Weak<WindowAnswer>, image: Option<TierBytes>) {
+    if let Some(awaited) = awaited.upgrade() {
+        // the window's one reader writes it once
+        let _written = awaited.set(image.map(Arc::new));
+    }
 }
 
 /// **The reader's chains of window reads** (ABI 60): the windows lent to each entry's chain, in order, and the chains in
@@ -581,12 +596,9 @@ enum Done {
         entry: u64,
         image: Option<TierBytes>,
     },
-    /// A window of a file was read back into its chunks, or could not be (ABI 60).
-    LoadedWindow {
-        entry: u64,
-        offset: u64,
-        image: Option<TierBytes>,
-    },
+    /// A window of a file was read back into its chunks, or could not be (ABI 60): a signal alone, its bytes are in its
+    /// [`WindowAnswer`].
+    LoadedWindow,
     /// A persisted file of this generation and length authenticated in full, or did not.
     Verified {
         entry: u64,
@@ -964,11 +976,8 @@ fn read_chain_window(
         (window.asked, started),
         image.as_ref().map(TierBytes::len),
     );
-    Done::LoadedWindow {
-        entry: file.entry,
-        offset: window.offset,
-        image,
-    }
+    answer_window(&window.awaited, image);
+    Done::LoadedWindow
 }
 
 /// **One whole read of a sealed image** (a `Job::Load`), from `directory` alone: the reader's ([`run_reader`]). A
@@ -1614,9 +1623,10 @@ pub struct Restored {
 /// **A restage thread's answer**: the entry, and its image in the lent chunks, or `None`.
 type Restaged = (u64, Option<TierBytes>);
 
-/// **A window-copying thread's answer** (ABI 60): the entry, the window's offset, and its bytes in the lent chunks, or
-/// `None`.
-type WindowRead = (u64, u64, Option<TierBytes>);
+/// **A window-copying thread's signal** (ABI 60) that a window ended: it names none and holds no bytes, which are in the
+/// window's [`WindowAnswer`].
+#[derive(Debug)]
+struct WindowRead;
 
 /// **Host memory (L2) and a local disk (L3) below the device** (ADR-0054).
 #[derive(Debug)]
@@ -1651,10 +1661,11 @@ pub struct HostTiers {
     no_restage: std::collections::BTreeSet<u64>,
     /// The images of prompts nobody came back for yet ([`PrefixBlockTier::kept_a_first_turn`]).
     first_turns: std::collections::BTreeSet<u64>,
-    /// **The windows of images being read for an import in windows** (ABI 60), by (entry, offset): `None` while the read
-    /// runs (the worker's for a file, a copying thread's for a heap image), then its bytes in the lent chunks or `None` for
-    /// a read that failed, until the caller takes it ([`PrefixBlockTier::window_read`]).
-    windows: BTreeMap<(u64, u64), Option<Option<TierBytes>>>,
+    /// **The windows of images being read for an import in windows** (ABI 60), by (entry, offset): each the answer its
+    /// reader writes (the worker for a file, a copying thread for a heap image), until the caller takes it
+    /// ([`PrefixBlockTier::window_read`]) or gives it up ([`PrefixBlockTier::windows_done`]).
+    windows: BTreeMap<(u64, u64), Arc<WindowAnswer>>,
+    /// The copying threads' signals, which [`Self::quiesce_now`] waits on.
     window_copies: (mpsc::Sender<WindowRead>, mpsc::Receiver<WindowRead>),
     /// Restored entries whose files the worker has not authenticated in full yet.
     verifying: usize,
@@ -2240,20 +2251,7 @@ impl HostTiers {
         while let Ok((entry, image)) = self.restaged.1.try_recv() {
             self.restaged_one(entry, image);
         }
-        while let Ok((entry, offset, image)) = self.window_copies.1.try_recv() {
-            self.window_landed(entry, offset, image);
-        }
-    }
-
-    /// **A window read for an import in windows ended** (ABI 60): kept for its taker while it still waits for it; a read
-    /// nobody waits for any more gives its chunks back at once.
-    fn window_landed(&mut self, entry: u64, offset: u64, image: Option<TierBytes>) {
-        if let Some(read) = self.windows.get_mut(&(entry, offset)) {
-            if image.is_none() {
-                self.counts.load_failed = self.counts.load_failed.saturating_add(1);
-            }
-            *read = Some(image);
-        }
+        while let Ok(WindowRead) = self.window_copies.1.try_recv() {}
     }
 
     /// One restage thread's answer: the entry's image now in the chunks, or never copied again.
@@ -2372,13 +2370,8 @@ impl HostTiers {
                 }
                 (None, _) => {}
             },
-            Done::LoadedWindow {
-                entry,
-                offset,
-                image,
-            } => {
-                self.window_landed(entry, offset, image);
-            }
+            // its answer is where its taker looks
+            Done::LoadedWindow => {}
             Done::Verified {
                 entry,
                 sealed,
@@ -2469,14 +2462,14 @@ impl HostTiers {
     /// **Waits until every image on its way to the disk landed** (and every restored file was
     /// authenticated) **and every window read for an import in windows landed**, for a test and a
     /// measurement that must see a tier settled. A window of a heap image is copied by its own
-    /// thread and answers on its own channel; every other move answers on the worker's.
+    /// thread, which signals on its own channel; every other move answers on the worker's.
     pub fn quiesce_now(&mut self, patience: Duration) {
         let deadline = Instant::now() + patience;
         loop {
             self.drain_restaged();
             let copying = |tiers: &Self, heap: bool| {
-                tiers.windows.iter().any(|((entry, _), read)| {
-                    read.is_none()
+                tiers.windows.iter().any(|((entry, _), awaited)| {
+                    awaited.get().is_none()
                         && tiers
                             .entries
                             .get(entry)
@@ -2502,7 +2495,7 @@ impl HostTiers {
                 }
             } else {
                 match self.window_copies.1.recv_timeout(left) {
-                    Ok((entry, offset, image)) => self.window_landed(entry, offset, image),
+                    Ok(WindowRead) => {}
                     Err(_) => return,
                 }
             }
@@ -3444,24 +3437,27 @@ impl PrefixBlockTier for HostTiers {
         }
         // each set the next window, the last cut to the image's end; every one inside the image and none being read
         let mut windows = Vec::with_capacity(chunks.len());
+        let mut answers = Vec::with_capacity(chunks.len());
         let mut at = from;
         for into in chunks {
             if at >= held.bytes || self.windows.contains_key(&(entry, at)) {
                 return false;
             }
             let length = window.min(held.bytes - at);
+            let answer = Arc::new(WindowAnswer::new());
             windows.push(LentWindow {
                 offset: at,
                 length,
                 into,
                 asked: Instant::now(),
+                awaited: Arc::downgrade(&answer),
             });
+            answers.push((at, answer));
             at += length;
         }
         // **pinned for its taker**: an entry whose image comes back window by window is not given up meanwhile
         held.awaited = Some(Instant::now());
         held.used = tick;
-        let offsets: Vec<u64> = windows.iter().map(|lent| lent.offset).collect();
         let (memory, disk) = (held.memory.clone(), held.disk);
         let file = ChainFile {
             entry,
@@ -3475,13 +3471,14 @@ impl PrefixBlockTier for HostTiers {
             // a heap copy is copied by one thread, window after window, each answered as it is copied
             Some(image) if !image.in_regions_held() => {
                 let image = Arc::clone(image);
-                let answer = self.window_copies.0.clone();
+                let signal = self.window_copies.0.clone();
                 std::thread::Builder::new()
                     .name("tenta-tier-window".to_owned())
                     .spawn(move || {
                         for lent in windows {
                             let copied = window_into(&image, (lent.offset, lent.length), lent.into);
-                            if answer.send((entry, lent.offset, copied)).is_err() {
+                            answer_window(&lent.awaited, copied);
+                            if signal.send(WindowRead).is_err() {
                                 return;
                             }
                         }
@@ -3502,8 +3499,8 @@ impl PrefixBlockTier for HostTiers {
             None => false,
         };
         if started {
-            for offset in offsets {
-                self.windows.insert((entry, offset), None);
+            for (offset, answer) in answers {
+                self.windows.insert((entry, offset), answer);
             }
             self.read(entry);
         }
@@ -3512,25 +3509,37 @@ impl PrefixBlockTier for HostTiers {
 
     fn window_read(&mut self, entry: u64, offset: u64) -> TierFetch {
         self.drain();
-        match self.windows.get(&(entry, offset)) {
-            None => TierFetch::Gone,
-            Some(None) => TierFetch::Pending,
-            Some(Some(_)) => match self.windows.remove(&(entry, offset)).flatten().flatten() {
-                Some(image) => {
-                    self.counts.loaded = self.counts.loaded.saturating_add(u64::from(offset == 0));
-                    TierFetch::Ready(Arc::new(image))
-                }
-                None => TierFetch::Gone,
-            },
+        let Some(awaited) = self.windows.get(&(entry, offset)) else {
+            return TierFetch::Gone;
+        };
+        let Some(read) = awaited.get().cloned() else {
+            return TierFetch::Pending;
+        };
+        self.windows.remove(&(entry, offset));
+        match read {
+            Some(image) => {
+                self.counts.loaded = self.counts.loaded.saturating_add(u64::from(offset == 0));
+                TierFetch::Ready(image)
+            }
+            None => {
+                self.counts.load_failed = self.counts.load_failed.saturating_add(1);
+                TierFetch::Gone
+            }
         }
     }
 
     fn windows_done(&mut self, entry: u64) {
         self.drain();
-        // every window of the entry goes: one still being read gives its chunks back as it lands, and the reader's chain
-        // gives back those lent to it and not read yet
-        let lent = self.windows.keys().any(|(held, _)| *held == entry);
-        self.windows.retain(|(held, _), _| *held != entry);
+        // every window of the entry goes: one still being read gives its chunks back as its read ends, and the reader's
+        // chain gives back those lent to it and not read yet
+        let (mut lent, mut failed) = (false, 0_u64);
+        self.windows.retain(|(held, _), awaited| {
+            let given_up = *held == entry;
+            lent |= given_up;
+            failed += u64::from(given_up && matches!(awaited.get(), Some(None)));
+            !given_up
+        });
+        self.counts.load_failed = self.counts.load_failed.saturating_add(failed);
         if lent && let Some(worker) = &self.worker {
             let _sent = worker.send(Job::WindowsDone { entry });
         }
@@ -4167,6 +4176,267 @@ mod tests {
         let _ = std::fs::remove_dir_all(&path);
     }
 
+    /// **The signals of the window readers, held away from the tier**: nothing the tier is asked afterwards collects them, and
+    /// a test says when a held one arrives.
+    struct HeldSignals {
+        copies: mpsc::Receiver<WindowRead>,
+        done: Option<mpsc::Receiver<Done>>,
+        to_tier: Option<mpsc::Sender<Done>>,
+    }
+
+    enum Signal {
+        Copy(WindowRead),
+        Read(Done),
+    }
+
+    impl HeldSignals {
+        fn take(tiers: &mut HostTiers) -> Self {
+            let (_, copies) = std::mem::replace(&mut tiers.window_copies, mpsc::channel());
+            let (to_tier, done) = tiers
+                .worker
+                .as_mut()
+                .map(|worker| {
+                    let (to_tier, done) = mpsc::channel();
+                    (to_tier, std::mem::replace(&mut worker.done, done))
+                })
+                .unzip();
+            Self {
+                copies,
+                done,
+                to_tier,
+            }
+        }
+
+        /// The next signal, a disk's from its reader and a memory tier's from its copying thread.
+        fn next(&self) -> Signal {
+            let patience = Duration::from_secs(30);
+            match &self.done {
+                Some(done) => Signal::Read(done.recv_timeout(patience).expect("a window read")),
+                None => Signal::Copy(self.copies.recv_timeout(patience).expect("a window copied")),
+            }
+        }
+
+        /// Gives the tier a signal held since an earlier read.
+        fn deliver(&self, tiers: &HostTiers, late: Signal) {
+            match late {
+                Signal::Copy(copy) => tiers.window_copies.0.send(copy).expect("the tier's"),
+                Signal::Read(done) => {
+                    let to_tier = self.to_tier.as_ref().expect("a tier with a disk");
+                    to_tier.send(done).expect("the tier's");
+                }
+            }
+        }
+    }
+
+    const WINDOW: usize = crate::prefix_seal::SEGMENT_BYTES;
+    /// Regions no window of [`WINDOW`] bytes fits in: the second is shorter than the first, and neither holds a segment.
+    const UNFIT: &[usize] = &[8192, 4096];
+
+    /// A tier whose one image, of two segments and a part, is in the heap or on the disk alone.
+    struct OneImage {
+        tiers: HostTiers,
+        entry: u64,
+        bytes: Vec<u8>,
+        path: Option<PathBuf>,
+    }
+
+    impl OneImage {
+        fn open(place: TierPlace) -> Self {
+            let path = (place == TierPlace::Disk).then(|| directory("window-ownership"));
+            let budgets = match &path {
+                Some(path) => TierBudgets::memory(0).with_disk(path.clone(), 1 << 30),
+                None => TierBudgets::memory(1 << 30),
+            };
+            let mut tiers = HostTiers::open(budgets).unwrap();
+            let held = entry(scope(1), &[1; 256], true);
+            let bytes = image(5, 2 * WINDOW + 1_234);
+            assert!(tiers.demote(held.clone(), bytes.clone()));
+            tiers.quiesce_now(Duration::from_secs(30));
+            let hit = tiers.lookup(key(&held), &[1; 300], 256).unwrap();
+            assert_eq!(hit.place, place);
+            Self {
+                tiers,
+                entry: hit.entry,
+                bytes,
+                path,
+            }
+        }
+
+        /// Asks for the window of `length` bytes at the image's start, into `regions`.
+        fn ask(&mut self, length: usize, regions: &mut Regions) {
+            let window = (0, length as u64);
+            assert!(self.tiers.read_windows_into(
+                self.entry,
+                window,
+                vec![regions.lend().expect("free")]
+            ));
+        }
+
+        /// That window once it is no longer awaited.
+        fn answer(&mut self) -> TierFetch {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                match self.tiers.window_read(self.entry, 0) {
+                    TierFetch::Pending if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    answered => return answered,
+                }
+            }
+        }
+
+        fn close(self) {
+            drop(self.tiers);
+            if let Some(path) = self.path {
+                let _ = std::fs::remove_dir_all(path);
+            }
+        }
+    }
+
+    /// Chunks as a move pool keeps them: each lent only while nothing else holds it.
+    struct Regions(Vec<Arc<tenta_device::plugin::ffi::TransferRegion>>);
+
+    impl Regions {
+        fn of(lengths: &[usize]) -> Self {
+            let region = |length: &usize| {
+                let region = tenta_device::plugin::ffi::TransferRegion::zeroed(*length as u64);
+                Arc::new(region.expect("a chunk"))
+            };
+            Self(lengths.iter().map(region).collect())
+        }
+
+        fn lend(&mut self) -> Option<Vec<tenta_device::plugin::ffi::RegionWriter>> {
+            let lend = tenta_device::plugin::ffi::RegionWriter::lend;
+            self.0.iter_mut().map(lend).collect()
+        }
+
+        /// Whether every chunk can be lent again within `patience`, the tier asked nothing meanwhile.
+        fn come_back(&mut self, patience: Duration) -> bool {
+            let deadline = Instant::now() + patience;
+            while self.lend().is_none() {
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            true
+        }
+    }
+
+    /// A window given up after it landed and one given up as it is read, its signal never collected.
+    fn a_window_given_up_gives_its_chunk_back(place: TierPlace) {
+        for landed in [true, false] {
+            let mut one = OneImage::open(place);
+            let mut chunk = Regions::of(&[WINDOW]);
+            one.ask(WINDOW, &mut chunk);
+            let signals = HeldSignals::take(&mut one.tiers);
+            let signal = landed.then(|| signals.next());
+            one.tiers.windows_done(one.entry);
+            // the tier is asked nothing from here on; what was signalled before it was given up holds nothing already
+            let patience = if landed { 0 } else { 5 };
+            assert!(
+                chunk.come_back(Duration::from_secs(patience)),
+                "{place:?}, landed first {landed}: the chunk never came back"
+            );
+            drop(signal);
+            one.close();
+        }
+    }
+
+    /// **A window given up gives its chunk back as its copy ends, with no further call on the tier** (an idle server kept the
+    /// chunk of a client that left between two windows).
+    ///
+    /// **Mutation.** Send the image with the signal, or signal before the reader lets the answer go: the chunk stays.
+    #[test]
+    fn a_heap_window_given_up_gives_its_chunk_back_with_no_further_call() {
+        a_window_given_up_gives_its_chunk_back(TierPlace::Memory);
+    }
+
+    /// As [`a_heap_window_given_up_gives_its_chunk_back_with_no_further_call`], read from the disk by its reader.
+    #[test]
+    fn a_disk_window_given_up_gives_its_chunk_back_with_no_further_call() {
+        a_window_given_up_gives_its_chunk_back(TierPlace::Disk);
+    }
+
+    /// A read given up and asked again at the same place, longer, with the first one's signal arriving during the second.
+    fn a_late_signal_says_nothing_of_the_next_read(place: TierPlace) {
+        for fails in [false, true] {
+            let mut one = OneImage::open(place);
+            let mut before = Regions::of(if fails { UNFIT } else { &[WINDOW] });
+            one.ask(WINDOW, &mut before);
+            let first = HeldSignals::take(&mut one.tiers);
+            let late = first.next();
+            one.tiers.windows_done(one.entry);
+            let mut after = Regions::of(&[3 * WINDOW]);
+            one.ask(one.bytes.len(), &mut after);
+            let second = HeldSignals::take(&mut one.tiers);
+            second.deliver(&one.tiers, late);
+            let TierFetch::Ready(image) = one.answer() else {
+                panic!("{place:?}, the first failed {fails}: the second read was not answered");
+            };
+            assert_eq!(
+                image.len(),
+                one.bytes.len(),
+                "{place:?}: the first read's bytes"
+            );
+            assert!(image.to_vec() == one.bytes, "{place:?}: other bytes");
+            assert_eq!(one.tiers.counts().load_failed, u64::from(fails));
+            drop(image);
+            let patience = Duration::from_secs(5);
+            assert!(before.come_back(patience) && after.come_back(patience));
+            one.close();
+        }
+    }
+
+    /// **A read asked again at the same place has its own answer**, never the bytes or the failure of the one given up.
+    ///
+    /// **Mutation.** Keep the answer by entry and offset and take it from the signal: the short first window, or its
+    /// failure, answers the second read.
+    #[test]
+    fn a_late_heap_signal_says_nothing_of_the_next_read() {
+        a_late_signal_says_nothing_of_the_next_read(TierPlace::Memory);
+    }
+
+    /// As [`a_late_heap_signal_says_nothing_of_the_next_read`], read from the disk by its reader.
+    #[test]
+    fn a_late_disk_signal_says_nothing_of_the_next_read() {
+        a_late_signal_says_nothing_of_the_next_read(TierPlace::Disk);
+    }
+
+    /// **A window read to its end is answered once and counted once, and its chunks come back**: with its bytes while they
+    /// are held, at once where the read failed.
+    ///
+    /// **Mutation.** Count no failure, count it again as the chain ends, or keep the answer after it was taken.
+    #[test]
+    fn a_window_is_answered_once_and_its_chunks_come_back() {
+        for place in [TierPlace::Memory, TierPlace::Disk] {
+            for fails in [false, true] {
+                let mut one = OneImage::open(place);
+                let mut chunks = Regions::of(if fails { UNFIT } else { &[WINDOW] });
+                one.ask(WINDOW, &mut chunks);
+                match one.answer() {
+                    TierFetch::Ready(image) if !fails => {
+                        assert!(image.in_regions_held());
+                        assert!(image.to_vec() == one.bytes[..WINDOW]);
+                        assert!(chunks.lend().is_none(), "{place:?}: lent while it is read");
+                    }
+                    TierFetch::Gone if fails => {}
+                    other => panic!("{place:?}, fails {fails}: {other:?}"),
+                }
+                assert!(chunks.come_back(Duration::from_secs(5)));
+                assert_eq!(one.tiers.window_read(one.entry, 0), TierFetch::Gone);
+                one.tiers.windows_done(one.entry);
+                let counts = one.tiers.counts();
+                assert_eq!(
+                    (counts.loaded, counts.load_failed),
+                    (u64::from(!fails), u64::from(fails)),
+                    "{place:?}"
+                );
+                one.close();
+            }
+        }
+    }
+
     /// **Two chains read one window each in turn** (a chain lent its windows ahead never holds the reader while another
     /// waits): chains of three and two windows, and a third lent later, read A0, B0, A1, B1, A2, C0; windows lent to a
     /// chain still reading join its queue; a chain ended reads nothing more.
@@ -4193,6 +4463,7 @@ mod tests {
                         length: 4096,
                         into: vec![RegionWriter::lend(&mut region).expect("a fresh chunk")],
                         asked: Instant::now(),
+                        awaited: Weak::new(),
                     }
                 })
                 .collect()
