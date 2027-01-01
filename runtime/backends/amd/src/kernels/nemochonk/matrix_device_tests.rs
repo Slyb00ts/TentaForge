@@ -17,7 +17,7 @@ use super::plan::{
 use super::plan_tests::{self, Noise};
 use super::{LATENT_WORDS, PAIR_WORDS};
 use crate::discovery::Device;
-use crate::kernels::program::{Dispatch, NANO_LIVE_LIST};
+use crate::kernels::program::{Dispatch, NANO_BF16_ROWS, NANO_LIVE_LIST, Program};
 use crate::kernels::qwen::DispatchRunner;
 use crate::memory::MemoryBuffer;
 use crate::submit::NativeContext;
@@ -406,7 +406,7 @@ fn product_by_blocks(matrix: &StoredRow, token: &Codes) -> f32 {
     sum
 }
 
-fn storage(code: u32) -> TileStorage {
+pub(super) fn storage(code: u32) -> TileStorage {
     TileStorage::of(code).unwrap()
 }
 
@@ -1558,6 +1558,526 @@ fn a_prompts_matrix_in_bf16_is_near_the_host_and_its_own() {
     }
 }
 
+/// The nearest BF16 value of `value` by its distance from both neighbours, of two as near the one whose last bit is even. None where
+/// that one is an infinity or `value` is not finite. It knows nothing of the card's way to it, which is an addition.
+pub(super) fn nearest_half(value: f32) -> Option<f32> {
+    const INFINITE: u32 = 0x7f80_0000;
+    if !value.is_finite() {
+        return None;
+    }
+    let low = value.abs().to_bits() & 0xffff_0000;
+    let high = low + 0x1_0000;
+    // the step above the largest value, as if there were one more exponent
+    let known = |bits: u32| match bits {
+        INFINITE => 2_f64.powi(128),
+        _ => f64::from(f32::from_bits(bits)),
+    };
+    let exact = f64::from(value.abs());
+    let (under, over) = (exact - known(low), known(high) - exact);
+    let even = low >> 16 & 1 == 0;
+    let bits = if under < over || under == over && even {
+        low
+    } else {
+        high
+    };
+    (bits != INFINITE).then(|| f32::from_bits(bits).copysign(value))
+}
+
+pub(super) fn nearest_halves(values: &[f32]) -> Vec<f32> {
+    let halves = values.iter().map(|value| nearest_half(*value));
+    halves.collect::<Option<_>>().unwrap()
+}
+
+/// The fault words of some rows in host memory, where a block keeps them, between words that nobody may write.
+pub(super) struct Faults {
+    words: MemoryBuffer,
+    rows: usize,
+}
+
+impl Faults {
+    const BESIDE: usize = 64;
+    const MARK: u32 = 0x5a5a_5a5a;
+
+    pub(super) fn of(runner: &mut DispatchRunner, rows: usize) -> Self {
+        let words = runner.allocate(((rows + 2 * Self::BESIDE) * 4) as u64);
+        let mut faults = Self {
+            words: words.unwrap(),
+            rows,
+        };
+        faults.clear();
+        faults
+    }
+    fn clear(&mut self) {
+        let words = (0..self.rows + 2 * Self::BESIDE).flat_map(|at| {
+            let inside = (Self::BESIDE..Self::BESIDE + self.rows).contains(&at);
+            (if inside { 0 } else { Self::MARK }).to_le_bytes()
+        });
+        self.words.write(0, &words.collect::<Vec<_>>()).unwrap();
+    }
+    pub(super) fn va(&self) -> u64 {
+        self.words.va() + (Self::BESIDE * 4) as u64
+    }
+    /// The rows with a one, all others having a zero, and every word beside them as it was. The words are cleared behind it.
+    pub(super) fn take(&mut self) -> Vec<usize> {
+        let mut found = Vec::new();
+        for at in 0..self.rows + 2 * Self::BESIDE {
+            let word = self.words.read_u32_volatile(at * 4).unwrap();
+            match at.checked_sub(Self::BESIDE).filter(|row| *row < self.rows) {
+                Some(row) if word == 1 => found.push(row),
+                Some(row) => assert_eq!(word, 0, "the fault word of row {row}"),
+                None => assert_eq!(word, Self::MARK, "word {at} beside the fault words"),
+            }
+        }
+        self.clear();
+        found
+    }
+}
+
+/// BF16 rows of whole runs of 64 columns by 128 token rows a workgroup, rounded to the nearest even. `faults` are cleared words, one a
+/// token row: a one says that the row has a value BF16 does not hold or a sum that is not finite.
+pub(super) fn grouped_rows(
+    matrix: ProductMatrix,
+    rows: usize,
+    from: Lines,
+    to: Lines,
+    activated: bool,
+    faults: u64,
+) -> Dispatch {
+    assert!(faults != 0 && faults.is_multiple_of(4));
+    assert!(matrix.columns.is_multiple_of(64) && matrix.rows.is_multiple_of(NANO_BF16_ROWS));
+    assert!(matrix.storage.code == 30 && matrix.skipped == 0 && rows > 0);
+    let groups = rows.div_ceil(NANO_BF16_ROWS);
+    let workgroups = matrix.rows / NANO_BF16_ROWS * groups;
+    // the bounds of the program's division and of its 24-bit products
+    assert!((workgroups * groups) as u64 <= u64::from(u32::MAX));
+    assert!(from.stride.max(to.stride) * 4 < 1 << 24);
+    let pair = |low: usize, high: usize| low as u64 | (high as u64) << 32;
+    Dispatch {
+        program: match activated {
+            false => Program::NanoBf16Grouped,
+            true => Program::NanoBf16GroupedUp,
+        },
+        barrier: true,
+        workgroups: workgroups as u32,
+        arguments: vec![
+            (0x00, matrix.weights),
+            (0x08, from.first),
+            (0x10, to.first),
+            (0x18, pair(matrix.columns, 0)),
+            (0x20, pair(rows, matrix.rows)),
+            (0x28, pair(from.stride * 4, to.stride * 4)),
+            (0x30, groups as u64 | super::plan::tile_magic(groups) << 32),
+            (0x38, faults),
+        ],
+    }
+}
+
+/// A product by 128 token rows a workgroup has the bits the routers' program has over the same rows once the host has rounded them
+/// to the nearest even, where that program's own rounding has nothing left to do. It has them for any number of rows and writes
+/// nothing beside them, and its activated form leaves the bits that the FP32 products' activation makes of the same sums.
+#[test]
+#[ignore = "opens /dev/kfd, the R9700, under the card's lock"]
+fn a_grouped_product_in_bf16_has_the_routers_bits() {
+    const MOST: usize = 300;
+    let mut runner = runner();
+    let mut noise = Noise(0xb1a);
+    let mut table = runner
+        .allocate_device((TILE_LIMIT * TILE_RECORD * 4) as u64)
+        .unwrap();
+    // 128 rows of 256 columns, whose second half counts for nothing
+    let one = (0..128 * 256).flat_map(|at| {
+        let value = if at % 257 == 0 { 0x3f80_u16 } else { 0 };
+        value.to_le_bytes()
+    });
+    let mut unit = runner.allocate_device(128 * 256 * 2 + 256).unwrap();
+    unit.write(0, &one.collect::<Vec<_>>()).unwrap();
+    for (height, columns) in [
+        (128, 64),
+        (768, 3072),
+        (4096, 3072),
+        (3072, 12288),
+        (3072, 768),
+    ] {
+        let shape = |weights: u64, height: usize, columns: usize| ProductMatrix {
+            rank: 0,
+            rows: height,
+            columns,
+            weights,
+            map: 0,
+            storage: storage(30),
+            skipped: 0,
+        };
+        let weights = noise.row(height * columns, 0.25);
+        let weights = weights.iter().flat_map(|v| v.to_le_bytes()[2..].to_vec());
+        let weights = weights.collect::<Vec<_>>();
+        let mut matrix = runner.allocate_device(weights.len() as u64 + 256).unwrap();
+        matrix.write(0, &weights).unwrap();
+        let stride = columns + 16;
+        let mut tokens = runner
+            .allocate_device((MOST * stride * 4 + 256) as u64)
+            .unwrap();
+        let values = noise.row(MOST * stride, 3.);
+        tokens.write_f32(0, &values).unwrap();
+        let from = Lines {
+            first: tokens.va(),
+            stride,
+        };
+        let mut rounded = runner
+            .allocate_device((MOST * stride * 4 + 256) as u64)
+            .unwrap();
+        rounded.write_f32(0, &nearest_halves(&values)).unwrap();
+        let even = Lines {
+            first: rounded.va(),
+            stride,
+        };
+        let matrix = shape(matrix.va(), height, columns);
+        for rows in [1, 16, 17, 100, 127, 128, 129, MOST] {
+            // a row more than the product has, and words between two rows
+            let wide = height + 16;
+            let words = (rows + 1) * wide;
+            let marks = vec![-7.5_f32; words];
+            let mut faults = Faults::of(&mut runner, rows);
+            let at = faults.va();
+            let mut answers = |packet: &dyn Fn(Lines) -> Dispatch| {
+                let mut out = runner.allocate_device((words * 4) as u64).unwrap();
+                out.write_f32(0, &marks).unwrap();
+                let to = Lines {
+                    first: out.va(),
+                    stride: wide,
+                };
+                runner.submit(&[packet(to)]).unwrap();
+                let bits = floats(&read(&mut runner, &out, words * 4));
+                (out, bits)
+            };
+            let (known, sums) = answers(&|to| half_rows(matrix, rows, even, to).unwrap().unwrap());
+            let (_, own) = answers(&|to| grouped_rows(matrix, rows, from, to, false, at));
+            assert!(
+                plan_tests::same(&own, &sums),
+                "{height} rows of {columns} by {rows}: other bits than the routers' program"
+            );
+            let (_, up) = answers(&|to| grouped_rows(matrix, rows, from, to, true, at));
+            assert_eq!(
+                faults.take(),
+                [0; 0],
+                "{height} rows of {columns} by {rows}"
+            );
+            assert!(up.iter().all(|value| value.is_finite()));
+            // the FP32 products' activation of the sums themselves: a unit matrix over runs of 128 of them
+            let picked = [0, rows / 2, rows - 1];
+            for (row, part) in picked
+                .into_iter()
+                .flat_map(|row| (0..height / 128).map(move |part| (row, part)))
+                .step_by(5)
+            {
+                let at = row * wide + 128 * part;
+                let out = runner.allocate_device(128 * 4).unwrap();
+                let mut sheet = Sheet::at(table.va());
+                let line = |first: u64| Lines { first, stride: 256 };
+                let packet = over_rows(
+                    &mut sheet,
+                    &[shape(unit.va(), 128, 256)],
+                    1,
+                    line(known.va() + (at * 4) as u64),
+                    line(out.va()),
+                    true,
+                );
+                table.write(0, &sheet.bytes()).unwrap();
+                runner.submit(&[packet.unwrap().unwrap()]).unwrap();
+                let want = floats(&read(&mut runner, &out, 128 * 4));
+                assert!(
+                    plan_tests::same(&up[at..at + 128], &want),
+                    "{height} rows of {columns} by {rows}: other activations in row {row}, part {part}"
+                );
+            }
+            let beside = (0..words).filter(|at| at / wide == rows || at % wide >= height);
+            assert!(
+                beside
+                    .into_iter()
+                    .all(|at| own[at] == -7.5 && up[at] == -7.5)
+            );
+        }
+    }
+}
+
+/// A BF16 matrix in a card's buffer.
+fn halves_of(weights: &MemoryBuffer, rows: usize, columns: usize) -> ProductMatrix {
+    ProductMatrix {
+        rank: 0,
+        rows,
+        columns,
+        weights: weights.va(),
+        map: 0,
+        storage: storage(30),
+        skipped: 0,
+    }
+}
+
+/// `values` as BF16 on the card, the lower half of each cut off.
+fn cut_halves(runner: &mut DispatchRunner, values: &[f32]) -> MemoryBuffer {
+    let bytes = values.iter().flat_map(|v| v.to_le_bytes()[2..].to_vec());
+    let bytes = bytes.collect::<Vec<_>>();
+    let mut on_card = runner.allocate_device(bytes.len() as u64 + 256).unwrap();
+    on_card.write(0, &bytes).unwrap();
+    on_card
+}
+
+/// `rows` rows of `columns` values on the card with `gap` words between two. The gaps hold a value no sum may meet.
+fn laid(
+    runner: &mut DispatchRunner,
+    values: &[f32],
+    columns: usize,
+    gap: usize,
+) -> (MemoryBuffer, Lines) {
+    let stride = columns + gap;
+    let mut words = Vec::with_capacity(values.len() / columns * stride);
+    for row in values.chunks_exact(columns) {
+        words.extend_from_slice(row);
+        words.resize(words.len() + gap, f32::NAN);
+    }
+    let mut on_card = runner
+        .allocate_device((words.len() * 4 + 256) as u64)
+        .unwrap();
+    on_card.write_f32(0, &words).unwrap();
+    let first = on_card.va();
+    (on_card, Lines { first, stride })
+}
+
+/// The smallest, the widest and the highest matrix by row numbers beside every border of a tile, of a wave's share and of a
+/// workgroup, with rows that lie close and with gaps no store is aligned to. Every sum has the bits of the routers' program,
+/// and no word in front of the rows, between them or behind them changes. An infinity in the last place of the last row is noted
+/// for that row alone, however many places of its tile repeat it.
+#[test]
+#[ignore = "opens /dev/kfd, the R9700, under the card's lock"]
+fn a_grouped_product_keeps_to_its_rows_at_every_border() {
+    const FRONT: usize = 3;
+    let mut runner = runner();
+    let mut noise = Noise(0xb1c);
+    for (height, columns) in [(128, 64), (128, 12288), (12288, 64), (384, 192)] {
+        let weights = noise.row(height * columns, 0.25);
+        let weights = cut_halves(&mut runner, &weights);
+        let matrix = halves_of(&weights, height, columns);
+        for rows in [1, 15, 16, 17, 31, 33, 63, 65, 127, 128, 129, 255, 257, 1100] {
+            let values = noise.row(rows * columns, 3.);
+            for (between, behind) in [(0, 0), (1, 17), (32, 1), (256, 5)] {
+                let (_tokens, from) = laid(&mut runner, &values, columns, between);
+                let (_even, even) = laid(&mut runner, &nearest_halves(&values), columns, between);
+                let mut faults = Faults::of(&mut runner, rows);
+                let faulted = faults.va();
+                let mut broken = values.clone();
+                *broken.last_mut().unwrap() = f32::NEG_INFINITY;
+                let (_broken, broken) = laid(&mut runner, &broken, columns, between);
+                let wide = height + behind;
+                let words = FRONT + (rows + 1) * wide;
+                let marks = vec![-7.5_f32; words];
+                let mut answers = |packet: &dyn Fn(Lines) -> Dispatch| {
+                    let mut out = runner.allocate_device((words * 4) as u64).unwrap();
+                    out.write_f32(0, &marks).unwrap();
+                    let to = Lines {
+                        first: out.va() + (FRONT * 4) as u64,
+                        stride: wide,
+                    };
+                    runner.submit(&[packet(to)]).unwrap();
+                    floats(&read(&mut runner, &out, words * 4))
+                };
+                let known = answers(&|to| half_rows(matrix, rows, even, to).unwrap().unwrap());
+                let case =
+                    format!("{height} by {columns}, {rows} rows, gaps {between} and {behind}");
+                for activated in [false, true] {
+                    let packet =
+                        |from, to| grouped_rows(matrix, rows, from, to, activated, faulted);
+                    let own = answers(&|to| packet(from, to));
+                    assert_eq!(faults.take(), [0; 0], "{case}");
+                    assert!(
+                        activated || plan_tests::same(&own, &known),
+                        "{case}: other sums"
+                    );
+                    let mut inside = 0;
+                    for (at, value) in own.iter().enumerate() {
+                        let place = at.checked_sub(FRONT).map(|at| (at / wide, at % wide));
+                        if place.is_some_and(|(row, word)| row < rows && word < height) {
+                            assert!(value.is_finite() && *value != -7.5, "{case}: word {at}");
+                            inside += 1;
+                        } else {
+                            assert_eq!(value.to_bits(), (-7.5_f32).to_bits(), "{case}: word {at}");
+                        }
+                    }
+                    assert_eq!(inside, rows * height, "{case}");
+                    let last = answers(&|to| packet(broken, to));
+                    assert_eq!(faults.take(), [rows - 1], "{case}");
+                    let clean = FRONT + (rows - 1) * wide;
+                    assert!(plan_tests::same(&last[..clean], &own[..clean]), "{case}");
+                }
+            }
+        }
+    }
+}
+
+/// **An activation becomes the nearest BF16 value, and of two as near the even one.** Every BF16 value there is, of both signs, with
+/// nothing below its last bit, with the least there can be, with a step less than half, with half, with a step more and with the most,
+/// against [`nearest_half`]. A matrix of ones on its diagonal hands the rounded values out. A row holds the 128 values of one sign
+/// and exponent, so the rows with a NaN, an infinity or a value that rounds to one are known, and theirs alone are the fault words.
+#[test]
+#[ignore = "opens /dev/kfd, the R9700, under the card's lock"]
+fn a_grouped_product_rounds_to_the_nearest_even() {
+    const WIDTH: usize = 128;
+    let lows = [0, 1, 0x7fff, 0x8000, 0x8001, 0xffff_u32];
+    let rows = lows.len() * 512;
+    let mut runner = runner();
+    let values = lows.iter().flat_map(|low| {
+        let halves = (0..=u32::from(u16::MAX)).map(move |high| high << 16 | low);
+        halves.map(f32::from_bits)
+    });
+    let values = values.collect::<Vec<_>>();
+    let one = (0..WIDTH * WIDTH).map(|at| if at % (WIDTH + 1) == 0 { 1. } else { 0. });
+    let one = cut_halves(&mut runner, &one.collect::<Vec<_>>());
+    let matrix = halves_of(&one, WIDTH, WIDTH);
+    let (_tokens, from) = laid(&mut runner, &values, WIDTH, 0);
+    let out = runner.allocate_device((rows * WIDTH * 4) as u64).unwrap();
+    let to = Lines {
+        first: out.va(),
+        stride: WIDTH,
+    };
+    let mut faults = Faults::of(&mut runner, rows);
+    let mut sums = |packet: Dispatch| {
+        runner.submit(&[packet]).unwrap();
+        floats(&read(&mut runner, &out, rows * WIDTH * 4))
+    };
+    let own = sums(grouped_rows(matrix, rows, from, to, false, faults.va()));
+    let router = sums(half_rows(matrix, rows, from, to).unwrap().unwrap());
+    let want = values.iter().map(|value| nearest_half(*value));
+    let want = want.collect::<Vec<_>>();
+    let none = |row: &usize| want[row * WIDTH..][..WIDTH].contains(&None);
+    let refused = (0..rows).filter(none).collect::<Vec<_>>();
+    // of either sign: the exponent of NaN and of the infinities, and half a step or more above the largest value
+    assert_eq!(refused.len(), 2 * (lows.len() + 3));
+    assert_eq!(faults.take(), refused);
+    let (mut ties, mut tiny) = ([0; 2], 0);
+    for (at, want) in want.iter().enumerate() {
+        if refused.contains(&(at / WIDTH)) {
+            continue;
+        }
+        let (bits, want) = (values[at].to_bits(), want.unwrap());
+        if want.is_subnormal() {
+            tiny += 1;
+        }
+        assert_eq!(own[at], want, "{bits:#010x}");
+        // the routers' program takes the larger one of a tie, which is another one where the smaller is even
+        if bits & 0xffff == 0x8000 {
+            let odd = bits >> 16 & 1;
+            ties[odd as usize] += 1;
+            assert!((router[at] == want) == (odd == 1), "{bits:#010x}");
+        } else {
+            assert_eq!(router[at], want, "{bits:#010x}");
+        }
+    }
+    // the ties of 254 exponents and of the subnormal values, less a row of either sign that is refused
+    assert_eq!(ties, [2 * 254 * 64; 2]);
+    assert!(tiny > 0);
+}
+
+/// **A token row with a value that is not finite or that BF16 does not hold has a one in its fault word, wherever in the row it is, and
+/// no other row has one**: NaN of both signs, quiet and signalling, those among them that the rounding carries over to a zero,
+/// infinities, the largest FP32 value and half a step above BF16's. The value below that half step passes. A sum that is not finite
+/// is noted as well, before the activation makes 256 or 0 of it, and so is a stored value that is none. The sums of all other
+/// rows keep their bits.
+#[test]
+#[ignore = "opens /dev/kfd, the R9700, under the card's lock"]
+fn a_grouped_product_notes_what_is_not_finite() {
+    const ROWS: usize = 130;
+    const HEIGHT: usize = 256;
+    const COLUMNS: usize = 768;
+    let mut runner = runner();
+    let mut noise = Noise(0xb1d);
+    let stored = noise.row(HEIGHT * COLUMNS, 0.25);
+    let values = noise.row(ROWS * COLUMNS, 3.);
+    let magnitudes = [
+        0x7fc0_0000,
+        0x7f80_0001,
+        0x7fff_7fff,
+        0x7fff_8000,
+        0x7fff_ffff,
+        0x7f80_0000,
+        0x7f7f_ffff,
+        0x7f7f_8000,
+        0x7f7f_7fff_u32,
+    ];
+    let signed = magnitudes.iter().flat_map(|bits| [*bits, bits | 1 << 31]);
+    let mut faults = Faults::of(&mut runner, ROWS);
+    let mut both = |stored: &[f32], values: &[f32]| {
+        let weights = cut_halves(&mut runner, stored);
+        let matrix = halves_of(&weights, HEIGHT, COLUMNS);
+        let (_tokens, from) = laid(&mut runner, values, COLUMNS, 0);
+        let out = runner.allocate_device((ROWS * HEIGHT * 4) as u64).unwrap();
+        let to = Lines {
+            first: out.va(),
+            stride: HEIGHT,
+        };
+        [false, true].map(|activated| {
+            let packet = grouped_rows(matrix, ROWS, from, to, activated, faults.va());
+            runner.submit(&[packet]).unwrap();
+            let sums = floats(&read(&mut runner, &out, ROWS * HEIGHT * 4));
+            (sums, faults.take())
+        })
+    };
+    let clean = both(&stored, &values);
+    for (sums, noted) in &clean {
+        assert!(sums.iter().all(|value| value.is_finite()) && noted.is_empty());
+    }
+    let unmoved = |sums: &[f32], form: usize, noted: &[usize], what: &str| {
+        for row in (0..ROWS).filter(|row| !noted.contains(row)) {
+            let [own, was] = [sums, &clean[form].0].map(|sums| &sums[row * HEIGHT..][..HEIGHT]);
+            assert!(plan_tests::same(own, was), "{what}: row {row}");
+        }
+    };
+    // Each value in every token tile and in the last row, which stands for the rest of its tile, and at columns that every lane, both
+    // steps of a span and the first and the last span have between them.
+    for (index, bits) in signed.enumerate() {
+        let noted = bits & 0x7fff_ffff != 0x7f7f_7fff;
+        for turn in 0..2 {
+            let mut token = values.clone();
+            let mut rows = (0..8).map(|tile| 16 * tile + (index + 5 * tile + 8 * turn) % 16);
+            let rows = rows.by_ref().chain([128 + turn]).collect::<Vec<_>>();
+            for (tile, row) in rows.iter().enumerate() {
+                let column = (tile * 101 + index * 37 + turn * 383) % COLUMNS;
+                let column = if tile == 0 {
+                    turn * (COLUMNS - 1)
+                } else {
+                    column
+                };
+                token[row * COLUMNS + column] = f32::from_bits(bits);
+            }
+            let what = format!("{bits:#010x}, turn {turn}");
+            for (form, (sums, found)) in both(&stored, &token).iter().enumerate() {
+                assert_eq!(found, if noted { &rows[..] } else { &[] }, "{what}");
+                unmoved(sums, form, &rows, &what);
+                assert!(
+                    noted || sums.iter().all(|value| value.is_finite()),
+                    "{what}"
+                );
+            }
+        }
+    }
+    // a sum past the largest value over values that are held
+    let (mut large, mut token) = (stored.clone(), values.clone());
+    large[200 * COLUMNS + 9] = 2_f32.powi(100);
+    for (row, value) in [(77, 2_f32.powi(100)), (129, -2_f32.powi(100))] {
+        token[row * COLUMNS + 9] = value;
+    }
+    let [(sums, found), (up, noted)] = both(&large, &token);
+    assert_eq!((found, noted), (vec![77, 129], vec![77, 129]));
+    let [high, low] = [77, 129].map(|row| row * HEIGHT + 200);
+    assert_eq!([sums[high], sums[low]], [f32::INFINITY, f32::NEG_INFINITY]);
+    assert_eq!([up[high], up[low]], [256., 0.]);
+    // a stored value that is none is one in every row
+    for value in [f32::NAN, f32::INFINITY] {
+        let mut broken = stored.clone();
+        broken[131 * COLUMNS + 700] = value;
+        for (_, found) in both(&broken, &values) {
+            assert_eq!(found, (0..ROWS).collect::<Vec<_>>(), "{value}");
+        }
+    }
+}
+
 /// The matrices of a prompt block in BF16 over the rows of a card's half: a packet for all rows of the matrix, and packets of
 /// fewer of them side by side, whose waves of one matrix part follow each other. Both have the same bits. Before them the
 /// product in FP32 that a prompt of this file runs today.
@@ -1581,27 +2101,12 @@ fn half_product_rates() {
     ];
     for (name, height, columns) in shapes {
         let weights = noise.row(height * columns, 0.25);
-        let weights = weights.iter().flat_map(|v| v.to_le_bytes()[2..].to_vec());
-        let weights = weights.collect::<Vec<_>>();
-        let mut matrix = runner.allocate_device(weights.len() as u64 + 256).unwrap();
-        matrix.write(0, &weights).unwrap();
-        let mut tokens = runner
-            .allocate_device((1024 * columns * 4 + 256) as u64)
-            .unwrap();
-        tokens.write_f32(0, &noise.row(1024 * columns, 3.)).unwrap();
-        let whole = ProductMatrix {
-            rank: 0,
-            rows: height,
-            columns,
-            weights: matrix.va(),
-            map: 0,
-            storage: storage(30),
-            skipped: 0,
-        };
-        let from = Lines {
-            first: tokens.va(),
-            stride: columns,
-        };
+        let matrix = cut_halves(&mut runner, &weights);
+        let whole = halves_of(&matrix, height, columns);
+        // the same values close, 1,024 bytes apart as the FP32 tiles can name them, and 128 bytes apart, which they cannot
+        let values = noise.row(1024 * columns, 3.);
+        let [(_a, from), (_b, far), (_c, apart)] =
+            [0, 256, 32].map(|gap| laid(&mut runner, &values, columns, gap));
         for rows in [256, 1024] {
             let mut first: Option<Vec<u8>> = None;
             let out = runner.allocate_device((rows * height * 4) as u64).unwrap();
@@ -1610,17 +2115,39 @@ fn half_product_rates() {
                 stride: height,
             };
             let mut sheet = Sheet::at(table.va());
-            let exact = over_rows(&mut sheet, &[whole], rows, from, to, false);
-            let exact = [exact.unwrap().unwrap()];
+            assert!(over_rows(&mut sheet, &[whole], rows, apart, to, false).is_err());
+            let mut sheet = Sheet::at(table.va());
+            let mut exact = |from| {
+                let packet = over_rows(&mut sheet, &[whole], rows, from, to, false);
+                [packet.unwrap().unwrap()]
+            };
+            let exact = [exact(from), exact(far)];
             table.write(0, &sheet.bytes()).unwrap();
-            let times = (0..8).map(|_| runner.submit(&exact).unwrap());
-            let best = times.min().unwrap().as_secs_f64();
             let macs = (rows * height * columns) as f64;
-            println!(
-                "{name}, {rows} rows in FP32: {:.3} ms, {:.1} TMAC/s",
-                best * 1e3,
-                macs / best / 1e12
-            );
+            let mut faults = Faults::of(&mut runner, rows);
+            let noted = faults.va();
+            let grouped = |from, activated| [grouped_rows(whole, rows, from, to, activated, noted)];
+            let [close, wide] = exact;
+            for (what, plan) in [
+                ("in FP32, close rows", close),
+                ("in BF16 by groups, close rows", grouped(from, false)),
+                ("in FP32, 1,024 bytes apart", wide),
+                ("in BF16 by groups, 1,024 bytes apart", grouped(far, false)),
+                ("in BF16 by groups, 128 bytes apart", grouped(apart, false)),
+                (
+                    "in BF16 by groups, 128 bytes apart, activated",
+                    grouped(apart, true),
+                ),
+            ] {
+                let times = (0..8).map(|_| runner.submit(&plan).unwrap());
+                let best = times.min().unwrap().as_secs_f64();
+                println!(
+                    "{name}, {rows} rows {what}: {:.3} ms, {:.1} TMAC/s",
+                    best * 1e3,
+                    macs / best / 1e12
+                );
+            }
+            assert_eq!(faults.take(), [0; 0]);
             for part in [height, 1024, 512, 256, 128] {
                 if part > height {
                     continue;
@@ -1653,6 +2180,150 @@ fn half_product_rates() {
             }
         }
     }
+}
+
+/// All BF16 matrices of a prompt over 1,024 rows, launched layer behind layer for a second or longer, so that the card's clock
+/// is the one of long work: in FP32, and in BF16 by groups. The token rows have the same values everywhere. Both sides read
+/// them at the same steps, close and 1,024 bytes apart, and the groups also 128 bytes apart, which the FP32 tiles cannot name.
+/// Three rounds in turns.
+#[test]
+#[ignore = "a rate: opens /dev/kfd, the R9700, under the card's lock"]
+fn a_prompts_matrices_at_length() {
+    const ROWS: usize = 1024;
+    /// A matrix's rows and columns, and whether its sums are activated.
+    type Shape = (usize, usize, bool);
+    let recurrent = [
+        (3072, 3072, false),
+        (9216, 3072, false),
+        (4608, 3072, false),
+        (1536, 3072, false),
+        (3072, 1536, false),
+    ];
+    let sparse = [
+        (4096, 3072, false),
+        (256, 3072, false),
+        (256, 3072, false),
+        (128, 3072, false),
+        (512, 3072, false),
+        (3072, 4096, false),
+    ];
+    let routed = [
+        (4096, 3072, true),
+        (3072, 4096, false),
+        (768, 3072, false),
+        (3072, 768, false),
+    ];
+    let dense = [(12288, 3072, true), (3072, 12288, false)];
+    let kinds: [(usize, &[Shape]); 4] =
+        [(32, &recurrent), (8, &sparse), (28, &routed), (4, &dense)];
+    let mut runner = runner();
+    let mut noise = Noise(0xb1b);
+    let some = noise.row(1 << 21, 0.25);
+    let some = some.iter().flat_map(|v| v.to_le_bytes()[2..].to_vec());
+    let some = some.collect::<Vec<_>>();
+    let mut held = runner.allocate_device(256 << 20).unwrap();
+    for at in 0..(256 << 20) / some.len() {
+        held.write(at * some.len(), &some).unwrap();
+    }
+    // of one width the same rows at three steps
+    const GAPS: [usize; 3] = [0, 256, 32];
+    let widths = [768, 1536, 3072, 4096, 12288];
+    let inputs = widths.map(|columns| {
+        let values = noise.row(ROWS * columns, 3.);
+        GAPS.map(|gap| laid(&mut runner, &values, columns, gap))
+    });
+    let input = |columns: usize, gap: usize| {
+        let width = widths.iter().position(|width| *width == columns).unwrap();
+        inputs[width][gap].1
+    };
+    let out = runner.allocate_device((ROWS * 12288 * 4) as u64).unwrap();
+    let mut faults = Faults::of(&mut runner, ROWS);
+    let noted = faults.va();
+    let to = |stride| Lines {
+        first: out.va(),
+        stride,
+    };
+    let mut table = runner
+        .allocate_device((800 * TILE_LIMIT * TILE_RECORD) as u64)
+        .unwrap();
+    let names = [
+        "FP32, close",
+        "BF16 by groups, close",
+        "FP32, 1,024 bytes apart",
+        "BF16 by groups, 1,024 bytes apart",
+        "BF16 by groups, 128 bytes apart",
+    ];
+    let mut plans = names.map(|_| Vec::new());
+    let (mut at, mut macs, mut sheets) = (0, 0, 0);
+    for (layers, matrices) in kinds {
+        for number in 0..layers {
+            let mut layer = names.map(|_| Vec::new());
+            for &(height, columns, activated) in matrices {
+                let bytes = height * columns * 2;
+                if at + bytes > 256 << 20 {
+                    at = 0;
+                }
+                let matrix = ProductMatrix {
+                    weights: held.va() + at as u64,
+                    ..halves_of(&held, height, columns)
+                };
+                at += bytes;
+                macs += height * columns * ROWS;
+                let mut exact = |gap| {
+                    let mut sheet = Sheet::at(table.va() + sheets as u64);
+                    let from = input(columns, gap);
+                    let packet =
+                        over_rows(&mut sheet, &[matrix], ROWS, from, to(height), activated);
+                    table.write(sheets, &sheet.bytes()).unwrap();
+                    sheets += sheet.bytes().len().next_multiple_of(256);
+                    packet.unwrap().unwrap()
+                };
+                let grouped = |gap| {
+                    let from = input(columns, gap);
+                    grouped_rows(matrix, ROWS, from, to(height), activated, noted)
+                };
+                let packets = [exact(0), grouped(0), exact(1), grouped(1), grouped(2)];
+                if number == 0 {
+                    let sums = packets.clone().map(|packet| {
+                        runner.submit(&[packet]).unwrap();
+                        floats(&read(&mut runner, &out, ROWS * height * 4))
+                    });
+                    for (one, other) in [(0, 2), (1, 3), (1, 4)] {
+                        assert!(
+                            plan_tests::same(&sums[one], &sums[other]),
+                            "{height} by {columns}: {} and {} read other values",
+                            names[one],
+                            names[other]
+                        );
+                    }
+                }
+                for (layer, packet) in layer.iter_mut().zip(packets) {
+                    layer.push(packet);
+                }
+            }
+            for (plan, layer) in plans.iter_mut().zip(layer) {
+                plan.push(layer);
+            }
+        }
+    }
+    for round in 1..=3 {
+        for (what, plan) in names.iter().zip(&plans) {
+            let (mut took, mut blocks) = (0., 0);
+            while took < 1.2 {
+                for layer in plan {
+                    took += runner.submit(layer).unwrap().as_secs_f64();
+                }
+                blocks += 1;
+            }
+            let block = took / f64::from(blocks);
+            println!(
+                "round {round}, a prompt's matrices over {ROWS} rows in {what}: {:.1} ms, {:.1} TMAC/s, {blocks} blocks",
+                block * 1e3,
+                macs as f64 / block / 1e12
+            );
+        }
+    }
+    assert_eq!(faults.take(), [0; 0]);
 }
 
 /// The scale of a 16-bit block is its largest magnitude divided by 32639, and a code is a value times the quotient the other

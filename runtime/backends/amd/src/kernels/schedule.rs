@@ -6802,6 +6802,8 @@ fn weight_bytes(dispatch: &Dispatch) -> u64 {
         | Program::NanoSparseTurn
         | Program::NanoSparseScores
         | Program::NanoBf16Product
+        | Program::NanoBf16Grouped
+        | Program::NanoBf16GroupedUp
         | Program::NanoSparseSeek
         | Program::NanoSparseMatch
         | Program::NanoSparseWeigh

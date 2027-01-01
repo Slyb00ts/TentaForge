@@ -13,7 +13,11 @@ use super::decode_device_tests::{
     long_and_short_rows_share_a_round, own, seats_do_not_see_each_other,
 };
 use super::device_tests::{allowance, cards, digest};
-use super::plan::{DECAYS, HEAD_BANDS, NANO_TAPS, head_runs};
+use super::matrix_device_tests::{
+    Faults, floats, grouped_rows, nearest_halves, read as read_back, runner, storage,
+};
+use super::plan::{DECAYS, HEAD_BANDS, Lines, NANO_TAPS, ProductMatrix, half_rows, head_runs};
+use super::plan_tests::{Noise, same};
 use super::price::{
     GAIN, MatrixShape, NemochonkAllowance, NemochonkQuote, NemochonkSeats, TAPS, TOKEN_ROWS,
     matrices, named, residual_vectors,
@@ -716,4 +720,104 @@ fn rows_of_the_release_that_stay_are_as_many_steps() {
 #[ignore = "opens /dev/kfd on both RDNA4 cards and needs the original safetensors of NemoChonk-Nano-95B-A7B-Preview"]
 fn a_run_of_the_release_with_no_number_ends_alone() {
     a_run_with_no_number(released(4, 256));
+}
+
+/// Every BF16 matrix of four layers of the release, one of each kind of attention and of feed-forward, by the routers' program
+/// over rows the host has rounded to the nearest even and by 128 of the rows as they are a workgroup: the same bits, and every 61st sum of a row near the host's over the same rounded values.
+/// What the rounding of the activations does to those sums is printed.
+#[test]
+#[ignore = "opens /dev/kfd, the R9700, and needs the original safetensors of NemoChonk-Nano-95B-A7B-Preview"]
+fn the_releases_matrices_by_groups_have_the_routers_bits() {
+    const ROWS: usize = 130;
+    let (release, blocks) = (Release::open(), blocks());
+    let mut runner = runner();
+    let mut noise = Noise(0xb1c);
+    let mut faults = Faults::of(&mut runner, ROWS);
+    let kinds = [(false, 1), (true, 0), (true, 2), (false, 2)];
+    let layers = kinds.map(|kind| {
+        let found = (0..NANO.layers).find(|&layer| nemochonk_branches(layer).unwrap() == kind);
+        found.map(|layer| format!("blk.{layer}."))
+    });
+    let mut shapes = 0;
+    for (name, height, columns) in matrices().unwrap() {
+        let chosen = layers.iter().flatten().any(|layer| name.starts_with(layer));
+        let whole = height.is_multiple_of(128) && !name.ends_with("_exps.weight");
+        if !chosen || !whole || name.ends_with("ffn_gate_inp.weight") {
+            continue;
+        }
+        shapes += 1;
+        let bytes = tensor(&release, &blocks, &name);
+        assert_eq!(bytes.len(), height * columns * 2, "{name}");
+        let words = bytes.as_chunks::<2>().0.iter();
+        let words = words.map(|&word| f32::from_bits(u32::from(u16::from_le_bytes(word)) << 16));
+        let weights = words.collect::<Vec<_>>();
+        let mut held = runner.allocate_device(bytes.len() as u64 + 256).unwrap();
+        held.write(0, &bytes).unwrap();
+        let stride = columns + 32;
+        let some = noise.row(ROWS * stride, 3.);
+        let mut tokens = runner
+            .allocate_device((ROWS * stride * 4 + 256) as u64)
+            .unwrap();
+        let matrix = ProductMatrix {
+            rank: 0,
+            rows: height,
+            columns,
+            weights: held.va(),
+            map: 0,
+            storage: storage(30),
+            skipped: 0,
+        };
+        let from = Lines {
+            first: tokens.va(),
+            stride,
+        };
+        let rounded = nearest_halves(&some);
+        let mut answers = |grouped: bool| {
+            let rows = if grouped { &some } else { &rounded };
+            tokens.write_f32(0, rows).unwrap();
+            let out = runner.allocate_device((ROWS * height * 4) as u64).unwrap();
+            let to = Lines {
+                first: out.va(),
+                stride: height,
+            };
+            let packet = match grouped {
+                true => grouped_rows(matrix, ROWS, from, to, false, faults.va()),
+                false => half_rows(matrix, ROWS, from, to).unwrap().unwrap(),
+            };
+            runner.submit(&[packet]).unwrap();
+            floats(&read_back(&mut runner, &out, ROWS * height * 4))
+        };
+        let (known, own) = (answers(false), answers(true));
+        assert_eq!(faults.take(), [0; 0], "{name}");
+        assert_eq!(own.len(), ROWS * height);
+        assert!(same(&own, &known), "{name}: other bits by groups");
+        let (mut worst, mut lost, mut size_of) = (0_f64, 0_f64, 0_f64);
+        for row in 0..ROWS {
+            for line in (row % 61..height).step_by(61) {
+                let (mut sum, mut size, mut exact) = (0_f64, 0_f64, 0_f64);
+                let line_weights = &weights[line * columns..][..columns];
+                for (at, b) in line_weights.iter().enumerate() {
+                    let at = row * stride + at;
+                    let part = f64::from(rounded[at]) * f64::from(*b);
+                    (sum, size) = (sum + part, size + part.abs());
+                    exact += f64::from(some[at]) * f64::from(*b);
+                }
+                assert!(sum.is_finite() && size.is_finite() && size > 0.);
+                let card = f64::from(own[row * height + line]);
+                let distance = (card - sum).abs() / size;
+                assert!(
+                    distance <= 2e-6,
+                    "{name}, row {row}, sum {line}: {card}, {sum}"
+                );
+                worst = worst.max(distance);
+                lost += (card - exact).powi(2);
+                size_of += exact.powi(2);
+            }
+        }
+        println!(
+            "{name}, {height} rows of {columns}: at most {worst:.1e} of the summed sizes from the host, {:.1e} of the exact sums lost",
+            (lost / size_of).sqrt()
+        );
+    }
+    assert!(shapes >= 15, "{shapes} matrices");
 }

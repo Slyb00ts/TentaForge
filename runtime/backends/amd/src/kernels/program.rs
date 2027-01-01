@@ -92,8 +92,12 @@ pub const NANO_STEP_EMBED_THREADS: u16 = 256;
 pub const NANO_STAGED_THREADS: u16 = 128;
 pub const NANO_STAGED_SEGMENT: u32 = 16_896;
 pub const NANO_LARGEST_SEGMENT: u32 = 2_048;
-/// Matrix rows of a wave of `NanoBf16Product`.
+/// Matrix rows of a wave of `NanoBf16Product`, and of a workgroup of `NanoBf16Grouped`, which has as many token rows.
 pub const NANO_BF16_ROWS: usize = 128;
+/// Threads of `NanoBf16Grouped`, and its local memory, where the four waves share the rounded token rows of two spans of 32
+/// columns.
+pub const NANO_BF16_THREADS: u16 = 128;
+pub const NANO_BF16_SEGMENT: u32 = 16_384;
 /// Of the products that read live columns: the local memory of a wave, where the places of a record's neurons lie, the bytes
 /// of a record's list, and those of a matrix's codes, behind which its scales lie.
 pub const NANO_LIVE_SEGMENT: u32 = 4_096;
@@ -230,10 +234,13 @@ pub const MODULE_BYTES: u64 = 36_864;
 /// products (ADR-0071 amendment of 2026-12-18) 327 in a hundred and eighty-four, and Muse Glimmer's per-token INT8
 /// quantizer and products (ADR-0050 amendment of 2026-12-19) 332 in a hundred and eighty-seven, and Muse Glimmer's DFlash 2
 /// drafter's attention, whole and a pair rank's (ADR-0016 amendment of 2026-12-19), 334 in a hundred and eighty-eight.
+/// Compact `Q4_K` products, NemoChonk Nano's programs (TF-P02-142) and the 48-token products brought it to 444 in two
+/// hundred and fifty by 2026-12-31, which was all those had room for. Nano's two BF16 products by 128 token rows (`NanoBf16Grouped`
+/// and its activated form, 2027-01-01) make it 446 in two hundred and fifty-one: 16,441,344 bytes of slots in 16,449,536.
 /// Allocation and
-/// placement both read this constant; [`load_every_program`] refuses a list that outgrows it rather
+/// placement both read this constant, so every AMD load is priced with it, whatever its model; [`load_every_program`] refuses a list that outgrows it rather
 /// than writing past its end.
-pub const CODE_BYTES: u64 = 250 * 65_536; // Includes Nano sampling and the 48-token products, 444 slots.
+pub const CODE_BYTES: u64 = 251 * 65_536; // 446 slots, the last two for Nano's grouped BF16 products.
 
 const _: () = assert!(
     MODULE_BYTES * Program::COUNT as u64 <= CODE_BYTES,
@@ -1290,6 +1297,11 @@ pub enum Program {
     NanoSparseScores,
     /// F32 or BF16 matrix rows by FP32 token rows on the BF16 matrix unit: [`NANO_BF16_ROWS`] of them by sixteen a wave.
     NanoBf16Product,
+    /// BF16 rows by FP32 token rows, [`NANO_BF16_ROWS`] of each a workgroup, in the order of `NanoBf16Product`. The token rows are
+    /// rounded to the nearest even, and one with a value or a sum that is not finite gets a one in its fault word.
+    NanoBf16Grouped,
+    /// `NanoBf16Grouped` whose sums are activated.
+    NanoBf16GroupedUp,
     /// The index's queries as E4M3 codes, a row a workgroup, and the scores over them on the matrix unit: 512 positions of
     /// 32 rows a wave.
     NanoSparseSeek,
@@ -1319,7 +1331,7 @@ pub enum Program {
 
 impl Program {
     /// How many programs there are. A forty-seventh joins [`Self::ALL`] or the count refuses to match.
-    pub const COUNT: usize = 444;
+    pub const COUNT: usize = 446;
 
     /// Every program, in the order their code objects sit in the shared buffer.
     ///
@@ -1753,6 +1765,8 @@ impl Program {
         Self::NanoSparseTurn,
         Self::NanoSparseScores,
         Self::NanoBf16Product,
+        Self::NanoBf16Grouped,
+        Self::NanoBf16GroupedUp,
         Self::NanoSparseSeek,
         Self::NanoSparseMatch,
         Self::NanoSparseWeigh,
@@ -2024,6 +2038,8 @@ impl Program {
             Self::NanoSparseTurn => "emit_nano_sparse_turn",
             Self::NanoSparseScores => "emit_nano_sparse_scores",
             Self::NanoBf16Product => "emit_nano_bf16_product",
+            Self::NanoBf16Grouped => "emit_nano_bf16_grouped",
+            Self::NanoBf16GroupedUp => "emit_nano_bf16_grouped_up",
             Self::NanoSparseSeek => "emit_nano_sparse_seek",
             Self::NanoSparseMatch => "emit_nano_sparse_match",
             Self::NanoSparseWeigh => "emit_nano_sparse_weigh",
@@ -2522,6 +2538,8 @@ impl Program {
             Self::NanoSparseTurn => emitter.emit_nano_sparse_turn(),
             Self::NanoSparseScores => emitter.emit_nano_sparse_scores(),
             Self::NanoBf16Product => emitter.emit_nano_bf16_product(),
+            Self::NanoBf16Grouped => emitter.emit_nano_bf16_grouped(),
+            Self::NanoBf16GroupedUp => emitter.emit_nano_bf16_grouped_up(),
             Self::NanoSparseSeek => emitter.emit_nano_sparse_seek(),
             Self::NanoSparseMatch => emitter.emit_nano_sparse_match(),
             Self::NanoSparseWeigh => emitter.emit_nano_sparse_weigh(),
@@ -3030,6 +3048,8 @@ impl Program {
             Self::NanoSparseTurn => Some("nano_sparse_turn_gfx1201_v1.s"),
             Self::NanoSparseScores => Some("nano_sparse_scores_gfx1201_v1.s"),
             Self::NanoBf16Product => Some("nano_bf16_product_gfx1201_v1.s"),
+            Self::NanoBf16Grouped => Some("nano_bf16_grouped_gfx1201_v1.s"),
+            Self::NanoBf16GroupedUp => Some("nano_bf16_grouped_up_gfx1201_v1.s"),
             Self::NanoSparseSeek => Some("nano_sparse_seek_gfx1201_v1.s"),
             Self::NanoSparseMatch => Some("nano_sparse_match_gfx1201_v1.s"),
             Self::NanoSparseWeigh => Some("nano_sparse_weigh_gfx1201_v1.s"),
@@ -3539,6 +3559,7 @@ impl Program {
             Self::NanoSparseTurn => 32,
             Self::NanoSparseScores => 32,
             Self::NanoBf16Product => 32,
+            Self::NanoBf16Grouped | Self::NanoBf16GroupedUp => NANO_BF16_THREADS,
             Self::NanoSparseSeek => 32,
             Self::NanoSparseMatch => 32,
             Self::NanoSparseWeigh => NANO_SPARSE_WEIGH_THREADS,
@@ -4001,6 +4022,7 @@ impl Program {
             Self::NanoSparseTurn => 0,
             Self::NanoSparseScores => 0,
             Self::NanoBf16Product => 0,
+            Self::NanoBf16Grouped | Self::NanoBf16GroupedUp => NANO_BF16_SEGMENT,
             Self::NanoSparseSeek => 0,
             Self::NanoSparseMatch => 0,
             Self::NanoSparseWeigh => NANO_SPARSE_WEIGH_GROUP_SEGMENT,
