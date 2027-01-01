@@ -277,6 +277,8 @@ const SHARED: usize = MATRIX + 4 * 2 * ROW_TILES * STEPS;
 const RING: usize = 4;
 /// The largest magnitude the lane has met in each of its wave's own token tiles.
 const PEAK: usize = SHARED + 4 * STEPS * RING;
+/// The sums of one span, of a token tile by each tile of matrix rows, on their way to the sums of the whole row.
+const PART: usize = PEAK + OWN_TILES;
 /// Half a step above BF16's largest value, `2^128 - 2^119`: from here on the nearest BF16 value with an even last bit is an
 /// infinity.
 pub(super) const PAST_BF16: u32 = 0x7f7f_8000;
@@ -452,7 +454,11 @@ s_mov_b32 exec_lo, -1",
     out.label(&format!(".Lfinite{tile}"));
 }
 
-/// **The shared form**: BF16 matrix rows by FP32 token rows, 128 of each a workgroup, in the order of sums of [`write`].
+/// **The shared form**: BF16 matrix rows by FP32 token rows, 128 of each a workgroup.
+///
+/// **Its order of sums.** Each span of 32 columns is summed on its own, in two steps of [`write`]'s from `+0`. The spans are then
+/// added one behind the other in ascending order, each with one rounded FP32 addition. [`write`] carries one sum through all steps, and
+/// the unit cuts every small term to the place of that sum. Here a term meets only the 31 others of its span in the unit.
 ///
 /// **Its rounding is that of ADR-0050's floating products**: an activation becomes the nearest BF16 value, and of two as near the one
 /// with an even last bit. [`write`] takes the larger one, so the two differ in ties alone. **A token row that has a NaN, an infinity or
@@ -624,21 +630,34 @@ s_cselect_b32 s27, s27, {bytes}"
                 "s_wait_dscnt {}",
                 if more { 2 * STEPS } else { 0 }
             ));
-            for (step, tile, rows) in (0..STEPS).flat_map(|step| {
-                (0..2).flat_map(move |tile| (0..ROW_TILES).map(move |rows| (step, tile, rows)))
-            }) {
-                let (sum, token, weight) = (
-                    total(first + tile, rows),
-                    shared(first + tile, step),
-                    matrix(set, rows, step),
-                );
-                out.line(&format!(
-                    "v_wmma_f32_16x16x16_bf16 v[{sum}:{}], v[{token}:{}], v[{weight}:{}], v[{sum}:{}]",
-                    sum + 7,
-                    token + 3,
-                    weight + 3,
-                    sum + 7
-                ));
+            for tile in first..first + 2 {
+                for (step, rows) in
+                    (0..STEPS).flat_map(|step| (0..ROW_TILES).map(move |rows| (step, rows)))
+                {
+                    let (part, token, weight) =
+                        (PART + 8 * rows, shared(tile, step), matrix(set, rows, step));
+                    let start = match step {
+                        0 => "0".to_owned(),
+                        _ => format!("v[{part}:{}]", part + 7),
+                    };
+                    out.line(&format!(
+                        "v_wmma_f32_16x16x16_bf16 v[{part}:{}], v[{token}:{}], v[{weight}:{}], {start}",
+                        part + 7,
+                        token + 3,
+                        weight + 3,
+                    ));
+                }
+                for (rows, e) in
+                    (0..ROW_TILES).flat_map(|rows| (0..8).step_by(2).map(move |e| (rows, e)))
+                {
+                    let (sum, part) = (total(tile, rows) + e, PART + 8 * rows + e);
+                    out.line(&format!(
+                        "v_dual_add_f32 v{sum}, v{sum}, v{part} :: v_dual_add_f32 v{}, v{}, v{}",
+                        sum + 1,
+                        sum + 1,
+                        part + 1
+                    ));
+                }
             }
         }
         out.label(&format!(".Lspan{set}"));

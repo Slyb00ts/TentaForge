@@ -1674,12 +1674,46 @@ pub(super) fn grouped_rows(
     }
 }
 
-/// A product by 128 token rows a workgroup has the bits the routers' program has over the same rows once the host has rounded them
-/// to the nearest even, where that program's own rounding has nothing left to do. It has them for any number of rows and writes
-/// nothing beside them, and its activated form leaves the bits that the FP32 products' activation makes of the same sums.
+/// The definition of [`grouped_rows`] over `tokens` that the host has rounded, token behind token: the routers' program sums each span
+/// of 32 columns on its own, from `+0`, and the host adds the spans one behind the other in FP32.
+pub(super) fn sums_by_spans(
+    runner: &mut DispatchRunner,
+    weights: &[f32],
+    tokens: &[f32],
+    columns: usize,
+) -> Vec<f32> {
+    const SPAN: usize = 32;
+    let (rows, count) = (weights.len() / columns, tokens.len() / columns);
+    let cut = |values: &[f32], span: usize| {
+        let lines = values.chunks_exact(columns);
+        let parts = lines.flat_map(|line| &line[span * SPAN..][..SPAN]);
+        parts.copied().collect::<Vec<_>>()
+    };
+    let out = runner.allocate_device((count * rows * 4) as u64).unwrap();
+    let mut sums = vec![0_f32; count * rows];
+    for span in 0..columns / SPAN {
+        let held = cut_halves(runner, &cut(weights, span));
+        let (_tokens, from) = laid(runner, &cut(tokens, span), SPAN, 0);
+        let to = Lines {
+            first: out.va(),
+            stride: rows,
+        };
+        let packet = half_rows(halves_of(&held, rows, SPAN), count, from, to);
+        runner.submit(&[packet.unwrap().unwrap()]).unwrap();
+        let parts = floats(&read(runner, &out, count * rows * 4));
+        for (sum, part) in sums.iter_mut().zip(parts) {
+            *sum += part;
+        }
+    }
+    sums
+}
+
+/// A product by 128 token rows a workgroup has the bits of its definition, [`sums_by_spans`], over the rows the host has rounded to the
+/// nearest even. It has them for any number of rows and writes nothing beside them, and its activated form leaves the bits that the
+/// FP32 products' activation makes of the same sums.
 #[test]
 #[ignore = "opens /dev/kfd, the R9700, under the card's lock"]
-fn a_grouped_product_in_bf16_has_the_routers_bits() {
+fn a_grouped_product_in_bf16_holds_its_definition() {
     const MOST: usize = 300;
     let mut runner = runner();
     let mut noise = Noise(0xb1a);
@@ -1710,10 +1744,7 @@ fn a_grouped_product_in_bf16_has_the_routers_bits() {
             skipped: 0,
         };
         let weights = noise.row(height * columns, 0.25);
-        let weights = weights.iter().flat_map(|v| v.to_le_bytes()[2..].to_vec());
-        let weights = weights.collect::<Vec<_>>();
-        let mut matrix = runner.allocate_device(weights.len() as u64 + 256).unwrap();
-        matrix.write(0, &weights).unwrap();
+        let matrix = cut_halves(&mut runner, &weights);
         let stride = columns + 16;
         let mut tokens = runner
             .allocate_device((MOST * stride * 4 + 256) as u64)
@@ -1724,14 +1755,13 @@ fn a_grouped_product_in_bf16_has_the_routers_bits() {
             first: tokens.va(),
             stride,
         };
-        let mut rounded = runner
-            .allocate_device((MOST * stride * 4 + 256) as u64)
+        let rows = values.chunks_exact(stride).flat_map(|row| &row[..columns]);
+        let even = nearest_halves(&rows.copied().collect::<Vec<_>>());
+        let sums = sums_by_spans(&mut runner, &weights, &even, columns);
+        let mut known = runner
+            .allocate_device((MOST * height * 4 + 256) as u64)
             .unwrap();
-        rounded.write_f32(0, &nearest_halves(&values)).unwrap();
-        let even = Lines {
-            first: rounded.va(),
-            stride,
-        };
+        known.write_f32(0, &sums).unwrap();
         let matrix = shape(matrix.va(), height, columns);
         for rows in [1, 16, 17, 100, 127, 128, 129, MOST] {
             // a row more than the product has, and words between two rows
@@ -1748,16 +1778,16 @@ fn a_grouped_product_in_bf16_has_the_routers_bits() {
                     stride: wide,
                 };
                 runner.submit(&[packet(to)]).unwrap();
-                let bits = floats(&read(&mut runner, &out, words * 4));
-                (out, bits)
+                floats(&read(&mut runner, &out, words * 4))
             };
-            let (known, sums) = answers(&|to| half_rows(matrix, rows, even, to).unwrap().unwrap());
-            let (_, own) = answers(&|to| grouped_rows(matrix, rows, from, to, false, at));
-            assert!(
-                plan_tests::same(&own, &sums),
-                "{height} rows of {columns} by {rows}: other bits than the routers' program"
-            );
-            let (_, up) = answers(&|to| grouped_rows(matrix, rows, from, to, true, at));
+            let own = answers(&|to| grouped_rows(matrix, rows, from, to, false, at));
+            for (row, sums) in sums.chunks_exact(height).take(rows).enumerate() {
+                assert!(
+                    plan_tests::same(&own[row * wide..][..height], sums),
+                    "{height} rows of {columns} by {rows}: other bits in row {row}"
+                );
+            }
+            let up = answers(&|to| grouped_rows(matrix, rows, from, to, true, at));
             assert_eq!(
                 faults.take(),
                 [0; 0],
@@ -1771,7 +1801,7 @@ fn a_grouped_product_in_bf16_has_the_routers_bits() {
                 .flat_map(|row| (0..height / 128).map(move |part| (row, part)))
                 .step_by(5)
             {
-                let at = row * wide + 128 * part;
+                let (at, from) = (row * wide + 128 * part, row * height + 128 * part);
                 let out = runner.allocate_device(128 * 4).unwrap();
                 let mut sheet = Sheet::at(table.va());
                 let line = |first: u64| Lines { first, stride: 256 };
@@ -1779,7 +1809,7 @@ fn a_grouped_product_in_bf16_has_the_routers_bits() {
                     &mut sheet,
                     &[shape(unit.va(), 128, 256)],
                     1,
-                    line(known.va() + (at * 4) as u64),
+                    line(known.va() + (from * 4) as u64),
                     line(out.va()),
                     true,
                 );
@@ -1802,7 +1832,7 @@ fn a_grouped_product_in_bf16_has_the_routers_bits() {
 }
 
 /// A BF16 matrix in a card's buffer.
-fn halves_of(weights: &MemoryBuffer, rows: usize, columns: usize) -> ProductMatrix {
+pub(super) fn halves_of(weights: &MemoryBuffer, rows: usize, columns: usize) -> ProductMatrix {
     ProductMatrix {
         rank: 0,
         rows,
@@ -1815,7 +1845,7 @@ fn halves_of(weights: &MemoryBuffer, rows: usize, columns: usize) -> ProductMatr
 }
 
 /// `values` as BF16 on the card, the lower half of each cut off.
-fn cut_halves(runner: &mut DispatchRunner, values: &[f32]) -> MemoryBuffer {
+pub(super) fn cut_halves(runner: &mut DispatchRunner, values: &[f32]) -> MemoryBuffer {
     let bytes = values.iter().flat_map(|v| v.to_le_bytes()[2..].to_vec());
     let bytes = bytes.collect::<Vec<_>>();
     let mut on_card = runner.allocate_device(bytes.len() as u64 + 256).unwrap();
@@ -1824,7 +1854,7 @@ fn cut_halves(runner: &mut DispatchRunner, values: &[f32]) -> MemoryBuffer {
 }
 
 /// `rows` rows of `columns` values on the card with `gap` words between two. The gaps hold a value no sum may meet.
-fn laid(
+pub(super) fn laid(
     runner: &mut DispatchRunner,
     values: &[f32],
     columns: usize,
@@ -1845,24 +1875,26 @@ fn laid(
 }
 
 /// The smallest, the widest and the highest matrix by row numbers beside every border of a tile, of a wave's share and of a
-/// workgroup, with rows that lie close and with gaps no store is aligned to. Every sum has the bits of the routers' program,
+/// workgroup, with rows that lie close and with gaps no store is aligned to. Every sum has the bits of the definition,
 /// and no word in front of the rows, between them or behind them changes. An infinity in the last place of the last row is noted
 /// for that row alone, however many places of its tile repeat it.
 #[test]
 #[ignore = "opens /dev/kfd, the R9700, under the card's lock"]
 fn a_grouped_product_keeps_to_its_rows_at_every_border() {
     const FRONT: usize = 3;
+    const MOST: usize = 1100;
     let mut runner = runner();
     let mut noise = Noise(0xb1c);
     for (height, columns) in [(128, 64), (128, 12288), (12288, 64), (384, 192)] {
         let weights = noise.row(height * columns, 0.25);
+        let all = noise.row(MOST * columns, 3.);
+        let sums = sums_by_spans(&mut runner, &weights, &nearest_halves(&all), columns);
         let weights = cut_halves(&mut runner, &weights);
         let matrix = halves_of(&weights, height, columns);
-        for rows in [1, 15, 16, 17, 31, 33, 63, 65, 127, 128, 129, 255, 257, 1100] {
-            let values = noise.row(rows * columns, 3.);
+        for rows in [1, 15, 16, 17, 31, 33, 63, 65, 127, 128, 129, 255, 257, MOST] {
+            let values = all[..rows * columns].to_vec();
             for (between, behind) in [(0, 0), (1, 17), (32, 1), (256, 5)] {
                 let (_tokens, from) = laid(&mut runner, &values, columns, between);
-                let (_even, even) = laid(&mut runner, &nearest_halves(&values), columns, between);
                 let mut faults = Faults::of(&mut runner, rows);
                 let faulted = faults.va();
                 let mut broken = values.clone();
@@ -1881,7 +1913,6 @@ fn a_grouped_product_keeps_to_its_rows_at_every_border() {
                     runner.submit(&[packet(to)]).unwrap();
                     floats(&read(&mut runner, &out, words * 4))
                 };
-                let known = answers(&|to| half_rows(matrix, rows, even, to).unwrap().unwrap());
                 let case =
                     format!("{height} by {columns}, {rows} rows, gaps {between} and {behind}");
                 for activated in [false, true] {
@@ -1889,10 +1920,13 @@ fn a_grouped_product_keeps_to_its_rows_at_every_border() {
                         |from, to| grouped_rows(matrix, rows, from, to, activated, faulted);
                     let own = answers(&|to| packet(from, to));
                     assert_eq!(faults.take(), [0; 0], "{case}");
-                    assert!(
-                        activated || plan_tests::same(&own, &known),
-                        "{case}: other sums"
-                    );
+                    for (row, sums) in sums.chunks_exact(height).take(rows).enumerate() {
+                        let own = &own[FRONT + row * wide..][..height];
+                        assert!(
+                            activated || plan_tests::same(own, sums),
+                            "{case}: row {row}"
+                        );
+                    }
                     let mut inside = 0;
                     for (at, value) in own.iter().enumerate() {
                         let place = at.checked_sub(FRONT).map(|at| (at / wide, at % wide));
@@ -2328,8 +2362,8 @@ fn a_prompts_matrices_at_length() {
     assert_eq!(faults.take(), [0; 0]);
 }
 
-/// Sums of 128 token rows by 128 BF16 matrix rows of 64 columns, token behind token, as the BF16 unit leaves them: four steps of
-/// sixteen columns from `+0`.
+/// Sums of 128 token rows by 128 BF16 matrix rows of 64 columns, token behind token, as the BF16 unit leaves them: two spans
+/// of two steps of sixteen columns, each from `+0`, and one FP32 addition for each span.
 fn unit_sums(runner: &mut DispatchRunner, weights: &[f32], tokens: &[f32]) -> Vec<f32> {
     let held = cut_halves(runner, weights);
     let (_tokens, from) = laid(runner, tokens, 64, 0);
@@ -2345,7 +2379,7 @@ fn unit_sums(runner: &mut DispatchRunner, weights: &[f32], tokens: &[f32]) -> Ve
 }
 
 /// The BF16 unit keeps the numbers below the normal ones on both of its sides, in a product, in a sum within one step and in a sum
-/// carried from step to step. A sum that FP32 holds is exact. A product below the normal numbers that FP32 does not hold is off by less than
+/// carried to the next step or span. A sum that FP32 holds is exact. A product below the normal numbers that FP32 does not hold is off by less than
 /// one last place, and not always the nearest number.
 #[test]
 #[ignore = "opens /dev/kfd, the R9700, under the card's lock"]
@@ -2448,6 +2482,7 @@ fn a_step_of_the_bf16_unit_keeps_to_a_bound() {
             };
             let (weights, tokens) = (made(0), made(spread));
             let sums = unit_sums(&mut runner, &weights, &tokens);
+            assert_eq!(sums.len(), 128 * 128);
             let (mut other, mut worst) = (0, 0_f64);
             for (at, sum) in sums.iter().enumerate() {
                 let (row, token) = (&weights[at % 128 * 64..], &tokens[at / 128 * 64..][..64]);
@@ -2456,6 +2491,8 @@ fn a_step_of_the_bf16_unit_keeps_to_a_bound() {
                     let part = f64::from(*a) * f64::from(*w);
                     (exact, size) = (exact + part, size + part.abs());
                 }
+                // a maximum passes over a NaN
+                assert!(sum.is_finite() && exact.is_finite() && size.is_finite() && size > 0.);
                 other += usize::from(*sum != exact as f32);
                 let error = (f64::from(*sum) - exact).abs();
                 worst = worst.max(error / size);
@@ -2546,17 +2583,17 @@ pub(super) struct Stored {
 
 /// MXFP4 rows by their digits and scales.
 #[derive(Clone)]
-struct Digits {
-    columns: usize,
-    digits: Vec<u8>,
-    scales: Vec<u8>,
+pub(super) struct Digits {
+    pub(super) columns: usize,
+    pub(super) digits: Vec<u8>,
+    pub(super) scales: Vec<u8>,
 }
 
 impl Digits {
     fn rows(&self) -> usize {
         self.digits.len() / self.columns
     }
-    fn stored(&self) -> Stored {
+    pub(super) fn stored(&self) -> Stored {
         let blocks = self.digits.as_chunks::<32>().0.iter().zip(&self.scales);
         let block = |(digits, scale): (&[u8; 32], &u8)| {
             let codes = (0..16).map(|at| digits[at] | digits[at + 16] << 4);

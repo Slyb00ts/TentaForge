@@ -285,14 +285,30 @@
         ds_load_b128 v[224:227], v5 offset:3072
         ds_load_b128 v[228:231], v5 offset:3584
         s_wait_dscnt 4
-        v_wmma_f32_16x16x16_bf16 v[8:15], v[200:203], v[168:171], v[8:15]
-        v_wmma_f32_16x16x16_bf16 v[16:23], v[200:203], v[176:179], v[16:23]
-        v_wmma_f32_16x16x16_bf16 v[24:31], v[208:211], v[168:171], v[24:31]
-        v_wmma_f32_16x16x16_bf16 v[32:39], v[208:211], v[176:179], v[32:39]
-        v_wmma_f32_16x16x16_bf16 v[8:15], v[204:207], v[172:175], v[8:15]
-        v_wmma_f32_16x16x16_bf16 v[16:23], v[204:207], v[180:183], v[16:23]
-        v_wmma_f32_16x16x16_bf16 v[24:31], v[212:215], v[172:175], v[24:31]
-        v_wmma_f32_16x16x16_bf16 v[32:39], v[212:215], v[180:183], v[32:39]
+        v_wmma_f32_16x16x16_bf16 v[234:241], v[200:203], v[168:171], 0
+        v_wmma_f32_16x16x16_bf16 v[242:249], v[200:203], v[176:179], 0
+        v_wmma_f32_16x16x16_bf16 v[234:241], v[204:207], v[172:175], v[234:241]
+        v_wmma_f32_16x16x16_bf16 v[242:249], v[204:207], v[180:183], v[242:249]
+        v_dual_add_f32 v8, v8, v234 :: v_dual_add_f32 v9, v9, v235
+        v_dual_add_f32 v10, v10, v236 :: v_dual_add_f32 v11, v11, v237
+        v_dual_add_f32 v12, v12, v238 :: v_dual_add_f32 v13, v13, v239
+        v_dual_add_f32 v14, v14, v240 :: v_dual_add_f32 v15, v15, v241
+        v_dual_add_f32 v16, v16, v242 :: v_dual_add_f32 v17, v17, v243
+        v_dual_add_f32 v18, v18, v244 :: v_dual_add_f32 v19, v19, v245
+        v_dual_add_f32 v20, v20, v246 :: v_dual_add_f32 v21, v21, v247
+        v_dual_add_f32 v22, v22, v248 :: v_dual_add_f32 v23, v23, v249
+        v_wmma_f32_16x16x16_bf16 v[234:241], v[208:211], v[168:171], 0
+        v_wmma_f32_16x16x16_bf16 v[242:249], v[208:211], v[176:179], 0
+        v_wmma_f32_16x16x16_bf16 v[234:241], v[212:215], v[172:175], v[234:241]
+        v_wmma_f32_16x16x16_bf16 v[242:249], v[212:215], v[180:183], v[242:249]
+        v_dual_add_f32 v24, v24, v234 :: v_dual_add_f32 v25, v25, v235
+        v_dual_add_f32 v26, v26, v236 :: v_dual_add_f32 v27, v27, v237
+        v_dual_add_f32 v28, v28, v238 :: v_dual_add_f32 v29, v29, v239
+        v_dual_add_f32 v30, v30, v240 :: v_dual_add_f32 v31, v31, v241
+        v_dual_add_f32 v32, v32, v242 :: v_dual_add_f32 v33, v33, v243
+        v_dual_add_f32 v34, v34, v244 :: v_dual_add_f32 v35, v35, v245
+        v_dual_add_f32 v36, v36, v246 :: v_dual_add_f32 v37, v37, v247
+        v_dual_add_f32 v38, v38, v248 :: v_dual_add_f32 v39, v39, v249
         s_cmp_le_u32 s20, 32
         s_cbranch_scc1 .Lspan0
         ds_load_b128 v[200:203], v5 offset:4096
@@ -300,14 +316,30 @@
         ds_load_b128 v[208:211], v5 offset:5120
         ds_load_b128 v[212:215], v5 offset:5632
         s_wait_dscnt 4
-        v_wmma_f32_16x16x16_bf16 v[40:47], v[216:219], v[168:171], v[40:47]
-        v_wmma_f32_16x16x16_bf16 v[48:55], v[216:219], v[176:179], v[48:55]
-        v_wmma_f32_16x16x16_bf16 v[56:63], v[224:227], v[168:171], v[56:63]
-        v_wmma_f32_16x16x16_bf16 v[64:71], v[224:227], v[176:179], v[64:71]
-        v_wmma_f32_16x16x16_bf16 v[40:47], v[220:223], v[172:175], v[40:47]
-        v_wmma_f32_16x16x16_bf16 v[48:55], v[220:223], v[180:183], v[48:55]
-        v_wmma_f32_16x16x16_bf16 v[56:63], v[228:231], v[172:175], v[56:63]
-        v_wmma_f32_16x16x16_bf16 v[64:71], v[228:231], v[180:183], v[64:71]
+        v_wmma_f32_16x16x16_bf16 v[234:241], v[216:219], v[168:171], 0
+        v_wmma_f32_16x16x16_bf16 v[242:249], v[216:219], v[176:179], 0
+        v_wmma_f32_16x16x16_bf16 v[234:241], v[220:223], v[172:175], v[234:241]
+        v_wmma_f32_16x16x16_bf16 v[242:249], v[220:223], v[180:183], v[242:249]
+        v_dual_add_f32 v40, v40, v234 :: v_dual_add_f32 v41, v41, v235
+        v_dual_add_f32 v42, v42, v236 :: v_dual_add_f32 v43, v43, v237
+        v_dual_add_f32 v44, v44, v238 :: v_dual_add_f32 v45, v45, v239
+        v_dual_add_f32 v46, v46, v240 :: v_dual_add_f32 v47, v47, v241
+        v_dual_add_f32 v48, v48, v242 :: v_dual_add_f32 v49, v49, v243
+        v_dual_add_f32 v50, v50, v244 :: v_dual_add_f32 v51, v51, v245
+        v_dual_add_f32 v52, v52, v246 :: v_dual_add_f32 v53, v53, v247
+        v_dual_add_f32 v54, v54, v248 :: v_dual_add_f32 v55, v55, v249
+        v_wmma_f32_16x16x16_bf16 v[234:241], v[224:227], v[168:171], 0
+        v_wmma_f32_16x16x16_bf16 v[242:249], v[224:227], v[176:179], 0
+        v_wmma_f32_16x16x16_bf16 v[234:241], v[228:231], v[172:175], v[234:241]
+        v_wmma_f32_16x16x16_bf16 v[242:249], v[228:231], v[180:183], v[242:249]
+        v_dual_add_f32 v56, v56, v234 :: v_dual_add_f32 v57, v57, v235
+        v_dual_add_f32 v58, v58, v236 :: v_dual_add_f32 v59, v59, v237
+        v_dual_add_f32 v60, v60, v238 :: v_dual_add_f32 v61, v61, v239
+        v_dual_add_f32 v62, v62, v240 :: v_dual_add_f32 v63, v63, v241
+        v_dual_add_f32 v64, v64, v242 :: v_dual_add_f32 v65, v65, v243
+        v_dual_add_f32 v66, v66, v244 :: v_dual_add_f32 v67, v67, v245
+        v_dual_add_f32 v68, v68, v246 :: v_dual_add_f32 v69, v69, v247
+        v_dual_add_f32 v70, v70, v248 :: v_dual_add_f32 v71, v71, v249
         s_cmp_le_u32 s20, 64
         s_cbranch_scc1 .Lspan0
         ds_load_b128 v[216:219], v5 offset:6144
@@ -315,25 +347,57 @@
         ds_load_b128 v[224:227], v5 offset:7168
         ds_load_b128 v[228:231], v5 offset:7680
         s_wait_dscnt 4
-        v_wmma_f32_16x16x16_bf16 v[72:79], v[200:203], v[168:171], v[72:79]
-        v_wmma_f32_16x16x16_bf16 v[80:87], v[200:203], v[176:179], v[80:87]
-        v_wmma_f32_16x16x16_bf16 v[88:95], v[208:211], v[168:171], v[88:95]
-        v_wmma_f32_16x16x16_bf16 v[96:103], v[208:211], v[176:179], v[96:103]
-        v_wmma_f32_16x16x16_bf16 v[72:79], v[204:207], v[172:175], v[72:79]
-        v_wmma_f32_16x16x16_bf16 v[80:87], v[204:207], v[180:183], v[80:87]
-        v_wmma_f32_16x16x16_bf16 v[88:95], v[212:215], v[172:175], v[88:95]
-        v_wmma_f32_16x16x16_bf16 v[96:103], v[212:215], v[180:183], v[96:103]
+        v_wmma_f32_16x16x16_bf16 v[234:241], v[200:203], v[168:171], 0
+        v_wmma_f32_16x16x16_bf16 v[242:249], v[200:203], v[176:179], 0
+        v_wmma_f32_16x16x16_bf16 v[234:241], v[204:207], v[172:175], v[234:241]
+        v_wmma_f32_16x16x16_bf16 v[242:249], v[204:207], v[180:183], v[242:249]
+        v_dual_add_f32 v72, v72, v234 :: v_dual_add_f32 v73, v73, v235
+        v_dual_add_f32 v74, v74, v236 :: v_dual_add_f32 v75, v75, v237
+        v_dual_add_f32 v76, v76, v238 :: v_dual_add_f32 v77, v77, v239
+        v_dual_add_f32 v78, v78, v240 :: v_dual_add_f32 v79, v79, v241
+        v_dual_add_f32 v80, v80, v242 :: v_dual_add_f32 v81, v81, v243
+        v_dual_add_f32 v82, v82, v244 :: v_dual_add_f32 v83, v83, v245
+        v_dual_add_f32 v84, v84, v246 :: v_dual_add_f32 v85, v85, v247
+        v_dual_add_f32 v86, v86, v248 :: v_dual_add_f32 v87, v87, v249
+        v_wmma_f32_16x16x16_bf16 v[234:241], v[208:211], v[168:171], 0
+        v_wmma_f32_16x16x16_bf16 v[242:249], v[208:211], v[176:179], 0
+        v_wmma_f32_16x16x16_bf16 v[234:241], v[212:215], v[172:175], v[234:241]
+        v_wmma_f32_16x16x16_bf16 v[242:249], v[212:215], v[180:183], v[242:249]
+        v_dual_add_f32 v88, v88, v234 :: v_dual_add_f32 v89, v89, v235
+        v_dual_add_f32 v90, v90, v236 :: v_dual_add_f32 v91, v91, v237
+        v_dual_add_f32 v92, v92, v238 :: v_dual_add_f32 v93, v93, v239
+        v_dual_add_f32 v94, v94, v240 :: v_dual_add_f32 v95, v95, v241
+        v_dual_add_f32 v96, v96, v242 :: v_dual_add_f32 v97, v97, v243
+        v_dual_add_f32 v98, v98, v244 :: v_dual_add_f32 v99, v99, v245
+        v_dual_add_f32 v100, v100, v246 :: v_dual_add_f32 v101, v101, v247
+        v_dual_add_f32 v102, v102, v248 :: v_dual_add_f32 v103, v103, v249
         s_cmp_le_u32 s20, 96
         s_cbranch_scc1 .Lspan0
         s_wait_dscnt 0
-        v_wmma_f32_16x16x16_bf16 v[104:111], v[216:219], v[168:171], v[104:111]
-        v_wmma_f32_16x16x16_bf16 v[112:119], v[216:219], v[176:179], v[112:119]
-        v_wmma_f32_16x16x16_bf16 v[120:127], v[224:227], v[168:171], v[120:127]
-        v_wmma_f32_16x16x16_bf16 v[128:135], v[224:227], v[176:179], v[128:135]
-        v_wmma_f32_16x16x16_bf16 v[104:111], v[220:223], v[172:175], v[104:111]
-        v_wmma_f32_16x16x16_bf16 v[112:119], v[220:223], v[180:183], v[112:119]
-        v_wmma_f32_16x16x16_bf16 v[120:127], v[228:231], v[172:175], v[120:127]
-        v_wmma_f32_16x16x16_bf16 v[128:135], v[228:231], v[180:183], v[128:135]
+        v_wmma_f32_16x16x16_bf16 v[234:241], v[216:219], v[168:171], 0
+        v_wmma_f32_16x16x16_bf16 v[242:249], v[216:219], v[176:179], 0
+        v_wmma_f32_16x16x16_bf16 v[234:241], v[220:223], v[172:175], v[234:241]
+        v_wmma_f32_16x16x16_bf16 v[242:249], v[220:223], v[180:183], v[242:249]
+        v_dual_add_f32 v104, v104, v234 :: v_dual_add_f32 v105, v105, v235
+        v_dual_add_f32 v106, v106, v236 :: v_dual_add_f32 v107, v107, v237
+        v_dual_add_f32 v108, v108, v238 :: v_dual_add_f32 v109, v109, v239
+        v_dual_add_f32 v110, v110, v240 :: v_dual_add_f32 v111, v111, v241
+        v_dual_add_f32 v112, v112, v242 :: v_dual_add_f32 v113, v113, v243
+        v_dual_add_f32 v114, v114, v244 :: v_dual_add_f32 v115, v115, v245
+        v_dual_add_f32 v116, v116, v246 :: v_dual_add_f32 v117, v117, v247
+        v_dual_add_f32 v118, v118, v248 :: v_dual_add_f32 v119, v119, v249
+        v_wmma_f32_16x16x16_bf16 v[234:241], v[224:227], v[168:171], 0
+        v_wmma_f32_16x16x16_bf16 v[242:249], v[224:227], v[176:179], 0
+        v_wmma_f32_16x16x16_bf16 v[234:241], v[228:231], v[172:175], v[234:241]
+        v_wmma_f32_16x16x16_bf16 v[242:249], v[228:231], v[180:183], v[242:249]
+        v_dual_add_f32 v120, v120, v234 :: v_dual_add_f32 v121, v121, v235
+        v_dual_add_f32 v122, v122, v236 :: v_dual_add_f32 v123, v123, v237
+        v_dual_add_f32 v124, v124, v238 :: v_dual_add_f32 v125, v125, v239
+        v_dual_add_f32 v126, v126, v240 :: v_dual_add_f32 v127, v127, v241
+        v_dual_add_f32 v128, v128, v242 :: v_dual_add_f32 v129, v129, v243
+        v_dual_add_f32 v130, v130, v244 :: v_dual_add_f32 v131, v131, v245
+        v_dual_add_f32 v132, v132, v246 :: v_dual_add_f32 v133, v133, v247
+        v_dual_add_f32 v134, v134, v248 :: v_dual_add_f32 v135, v135, v249
 .Lspan0:
         s_wait_loadcnt 4
         s_wait_dscnt 0
@@ -476,14 +540,30 @@
         ds_load_b128 v[224:227], v5 offset:11264
         ds_load_b128 v[228:231], v5 offset:11776
         s_wait_dscnt 4
-        v_wmma_f32_16x16x16_bf16 v[8:15], v[200:203], v[184:187], v[8:15]
-        v_wmma_f32_16x16x16_bf16 v[16:23], v[200:203], v[192:195], v[16:23]
-        v_wmma_f32_16x16x16_bf16 v[24:31], v[208:211], v[184:187], v[24:31]
-        v_wmma_f32_16x16x16_bf16 v[32:39], v[208:211], v[192:195], v[32:39]
-        v_wmma_f32_16x16x16_bf16 v[8:15], v[204:207], v[188:191], v[8:15]
-        v_wmma_f32_16x16x16_bf16 v[16:23], v[204:207], v[196:199], v[16:23]
-        v_wmma_f32_16x16x16_bf16 v[24:31], v[212:215], v[188:191], v[24:31]
-        v_wmma_f32_16x16x16_bf16 v[32:39], v[212:215], v[196:199], v[32:39]
+        v_wmma_f32_16x16x16_bf16 v[234:241], v[200:203], v[184:187], 0
+        v_wmma_f32_16x16x16_bf16 v[242:249], v[200:203], v[192:195], 0
+        v_wmma_f32_16x16x16_bf16 v[234:241], v[204:207], v[188:191], v[234:241]
+        v_wmma_f32_16x16x16_bf16 v[242:249], v[204:207], v[196:199], v[242:249]
+        v_dual_add_f32 v8, v8, v234 :: v_dual_add_f32 v9, v9, v235
+        v_dual_add_f32 v10, v10, v236 :: v_dual_add_f32 v11, v11, v237
+        v_dual_add_f32 v12, v12, v238 :: v_dual_add_f32 v13, v13, v239
+        v_dual_add_f32 v14, v14, v240 :: v_dual_add_f32 v15, v15, v241
+        v_dual_add_f32 v16, v16, v242 :: v_dual_add_f32 v17, v17, v243
+        v_dual_add_f32 v18, v18, v244 :: v_dual_add_f32 v19, v19, v245
+        v_dual_add_f32 v20, v20, v246 :: v_dual_add_f32 v21, v21, v247
+        v_dual_add_f32 v22, v22, v248 :: v_dual_add_f32 v23, v23, v249
+        v_wmma_f32_16x16x16_bf16 v[234:241], v[208:211], v[184:187], 0
+        v_wmma_f32_16x16x16_bf16 v[242:249], v[208:211], v[192:195], 0
+        v_wmma_f32_16x16x16_bf16 v[234:241], v[212:215], v[188:191], v[234:241]
+        v_wmma_f32_16x16x16_bf16 v[242:249], v[212:215], v[196:199], v[242:249]
+        v_dual_add_f32 v24, v24, v234 :: v_dual_add_f32 v25, v25, v235
+        v_dual_add_f32 v26, v26, v236 :: v_dual_add_f32 v27, v27, v237
+        v_dual_add_f32 v28, v28, v238 :: v_dual_add_f32 v29, v29, v239
+        v_dual_add_f32 v30, v30, v240 :: v_dual_add_f32 v31, v31, v241
+        v_dual_add_f32 v32, v32, v242 :: v_dual_add_f32 v33, v33, v243
+        v_dual_add_f32 v34, v34, v244 :: v_dual_add_f32 v35, v35, v245
+        v_dual_add_f32 v36, v36, v246 :: v_dual_add_f32 v37, v37, v247
+        v_dual_add_f32 v38, v38, v248 :: v_dual_add_f32 v39, v39, v249
         s_cmp_le_u32 s20, 32
         s_cbranch_scc1 .Lspan1
         ds_load_b128 v[200:203], v5 offset:12288
@@ -491,14 +571,30 @@
         ds_load_b128 v[208:211], v5 offset:13312
         ds_load_b128 v[212:215], v5 offset:13824
         s_wait_dscnt 4
-        v_wmma_f32_16x16x16_bf16 v[40:47], v[216:219], v[184:187], v[40:47]
-        v_wmma_f32_16x16x16_bf16 v[48:55], v[216:219], v[192:195], v[48:55]
-        v_wmma_f32_16x16x16_bf16 v[56:63], v[224:227], v[184:187], v[56:63]
-        v_wmma_f32_16x16x16_bf16 v[64:71], v[224:227], v[192:195], v[64:71]
-        v_wmma_f32_16x16x16_bf16 v[40:47], v[220:223], v[188:191], v[40:47]
-        v_wmma_f32_16x16x16_bf16 v[48:55], v[220:223], v[196:199], v[48:55]
-        v_wmma_f32_16x16x16_bf16 v[56:63], v[228:231], v[188:191], v[56:63]
-        v_wmma_f32_16x16x16_bf16 v[64:71], v[228:231], v[196:199], v[64:71]
+        v_wmma_f32_16x16x16_bf16 v[234:241], v[216:219], v[184:187], 0
+        v_wmma_f32_16x16x16_bf16 v[242:249], v[216:219], v[192:195], 0
+        v_wmma_f32_16x16x16_bf16 v[234:241], v[220:223], v[188:191], v[234:241]
+        v_wmma_f32_16x16x16_bf16 v[242:249], v[220:223], v[196:199], v[242:249]
+        v_dual_add_f32 v40, v40, v234 :: v_dual_add_f32 v41, v41, v235
+        v_dual_add_f32 v42, v42, v236 :: v_dual_add_f32 v43, v43, v237
+        v_dual_add_f32 v44, v44, v238 :: v_dual_add_f32 v45, v45, v239
+        v_dual_add_f32 v46, v46, v240 :: v_dual_add_f32 v47, v47, v241
+        v_dual_add_f32 v48, v48, v242 :: v_dual_add_f32 v49, v49, v243
+        v_dual_add_f32 v50, v50, v244 :: v_dual_add_f32 v51, v51, v245
+        v_dual_add_f32 v52, v52, v246 :: v_dual_add_f32 v53, v53, v247
+        v_dual_add_f32 v54, v54, v248 :: v_dual_add_f32 v55, v55, v249
+        v_wmma_f32_16x16x16_bf16 v[234:241], v[224:227], v[184:187], 0
+        v_wmma_f32_16x16x16_bf16 v[242:249], v[224:227], v[192:195], 0
+        v_wmma_f32_16x16x16_bf16 v[234:241], v[228:231], v[188:191], v[234:241]
+        v_wmma_f32_16x16x16_bf16 v[242:249], v[228:231], v[196:199], v[242:249]
+        v_dual_add_f32 v56, v56, v234 :: v_dual_add_f32 v57, v57, v235
+        v_dual_add_f32 v58, v58, v236 :: v_dual_add_f32 v59, v59, v237
+        v_dual_add_f32 v60, v60, v238 :: v_dual_add_f32 v61, v61, v239
+        v_dual_add_f32 v62, v62, v240 :: v_dual_add_f32 v63, v63, v241
+        v_dual_add_f32 v64, v64, v242 :: v_dual_add_f32 v65, v65, v243
+        v_dual_add_f32 v66, v66, v244 :: v_dual_add_f32 v67, v67, v245
+        v_dual_add_f32 v68, v68, v246 :: v_dual_add_f32 v69, v69, v247
+        v_dual_add_f32 v70, v70, v248 :: v_dual_add_f32 v71, v71, v249
         s_cmp_le_u32 s20, 64
         s_cbranch_scc1 .Lspan1
         ds_load_b128 v[216:219], v5 offset:14336
@@ -506,25 +602,57 @@
         ds_load_b128 v[224:227], v5 offset:15360
         ds_load_b128 v[228:231], v5 offset:15872
         s_wait_dscnt 4
-        v_wmma_f32_16x16x16_bf16 v[72:79], v[200:203], v[184:187], v[72:79]
-        v_wmma_f32_16x16x16_bf16 v[80:87], v[200:203], v[192:195], v[80:87]
-        v_wmma_f32_16x16x16_bf16 v[88:95], v[208:211], v[184:187], v[88:95]
-        v_wmma_f32_16x16x16_bf16 v[96:103], v[208:211], v[192:195], v[96:103]
-        v_wmma_f32_16x16x16_bf16 v[72:79], v[204:207], v[188:191], v[72:79]
-        v_wmma_f32_16x16x16_bf16 v[80:87], v[204:207], v[196:199], v[80:87]
-        v_wmma_f32_16x16x16_bf16 v[88:95], v[212:215], v[188:191], v[88:95]
-        v_wmma_f32_16x16x16_bf16 v[96:103], v[212:215], v[196:199], v[96:103]
+        v_wmma_f32_16x16x16_bf16 v[234:241], v[200:203], v[184:187], 0
+        v_wmma_f32_16x16x16_bf16 v[242:249], v[200:203], v[192:195], 0
+        v_wmma_f32_16x16x16_bf16 v[234:241], v[204:207], v[188:191], v[234:241]
+        v_wmma_f32_16x16x16_bf16 v[242:249], v[204:207], v[196:199], v[242:249]
+        v_dual_add_f32 v72, v72, v234 :: v_dual_add_f32 v73, v73, v235
+        v_dual_add_f32 v74, v74, v236 :: v_dual_add_f32 v75, v75, v237
+        v_dual_add_f32 v76, v76, v238 :: v_dual_add_f32 v77, v77, v239
+        v_dual_add_f32 v78, v78, v240 :: v_dual_add_f32 v79, v79, v241
+        v_dual_add_f32 v80, v80, v242 :: v_dual_add_f32 v81, v81, v243
+        v_dual_add_f32 v82, v82, v244 :: v_dual_add_f32 v83, v83, v245
+        v_dual_add_f32 v84, v84, v246 :: v_dual_add_f32 v85, v85, v247
+        v_dual_add_f32 v86, v86, v248 :: v_dual_add_f32 v87, v87, v249
+        v_wmma_f32_16x16x16_bf16 v[234:241], v[208:211], v[184:187], 0
+        v_wmma_f32_16x16x16_bf16 v[242:249], v[208:211], v[192:195], 0
+        v_wmma_f32_16x16x16_bf16 v[234:241], v[212:215], v[188:191], v[234:241]
+        v_wmma_f32_16x16x16_bf16 v[242:249], v[212:215], v[196:199], v[242:249]
+        v_dual_add_f32 v88, v88, v234 :: v_dual_add_f32 v89, v89, v235
+        v_dual_add_f32 v90, v90, v236 :: v_dual_add_f32 v91, v91, v237
+        v_dual_add_f32 v92, v92, v238 :: v_dual_add_f32 v93, v93, v239
+        v_dual_add_f32 v94, v94, v240 :: v_dual_add_f32 v95, v95, v241
+        v_dual_add_f32 v96, v96, v242 :: v_dual_add_f32 v97, v97, v243
+        v_dual_add_f32 v98, v98, v244 :: v_dual_add_f32 v99, v99, v245
+        v_dual_add_f32 v100, v100, v246 :: v_dual_add_f32 v101, v101, v247
+        v_dual_add_f32 v102, v102, v248 :: v_dual_add_f32 v103, v103, v249
         s_cmp_le_u32 s20, 96
         s_cbranch_scc1 .Lspan1
         s_wait_dscnt 0
-        v_wmma_f32_16x16x16_bf16 v[104:111], v[216:219], v[184:187], v[104:111]
-        v_wmma_f32_16x16x16_bf16 v[112:119], v[216:219], v[192:195], v[112:119]
-        v_wmma_f32_16x16x16_bf16 v[120:127], v[224:227], v[184:187], v[120:127]
-        v_wmma_f32_16x16x16_bf16 v[128:135], v[224:227], v[192:195], v[128:135]
-        v_wmma_f32_16x16x16_bf16 v[104:111], v[220:223], v[188:191], v[104:111]
-        v_wmma_f32_16x16x16_bf16 v[112:119], v[220:223], v[196:199], v[112:119]
-        v_wmma_f32_16x16x16_bf16 v[120:127], v[228:231], v[188:191], v[120:127]
-        v_wmma_f32_16x16x16_bf16 v[128:135], v[228:231], v[196:199], v[128:135]
+        v_wmma_f32_16x16x16_bf16 v[234:241], v[216:219], v[184:187], 0
+        v_wmma_f32_16x16x16_bf16 v[242:249], v[216:219], v[192:195], 0
+        v_wmma_f32_16x16x16_bf16 v[234:241], v[220:223], v[188:191], v[234:241]
+        v_wmma_f32_16x16x16_bf16 v[242:249], v[220:223], v[196:199], v[242:249]
+        v_dual_add_f32 v104, v104, v234 :: v_dual_add_f32 v105, v105, v235
+        v_dual_add_f32 v106, v106, v236 :: v_dual_add_f32 v107, v107, v237
+        v_dual_add_f32 v108, v108, v238 :: v_dual_add_f32 v109, v109, v239
+        v_dual_add_f32 v110, v110, v240 :: v_dual_add_f32 v111, v111, v241
+        v_dual_add_f32 v112, v112, v242 :: v_dual_add_f32 v113, v113, v243
+        v_dual_add_f32 v114, v114, v244 :: v_dual_add_f32 v115, v115, v245
+        v_dual_add_f32 v116, v116, v246 :: v_dual_add_f32 v117, v117, v247
+        v_dual_add_f32 v118, v118, v248 :: v_dual_add_f32 v119, v119, v249
+        v_wmma_f32_16x16x16_bf16 v[234:241], v[224:227], v[184:187], 0
+        v_wmma_f32_16x16x16_bf16 v[242:249], v[224:227], v[192:195], 0
+        v_wmma_f32_16x16x16_bf16 v[234:241], v[228:231], v[188:191], v[234:241]
+        v_wmma_f32_16x16x16_bf16 v[242:249], v[228:231], v[196:199], v[242:249]
+        v_dual_add_f32 v120, v120, v234 :: v_dual_add_f32 v121, v121, v235
+        v_dual_add_f32 v122, v122, v236 :: v_dual_add_f32 v123, v123, v237
+        v_dual_add_f32 v124, v124, v238 :: v_dual_add_f32 v125, v125, v239
+        v_dual_add_f32 v126, v126, v240 :: v_dual_add_f32 v127, v127, v241
+        v_dual_add_f32 v128, v128, v242 :: v_dual_add_f32 v129, v129, v243
+        v_dual_add_f32 v130, v130, v244 :: v_dual_add_f32 v131, v131, v245
+        v_dual_add_f32 v132, v132, v246 :: v_dual_add_f32 v133, v133, v247
+        v_dual_add_f32 v134, v134, v248 :: v_dual_add_f32 v135, v135, v249
 .Lspan1:
         s_wait_loadcnt 4
         s_wait_dscnt 0

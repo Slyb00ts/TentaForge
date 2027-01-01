@@ -113,6 +113,8 @@ mod stage_device_tests;
 #[cfg(test)]
 mod step_device_tests;
 #[cfg(test)]
+mod sum_device_tests;
+#[cfg(test)]
 mod unsure_device_tests;
 #[cfg(test)]
 mod verify_device_tests;

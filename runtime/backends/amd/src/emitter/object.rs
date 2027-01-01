@@ -8083,14 +8083,14 @@ fn nano_sparse_seek_spec() -> ModuleSpec {
 }
 fn nano_bf16_grouped_spec() -> ModuleSpec {
     ModuleSpec {
-        compute_pgm_rsrc1: 0xe00f_001d,
+        compute_pgm_rsrc1: 0xe00f_001f,
         program: nano_bf16_grouped_program().to_vec(),
         ..nano_block_spec("gfx1201-nano-bf16-grouped-v1", b"gfx1201-nanob16g")
     }
 }
 fn nano_bf16_grouped_up_spec() -> ModuleSpec {
     ModuleSpec {
-        compute_pgm_rsrc1: 0xe00f_001d,
+        compute_pgm_rsrc1: 0xe00f_001f,
         program: nano_bf16_grouped_up_program().to_vec(),
         ..nano_block_spec("gfx1201-nano-bf16-grouped-up-v1", b"gfx1201-nanob16u")
     }

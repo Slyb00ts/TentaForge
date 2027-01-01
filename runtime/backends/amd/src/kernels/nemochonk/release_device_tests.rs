@@ -15,11 +15,10 @@ use super::decode_device_tests::{
 use super::device_tests::{allowance, cards, digest};
 use super::matrix_device_tests::{
     ExpertRows, Faults, Stored, digit, expert_answers, expert_records, expert_rows, floats,
-    grouped_rows, nearest_halves, read as read_back, runner, storage,
+    grouped_rows, nearest_halves, read as read_back, runner, storage, sums_by_spans,
 };
 use super::plan::{
-    DECAYS, HEAD_BANDS, Lines, NANO_TAPS, Product, ProductMatrix, Sheet, half_rows, head_runs,
-    products,
+    DECAYS, HEAD_BANDS, Lines, NANO_TAPS, Product, ProductMatrix, Sheet, head_runs, products,
 };
 use super::plan_tests::{Noise, same};
 use super::price::{
@@ -726,12 +725,12 @@ fn a_run_of_the_release_with_no_number_ends_alone() {
     a_run_with_no_number(released(4, 256));
 }
 
-/// Every BF16 matrix of four layers of the release, one of each kind of attention and of feed-forward, by the routers' program
-/// over rows the host has rounded to the nearest even and by 128 of the rows as they are a workgroup: the same bits, and every 61st sum of a row near the host's over the same rounded values.
+/// Every BF16 matrix of four layers of the release, one of each kind of attention and of feed-forward, by its
+/// definition over rows the host has rounded to the nearest even and by 128 of the rows as they are a workgroup: the same bits, and every 61st sum of a row near the host's over the same rounded values.
 /// What the rounding of the activations does to those sums is printed.
 #[test]
 #[ignore = "opens /dev/kfd, the R9700, and needs the original safetensors of NemoChonk-Nano-95B-A7B-Preview"]
-fn the_releases_matrices_by_groups_have_the_routers_bits() {
+fn the_releases_matrices_by_groups_hold_their_definition() {
     const ROWS: usize = 130;
     let (release, blocks) = (Release::open(), blocks());
     let mut runner = runner();
@@ -776,22 +775,18 @@ fn the_releases_matrices_by_groups_have_the_routers_bits() {
             stride,
         };
         let rounded = nearest_halves(&some);
-        let mut answers = |grouped: bool| {
-            let rows = if grouped { &some } else { &rounded };
-            tokens.write_f32(0, rows).unwrap();
-            let out = runner.allocate_device((ROWS * height * 4) as u64).unwrap();
-            let to = Lines {
-                first: out.va(),
-                stride: height,
-            };
-            let packet = match grouped {
-                true => grouped_rows(matrix, ROWS, from, to, false, faults.va()),
-                false => half_rows(matrix, ROWS, from, to).unwrap().unwrap(),
-            };
-            runner.submit(&[packet]).unwrap();
-            floats(&read_back(&mut runner, &out, ROWS * height * 4))
+        let even = rounded.chunks_exact(stride).flat_map(|row| &row[..columns]);
+        let even = even.copied().collect::<Vec<_>>();
+        let known = sums_by_spans(&mut runner, &weights, &even, columns);
+        tokens.write_f32(0, &some).unwrap();
+        let out = runner.allocate_device((ROWS * height * 4) as u64).unwrap();
+        let to = Lines {
+            first: out.va(),
+            stride: height,
         };
-        let (known, own) = (answers(false), answers(true));
+        let packet = grouped_rows(matrix, ROWS, from, to, false, faults.va());
+        runner.submit(&[packet]).unwrap();
+        let own = floats(&read_back(&mut runner, &out, ROWS * height * 4));
         assert_eq!(faults.take(), [0; 0], "{name}");
         assert_eq!(own.len(), ROWS * height);
         assert!(same(&own, &known), "{name}: other bits by groups");
