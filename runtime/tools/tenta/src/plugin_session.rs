@@ -9835,7 +9835,7 @@ impl PluginSession {
     /// **Pin the loaded model to its actual composition and arithmetic.**
     /// Apply [tensor composition](tenta_serving::composition::composed_versions)
     /// (ABI 24 group 26) first. Then apply the [effective precision plan](tenta_serving::composition::activation_versions)
-    /// (ABI 22 group 24), including single-card plans such as a one-term FP16 prompt.
+    /// (ABI 22 group 24), including distinct single-card pins for one-term FP16 and BF16 prompts.
     /// Serving and diagnostics use this same identity.
     pub(crate) fn composed_versions(
         &self,

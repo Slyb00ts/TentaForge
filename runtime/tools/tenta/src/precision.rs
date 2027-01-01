@@ -36,15 +36,14 @@ pub(crate) enum Prompt {
     /// a row (the Apple GPU W8A8 prompt product, `--prompt-precision w8a8`; owner decision of 2026-11-09: a supported option,
     /// never a default). Required in the plan, so a backend that does not compute it refuses it by name.
     W8a8,
-    /// Every activation of the Metal Stream program's prompt pass kept in bf16 with `f32` sums and its recurrent state in
-    /// `f32`, as oMLX keeps them (`--prompt-precision bf16`, ADR-0050 amendment of 2026-12-13): lossy, the operator's word
-    /// until the road holds oMLX's own bar against the oracle. Required in the plan, so a backend or a model that does not
-    /// compute it refuses it by name.
+    /// With the original Nano release, use one BF16 term per prompt operand and FP32 sums.
+    /// The Metal Stream program uses a separate plan with BF16 activations throughout the
+    /// prompt pass, FP32 sums and FP32 recurrent state (ADR-0050, 2026-12-13). A backend
+    /// that cannot honour an explicit request refuses it by name.
     Bf16,
-    /// A prompt's linear projections read their activations in `f16`, one term an operand, with `f32` sums
-    /// (`--prompt-precision fp16`, ADR-0050 amendment of 2026-12-22): NemoChonk Nano on NVIDIA. Lossy. Written, it is
-    /// required in the plan, so a backend or a model that does not compute it refuses it by name; as the default of a row
-    /// of `backend::NANO_PROMPT_ROWS` it is preferred.
+    /// One FP16 term per prompt operand with FP32 sums (ADR-0050, 2026-12-22). An explicit
+    /// request is required. The model defaults for Nano, including the original release on
+    /// Apple GPU, are preferences. The backend reports the effective plan.
     Fp16,
     /// **The release's per-token INT8 activations** (`tenta_quant::token_int8`, Meta's recipe for Muse Glimmer's INT4
     /// release): every product of a prompt pass, the head's included, reads each token's row as int8 codes under one
@@ -1930,6 +1929,59 @@ pub(crate) fn only_cache(models: &[ModelClass]) -> Option<KvCache> {
         .iter()
         .any(|m| m.kind == tenta_serving::ResidentProfileKind::NemoChonkNano)
         .then_some(KvCache::Fp8)
+}
+
+/// A BF16 prompt for the authenticated Nano release multiplies one rounded
+/// term per activation. The original FP32 values and the weights stay intact.
+/// Other BF16 plans retain their own parameter words.
+pub(crate) fn nano_release_prompt_terms(plan: &mut [Role]) {
+    for entry in plan.iter_mut().filter(|entry| {
+        entry.role == role::PROMPT_ACTIVATION
+            && entry.encoding == tenta_serving::plugin::PLAN_BF16
+            && entry.parameters == [0; 4]
+    }) {
+        entry.parameters[0] = 1;
+    }
+}
+
+#[test]
+fn the_single_bfloat_word_only_marks_the_nano_prompt_products() {
+    let source = Resolved {
+        prompt: (Prompt::Bf16, Chooser::Option),
+        kv_cache: (KvCache::Fp8, Chooser::Only),
+        ..Resolved::EXACT
+    };
+    assert!(check_nano_release(&source, false).is_ok());
+    let mut plan = plan_of(&source, 256, false, false);
+    let initial = plan.clone();
+    nano_release_prompt_terms(&mut plan);
+    assert_eq!(
+        plan.iter()
+            .filter(|r| r.role == role::PROMPT_ACTIVATION)
+            .count(),
+        1
+    );
+    for (before, after) in initial.into_iter().zip(&plan) {
+        if before.role == role::PROMPT_ACTIVATION {
+            assert_eq!(before.encoding, tenta_serving::plugin::PLAN_BF16);
+            assert_eq!(before.parameters, [0; 4]);
+            let mut required = before;
+            required.parameters[0] = 1;
+            assert_eq!(*after, required);
+        } else {
+            assert_eq!(*after, before);
+        }
+    }
+    for kind in [Prompt::Exact, Prompt::Fp16] {
+        let other = Resolved {
+            prompt: (kind, Chooser::Option),
+            ..source
+        };
+        let mut plan = plan_of(&other, 256, false, false);
+        let initial = plan.clone();
+        nano_release_prompt_terms(&mut plan);
+        assert_eq!(plan, initial);
+    }
 }
 
 /// Keep the text release separate from GGUF sidecars and products.

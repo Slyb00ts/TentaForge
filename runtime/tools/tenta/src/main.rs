@@ -22331,6 +22331,17 @@ fn precision_of(
     })?;
     if native_nano {
         precision::check_nano_release(&resolved, arguments.mmproj.is_some())?;
+        // A Stream BF16 prompt on Apple GPU has different operands. Do not
+        // send the release's one-term request to that plan or the CPU.
+        if resolved.prompt == (precision::Prompt::Bf16, precision::Chooser::Option)
+            && (arguments.backend.is_apple_gpu() || arguments.backend == backend::Backend::Cpu)
+        {
+            return Err(format!(
+                "Nano safetensors on {} does not support --prompt-precision bf16. \
+                 Remove the option or use --prompt-precision exact.",
+                arguments.backend.as_str()
+            ));
+        }
     }
     // the operator's `--decode-precision q8-copy` is NVIDIA's dense Gemma 4 program's on one card (the owner's word of
     // 2026-12-12): refused by name anywhere else, before any load
@@ -22488,6 +22499,9 @@ fn precision_of(
             }
         }
         let one_nano = is_one_nano(&classes);
+        if native_nano && one_nano {
+            precision::nano_release_prompt_terms(&mut plan);
+        }
         if arguments.backend.plans_verify_lanes(one_nano) {
             // (without a drafter nothing asks it for a verify, so its working set has no room for one)
             precision::insert_in_role_order(
@@ -23987,6 +24001,45 @@ mod tests {
                 "native"
             );
         };
+        // Check the request independently of backend support. The effective plan
+        // is the plugin's answer and can only be tested on a qualified device.
+        let bf16_request = |backend: &str| {
+            use tenta_serving::plugin::{PLAN_BF16, PrecisionRoleRepr, precision_role};
+            let a = args(backend, &["--prompt-precision", "bf16"]).expect("the original release");
+            let (_, startup, withdrawn) =
+                precision_of(&a, &a.models).expect("a request for one BF16 term");
+            assert!(withdrawn.is_none());
+            let prompt = startup
+                .plan
+                .iter()
+                .find(|r| r.role == precision_role::PROMPT_ACTIVATION)
+                .expect("prompt activation");
+            assert_eq!(prompt.requirement, PrecisionRoleRepr::REQUIRED);
+            assert_eq!(prompt.encoding, PLAN_BF16);
+            assert_eq!(prompt.parameters, [1, 0, 0, 0]);
+            assert_eq!(startup.resolved.decode.0, precision::Decode::Exact);
+            assert_eq!(precision::weight_copy_word(&startup.plan), "native");
+        };
+        let no_bf16 = |backend: &str| {
+            let a = args(backend, &["--prompt-precision", "bf16"]).expect("valid option");
+            let why = precision_of(&a, &a.models)
+                .map(|_| ())
+                .expect_err("no BF16 prompt products for this release");
+            for part in [
+                backend,
+                "Nano safetensors",
+                "--prompt-precision bf16",
+                "--prompt-precision exact",
+            ] {
+                assert!(why.contains(part), "{why}");
+            }
+        };
+        no_bf16("cpu");
+        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+        no_bf16("apple-gpu");
+        bf16_request("amd");
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        bf16_request("nvidia");
         check_plan("cpu", &[], precision::Prompt::Exact);
         check_plan("amd", &[], precision::Prompt::Exact);
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]

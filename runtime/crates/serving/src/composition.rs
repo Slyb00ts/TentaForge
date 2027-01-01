@@ -65,6 +65,8 @@ const COMPOSITION_VERSION: u32 = 17;
 const ACTIVATION_DOMAIN: &str = "encoder-activation";
 /// One FP16 term per prompt operand has different logits from exact and paired products.
 const SINGLE_HALF_PROMPT_DOMAIN: &str = "single-half-prompt";
+/// The original Nano matrices multiplied by a single BF16 term, independent of legacy BF16.
+const SINGLE_BFLOAT_PROMPT_DOMAIN: &str = "single-bf16-prompt";
 /// The domain a graph's configuration pin recorded against the format its convolutions multiply in is hashed under.
 const GRAPH_CONV_DOMAIN: &str = "graph-conv-operands";
 
@@ -218,8 +220,8 @@ pub fn composed_versions(
 /// accumulation rules can change a row's bits. Hash the existing configuration and
 /// the effective roles so a cached result can only serve the matching plan.
 ///
-/// The one-term FP16 prompt has a separate domain. Its encoding alone would collide
-/// with a two-term FP16 product. Plans outside these cases keep their original pins.
+/// One-term FP16 and BF16 prompts have separate domains. Encoding alone would
+/// collide with earlier products. Plans outside these cases keep their original pins.
 ///
 /// # Errors
 ///
@@ -243,10 +245,15 @@ pub fn activation_versions(
     );
     let has_format =
         |encoding: Option<u32>| encoding.is_some_and(|e| e != PrecisionRoleRepr::NATIVE);
-    let single_half_prompt = plan.iter().any(|entry| {
-        entry.role == precision_role::PROMPT_ACTIVATION
-            && entry.encoding == tenta_core_types::encoding_code::PLAN_FP16
-            && entry.parameters == [1, 0, 0, 0]
+    let prompt_domain = plan.iter().find_map(|entry| {
+        if entry.role != precision_role::PROMPT_ACTIVATION || entry.parameters != [1, 0, 0, 0] {
+            return None;
+        }
+        match entry.encoding {
+            tenta_core_types::encoding_code::PLAN_FP16 => Some(SINGLE_HALF_PROMPT_DOMAIN),
+            tenta_core_types::encoding_code::PLAN_BF16 => Some(SINGLE_BFLOAT_PROMPT_DOMAIN),
+            _ => None,
+        }
     });
     let half_attention =
         [query_key, probability_value].contains(&Some(tenta_core_types::encoding_code::PLAN_FP16));
@@ -272,7 +279,7 @@ pub fn activation_versions(
     // row answers other bits than the native MXFP4 activations do
     let fp8_decode = decode == Some(tenta_core_types::encoding_code::PLAN_FP8_E4M3);
     if !integer
-        && !single_half_prompt
+        && prompt_domain.is_none()
         && !half_accumulate
         && !fp8_decode
         && !((has_format(prompt) || has_format(decode)) && half_attention)
@@ -280,11 +287,7 @@ pub fn activation_versions(
         return Ok(pins.clone());
     }
     let mut writer = CanonicalWriter::new();
-    let domain = if single_half_prompt {
-        SINGLE_HALF_PROMPT_DOMAIN
-    } else {
-        ACTIVATION_DOMAIN
-    };
+    let domain = prompt_domain.unwrap_or(ACTIVATION_DOMAIN);
     writer.text(domain);
     writer.digest(pins.configuration());
     for encoding in [prompt, decode, query_key, probability_value] {
@@ -492,6 +495,48 @@ mod tests {
             chunk_exchange: Composition::EXCHANGE_TWO_SHOT,
             ..pair()
         }
+    }
+
+    /// The release's single BF16 term must not share a prefix with an earlier BF16 plan.
+    #[test]
+    fn one_bfloat_term_keeps_its_prefixes_separate_from_half_exact_and_legacy_bfloat() {
+        use crate::prefix_cache::{PrefixScope, root_key};
+        use crate::prefix_tiers::pins_digest;
+        use PrecisionRoleRepr as Role;
+        use tenta_core_types::encoding_code::{PLAN_BF16, PLAN_FP16};
+        let base = pins();
+        let request =
+            |which, format, terms| Role::request(which, Role::PREFERRED, format, [terms, 0, 0, 0]);
+        let pin = |plan: &[Role]| activation_versions(&base, plan).expect("pins");
+        let prompt = precision_role::PROMPT_ACTIVATION;
+        let wanted = request(prompt, PLAN_BF16, 1);
+        let honoured = Role::answer(&wanted, PLAN_BF16, [1, 0, 0, 0], Role::REASON_HONOURED);
+        let declined = Role::answer(&wanted, Role::NATIVE, [0; 4], Role::REASON_NOT_COMPUTED);
+        let word = pin(&[honoured]);
+        let scope = PrefixScope::Context {
+            tenant: 1,
+            context: 7,
+        };
+        let single_half = pin(&[request(prompt, PLAN_FP16, 1)]);
+        assert_eq!(pin(&[request(prompt, PLAN_BF16, 0)]), base);
+        assert_eq!(pin(&[declined]), base);
+        for other in [&base, &single_half] {
+            assert_ne!(word.configuration(), other.configuration());
+            assert_ne!(root_key(&word, scope), root_key(other, scope));
+            assert_ne!(pins_digest(&word, &[0; 32]), pins_digest(other, &[0; 32]));
+        }
+        let qk = request(precision_role::ATTENTION_QK, PLAN_FP16, 0);
+        assert_ne!(pin(&[honoured, qk]), word);
+        assert_eq!(pin(&[honoured, qk]), pin(&[qk, honoured]));
+        assert_eq!(
+            pin(&[request(precision_role::DECODE_ACTIVATION, PLAN_BF16, 1)]),
+            base
+        );
+        let group = composed_versions(&base, &pair()).expect("group");
+        assert_ne!(
+            activation_versions(&group, &[honoured]).expect("pins"),
+            word
+        );
     }
 
     /// One binary16 term on a prompt cannot reuse an exact prefix. The old paired encoder
