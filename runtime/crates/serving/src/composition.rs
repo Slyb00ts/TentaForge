@@ -67,6 +67,8 @@ const ACTIVATION_DOMAIN: &str = "encoder-activation";
 const SINGLE_HALF_PROMPT_DOMAIN: &str = "single-half-prompt";
 /// The original Nano matrices multiplied by a single BF16 term, independent of legacy BF16.
 const SINGLE_BFLOAT_PROMPT_DOMAIN: &str = "single-bf16-prompt";
+/// The same prompt on a card whose kernels are built for one of several architectures, which the pin names.
+const SINGLE_BFLOAT_PROMPT_ON_DOMAIN: &str = "single-bf16-prompt-on";
 /// The domain a graph's configuration pin recorded against the format its convolutions multiply in is hashed under.
 const GRAPH_CONV_DOMAIN: &str = "graph-conv-operands";
 
@@ -223,12 +225,17 @@ pub fn composed_versions(
 /// One-term FP16 and BF16 prompts have separate domains. Encoding alone would
 /// collide with earlier products. Plans outside these cases keep their original pins.
 ///
+/// **The architecture of the card.** NVIDIA leaves the order inside a BF16 `mma` open, so one executable answers other bits for
+/// one BF16 term on another kernel target. `architecture` names the target of the card the model was opened on, or `None` for a
+/// backend whose bits do not depend on it. It is asked under that plan alone.
+///
 /// # Errors
 ///
-/// The hash's own refusal.
+/// The refusal of `architecture`, an architecture without a name, or the hash's own refusal.
 pub fn activation_versions(
     pins: &PinnedVersions,
     plan: &[PrecisionRoleRepr],
+    architecture: impl FnOnce() -> io::Result<Option<&'static str>>,
 ) -> io::Result<PinnedVersions> {
     let encoding_of = |which: u32| {
         plan.iter()
@@ -286,10 +293,25 @@ pub fn activation_versions(
     {
         return Ok(pins.clone());
     }
+    let architecture = match prompt_domain {
+        Some(SINGLE_BFLOAT_PROMPT_DOMAIN) => architecture()?,
+        _ => None,
+    };
+    if architecture.is_some_and(|name| name.trim().is_empty()) {
+        return Err(io::Error::other(
+            "the card of a single-term BF16 prompt has an architecture without a name",
+        ));
+    }
     let mut writer = CanonicalWriter::new();
-    let domain = prompt_domain.unwrap_or(ACTIVATION_DOMAIN);
+    let domain = match architecture {
+        Some(_) => SINGLE_BFLOAT_PROMPT_ON_DOMAIN,
+        None => prompt_domain.unwrap_or(ACTIVATION_DOMAIN),
+    };
     writer.text(domain);
     writer.digest(pins.configuration());
+    if let Some(name) = architecture {
+        writer.text(name);
+    }
     for encoding in [prompt, decode, query_key, probability_value] {
         writer.u32(encoding.unwrap_or(PrecisionRoleRepr::NATIVE));
     }
@@ -408,6 +430,21 @@ pub fn exchange_precision(composition: &TensorCompositionRepr) -> Option<&'stati
     TensorCompositionRepr::precision_name(composition.exchange_encoding, composition.exchange_block)
 }
 
+/// The pins of a model whose prompts run under one BF16 term on a card of this architecture.
+#[cfg(test)]
+pub(crate) fn pins_of_one_bfloat_term(
+    base: &PinnedVersions,
+    architecture: &'static str,
+) -> PinnedVersions {
+    let plan = [PrecisionRoleRepr::request(
+        precision_role::PROMPT_ACTIVATION,
+        PrecisionRoleRepr::PREFERRED,
+        tenta_core_types::encoding_code::PLAN_BF16,
+        [1, 0, 0, 0],
+    )];
+    activation_versions(base, &plan, || Ok(Some(architecture))).expect("the pins of a BF16 prompt")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -415,6 +452,14 @@ mod tests {
 
     fn pins() -> PinnedVersions {
         crate::fixture::versions()
+    }
+
+    /// The pins on a backend whose bits depend on no architecture.
+    fn activation_versions(
+        pins: &PinnedVersions,
+        plan: &[PrecisionRoleRepr],
+    ) -> io::Result<PinnedVersions> {
+        super::activation_versions(pins, plan, || Ok(None))
     }
 
     /// **A group's exchange encoding the backend did not advertise is refused**: BF16 and f16 are admitted by the
@@ -494,6 +539,185 @@ mod tests {
             verify_exchange: Composition::EXCHANGE_ONE_SHOT,
             chunk_exchange: Composition::EXCHANGE_TWO_SHOT,
             ..pair()
+        }
+    }
+
+    /// What [`activation_versions`] gave before it could be asked for a card, one a plan (`plans`), on one card and in a group.
+    const PINS_WITHOUT_A_CARD: [[&str; 2]; 9] = [
+        [
+            "0303030303030303030303030303030303030303030303030303030303030303",
+            "609d41f265656acc5cebd862985956d756fb981d7af0a051a37f9a6a59d88e3c",
+        ],
+        [
+            "507187d5e3fa156ff5afa1be2d828b39af11e499d7a746c425b620d30b23dd15",
+            "0428207fabf88acf0dc15276fa3094bf73c764bbaa4eacadd2a6dfded12a96ae",
+        ],
+        [
+            "9a035139a5cf645a1917c5d97587718cc559490a0facb85028dea6f3c5fac86c",
+            "11fe3f0fb8226eec32411a8dc7d2322cd26edf6a427ee4488b259a5d6ead4833",
+        ],
+        [
+            "f7731a55f3b2ce5f063910aa7d4fbb30d3918135d663246799b9753ea977c4c8",
+            "ac1e642825ec11ca8424c58337e81abc166f3d4b48f30a9238efa936c0975165",
+        ],
+        [
+            "fa0b3384a613552857ceab3ed26b607e8a35ef0b7e8f4e098b8a6feb93a6c8b6",
+            "f1cf85b4d529fcaf1eb28892fc3e4d98d448beb8ad2443a1be36632e9cb1d0f4",
+        ],
+        [
+            "b315bfa2b3de9bc9d9d88d7b1ec502ce3a6ffed86114c112ff619e51dd9e8c94",
+            "385a6f4c7e7b254d4d98034fd906c62029728b256b1a669500f001571301c4f7",
+        ],
+        [
+            "a52e567115be43674537d47bc13a222f547df06b2c1662b02341038fc74bafa0",
+            "f8d730aab5920ec4ea6aebc68c402ba01a9bf73fbb943a5620fcdeffb7a8873b",
+        ],
+        [
+            "0303030303030303030303030303030303030303030303030303030303030303",
+            "609d41f265656acc5cebd862985956d756fb981d7af0a051a37f9a6a59d88e3c",
+        ],
+        [
+            "0303030303030303030303030303030303030303030303030303030303030303",
+            "609d41f265656acc5cebd862985956d756fb981d7af0a051a37f9a6a59d88e3c",
+        ],
+    ];
+
+    /// One plan of each kind that the function tells apart: exact, INT8 blocks, INT8, 16-bit decode codes, FP8 decode, one FP16
+    /// term, half accumulators, a declined BF16 term and the legacy BF16 form.
+    fn plans() -> [Vec<PrecisionRoleRepr>; 9] {
+        use PrecisionRoleRepr as Role;
+        use tenta_core_types::encoding_code as code;
+        let asked =
+            |which, format, terms| Role::request(which, Role::PREFERRED, format, [terms, 0, 0, 0]);
+        let prompt = precision_role::PROMPT_ACTIVATION;
+        let decode = precision_role::DECODE_ACTIVATION;
+        let declined = Role::answer(
+            &asked(prompt, code::PLAN_BF16, 1),
+            Role::NATIVE,
+            [0; 4],
+            Role::REASON_NOT_COMPUTED,
+        );
+        [
+            vec![
+                asked(prompt, Role::NATIVE, 0),
+                asked(decode, Role::NATIVE, 0),
+            ],
+            vec![asked(prompt, code::PLAN_Q8_BLOCKS, 0)],
+            vec![asked(prompt, code::PLAN_INT8, 0)],
+            vec![asked(decode, code::PLAN_INT16, 0)],
+            vec![asked(decode, code::PLAN_FP8_E4M3, 0)],
+            vec![asked(prompt, code::PLAN_FP16, 1)],
+            vec![asked(
+                precision_role::ATTENTION_ACCUMULATE,
+                code::PLAN_FP16,
+                192,
+            )],
+            vec![declined],
+            vec![asked(prompt, code::PLAN_BF16, 0)],
+        ]
+    }
+
+    fn hex(hash: &ContentHash) -> String {
+        hash.digest().iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// **Every plan but one BF16 term keeps the pins it had, and never asks for the card.**
+    ///
+    /// **Mutation.** Ask before the plan is known, or hash the architecture under every plan: a row fails.
+    #[test]
+    fn other_plans_keep_their_pins_and_never_ask_for_the_card() {
+        let base = pins();
+        let group = composed_versions(&base, &pair()).expect("group");
+        for (plan, known) in plans().iter().zip(PINS_WITHOUT_A_CARD) {
+            for (base, known) in [&base, &group].into_iter().zip(known) {
+                let asked = || panic!("{plan:?} asked for the card");
+                let found = super::activation_versions(base, plan, asked).expect("pins");
+                assert_eq!(hex(found.configuration()), known, "{plan:?}");
+            }
+        }
+    }
+
+    fn one_bfloat_term() -> [PrecisionRoleRepr; 1] {
+        [PrecisionRoleRepr::request(
+            precision_role::PROMPT_ACTIVATION,
+            PrecisionRoleRepr::PREFERRED,
+            tenta_core_types::encoding_code::PLAN_BF16,
+            [1, 0, 0, 0],
+        )]
+    }
+
+    /// **One BF16 term has a pin for each architecture**, on one card and in a group, under one executable. A backend without
+    /// architectures keeps the pin that it had. Root key and digest of a persisted row follow the pin. A script of its own computed
+    /// the known answers, and the two that the function gave before.
+    ///
+    /// **Mutation.** Leave the name out of the hash, or write it into the old domain's pin: a row fails.
+    #[test]
+    fn one_bfloat_term_has_a_pin_for_each_architecture() {
+        use crate::prefix_cache::{PrefixScope, root_key};
+        use crate::prefix_tiers::pins_digest;
+        let base = pins();
+        let group = composed_versions(&base, &pair()).expect("group");
+        let plan = one_bfloat_term();
+        let scope = PrefixScope::Tenant { tenant: 1 };
+        let mut seen = Vec::new();
+        for (base, known) in [
+            (
+                &base,
+                [
+                    "8333b1ea819fbd5e60139867cc50396221d6e99196d5c735122cded19e616e88",
+                    "4a24b34e5e6dd94610da538c550c3fc4faf397e83d26b8502974de924a008323",
+                    "8359b05789da2427dfe4596223beb3cf5cc0567bbb3af46acbfb9c93a47d517d",
+                    "2577ee4e6ad2ef64d48a6eae419a721bfc5a18c38772d2560a442acdda094fb4",
+                ],
+            ),
+            (
+                &group,
+                [
+                    "7c2d83c50cc96422209a27a6da3a11cbbfef28a267a7857f639fa769d82065a2",
+                    "2d76efdeea0aee9788b440c1e68219adc84af060eb9ea96cb2466371f5b361f0",
+                    "680d8e221a1720bb3aecd19fb065ddd84d79b1d210df4dfe3139dbdf2e7db8bc",
+                    "f7ee3eb6c3b9a828c01fadf9be0c1f7fe2426cda1f719dee6ccd30e798bb9ffd",
+                ],
+            ),
+        ] {
+            let on = |name| super::activation_versions(base, &plan, || Ok(name)).expect("pins");
+            let names = [None, Some("sm86"), Some("sm89"), Some("sm121a")];
+            for (name, known) in names.into_iter().zip(known) {
+                assert_eq!(hex(on(name).configuration()), known, "{name:?}");
+                let found = on(name);
+                assert_eq!(found, on(name));
+                assert_eq!(
+                    (found.model(), found.processors(), found.context_window()),
+                    (base.model(), base.processors(), base.context_window())
+                );
+                seen.push((root_key(&found, scope), pins_digest(&found, &[7; 32])));
+            }
+        }
+        for (index, (root, digest)) in seen.iter().enumerate() {
+            for (other_root, other_digest) in &seen[..index] {
+                assert_ne!(root, other_root);
+                assert_ne!(digest, other_digest);
+            }
+        }
+    }
+
+    /// **No pin without the architecture where a backend owes one**: its refusal is handed on, and an empty name is refused.
+    ///
+    /// **Mutation.** Take a refusal or an empty name for a backend without architectures: a row fails.
+    #[test]
+    fn one_bfloat_term_is_refused_without_its_architecture() {
+        let base = pins();
+        let on = |answer: io::Result<Option<&'static str>>| {
+            super::activation_versions(&base, &one_bfloat_term(), || answer)
+                .expect_err("no pin")
+                .to_string()
+        };
+        assert_eq!(
+            on(Err(io::Error::other("card 3 is silent"))),
+            "card 3 is silent"
+        );
+        for empty in ["", " "] {
+            assert!(on(Ok(Some(empty))).contains("without a name"));
         }
     }
 

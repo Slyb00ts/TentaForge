@@ -955,6 +955,34 @@ fn two_registered_hosts_from_one_plugin_keep_distinct_typed_sessions() {
     assert!(execution_b.session.live_children.get() == 0);
 }
 
+/// **A device says which card it was opened on**, each its own, and still does when it is closed.
+///
+/// **Mutation.** Record the first card, or another word of the call: a row fails.
+#[test]
+fn a_device_keeps_the_card_it_was_opened_on() {
+    let _lock = fixture::behaviour_lock();
+    fixture::configure(fixture::Behaviour::conforming());
+    let (host, execution) = execution();
+    let world = ConformanceWorld::fixed();
+    let backend = execution.create(create_info()).expect("backend");
+    let cards = [4, 1, u64::MAX];
+    let devices = cards.map(|card| {
+        execution
+            .open_device(&backend, card, world.security)
+            .expect("device")
+    });
+    assert_eq!(
+        devices.each_ref().map(|device| device.physical_device()),
+        cards
+    );
+    for (device, card) in devices.iter().zip(cards) {
+        execution.close_device(device).expect("close device");
+        assert_eq!(device.physical_device(), card);
+    }
+    execution.destroy(&backend).expect("destroy backend");
+    host.shutdown().expect("shutdown");
+}
+
 #[test]
 fn retired_children_refuse_ordinary_operations() {
     let _lock = fixture::behaviour_lock();

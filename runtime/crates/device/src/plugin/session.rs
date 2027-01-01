@@ -1461,6 +1461,7 @@ pub struct DeviceFront {
     session: Rc<SessionInner>,
     handle: DeviceHandle,
     backend: BackendHandle,
+    physical_device: u64,
     security: crate::plugin::repr::SecurityEnvelope,
     state: Rc<Cell<ChildState>>,
 }
@@ -1470,6 +1471,7 @@ impl DeviceFront {
         session: Rc<SessionInner>,
         handle: DeviceHandle,
         backend: BackendHandle,
+        physical_device: u64,
         security: crate::plugin::repr::SecurityEnvelope,
     ) -> Self {
         let state = session.child_state();
@@ -1477,9 +1479,17 @@ impl DeviceFront {
             session,
             handle,
             backend,
+            physical_device,
             security,
             state,
         }
+    }
+
+    /// **The card this device was opened on**, as the host named it to [`ExecutionFront::open_device`]. The host's own record:
+    /// the plugin is not asked.
+    #[must_use]
+    pub const fn physical_device(&self) -> u64 {
+        self.physical_device
     }
 
     fn check(&self, function: GroupFunction) -> PluginResult<()> {
@@ -1918,6 +1928,7 @@ impl ExecutionFront {
             Rc::clone(&self.session),
             handle,
             backend.handle,
+            physical_device,
             security,
         ))
     }

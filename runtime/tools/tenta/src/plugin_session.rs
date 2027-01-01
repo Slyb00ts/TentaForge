@@ -9982,9 +9982,21 @@ impl PluginSession {
             None => versions.clone(),
         };
         match self.precision_plan()? {
-            Some(plan) => tenta_serving::composition::activation_versions(&composed, &plan),
+            Some(plan) => self.planned_versions(&composed, &plan),
             None => Ok(composed),
         }
+    }
+
+    /// The pins under an effective plan, on the card this model was loaded on: rank zero of a group, whose cards are all of
+    /// one architecture, and never a drafter's card.
+    fn planned_versions(
+        &self,
+        composed: &tenta_serving::PinnedVersions,
+        plan: &[tenta_serving::plugin::PrecisionRoleRepr],
+    ) -> io::Result<tenta_serving::PinnedVersions> {
+        tenta_serving::composition::activation_versions(composed, plan, || {
+            crate::backend::prompt_architecture(self.chosen, self.device.physical_device())
+        })
     }
 
     /// **One stage's placement ledger** of a spanned model (ABI 21 group 23).
@@ -12661,6 +12673,16 @@ mod tests {
         port: &super::ModelPort,
         count: usize,
     ) -> (super::PublishedSources, Vec<super::SourceBody>) {
+        fixture_sources_on(host, port, count, &[])
+    }
+
+    /// [`fixture_sources`] with these rows opened on other cards than the first.
+    fn fixture_sources_on(
+        host: &TrustedExecutionHost,
+        port: &super::ModelPort,
+        count: usize,
+        elsewhere: &[(usize, u64)],
+    ) -> (super::PublishedSources, Vec<super::SourceBody>) {
         let slots: Vec<super::SourceBody> = (0..count)
             .map(|index| {
                 std::rc::Rc::new(super::OriginalPreparedSourceSlot::prepare(
@@ -12677,7 +12699,7 @@ mod tests {
             &host.execution(),
             port,
             0,
-            &[],
+            elsewhere,
             fixture_startup(),
             &slots,
         )
@@ -14365,6 +14387,119 @@ mod tests {
             after.released_models + 1,
             "the target was not released after its drafter"
         );
+    }
+
+    /// **A BF16 prompt's pins name the card of its own model**: two models of one process, each over two cards of its own,
+    /// name their first cards, neither the process's card nor a peer's. Other backends and plans ask no card. The numbers are
+    /// past every driver's, so the refusal says which card was asked.
+    ///
+    /// **Mutation.** Ask the process's card, the last peer, or answer a card that cannot be read with no architecture: a row
+    /// fails.
+    #[test]
+    fn the_pins_of_a_bf16_prompt_name_the_card_of_its_own_model() {
+        use tenta_serving::plugin::{PLAN_BF16, PrecisionRoleRepr as Role, precision_role as role};
+        const PAST: u64 = 1 << 40;
+        let _lock = behaviour_lock();
+        let (_reporting, plugin) = fixture_host();
+        let encodings = tenta_serving::plugin::KvBlockBytesRepr::ENCODING_FP16;
+        let reports = plugin
+            .placement_reports_on(0, &[], (encodings, encodings))
+            .expect("the fixture's card");
+        let reports = std::rc::Rc::new(reports);
+        let host = std::rc::Rc::new(
+            TrustedExecutionHost::from_owned(
+                Box::new(
+                    InProcessAdapter::new(conforming_tables(), 1).expect("the fixture tables"),
+                ),
+                1,
+                EventRetentionPolicy::new(NonZeroUsize::new(64).expect("nonzero")),
+            )
+            .expect("a trusted fixture host"),
+        );
+        let port = std::rc::Rc::new(host.model_port());
+        let manifest = canonical_fixture_manifest();
+        let artifact = LoadArtifact {
+            hash: canonical_fixture_hash(&manifest),
+            manifest,
+            snapshot: canonical_fixture_snapshot(),
+            destinations: vec![0],
+        };
+        let payload = canonical_fixture_payload();
+        let policy = fixture_plan().policy().expect("the fixture policy");
+        let cards = [PAST + 3, PAST + 1];
+        let (mut sources, slots) =
+            fixture_sources_on(&host, &port, 2, &[(0, cards[0]), (1, cards[1])]);
+        let term = [Role::request(
+            role::PROMPT_ACTIVATION,
+            Role::PREFERRED,
+            PLAN_BF16,
+            [1, 0, 0, 0],
+        )];
+        let exact = [Role::request(
+            role::PROMPT_ACTIVATION,
+            Role::PREFERRED,
+            Role::NATIVE,
+            [0; 4],
+        )];
+        let hash = |seed| {
+            let schema = tenta_serving::SchemaId::new("planned-versions-test", 1).expect("schema");
+            tenta_serving::ContentHash::new(schema, [seed; 32])
+        };
+        let base = tenta_serving::PinnedVersions::pin(hash(1), hash(2), hash(3), 256);
+        for (slot, card) in slots.iter().zip(cards) {
+            let span = super::SpanPlan {
+                peers: vec![card + 4],
+                rank_pools: Vec::new(),
+                ends: vec![2, 3],
+                stage_cached: Vec::new(),
+                tensor: None,
+                replan: None,
+                pool: fixture_plan().pool,
+                first_reports: std::rc::Rc::clone(&reports),
+                member: None,
+            };
+            let mut original = OriginalPublicationBody::prepare();
+            let mut session = PluginSession::over_fronts(
+                crate::backend::Backend::Amd,
+                &mut original,
+                host.execution(),
+                std::rc::Rc::clone(&port),
+                sources.take(slot).expect("the fixture row"),
+                &artifact,
+                &policy,
+                None,
+                Some(&span),
+                |write| {
+                    write(LoadChunk {
+                        component: 0,
+                        offset: 0,
+                        bytes: &payload,
+                        hash: canonical_fixture_chunk_hash(&payload),
+                    })
+                },
+                VOCABULARY,
+                None,
+                std::rc::Rc::clone(&host) as std::rc::Rc<dyn std::any::Any>,
+            )
+            .expect("a fixture model seals over two cards");
+            assert_eq!(session.device.physical_device(), card);
+            assert_eq!(session.peer_devices[0].physical_device(), card + 4);
+            assert_eq!(session.planned_versions(&base, &exact).expect("pins"), base);
+            assert_ne!(session.planned_versions(&base, &term).expect("pins"), base);
+            #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+            {
+                session.chosen = crate::backend::Backend::Nvidia;
+                assert_eq!(session.planned_versions(&base, &exact).expect("pins"), base);
+                let refusal = session.planned_versions(&base, &term).expect_err("no card");
+                assert!(
+                    refusal
+                        .to_string()
+                        .contains(&format!("card {card} cannot be read")),
+                    "{refusal}"
+                );
+            }
+            session.chosen = crate::backend::Backend::Amd;
+        }
     }
 
     /// **A refused model release keeps the source row**, so the device it holds is not reported

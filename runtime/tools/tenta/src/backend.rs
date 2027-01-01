@@ -2160,6 +2160,28 @@ pub(crate) fn graph_target(realization: &str, card: u64) -> Option<&'static str>
     None
 }
 
+/// **The architecture that a model's single-term BF16 prompts are pinned to on `card`**
+/// ([`tenta_serving::composition::activation_versions`]): an NVIDIA card's [`graph_target`], `None` on every other backend.
+///
+/// # Errors
+///
+/// An NVIDIA card whose target cannot be read, by its number.
+pub(crate) fn prompt_architecture(
+    backend: Backend,
+    card: u64,
+) -> std::io::Result<Option<&'static str>> {
+    if !backend.is_nvidia() {
+        return Ok(None);
+    }
+    graph_target(backend.realization_id(), card)
+        .map(Some)
+        .ok_or_else(|| {
+            std::io::Error::other(format!(
+                "the architecture of card {card} cannot be read, and a single-term BF16 prompt is not cached without it"
+            ))
+        })
+}
+
 /// **Every NVIDIA kernel profile's key** (`Target::key` of `Target::ALL`), the keys a row of a per-target graph table may name.
 #[cfg(all(
     test,
@@ -7590,6 +7612,24 @@ mod tests {
             for card in [0, 1, 2] {
                 assert_eq!(super::graph_target(other, card), None, "{other} {card}");
             }
+        }
+    }
+
+    /// **Each NVIDIA card of this host names an architecture of ours, and a number behind the last is refused.** Opens no card.
+    #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+    #[test]
+    #[ignore = "needs an NVIDIA driver"]
+    fn every_nvidia_card_names_the_architecture_of_its_bf16_prompts() {
+        let driver = tenta_backend_nvidia::driver::Driver::load().expect("the driver");
+        let cards = u64::from(driver.device_count().expect("the cards"));
+        assert!(cards > 0);
+        for card in 1..=cards {
+            let name = super::prompt_architecture(super::Backend::Nvidia, card).expect("a target");
+            println!("card {card}: {name:?}");
+            assert!(name.is_some_and(|name| name.starts_with("sm")));
+        }
+        for card in [0, cards + 1] {
+            assert!(super::prompt_architecture(super::Backend::Nvidia, card).is_err());
         }
     }
 

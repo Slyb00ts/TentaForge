@@ -1469,6 +1469,25 @@ mod tests {
         assert!(same.lookup((scope(), ROOT), &prompt(5), BLOCK).is_some());
     }
 
+    /// **Two cards of one architecture share BF16 prompts on the server, and another architecture finds none**, under one
+    /// executable and one plan: the address and the record both name the pins, so even the first card's root finds nothing.
+    ///
+    /// **Mutation.** Leave the architecture out of the pins: the other card finds the entry.
+    #[test]
+    fn a_bf16_prompt_is_found_by_its_own_architecture_alone() {
+        let (_home, server) = server("architecture", 1 << 30);
+        let base = crate::fixture::versions();
+        let on = |name| {
+            let pins = crate::composition::pins_of_one_bfloat_term(&base, name);
+            patient(config(&server, 5, 0).bound_to(&pins))
+        };
+        let (mut writer, mut same, mut other) = (on("sm86"), on("sm86"), on("sm121a"));
+        assert!(writer.demote(entry(4), image(1, 70_000)));
+        writer.quiesce(PATIENT);
+        assert!(other.lookup((scope(), ROOT), &prompt(4), BLOCK).is_none());
+        assert!(same.lookup((scope(), ROOT), &prompt(4), BLOCK).is_some());
+    }
+
     /// **A reader without the cluster key finds the entry and cannot read it**: a miss, and the
     /// server's bytes stay sealed.
     #[test]

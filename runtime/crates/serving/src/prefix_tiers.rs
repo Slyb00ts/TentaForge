@@ -5205,6 +5205,26 @@ mod tests {
         assert!(home.files().is_empty());
     }
 
+    /// **What one architecture wrote another does not get from the disk**, under one executable and one BF16 plan, while a
+    /// restart on the first finds all of it.
+    ///
+    /// **Mutation.** Leave the architecture out of the pins: the other card restores the rows.
+    #[test]
+    fn a_restart_on_another_architecture_keeps_no_bf16_prompt() {
+        let home = Home::new("architecture");
+        let scope = PrefixScope::Tenant { tenant: 4 };
+        let on = crate::composition::pins_of_one_bfloat_term;
+        let (first, other) = (on(&pins(1), "sm86"), on(&pins(1), "sm89"));
+        persist(&home, &first, scope, 2);
+        let restored = |versions| {
+            let tiers = HostTiers::open_for(home.budgets(1000), Some(versions)).unwrap();
+            let restored = tiers.restored();
+            (restored.restored, restored.dropped_pins)
+        };
+        assert_eq!(restored(&first), (2, 0));
+        assert_eq!(restored(&other), (0, 2));
+    }
+
     /// **A row or a file changed on the disk is dropped, never served**: a flipped byte of a file
     /// (found by the full authentication behind the start), a row whose positions or scope were
     /// rewritten (its wrapped key no longer opens), a row whose file went, and a file no row names
