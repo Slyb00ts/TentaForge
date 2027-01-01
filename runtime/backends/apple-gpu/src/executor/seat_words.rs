@@ -2057,14 +2057,22 @@ impl AppleBackend {
                 .nemochonk
                 .as_ref()
                 .ok_or(AppleRefusal::NoEngine(
-                    "the Nano mixer draft needs its original safetensors target",
+                    "the Nano mixer draft needs the admitted Nano target",
                 ))?;
             shape
                 .check_target(metadata)
                 .map_err(|error| AppleRefusal::ModelManifest(error.to_string()))?;
-            if resident.precision.prompt_units != Some(crate::nano_price::UnitRows::Half) {
+            let required = match metadata {
+                tenta_execution_artifact::NemoChonkMetadata::Release(_) => {
+                    crate::nano_price::UnitRows::Half
+                }
+                tenta_execution_artifact::NemoChonkMetadata::Gguf(_) => {
+                    crate::nano_price::UnitRows::Q8
+                }
+            };
+            if resident.precision.prompt_units != Some(required) {
                 return Err(AppleRefusal::NoEngine(
-                    "the Nano mixer draft requires FP16 prompt products",
+                    "the Nano mixer needs the default prompt products for its target",
                 ));
             }
         }

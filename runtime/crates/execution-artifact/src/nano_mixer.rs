@@ -19,6 +19,7 @@ use tenta_core_types::ContentHash;
 
 const PROFILE: &str = "nemochonk-mixer-dflash2";
 const MAGIC: &[u8; 8] = b"TFD2NMI1";
+const GGUF_TAG: &[u8; 8] = b"TFD2NMG1";
 const TENSOR: &str = "dflash.nemochonk.mixer.bf16";
 /// SHA-256 of the concatenation of the SHA-256 leaves of the payload.
 const LEAVES: [u8; 32] = [
@@ -28,7 +29,7 @@ const LEAVES: [u8; 32] = [
 
 fn refused() -> ExecutionArtifactRefusal {
     ExecutionArtifactRefusal::Invalid {
-        message: "Nano DFlash2 requires the pinned BF16 mixer image and its own release target"
+        message: "Nano DFlash2 requires the pinned BF16 mixer image and its own Nano target"
             .to_owned(),
     }
 }
@@ -38,10 +39,11 @@ fn refused() -> ExecutionArtifactRefusal {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct NanoMixer {
     target: [u8; 32],
+    gguf: bool,
 }
 
 impl NanoMixer {
-    /// The sole version of this profile.
+    /// Shared name of the two target bindings.
     pub const NAME: &'static str = PROFILE;
     /// Bytes in the BF16 payload.
     pub const BYTES: u64 = 1_119_676_928;
@@ -59,24 +61,42 @@ impl NanoMixer {
     /// Bind this image to the content identity of an admitted release.
     #[must_use]
     pub const fn new(target: [u8; 32]) -> Self {
-        Self { target }
+        Self {
+            target,
+            gguf: false,
+        }
+    }
+
+    /// The one-file GGUF binding has a different tag and profile version,
+    /// even if supplied with the same digest as the safetensors binding.
+    #[must_use]
+    pub const fn for_gguf(target: [u8; 32]) -> Self {
+        Self { target, gguf: true }
+    }
+
+    const fn version(self) -> u32 {
+        if self.gguf { 2 } else { 1 }
     }
 
     /// The rule for the stored tensors and the five conditioned features.
     ///
     /// # Errors
     /// A registry name fails schema validation.
-    pub fn profile() -> ExecutionArtifactResult<ProfileDescriptor> {
+    pub fn profile(version: u32) -> ExecutionArtifactResult<ProfileDescriptor> {
+        let target = match version {
+            1 => "TFD2NMI1, release digest, BF16 payload, ",
+            2 => "TFD2NMG1, single GGUF digest, Q8_0 vocabulary, BF16 payload, ",
+            _ => return Err(refused()),
+        };
         const RULE: &[u8] = concat!(
-            "TFD2NMI1, release digest, BF16 payload, ",
             "mixer inputs 5/21/39/57 and terminal 72, ",
             "causal 2048, selector 32, source "
         )
         .as_bytes();
-        let body = [RULE, &Self::SOURCE].concat();
+        let body = [target.as_bytes(), RULE, &Self::SOURCE].concat();
         Ok(ProfileDescriptor {
             name: PROFILE.to_owned(),
-            version: 1,
+            version,
             body_hash: content_hash("tentaforge-dflash-profile", 1, &body)?,
             schema_ref: content_hash("tentaforge-profile-schema", 1, PROFILE.as_bytes())?,
         })
@@ -92,7 +112,7 @@ impl NanoMixer {
     pub fn encode(self) -> [u8; Self::METADATA_BYTES] {
         let mut encoded = [0; Self::METADATA_BYTES];
         let (tag, identity) = encoded.split_at_mut(MAGIC.len());
-        tag.copy_from_slice(MAGIC);
+        tag.copy_from_slice(if self.gguf { GGUF_TAG } else { MAGIC });
         identity.copy_from_slice(&self.target);
         encoded
     }
@@ -100,14 +120,16 @@ impl NanoMixer {
     /// Check the target before lending any arena to the engine.
     ///
     /// # Errors
-    /// A GGUF target, a malformed release or a different release.
+    /// A different source domain, a split GGUF or a mismatched target.
     pub fn check_target(self, target: &NemoChonkMetadata) -> ExecutionArtifactResult<()> {
-        if let NemoChonkMetadata::Release(release) = target
-            && release.identity()?.identity.digest() == &self.target
-        {
-            return Ok(());
+        let domain = match target {
+            NemoChonkMetadata::Gguf(members) => self.gguf && members.len() == 1,
+            NemoChonkMetadata::Release(_) => !self.gguf,
+        };
+        if !domain || target.identity()?.identity.digest() != &self.target {
+            return Err(refused());
         }
-        Err(refused())
+        Ok(())
     }
 
     fn snapshot(self) -> ExecutionArtifactResult<ContentHash> {
@@ -167,6 +189,7 @@ impl NanoMixer {
         // values that depend on the target are supplied as commitments now
         // and recomputed from the actual metadata during seal.
         let mut expected = Self::manifest(
+            manifest.profile.version,
             Self::BYTES,
             tensor.chunks.clone(),
             manifest.model_snapshot_hash.clone(),
@@ -184,6 +207,7 @@ impl NanoMixer {
     }
 
     fn manifest(
+        version: u32,
         length: u64,
         leaves: Vec<ChunkDigest>,
         snapshot_hash: ContentHash,
@@ -191,7 +215,7 @@ impl NanoMixer {
         metadata: &[u8],
     ) -> ExecutionArtifactResult<ExecutionManifest> {
         image_manifest(&ImageManifest {
-            profile: Self::profile()?,
+            profile: Self::profile(version)?,
             metadata,
             image_length: length,
             leaves,
@@ -225,7 +249,14 @@ impl NanoMixer {
         }
         Self::check_leaves(&leaves)?;
         let metadata = self.encode().to_vec();
-        let manifest = Self::manifest(length, leaves, snapshot_hash, binding, &metadata)?;
+        let manifest = Self::manifest(
+            self.version(),
+            length,
+            leaves,
+            snapshot_hash,
+            binding,
+            &metadata,
+        )?;
         Ok(DFlashArtifact { manifest, metadata })
     }
 
@@ -243,8 +274,13 @@ impl NanoMixer {
         let [tensor] = manifest.tensors.as_slice() else {
             return Err(refused());
         };
-        let target = metadata.strip_prefix(MAGIC).ok_or_else(refused)?;
-        let shape = Self::new(target.try_into().map_err(|_| refused())?);
+        let shape = if let Some(target) = metadata.strip_prefix(MAGIC) {
+            Self::new(target.try_into().map_err(|_| refused())?)
+        } else if let Some(target) = metadata.strip_prefix(GGUF_TAG) {
+            Self::for_gguf(target.try_into().map_err(|_| refused())?)
+        } else {
+            return Err(refused());
+        };
         let expected = shape.artifact(
             Self::BYTES,
             tensor.chunks.clone(),
@@ -268,6 +304,27 @@ mod tests {
         let a = NanoMixer::new([1; 32]);
         let b = NanoMixer::new([2; 32]);
         assert_ne!(a.snapshot().unwrap(), b.snapshot().unwrap());
+        let gguf = NanoMixer::for_gguf([1; 32]);
+        assert_ne!(gguf.snapshot().unwrap(), a.snapshot().unwrap());
+        assert_ne!(
+            NanoMixer::profile(1).unwrap().body_hash,
+            NanoMixer::profile(2).unwrap().body_hash
+        );
+        assert!(NanoMixer::profile(3).is_err());
+        let single = NemoChonkMetadata::Gguf(vec![(100, [1; 32])]);
+        gguf.check_target(&single).unwrap();
+        assert!(a.check_target(&single).is_err());
+        assert!(NanoMixer::for_gguf([2; 32]).check_target(&single).is_err());
+        for members in [
+            vec![],
+            vec![(0, [1; 32])],
+            vec![(100, [1; 32]), (21, [2; 32])],
+        ] {
+            assert!(
+                gguf.check_target(&NemoChonkMetadata::Gguf(members))
+                    .is_err()
+            );
+        }
         assert_eq!(a.encode().strip_prefix(MAGIC).unwrap(), [1; 32]);
         let leaves = vec![[0; 32]; crate::chunk_count(NanoMixer::BYTES).unwrap()];
         assert!(NanoMixer::check_leaves(&leaves).is_err());

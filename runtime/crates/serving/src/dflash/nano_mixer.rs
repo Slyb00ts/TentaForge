@@ -103,19 +103,44 @@ impl NanoMixerImage {
     /// # Errors
     /// The target is incompatible or this image is already bound.
     pub fn bind(&mut self, model: &AdmittedModel) -> ServingResult<()> {
-        if self.shape.is_some()
-            || model.source().source_domain() != NEMOCHONK_RELEASE_SOURCE
-            || !ENTRY.requested_for(&model.draft_target(), Some(ENTRY.id))
-        {
+        let target = model.draft_target();
+        if self.shape.is_some() || !ENTRY.requested_for(&target, Some(ENTRY.id)) {
             return Err(refused(
-                "Nano mixer DFlash2 needs its original Nano safetensors target",
+                "Nano mixer DFlash2 needs an unbound draft and a compatible Nano Preview target",
             ));
         }
-        self.shape = Some(NanoMixer::new(model.source_digest()));
+        let source = model.source();
+        self.shape = Some(match source.source_domain() {
+            NEMOCHONK_RELEASE_SOURCE if target.predicts => NanoMixer::new(model.source_digest()),
+            "gguf-artifact" if !source.is_release() && !target.predicts => {
+                let tensors = source.document().tensors();
+                for name in ["token_embd.weight", "output.weight"] {
+                    if !tensors.iter().any(|t| {
+                        t.name == name
+                            && t.quantization.ggml_type() == 8
+                            && matches!(
+                                t.dimensions.as_slice(),
+                                [3072, 262_144] | [3072, 262_144, 1, 1]
+                            )
+                            && t.byte_len == 262_144 * 3264
+                    }) {
+                        return Err(refused(format!(
+                            "Nano mixer DFlash2 needs the Q8_0 {name} table in the MXFP4 GGUF"
+                        )));
+                    }
+                }
+                NanoMixer::for_gguf(model.source_digest())
+            }
+            _ => {
+                return Err(refused(
+                    "choose the original Nano release or a single named Nano Preview MXFP4 GGUF",
+                ));
+            }
+        });
         Ok(())
     }
 
-    /// Build the plugin snapshot for a verified release.
+    /// Build the plugin snapshot for the verified target.
     ///
     /// # Errors
     /// The draft is unbound, the context is unsupported or the bytes changed.
@@ -194,6 +219,15 @@ mod tests {
         assert_eq!(seal(&load.metadata, &manifest).unwrap(), shape);
         assert!(NanoMixer::seal(&another, &load.metadata, &manifest).is_err());
         assert!(seal(&NanoMixer::new([9; 32]).encode(), &manifest).is_err());
+        let gguf = NanoMixer::for_gguf([5; 32]);
+        assert!(seal(&gguf.encode(), &manifest).is_err());
+        image.shape = Some(gguf);
+        let other = image.load(2048).unwrap();
+        let other_manifest = ExecutionManifest::decode(&other.manifest).unwrap();
+        assert_eq!(other_manifest.profile.version, 2);
+        assert!(seal(&load.metadata, &other_manifest).is_err());
+        assert_eq!(seal(&other.metadata, &other_manifest).unwrap(), gguf);
+        image.shape = Some(shape);
         assert!(seal(&load.metadata[..39], &manifest).is_err());
         let mut bad = manifest.clone();
         bad.tensors[0].chunks[7][3] ^= 1;

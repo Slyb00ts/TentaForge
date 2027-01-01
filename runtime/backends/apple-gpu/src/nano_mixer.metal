@@ -7,8 +7,8 @@
 #include <metal_stdlib>
 using namespace metal;
 
-// Matrix rows and the embeddings remain the producer's BF16 words. Keep
-// activations and all update sums in float, including both delayed filters.
+// The drafter's own matrices remain BF16. Read the two shared vocabulary
+// tables as the target stores them. Keep activations and sums in float.
 inline float4 mixer_wide(packed_ushort4 bits) {
     return as_type<float4>(uint4(ushort4(bits)) << 16);
 }
@@ -21,29 +21,34 @@ inline float mixer_total(float4 t) {
     return (t.x + t.y) + (t.z + t.w);
 }
 
+// Each contiguous block has one binary16 gain and 32 signed bytes. Blocks
+// start on even addresses. Packed loads need no four-byte alignment.
+inline float4 mixer_q8_four(device const ushort *table, uint part) {
+    device const ushort *block = table + (part / 8) * 17;
+    device const packed_char4 *codes = reinterpret_cast<device const packed_char4 *>(block + 1);
+    return float(as_type<half>(*block)) * float4(char4(codes[part % 8]));
+}
+
 // Three independent dimensions. Consecutive groups own distinct output
 // coordinates. All rows use the same lane assignment and reduction order.
 // params = input words, output words, row count, first input row.
 // The five readouts are held by feature, then by row, to avoid a gather.
-kernel void mixer_product(device const packed_ushort4 *weights [[buffer(0)]],
-                          device const packed_float4 *input [[buffer(1)]],
-                          device float *output [[buffer(2)]],
-                          constant uint4 &params [[buffer(3)]],
-                          uint2 group [[threadgroup_position_in_grid]],
-                          uint wave [[simdgroup_index_in_threadgroup]],
-                          uint lane [[thread_index_in_simdgroup]]) {
+template <bool blocked>
+inline void mixer_dot(device const ushort *weights, device const packed_float4 *input,
+                      device float *output, uint4 params, uint2 group, uint wave, uint lane) {
     const uint dest = 4 * group.x + wave;
     const uint start = 4 * group.y;
     const uint active = min(4u, params.z - start);
     const uint width = params.x / 4;
-    device const packed_ushort4 *matrix = weights + dest * width;
     // Keep each accumulator in a register, including the last partial group.
     float4 sums[4] = {};
     for (uint p = lane; p < width; p += 32) {
-        float4 w = mixer_wide(matrix[p]);
+        const uint at_weight = dest * width + p;
+        float4 w = blocked ? mixer_q8_four(weights, at_weight)
+                           : mixer_wide(reinterpret_cast<device const packed_ushort4 *>(weights)[at_weight]);
         uint step = width;
         uint at = (params.w + start) * width + p;
-        if (params.x == 15360) {
+        if (!blocked && params.x == 15360) {
             step = 768;
             at = ((p / step) * params.z + start) * step + p % step;
         }
@@ -61,12 +66,34 @@ kernel void mixer_product(device const packed_ushort4 *weights [[buffer(0)]],
     }
 }
 
+kernel void mixer_product(device const ushort *weights [[buffer(0)]],
+                          device const packed_float4 *input [[buffer(1)]],
+                          device float *output [[buffer(2)]],
+                          constant uint4 &params [[buffer(3)]],
+                          uint2 group [[threadgroup_position_in_grid]],
+                          uint wave [[simdgroup_index_in_threadgroup]],
+                          uint lane [[thread_index_in_simdgroup]]) {
+    mixer_dot<false>(weights, input, output, params, group, wave, lane);
+}
+
+kernel void mixer_q8_product(device const ushort *weights [[buffer(0)]],
+                          device const packed_float4 *input [[buffer(1)]],
+                          device float *output [[buffer(2)]],
+                          constant uint4 &params [[buffer(3)]],
+                          uint2 group [[threadgroup_position_in_grid]],
+                          uint wave [[simdgroup_index_in_threadgroup]],
+                          uint lane [[thread_index_in_simdgroup]]) {
+    mixer_dot<true>(weights, input, output, params, group, wave, lane);
+}
+
 kernel void mixer_embed(device const ushort *table [[buffer(0)]],
-                        device float *state [[buffer(1)]],
-                        constant uint &anchor [[buffer(2)]],
+                        device packed_float4 *state [[buffer(1)]],
+                        constant uint2 &binding [[buffer(2)]],
                         uint2 p [[thread_position_in_grid]]) {
-    const uint token = p.y == 0 ? anchor : 999;
-    state[3072 * p.y + p.x] = mixer_gain(table[token * 3072 + p.x]);
+    const uint token = p.y == 0 ? binding.x : 999;
+    const uint part = token * 768 + p.x;
+    state[768 * p.y + p.x] = binding.y == 8 ? mixer_q8_four(table, part)
+        : mixer_wide(reinterpret_cast<device const packed_ushort4 *>(table)[part]);
 }
 
 kernel void mixer_normalize(device const ushort *gain [[buffer(0)]],

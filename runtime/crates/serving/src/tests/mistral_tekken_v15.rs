@@ -138,13 +138,36 @@ fn mistral_tekken_v15_matches_the_producers_token_ids_from_http() {
 #[test]
 #[ignore = "encodes 31,549,408 input tokens with the original Nano release"]
 fn mistral_tekken_v15_encodes_the_full_http_measurement_series() {
+    check_series(&template(), &release_tokenizer());
+}
+
+/// Read both the template and vocabulary through the same admission path as
+/// the served GGUF. Matching input lengths alone does not establish parity.
+#[test]
+#[ignore = "encodes 31,549,408 input tokens with the Nano MXFP4 GGUF"]
+fn nano_gguf_encodes_the_full_http_measurement_series() {
+    use crate::model::{AdmittedModel, ModelAdmissionBody};
+
+    let mut original = ModelAdmissionBody::prepare();
+    let path = tenta_test_models::path("whole/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf");
+    assert!(AdmittedModel::admit(
+        &mut original,
+        std::path::Path::new(path)
+    ));
+    let model = original.model().expect("an admitted target");
+    let template = ModelDeclaredTemplate::of(model).expect("the declared Nano template");
+    check_series(
+        &template,
+        model.tokenizer().expect("the declared vocabulary"),
+    );
+}
+
+fn check_series(template: &ModelDeclaredTemplate, tokenizer: &tenta_tokenizer::Tokenizer) {
     use sha2::{Digest, Sha256};
     use std::collections::BTreeSet;
 
     let fixture = include_bytes!("../testdata/mistral-tekken-v15-frames.json");
     let frames = read_hf_json(fixture).expect("HTTP request frames");
-    let tokenizer = release_tokenizer();
-    let template = template();
     let mut series = Sha256::new();
     let mut prefixes = BTreeSet::new();
     let mut total = 0;

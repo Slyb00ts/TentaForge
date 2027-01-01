@@ -5560,7 +5560,7 @@ fn drafter_id_mismatch(
     ) && !backend.is_apple_gpu()
     {
         return Some(format!(
-            "--drafter-id {id} needs the Apple GPU and the original Nano safetensors release"
+            "--drafter-id {id} requires the Apple GPU backend. Remove --drafter-id to use the current backend."
         ));
     }
     if !backend::runs_drafter_kind(backend, entry.kind) {
@@ -5574,7 +5574,7 @@ fn drafter_id_mismatch(
     }
     if id == tenta_serving::dflash::NANO_MIXER_DFLASH {
         return Some(format!(
-            "--drafter-id {id} needs the original Nano Preview MXFP4 safetensors, its vocabulary and BF16 tables. Remove --drafter-id or select a matching model."
+            "--drafter-id {id} needs Nano Preview MXFP4 with its original vocabulary. Choose the safetensors release or a named GGUF with Q8_0 vocabulary tables."
         ));
     }
     let matching: Vec<&str> = tenta_serving::dflash::CATALOGUE
@@ -22464,23 +22464,20 @@ fn precision_of(
     {
         resolved.prompt = (prompt, precision::Chooser::Model);
     }
-    if native_nano
-        && arguments.backend.is_apple_gpu()
+    if arguments.backend.is_apple_gpu()
         && arguments.speculation
         && arguments.drafter
         && arguments.command.answers_requests()
-        && matches!(
-            arguments.drafter_id,
-            Some(
-                tenta_serving::dflash::EMBEDDED_NEMOCHONK_MTP
-                    | tenta_serving::dflash::NANO_MIXER_DFLASH
-            )
-        )
-        && resolved.prompt.0 != precision::Prompt::Fp16
     {
-        return Err(
-            "This Nano drafter needs --prompt-precision fp16 on Apple GPU. Remove --drafter-id to use exact prompt products.".into(),
-        );
+        use tenta_serving::dflash::{EMBEDDED_NEMOCHONK_MTP, NANO_MIXER_DFLASH};
+        match (native_nano,arguments.drafter_id) {
+            (true,Some(EMBEDDED_NEMOCHONK_MTP | NANO_MIXER_DFLASH)) if resolved.prompt.0 != precision::Prompt::Fp16 =>
+                return Err("This Nano drafter needs --prompt-precision fp16 on Apple GPU. Remove --drafter-id to use exact prompt products.".into()),
+            (false,Some(NANO_MIXER_DFLASH)) if resolved.prompt.0 != precision::Prompt::Q8 &&
+                backend::nano_prompt(prompt_rows, arguments.backend.as_str(), &classes).is_some() =>
+                return Err("Nano mixer DFlash2 with GGUF needs --prompt-precision q8 on Apple GPU. Remove --drafter-id to use exact prompt products.".into()),
+            _=>{}
+        }
     }
     // Coded decode defaults apply only to GGUF.
     if !native_nano
@@ -24046,6 +24043,43 @@ mod tests {
     }
 
     use super::*;
+
+    /// Exercise the same metadata path as serve, before a GPU lease.
+    #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    #[ignore = "reads the MXFP4 Nano GGUF metadata from the test model catalogue"]
+    fn nano_mixer_uses_the_named_gguf_with_its_own_prompt_plan() {
+        let path = tenta_test_models::path("whole/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf");
+        let model = format!("nano={path}");
+        let mixer = tenta_serving::dflash::NANO_MIXER_DFLASH;
+        let args = |extra: &[&str]| {
+            let words = [
+                "serve",
+                "--no-download",
+                "--no-ui",
+                "--backend",
+                "apple-gpu",
+                "--model",
+                &model,
+                "--drafter",
+                "on",
+                "--drafter-id",
+                mixer,
+            ];
+            parsed_arguments(words.iter().chain(extra.iter()).copied().map(str::to_owned)).unwrap()
+        };
+        let chosen = args(&[]);
+        super::hold_drafter_id_to_the_file(&chosen).expect("the pinned mixer matches this GGUF");
+        super::hold_a_written_drafter_to_the_catalogue(&chosen).expect("named drafter");
+        assert_eq!(super::drafted_model_rows(&chosen), [0]);
+        let (_, start, _) = precision_of(&chosen, &chosen.models).unwrap();
+        assert_eq!(start.resolved.prompt.0, precision::Prompt::Q8);
+        let other = args(&["--prompt-precision", "exact"]);
+        assert!(
+            precision_of(&other, &other.models)
+                .is_err_and(|reason| reason.contains("--prompt-precision q8"))
+        );
+    }
 
     /// Exercise the ordinary argument parser and the device-independent plan
     /// on real metadata. No GPU, network fetch, payload upload or listener.
@@ -36300,11 +36334,13 @@ mod ",
             *byte = u8::from_str_radix(&gguf.vocabularies[0][i * 2..i * 2 + 2], 16).unwrap();
         }
         let mixer = tenta_serving::dflash::NANO_MIXER_DFLASH;
-        assert!(
-            drafter_id_mismatch(mixer, apple, Some(&target))
-                .unwrap()
-                .contains("safetensors")
-        );
+        assert_eq!(drafter_id_mismatch(mixer, apple, Some(&target)), None);
+        let mut anonymous = target.clone();
+        anonymous.lineage.names.clear();
+        assert!(drafter_id_mismatch(mixer, apple, Some(&anonymous)).is_some());
+        let mut different = target.clone();
+        different.vocabulary[0] ^= 1;
+        assert!(drafter_id_mismatch(mixer, apple, Some(&different)).is_some());
         let reason = drafter_id_mismatch(EMBEDDED, apple, Some(&target)).unwrap();
         assert!(
             reason.contains("Nano safetensors") && reason.contains(SIDECAR),

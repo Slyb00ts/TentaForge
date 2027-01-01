@@ -1148,8 +1148,7 @@ impl DrafterEntry {
     #[must_use]
     pub fn requested_for(&self, target: &DraftTarget, choice: Option<&str>) -> bool {
         let mixer = self.id == TLWU_NEMOCHONK_DFLASH.id;
-        if mixer && (choice != Some(self.id) || !target.predicts || self != &TLWU_NEMOCHONK_DFLASH)
-        {
+        if mixer && (choice != Some(self.id) || self != &TLWU_NEMOCHONK_DFLASH) {
             return false;
         }
         let matched = &self.target;
@@ -1179,20 +1178,20 @@ impl DrafterEntry {
             return false;
         }
         if mixer {
-            // ADR-0070 §4. Only the original safetensors release has a
-            // prediction block in this class. It carries no base name.
-            // A conflicting base or release name still excludes it.
+            // ADR-0070 §4. Only the release with its own prediction block can
+            // omit its base name. A GGUF must positively identify the target.
             let lineage = &target.lineage;
-            return lineage
-                .base_models
-                .iter()
-                .chain(&lineage.names)
-                .all(|name| {
-                    matched
-                        .lineages
-                        .iter()
-                        .any(|known| known.eq_ignore_ascii_case(name))
-                });
+            return (target.predicts || lineage.names_one_of(matched.lineages))
+                && lineage
+                    .base_models
+                    .iter()
+                    .chain(&lineage.names)
+                    .all(|name| {
+                        matched
+                            .lineages
+                            .iter()
+                            .any(|known| known.eq_ignore_ascii_case(name))
+                    });
         }
         target.lineage.names_one_of(matched.lineages)
     }
@@ -2190,11 +2189,19 @@ mod drafter_tests {
             .push(NEMOCHONK_NANO.lineages[1].to_owned());
         assert!(explicit(&named));
         assert!(!entry.drafts_for(&named));
+        let mut gguf = target.clone();
+        gguf.predicts = false;
+        assert!(!explicit(&gguf));
+        gguf.lineage = named.lineage.clone();
+        let automatic = ids(&gguf);
+        assert!(automatic.contains(&SERVING_NEMOCHONK_MTP));
+        assert!(!automatic.contains(&entry.id));
+        assert!(explicit(&gguf));
+        assert!(!entry.requested_for(&gguf, None));
         let mut forged = *entry;
         forged.files = &[];
         assert!(!forged.requested_for(&target, Some(entry.id)));
         for edit in [
-            |t: &mut DraftTarget| t.predicts = false,
             |t: &mut DraftTarget| t.architecture = "other".to_owned(),
             |t: &mut DraftTarget| t.vocabulary[31] ^= 1,
             |t: &mut DraftTarget| t.class.bulk = Encoding::Iq2Xxs,
@@ -2203,9 +2210,10 @@ mod drafter_tests {
             |t: &mut DraftTarget| t.lineage.base_models.push("other".to_owned()),
             |t: &mut DraftTarget| t.lineage.names.push("other".to_owned()),
         ] {
-            let mut other = named.clone();
-            edit(&mut other);
-            assert!(!explicit(&other));
+            for mut other in [named.clone(), gguf.clone()] {
+                edit(&mut other);
+                assert!(!explicit(&other));
+            }
         }
     }
 

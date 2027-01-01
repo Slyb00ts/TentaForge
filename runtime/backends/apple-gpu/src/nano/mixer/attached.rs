@@ -4,7 +4,7 @@
 // Example: engine.attach_mixer((device, target), (shared, span))?;
 // =============================================================================
 
-use super::{FEATURES, HIDDEN, MixerDraft, MixerRows, MixerVocabulary, VOCABULARY};
+use super::{FEATURES, HIDDEN, MixerDraft, MixerRows, MixerVocabulary, MixerWords, VOCABULARY};
 use crate::device::{MetalBuffer, MetalDevice};
 use crate::nano::{NanoEngine, on_device::most_rows, plan::NanoPlace, turns::RowKind};
 use crate::platform::PlatformBuffer;
@@ -16,6 +16,7 @@ pub(in crate::nano) struct Attachment {
     arena: Arc<StreamArena<PlatformBuffer>>,
     embedding: NanoPlace,
     output: NanoPlace,
+    words: MixerWords,
     // The host can run any number of decode calls during a suspended prompt.
     prompt: Vec<MetalBuffer>,
     decode: Vec<MetalBuffer>,
@@ -58,6 +59,7 @@ impl Attachment {
             return Ok(Vec::new());
         }
         let tables = MixerVocabulary {
+            words: self.words,
             embedding: self.embedding.view(target)?,
             output: self.output.view(target)?,
         };
@@ -109,14 +111,23 @@ impl NanoEngine {
         }
         let embedding = self.embedding.place();
         let output = self.parts.plan.output;
+        let words = match (embedding.code, output.code) {
+            (30, 30) => MixerWords::Bf16,
+            (8, 8) => MixerWords::Q8,
+            _ => {
+                return Err(AppleRefusal::NotComputed(
+                    "the Nano mixer needs a matching BF16 or Q8_0 vocabulary pair".into(),
+                ));
+            }
+        };
         for place in [embedding, output] {
-            if place.code != 30
+            if !place.at.is_multiple_of(2)
                 || place.width != HIDDEN
                 || place.rows != VOCABULARY
-                || place.stride != 2 * HIDDEN
+                || place.stride != words.stride()
             {
                 return Err(AppleRefusal::NotComputed(
-                    "the Nano mixer needs the original BF16 embedding and output table".into(),
+                    "the Nano mixer needs the original 262144 by 3072 vocabulary tables".into(),
                 ));
             }
             place.view(target)?;
@@ -138,6 +149,7 @@ impl NanoEngine {
             arena: Arc::clone(arena),
             embedding,
             output,
+            words,
             prompt: taps(RowKind::Prompt)?,
             decode: taps(RowKind::Decode)?,
             mixer: MixerDraft::new(device, self.seats.len(), base)?,

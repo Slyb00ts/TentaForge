@@ -40,7 +40,6 @@ pub(super) const JOINED_READOUTS: [usize; 1 + PAST.div_ceil(PROMPT_ROWS)] =
 // The last PAST committed positions must survive rejecting a full verification pass.
 const HISTORY: usize = PAST + WAITING_ROWS;
 const PICKS: usize = 32;
-const TABLE_BYTES: usize = 2 * VOCABULARY * HIDDEN;
 
 const TIME: usize = 0;
 const PROJECTED: usize = 1;
@@ -231,6 +230,7 @@ impl<'a> Launch<'a> {
 
 struct Kernels {
     product: MetalPipeline,
+    q8_product: MetalPipeline,
     embed: MetalPipeline,
     normalize: MetalPipeline,
     turn: MetalPipeline,
@@ -256,6 +256,7 @@ impl Kernels {
         };
         Ok(Self {
             product: make("mixer_product", 128)?,
+            q8_product: make("mixer_q8_product", 128)?,
             embed: make("mixer_embed", 256)?,
             normalize: make("mixer_normalize", 32)?,
             turn: make("mixer_turn", 32)?,
@@ -415,11 +416,11 @@ impl<'a> Pass<'a> {
     ) -> Result<(), MetalError> {
         Launch::new(&[], STATE)
             .table(tables.embedding)
-            .parameters(&[anchor as usize])?
+            .parameters(&[anchor as usize, tables.words.code() as usize])?
             .send(
                 &mut self.batch,
                 &self.kernels.embed,
-                [HIDDEN / 256, self.rows],
+                [HIDDEN / 4 / 256, self.rows],
                 256,
             )?;
         for index in 0..DEPTH {
@@ -427,16 +428,25 @@ impl<'a> Pass<'a> {
         }
         self.normalize(NORM, STATE, NORMAL)?;
         let masks = self.rows - 1;
-        for (table, outputs, slot) in [
-            (FACTOR.view(self.image)?, CODE_WIDTH, FACTORS),
-            (tables.output, VOCABULARY, SCORES),
+        let projection = match tables.words {
+            MixerWords::Bf16 => &self.kernels.product,
+            MixerWords::Q8 => &self.kernels.q8_product,
+        };
+        for (table, outputs, slot, kernel) in [
+            (
+                FACTOR.view(self.image)?,
+                CODE_WIDTH,
+                FACTORS,
+                &self.kernels.product,
+            ),
+            (tables.output, VOCABULARY, SCORES, projection),
         ] {
             Launch::new(&[NORMAL], slot)
                 .table(table)
                 .parameters(&[HIDDEN, outputs, masks, 1])?
                 .send(
                     &mut self.batch,
-                    &self.kernels.product,
+                    kernel,
                     [outputs / 4, masks.div_ceil(4)],
                     128,
                 )?;
@@ -472,10 +482,35 @@ pub(super) struct MixerRows {
     pub(super) count: usize,
 }
 
+// These words belong to the target. Neither format changes the draft's
+// own projection, filters, codebooks or arithmetic.
 #[derive(Clone, Copy)]
-pub(super) struct MixerVocabulary<'a> {
-    pub(super) embedding: MetalView<'a>,
-    pub(super) output: MetalView<'a>,
+enum MixerWords {
+    Bf16,
+    Q8,
+}
+
+impl MixerWords {
+    const fn code(self) -> u32 {
+        match self {
+            Self::Bf16 => 30,
+            Self::Q8 => 8,
+        }
+    }
+
+    const fn stride(self) -> usize {
+        match self {
+            Self::Bf16 => HIDDEN * 2,
+            Self::Q8 => HIDDEN / 32 * 34,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct MixerVocabulary<'a> {
+    words: MixerWords,
+    embedding: MetalView<'a>,
+    output: MetalView<'a>,
 }
 
 pub(super) struct MixerDraft {
@@ -640,7 +675,7 @@ impl MixerDraft {
         result
     }
 
-    pub(super) fn propose(
+    fn propose(
         &mut self,
         device: &MetalDevice,
         image: &MetalBuffer,
@@ -656,8 +691,8 @@ impl MixerDraft {
         if !self.ready(seat, position)
             || !(1..=MASKS).contains(&count)
             || token as usize >= VOCABULARY
-            || tables.embedding.byte_len() != TABLE_BYTES
-            || tables.output.byte_len() != TABLE_BYTES
+            || tables.embedding.byte_len() != tables.words.stride() * VOCABULARY
+            || tables.output.byte_len() != tables.words.stride() * VOCABULARY
         {
             return Err(refuse(
                 "cannot draft from this anchor, context or pair of target matrices",

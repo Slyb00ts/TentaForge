@@ -725,7 +725,7 @@ fn attach_mixer(stepping: &mut Stepping, directory: &std::path::Path, window: u6
         let mut body = tenta_serving::model::ModelAdmissionBody::prepare();
         assert!(AdmittedModel::admit(&mut body, directory));
         let original = body.model().expect("the original target");
-        image.bind(original).expect("a native release");
+        image.bind(original).expect("one compatible target");
         assert!(image.bind(original).is_err());
     }
     let load = image.load(window).expect("a bound draft");
@@ -736,11 +736,17 @@ fn attach_mixer(stepping: &mut Stepping, directory: &std::path::Path, window: u6
     drop(image);
 }
 
-fn joined_mixer(directory: &std::path::Path) {
+fn joined_mixer(directory: &std::path::Path, source: crate::nano_price::NanoSource) {
     use super::nemochonk_group31::{open_on_half_units_in, records};
     use super::nemochonk_runs::by_runs;
     let window = WINDOW + 2_048;
-    let mut stepping = open_on_half_units_in(directory, (window, 6 << 30));
+    let room = (window, 6 << 30);
+    let mut stepping = match source {
+        crate::nano_price::NanoSource::Release => open_on_half_units_in(directory, room),
+        crate::nano_price::NanoSource::Gguf => {
+            super::nemochonk_group31::open_on_units_in(directory, DecodeRows::Codes, room)
+        }
+    };
     attach_mixer(&mut stepping, directory, window);
     // Include output positions in the reservation even at an extent boundary.
     for slot in 0..=2 {
@@ -803,17 +809,26 @@ fn joined_mixer(directory: &std::path::Path) {
     executor::reset();
 }
 
-// The FP64 control in nano_tlwu_target.py follows the producer's layer numbers.
+// The FP64 controls in nano_tlwu_target.py and nano_tlwu_gguf.py use the same taps.
 // Check the two ends of the pass against every tap. Even at 2% for Metal's
 // reduced precision, a permutation must fail before considering draft tokens.
-fn check_mixer_inputs(stepping: &mut Stepping) {
-    let expected = [
-        [26.279_835, 33.486_359],
-        [22.353_664, 34.106_131],
-        [24.327_947, 30.271_072],
-        [17.845_687, 35.916_571],
-        [168.787_981, 117.253_308],
-    ];
+fn check_mixer_inputs(stepping: &mut Stepping, source: crate::nano_price::NanoSource) {
+    let expected = match source {
+        crate::nano_price::NanoSource::Release => [
+            [26.279_835, 33.486_359],
+            [22.353_664, 34.106_131],
+            [24.327_947, 30.271_072],
+            [17.845_687, 35.916_571],
+            [168.787_981, 117.253_308],
+        ],
+        crate::nano_price::NanoSource::Gguf => [
+            [26.280_288, 33.477_752],
+            [22.363_466, 34.096_049],
+            [24.341_775, 30.266_028],
+            [17.835_516, 35.899_105],
+            [168.748_358, 117.410_698],
+        ],
+    };
     let got = with_nano(stepping, |engine| engine.mixer_prompt_norms(GREETING.len()));
     eprintln!("mixer prompt endpoint norms {got:?}");
     for (i, pair) in got.iter().enumerate() {
@@ -834,14 +849,19 @@ fn check_mixer_inputs(stepping: &mut Stepping) {
 /// Exercise the same upload, target, speculative verification, and commit path
 /// as the service. In particular, changing the cut must preserve *proposals*,
 /// not just target tokens after verification.
-pub(super) fn with_mixer(directory: &std::path::Path) {
+pub(super) fn with_mixer(directory: &std::path::Path, source: crate::nano_price::NanoSource) {
     const COUNT: usize = 32;
     let _plugin = executor::plugin_lock();
     let _device = DEVICE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     executor::reset();
-    let mut stepping = super::nemochonk_group31::open_on_half_units(directory, WINDOW);
+    let mut stepping = match source {
+        crate::nano_price::NanoSource::Release => {
+            super::nemochonk_group31::open_on_half_units(directory, WINDOW)
+        }
+        crate::nano_price::NanoSource::Gguf => open_on_units(directory, DecodeRows::Codes, WINDOW),
+    };
     attach_mixer(&mut stepping, directory, WINDOW);
     let prompts = [GREETING.to_vec(), PROMPT.to_vec(), extended(2_100)];
     let plain = prompts
@@ -854,11 +874,15 @@ pub(super) fn with_mixer(directory: &std::path::Path) {
             let seed = pick(&row);
             assert_eq!(seed, wanted[0]);
             if tokens.as_slice() == GREETING && cut == CHUNK {
-                check_mixer_inputs(&mut stepping);
+                check_mixer_inputs(&mut stepping, source);
             }
             let ids = drafted(&mut stepping, 0, seed, DEPTH);
             if tokens.as_slice() == GREETING {
-                assert_eq!(ids.as_slice(), [1_073, 2_731, 14_852, 1_376, 3_236]);
+                let expected = match source {
+                    crate::nano_price::NanoSource::Release => [1_073, 2_731, 14_852, 1_376, 3_236],
+                    crate::nano_price::NanoSource::Gguf => [1_073, 2_731, 14_852, 1_376, 3_236],
+                };
+                assert_eq!(ids.as_slice(), expected);
             }
             eprintln!(
                 "mixer prompt={} cut={cut} token={seed} draft={ids:?} target={:?}",
@@ -947,7 +971,7 @@ pub(super) fn with_mixer(directory: &std::path::Path) {
     forget(&mut stepping, 1);
     drop(stepping);
     executor::reset();
-    joined_mixer(directory);
+    joined_mixer(directory, source);
 }
 
 fn with_head(

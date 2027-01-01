@@ -16380,7 +16380,19 @@ fn nemochonk_nano_release_fp16_prompt_has_one_rows_bits() {
 #[test]
 #[ignore = "opens the Metal device and the original Nano safetensors with the BF16 tlwu draft; run alone"]
 fn nemochonk_nano_release_mixer_preserves_answers_and_shared_prefixes() {
-    nemochonk_drafts::with_mixer(&nemochonk_release::directory());
+    nemochonk_drafts::with_mixer(
+        &nemochonk_release::directory(),
+        crate::nano_price::NanoSource::Release,
+    );
+}
+
+#[test]
+#[ignore = "opens the Metal device and Nano MXFP4 GGUF with the BF16 tlwu draft; run alone"]
+fn nemochonk_nano_gguf_mixer_preserves_answers_and_shared_prefixes() {
+    nemochonk_drafts::with_mixer(
+        &nemochonk_group31::model(&nemochonk_group31::MXFP4),
+        crate::nano_price::NanoSource::Gguf,
+    );
 }
 
 #[test]

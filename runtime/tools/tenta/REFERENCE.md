@@ -211,11 +211,13 @@ with the default FP16 prompt plan. No download is needed.
 Leave the ID unset to run without this head. An ID alone lets automatic
 placement skip a drafter to leave room for more users.
 
-For the separate BF16 DFlash2 draft on that release, use
-`--drafter on --drafter-id tlwu-nemochonk-nano-dflash2`. This selects
-`tlwu/NemoChonk-Nano-95B-A7B-DFlash2` and needs the FP16 prompt plan.
-The automatic choice stays unchanged. Use `--no-download` with a
-populated drafter cache for offline operation.
+To use the separate BF16 draft `tlwu/NemoChonk-Nano-95B-A7B-DFlash2`
+on Apple GPU, add `--drafter on --drafter-id tlwu-nemochonk-nano-dflash2`.
+Choose the original Nano Preview MXFP4 safetensors directory (FP16 prompts)
+or its named, single-file MXFP4 GGUF (Q8_0 vocabulary tables, q8 prompts).
+Leave prompt precision at its default. For offline use, populate the
+drafter cache first and add `--no-download`. Automatic selection skips
+this draft.
 
 ## Prefix cache
 

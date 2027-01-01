@@ -976,7 +976,7 @@ pub(crate) fn admit_drafter_manifest(
         tenta_execution_artifact::dspine_profile()
             .map_err(|error| AppleRefusal::ModelManifest(error.to_string()))?
     } else if declared == tenta_execution_artifact::NanoMixer::NAME {
-        tenta_execution_artifact::NanoMixer::profile()
+        tenta_execution_artifact::NanoMixer::profile(snapshot.profile.version)
             .map_err(|error| AppleRefusal::ModelManifest(error.to_string()))?
     } else if declared == tenta_execution_artifact::NANO_MTP_PROFILE_NAME {
         tenta_execution_artifact::nano_mtp_profile_version(snapshot.profile.version)

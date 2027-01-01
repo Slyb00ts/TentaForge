@@ -9,6 +9,8 @@ use crate::device_tests::open;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
+const TABLE_BYTES: usize = MixerWords::Bf16.stride() * VOCABULARY;
+
 fn target(device: &MetalDevice, shard: usize, start: u64, expected: &str) -> MetalBuffer {
     use sha2::{Digest, Sha256};
     let root = Path::new(tenta_test_models::path("whole/release"));
@@ -95,6 +97,7 @@ fn an_original_mixer_proposal_and_every_shorter_verify_prefix() {
     }
     let (source, embedding, output) = original(device);
     let tables = MixerVocabulary {
+        words: MixerWords::Bf16,
         embedding: MetalView::new(&embedding, 0, TABLE_BYTES).unwrap(),
         output: MetalView::new(&output, 0, TABLE_BYTES).unwrap(),
     };
@@ -340,6 +343,7 @@ fn mixer_reads_the_same_bits_at_each_cut() {
     let device = &opened.device;
     let (source, embedding, output) = original(device);
     let tables = MixerVocabulary {
+        words: MixerWords::Bf16,
         embedding: MetalView::new(&embedding, 0, TABLE_BYTES).unwrap(),
         output: MetalView::new(&output, 0, TABLE_BYTES).unwrap(),
     };
@@ -455,6 +459,121 @@ fn mixer_reads_the_same_bits_at_each_cut() {
         println!(
             "mixer_timing stage=vocabulary rows={masks} sha={} ms={projection:?}",
             seal(&vocabulary[..masks * VOCABULARY * 4])
+        );
+    }
+}
+
+#[test]
+#[ignore = "Apple GPU: original Q8_0 embedding and vocabulary blocks"]
+fn mixer_reads_each_signed_vocabulary_code_including_the_partial_mask_group() {
+    // All products and their sums are exact multiples of 1/2 below 2^23.
+    // The mask (999) is the last row. Odd blocks start two bytes off a
+    // four-byte boundary. The first input row must never enter a score.
+    const WORDS: usize = 1000;
+    let Some(opened) = open() else { return };
+    let device = &opened.device;
+    let kernels = Kernels::new(device).unwrap();
+    let bytes = WORDS * MixerWords::Q8.stride();
+    let mut weights = device.allocate(bytes).unwrap();
+    let code = |i: usize| (i * 97 + (i / 32) * 29 + i / HIDDEN * 11) as u8;
+    let gain = |i: usize| {
+        if i.is_multiple_of(3) {
+            (0xb800u16, -0.5f32)
+        } else {
+            (0x3c00u16, 1.0f32)
+        }
+    };
+    for (b, block) in weights
+        .as_bytes_mut()
+        .as_chunks_mut::<34>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
+        let (scale, chars) = block.split_at_mut(2);
+        scale.copy_from_slice(&gain(b).0.to_le_bytes());
+        for (i, v) in chars.iter_mut().enumerate() {
+            *v = code(32 * b + i);
+        }
+    }
+    let value = |id: usize, i: usize| {
+        f32::from(code(id * HIDDEN + i) as i8) * gain((id * HIDDEN + i) / 32).1
+    };
+    let view = MetalView::new(&weights, 0, bytes).unwrap();
+    let active = |r: usize, i: usize| ((i * 11 + r * 13 + r * i) % 9) as f32 - 4.0;
+    let mut room = vec![
+        device.allocate(ROWS * HIDDEN * 4).unwrap(),
+        device.allocate(ROWS * HIDDEN * 4).unwrap(),
+        device.allocate(ROWS * WORDS * 4).unwrap(),
+    ];
+    for (n, word) in room[0]
+        .as_bytes_mut()
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
+        let x = if n < HIDDEN {
+            f32::NAN
+        } else {
+            active(n / HIDDEN, n % HIDDEN)
+        };
+        word.copy_from_slice(&x.to_le_bytes());
+    }
+    for count in [1usize, 2, 3, 4, 5, MASKS] {
+        room[1].as_bytes_mut().fill(0xff);
+        room[2].as_bytes_mut().fill(0xff);
+        let mut batch = device.batch(&mut room).unwrap();
+        Launch::new(&[], 1)
+            .table(view)
+            .parameters(&[321, 8])
+            .unwrap()
+            .send(
+                &mut batch,
+                &kernels.embed,
+                [HIDDEN / 4 / 256, count + 1],
+                256,
+            )
+            .unwrap();
+        Launch::new(&[0], 2)
+            .table(view)
+            .parameters(&[HIDDEN, WORDS, count, 1])
+            .unwrap()
+            .send(
+                &mut batch,
+                &kernels.q8_product,
+                [WORDS / 4, count.div_ceil(4)],
+                128,
+            )
+            .unwrap();
+        batch.finish().unwrap();
+        for row in 0..=count {
+            let id = if row == 0 { 321 } else { 999 };
+            for col in 0..HIDDEN {
+                assert_eq!(lane(room[1].as_bytes(), row * HIDDEN + col), value(id, col));
+            }
+        }
+        for row in 0..count {
+            for id in 0..WORDS {
+                let score = (0..HIDDEN)
+                    .map(|i| active(row + 1, i) * value(id, i))
+                    .sum::<f32>();
+                assert_eq!(
+                    lane(room[2].as_bytes(), row * WORDS + id),
+                    score,
+                    "{count} masks, row {row}, token {id}"
+                );
+            }
+        }
+        assert!(
+            room[1].as_bytes()[4 * (count + 1) * HIDDEN..]
+                .iter()
+                .all(|&b| b == 0xff)
+        );
+        assert!(
+            room[2].as_bytes()[4 * count * WORDS..]
+                .iter()
+                .all(|&b| b == 0xff)
         );
     }
 }
