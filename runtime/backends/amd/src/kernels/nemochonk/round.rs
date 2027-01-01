@@ -17,8 +17,8 @@
 //! reads another row. **A step that breaks off** has moved its seats by different layers, so the caller fences the target.
 
 use super::decode::{
-    BANKS, QUEUES, SCRIPTS, SIGNALS, StepBench, StepForm, StepHost, StepPlanes, StepProducts,
-    WrittenStep, constants,
+    BANKS, FAULT_LINE, QUEUES, SCRIPTS, SIGNALS, StepBench, StepForm, StepHost, StepPlanes,
+    StepProducts, WrittenStep, constants,
 };
 use super::drafts::head_bytes;
 use super::pick::{self, PickRows};
@@ -50,7 +50,7 @@ use tenta_tensor_parallel::partition::slice_positions;
 
 /// A bound on the host memory of the scripts, for each card. The load refuses a step that takes more than its part.
 pub(super) const PLAN_BYTES: u64 = (SCRIPTS * QUEUES) as u64 * SCRIPT_BYTES;
-const SCRIPT_BYTES: u64 = 1 << 19;
+pub(super) const SCRIPT_BYTES: u64 = 1 << 19;
 
 /// The most rows of a round that are asked for their vocabulary rows.
 pub(super) const WHOLE_ROWS: usize = MOST_STEP_SEATS;
@@ -170,20 +170,24 @@ pub(super) struct StepSources<'a> {
 #[derive(Clone, Copy)]
 struct Left {
     faults: [usize; BANKS],
+    /// Those of the routes of exact steps of several rows ([`StepHost::routed`]).
+    routed: Option<[usize; BANKS]>,
     logits: [usize; BANKS],
     bytes: u64,
 }
 
 impl Left {
-    fn of(coded: bool) -> Self {
+    fn of(products: StepProducts) -> Self {
         let mut shelf = Shelf(0);
-        let rows = StepPlanes::most(coded);
+        let rows = products.rows();
+        let several = matches!(products, StepProducts::Several { .. });
         let faults = [0; BANKS].map(|_| shelf.take(rows * 4) as usize);
         let whole = rows.min(WHOLE_ROWS) * NANO.vocabulary * 4;
         let logits = [0; BANKS].map(|_| shelf.take(whole) as usize);
         Self {
             faults,
             logits,
+            routed: several.then(|| [0; BANKS].map(|_| shelf.take(rows * FAULT_LINE) as usize)),
             bytes: shelf.0,
         }
     }
@@ -203,7 +207,7 @@ pub(super) fn round_bytes(
     let cards = heads.iter().enumerate().map(|(rank, heads)| {
         StepPlanes::at(Room::default(), (rank, count), heads, window, products).bytes
     });
-    let host = mapped_bytes(Left::of(products.coded()).bytes)? + mapped_bytes(PICKED_BYTES)?;
+    let host = mapped_bytes(Left::of(products).bytes)? + mapped_bytes(PICKED_BYTES)?;
     let signals = mapped_bytes(Signals::bytes(SIGNALS + 1 + sample::SIGNALS))?;
     Ok((cards.collect(), BANKS as u64 * signals + host))
 }
@@ -256,7 +260,7 @@ impl StepRoom {
             ));
             cards.push(card);
         }
-        let left = Left::of(products.coded());
+        let left = Left::of(products);
         let host = runners[0].allocate(left.bytes)?;
         // One more says that the picks are there.
         let signals = (0..BANKS)
@@ -282,6 +286,7 @@ impl StepRoom {
     fn host(&self, bank: usize) -> StepHost {
         StepHost {
             fault: self.host.buffer.va() + self.left.faults[bank] as u64,
+            routed: { self.left.routed }.map(|first| self.host.buffer.va() + first[bank] as u64),
             page: self.picks.page_va(bank),
             before: self.picks.page_va(another(bank)),
         }
@@ -419,31 +424,35 @@ impl Rounds {
             built: Default::default(),
         };
         // A file the steps cannot take is refused here and not inside an answer.
-        for (rows, coded) in [(1, false), (1, true), (MOST_STEP_ROWS, true)] {
+        let products = rounds.room.products;
+        for rows in [1, products.rows()] {
             for chosen in [None, choice.map(|choice| choice.seen_by(WINDOW))] {
-                if coded == rounds.room.products.coded() {
-                    let kind = StepForm {
-                        bank: 0,
-                        rows,
-                        chosen,
-                        coded,
-                        peaks: false,
-                        unsure: None,
-                    };
-                    let slot = rounds.scripted(kind, bound)?;
-                    let kept = rounds.kept[slot].iter().flat_map(|kept| &kept.scripts);
-                    if { kept }.any(|script| script.bytes() > SCRIPT_BYTES) {
-                        return Err(refused("the packets of a step pass their price"));
-                    }
+                let kind = StepForm {
+                    bank: 0,
+                    rows,
+                    chosen,
+                    coded: products.coded(),
+                    peaks: false,
+                    unsure: None,
+                };
+                let slot = rounds.scripted(kind, bound)?;
+                let kept = rounds.kept[slot].iter().flat_map(|kept| &kept.scripts);
+                if { kept }.any(|script| script.bytes() > SCRIPT_BYTES) {
+                    return Err(refused("the packets of a step pass their price"));
                 }
             }
         }
         Ok(rounds)
     }
 
-    /// Whether steps may read codes, and the most rows of one.
+    /// The most rows of a step that reads codes, or of an exact one.
     pub(super) fn most(&self, coded: bool) -> usize {
-        StepPlanes::most(coded && self.room.products.coded())
+        let products = self.room.products;
+        if coded == products.coded() {
+            products.rows()
+        } else {
+            1
+        }
     }
 
     /// The place of the scripts of a kind, which are built where no place has them.
@@ -1009,6 +1018,10 @@ impl Rounds {
         let clear = vec![0; rows.len() * 4];
         let fault = self.room.left.faults[kind.bank];
         self.room.host.buffer.write(fault, &clear)?;
+        if let Some(routed) = self.room.left.routed {
+            let clear = vec![0; rows.len() * FAULT_LINE];
+            self.room.host.buffer.write(routed[kind.bank], &clear)?;
+        }
         self.room.signals[kind.bank].raise()
     }
 
@@ -1031,7 +1044,11 @@ impl Rounds {
             // The vocabulary rows lie beside each other, also those of rows that met no number.
             let place = left.logits[bank] + whole * NANO.vocabulary * 4;
             whole += usize::from(matches!(ask, StepAsk::Row));
-            if host.read_u32_volatile(left.faults[bank] + row * 4)? != 0 {
+            let routed = match left.routed {
+                Some(first) => host.read_u32_volatile(first[bank] + row * FAULT_LINE)?,
+                None => 0,
+            };
+            if host.read_u32_volatile(left.faults[bank] + row * 4)? | routed != 0 {
                 return Ok(StepAnswer::NoNumber);
             }
             Ok(match ask {
@@ -1077,7 +1094,7 @@ impl Rounds {
     }
 }
 
-const _: () = assert!(StepPlanes::most(true) <= CHAIN_ROWS && BANKS == SELECTION_PAGES);
+const _: () = assert!(MOST_STEP_ROWS <= CHAIN_ROWS && BANKS == SELECTION_PAGES);
 const _: () = assert!(NANO.vocabulary <= SAMPLED_PICK_MOST_ELEMENTS);
 
 #[cfg(test)]

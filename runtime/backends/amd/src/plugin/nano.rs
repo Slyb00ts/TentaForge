@@ -730,7 +730,7 @@ impl NanoResidentPair {
         self.target.codes_prompt()
     }
 
-    /// Whether steps run on INT16 activations, several seats in one round. The exact products take one seat a round.
+    /// Whether steps run on INT16 activations.
     pub(crate) fn codes_steps(&self) -> bool {
         self.target.codes_steps()
     }

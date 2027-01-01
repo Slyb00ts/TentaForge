@@ -21,8 +21,8 @@
 //! **The products.** A coded step reads its rows as 16-bit codes on the integer matrix unit
 //! ([`super::matrix::CodeWidth::Int16`]). The products a prompt block keeps in FP32 stay so: the strengths, the exponents, the router, and
 //! the index's weights and its keys where a file has them in 16 bits. So does every matrix the file stores in BF16, whose
-//! product over any rows has the bits of the lone row's ([`StepProducts::Mixed`]). An exact step is one row, and every
-//! product of it is the lone row's own FP32 one ([`super::plan::lone_product`]).
+//! product over any rows has the bits of the lone row's ([`StepProducts::Mixed`]). Every product of an exact step is the lone
+//! row's own FP32 one ([`super::plan::lone_product`]), or has its bits ([`StepProducts::Several`]).
 //!
 //! **The first card** holds the streams. It routes the rows, folds and reduces them, and widens the experts' sums. **Each
 //! card** steps its own heads, attends to its own positions and runs its own experts, and the second one takes a half of the
@@ -59,8 +59,9 @@ use super::sparse::{
     turned,
 };
 use super::step::{
-    GatheredRecords, MOST_STEP_ROWS, RECORDS_BYTES, RoutedLists, SLOTS_BYTES, StepDelta,
-    StepGather, StepMix, StepNorm, StepRates, StepRoute, StepStore, embedded, gathered, ordered,
+    GatheredRecords, MOST_STEP_ROWS, MOST_STEP_SEATS, RECORDS_BYTES, RoutedLists, SLOTS_BYTES,
+    StepDelta, StepGather, StepMix, StepNorm, StepRates, StepRoute, StepStore, embedded, gathered,
+    ordered,
 };
 use super::tables::{CardTables, VisitPlace, table_bytes};
 use super::target::{
@@ -97,16 +98,26 @@ const TILES: usize = MOST_STEP_ROWS.div_ceil(TILE_ROWS);
 /// FP32 activations of an exact step: ten experts and the shared pair. A dense pair uses the same words alone.
 const HIDDEN: usize = (GATES + 1) * PAIR_WORDS;
 const _: () = assert!(NANO.feed_forward <= HIDDEN);
-/// The matrices of a lone row's list of experts: ten ups, then ten downs.
+/// The matrices of a row's list of experts: ten ups, then ten downs.
 const LISTED: usize = 2 * GATES;
+/// The bytes of a cache line, and so from the fault word of one row's route to the next one's.
+pub(super) const FAULT_LINE: usize = 64;
+/// How many rows apart two routes write to no common line, wherever the plane of the ten words a row starts.
+const ROUTES_APART: usize = (GATES * 4 - 4 + FAULT_LINE).div_ceil(GATES * 4);
+/// The most rows of an exact step.
+pub(super) const EXACT_ROWS: usize = MOST_STEP_SEATS;
 /// Which of a recurrent layer's projections has the strengths.
 const STRENGTHS: usize = 3;
 /// The products of one script, each as often as it takes to hold its rows, and the bytes of its records. The FP32 tiles lie
 /// behind them ([`StepProducts::sheet`]).
 const PARTS: usize = 1024 * MOST_STEP_ROWS.div_ceil(WIDTH.record_rows());
 const PART_BYTES: usize = PARTS * PART_WORDS * 4;
-/// The FP32 tiles of a script of [`StepProducts::Mixed`]: at most sixteen runs of matrices a layer, and the readout.
-const MIXED_TILES: usize = (16 * NANO.layers + 1) * TILES;
+/// The FP32 tiles of a script whose BF16 matrices take so many token tiles each: at most sixteen runs of matrices a layer, and
+/// the readout.
+const fn whole_tiles(tiles: usize) -> usize {
+    let most = (16 * NANO.layers + 1) * tiles;
+    if most > TILE_LIMIT { most } else { TILE_LIMIT }
+}
 /// The scripts whose records a card keeps.
 pub(super) const SCRIPTS: usize = 16;
 
@@ -119,6 +130,8 @@ pub(super) const BANKS: usize = 2;
 pub(super) enum StepProducts {
     /// Every matrix in FP32, a row at a time.
     Exact,
+    /// Every matrix in FP32, for up to so many rows at once. Each row has the bits of an exact step of its own.
+    Several { rows: usize },
     /// Every matrix that has a program over 16-bit codes reads its rows so.
     Codes,
     /// The same, and the matrices stored in BF16 are multiplied in FP32, with the bits of an exact step.
@@ -126,20 +139,43 @@ pub(super) enum StepProducts {
 }
 
 impl StepProducts {
-    /// Whether some products read codes, and several rows make a step.
+    /// Those of the exact steps of a load with so many seats: a row for each of them, [`EXACT_ROWS`] at the most.
+    pub(super) fn exact(seats: usize) -> Self {
+        match seats.min(EXACT_ROWS) {
+            0 | 1 => Self::Exact,
+            rows => Self::Several { rows },
+        }
+    }
+    /// Whether some products read codes.
     pub(super) const fn coded(self) -> bool {
-        !matches!(self, Self::Exact)
+        matches!(self, Self::Codes | Self::Mixed)
+    }
+    /// The most rows of a step.
+    pub(super) const fn rows(self) -> usize {
+        match self {
+            Self::Exact => 1,
+            Self::Several { rows } => rows,
+            Self::Codes | Self::Mixed => MOST_STEP_ROWS,
+        }
+    }
+    /// The bytes of the records of the products over codes in one script.
+    const fn part_bytes(self) -> usize {
+        match self {
+            Self::Several { .. } => 0,
+            _ => PART_BYTES,
+        }
     }
     /// The FP32 tiles of one script.
     const fn sheet(self) -> usize {
         match self {
-            Self::Mixed if MIXED_TILES > TILE_LIMIT => MIXED_TILES,
-            _ => TILE_LIMIT,
+            Self::Several { rows } => whole_tiles(rows.div_ceil(TILE_ROWS)),
+            Self::Mixed => whole_tiles(TILES),
+            Self::Exact | Self::Codes => TILE_LIMIT,
         }
     }
     /// The bytes of the records of one script.
     const fn script_bytes(self) -> usize {
-        PART_BYTES + self.sheet() * TILE_RECORD * 4
+        self.part_bytes() + self.sheet() * TILE_RECORD * 4
     }
 }
 
@@ -215,7 +251,7 @@ pub(super) struct OwnRows {
     /// The activations of the experts, and those of the shared or of a dense pair.
     hidden: u64,
     pair: u64,
-    /// The matrices of the experts of an exact step, as the route names them.
+    /// The matrices of the experts of each row of an exact step, as the route names them.
     listed: u64,
     /// The [`HeadPlanes`] of the card's heads, and the token tiles of their normed rows.
     heads: u64,
@@ -231,6 +267,13 @@ pub(super) struct OwnRows {
     pub(super) scrap: u64,
     /// The records of [`SCRIPTS`] scripts.
     scripts: u64,
+}
+
+impl OwnRows {
+    /// The list of a row of an exact step.
+    const fn listed(&self, row: usize) -> u64 {
+        self.listed + (row * LISTED * LISTED_BYTES) as u64
+    }
 }
 
 /// What the host says of the rows of one step, on each card.
@@ -362,10 +405,6 @@ impl StepPlanes {
         let (start, bytes) = self.tables;
         start..start + bytes as u64
     }
-    /// The most rows of a step.
-    pub(super) const fn most(coded: bool) -> usize {
-        if coded { MOST_STEP_ROWS } else { 1 }
-    }
     /// The planes of the card `rank` of so many over the buffer of the steps and its scratch, for seats of up to `window`
     /// positions and steps of such `products`.
     pub(super) fn at(
@@ -377,7 +416,7 @@ impl StepPlanes {
     ) -> Self {
         let coded = products.coded();
         let (mut kept, mut scratch) = (Shelf(base.kept), Shelf(base.scratch));
-        let capacity = Self::most(coded);
+        let capacity = products.rows();
         let rows = |words: usize| capacity * words * 4;
         // Only a coded step has tiles.
         let tiles = |columns: usize, tiles: usize| {
@@ -397,8 +436,8 @@ impl StepPlanes {
         // The larger part of a pair's units, the widest of a dense one. A pair in FP32 is not parted: the first card has the
         // dense ones and the second one the shared ones.
         let whole = match (products, rank) {
-            (StepProducts::Mixed, 0) => rows(NANO.feed_forward),
-            (StepProducts::Mixed, _) => rows(PAIR_WORDS),
+            (StepProducts::Mixed | StepProducts::Several { .. }, 0) => rows(NANO.feed_forward),
+            (StepProducts::Mixed | StepProducts::Several { .. }, _) => rows(PAIR_WORDS),
             _ => 0,
         };
         let pair = take(tiles(first_units(NANO.feed_forward), TILES).max(whole));
@@ -428,7 +467,13 @@ impl StepPlanes {
             slots: bytes(only(SLOTS_BYTES)),
         };
         let neurons = bytes(only(list_bytes(expert_tiles)));
-        let hidden = bytes(tiles(PAIR_WORDS, expert_tiles).max(HIDDEN * 4));
+        let each = match products {
+            StepProducts::Several { .. } => rows(GATES * PAIR_WORDS),
+            _ => HIDDEN * 4,
+        };
+        let hidden = bytes(tiles(PAIR_WORDS, expert_tiles).max(each));
+        // The lists of the lone row of a step over codes stay beside it.
+        let exact = if coded { 1 } else { capacity };
         let queries = bytes(rows(QUERY_WORDS));
         let scrap = bytes(CacheBlock::SCRAP_BYTES);
         let rounds = [0; BANKS].map(|_| RoundPlanes {
@@ -456,7 +501,7 @@ impl StepPlanes {
             picks: bytes(near(rows(GATES * LATENT_WORDS))),
             numbers: bytes(near(rows(GATES))),
             places: bytes(near(rows(GATES))),
-            gates: keep(near(GATES * 4)),
+            gates: keep(near(exact * GATES * 4)),
             weights: bytes(near(rows(GATES))),
             reduced: bytes(near(rows(LATENT_WORDS))),
             reduced_tiles: bytes(near(tiles(LATENT_WORDS, TILES))),
@@ -510,7 +555,7 @@ impl StepPlanes {
             neurons,
             hidden,
             pair,
-            listed: keep(LISTED * LISTED_BYTES),
+            listed: keep(exact * LISTED * LISTED_BYTES),
             queries,
             lists: keep(capacity * LIST_BYTES),
             dots,
@@ -553,6 +598,11 @@ fn little<const N: usize>(words: impl Iterator<Item = [u8; N]>) -> Vec<u8> {
 /// What a card's own planes hold before the first step and what no step writes.
 pub(super) fn constants(planes: &StepPlanes) -> Vec<(u64, Vec<u8>)> {
     let own = &planes.own;
+    let exact = if planes.products.coded() {
+        1
+    } else {
+        planes.capacity
+    };
     let mut all = vec![
         (
             own.powers,
@@ -561,10 +611,11 @@ pub(super) fn constants(planes: &StepPlanes) -> Vec<(u64, Vec<u8>)> {
         // An up reads the latent row, a down the activations of its gate. The route writes the matrices.
         (
             own.listed,
-            little((0..LISTED).flat_map(|place| {
+            little((0..exact * LISTED).flat_map(|place| {
+                let (row, place) = (place / LISTED, place % LISTED);
                 let input = match place.checked_sub(GATES) {
-                    None => own.latent,
-                    Some(gate) => past(own.hidden, gate * PAIR_WORDS),
+                    None => past(own.latent, row * LATENT_WORDS),
+                    Some(gate) => past(own.hidden, (row * GATES + gate) * PAIR_WORDS),
                 };
                 [0u64.to_le_bytes(), input.to_le_bytes()]
             })),
@@ -573,7 +624,7 @@ pub(super) fn constants(planes: &StepPlanes) -> Vec<(u64, Vec<u8>)> {
         (own.lists, vec![0; planes.capacity * LIST_BYTES]),
     ];
     if planes.near.gates != 0 {
-        let gates = (0..GATES as u32).map(u32::to_le_bytes);
+        let gates = (0..(exact * GATES) as u32).map(u32::to_le_bytes);
         all.push((planes.near.gates, little(gates)));
     }
     all
@@ -584,6 +635,9 @@ pub(super) fn constants(planes: &StepPlanes) -> Vec<(u64, Vec<u8>)> {
 pub(super) struct StepHost {
     /// A word a row, not zero once a value of it is no number.
     pub(super) fault: u64,
+    /// The same of the routes of an exact step of several rows, where a target has such steps: a word a row, each in a cache line of
+    /// its own ([`FAULT_LINE`]), as rows that are routed beside each other may not write to one line.
+    pub(super) routed: Option<u64>,
     /// The step's page of the picks, and that of the step before it.
     pub(super) page: u64,
     pub(super) before: u64,
@@ -622,26 +676,27 @@ struct Desk {
     parts: ProductParts,
     sheet: Sheet,
     at: [u64; 2],
-    /// The bytes of its records.
-    room: usize,
+    /// The bytes of its records: those over codes, and all of them.
+    room: [usize; 2],
 }
 
 impl Desk {
     fn at(planes: &StepPlanes, slot: usize) -> Self {
         let parts = planes.script(slot);
-        let sheet = parts + PART_BYTES as u64;
+        let sheet = parts + planes.products.part_bytes() as u64;
         Self {
             script: Script::default(),
             aside: Script::default(),
             parts: ProductParts::at(parts, PARTS, WIDTH),
             sheet: Sheet::within(sheet, planes.products.sheet()),
             at: [parts, sheet],
-            room: planes.products.script_bytes(),
+            room: [planes.products.part_bytes(), planes.products.script_bytes()],
         }
     }
     fn written(self) -> io::Result<WrittenStep> {
         let [parts, sheet] = [self.parts.bytes(), self.sheet.bytes()];
-        if parts.len() > PART_BYTES || parts.len() + sheet.len() > self.room {
+        let [coded, room] = self.room;
+        if parts.len() > coded || coded + sheet.len() > room {
             return Err(refused("a step of too many products"));
         }
         let scripts = [self.script, self.aside];
@@ -726,7 +781,11 @@ impl StepBench<'_> {
     pub(super) fn scripts(&self) -> io::Result<Vec<WrittenStep>> {
         let cards = self.planes.len();
         let layers = self.layers.len();
-        let most = StepPlanes::most(self.kind.coded);
+        let most = match self.planes.first().map(|planes| planes.products) {
+            Some(products) if products.coded() == self.kind.coded => products.rows(),
+            // Planes over codes have room for an exact row, and the others for no code.
+            _ => usize::from(!self.kind.coded),
+        };
         if !(1..=PAIR_CARDS).contains(&cards)
             || self.heads.len() != cards
             || !(1..=NANO.layers).contains(&layers)
@@ -735,11 +794,10 @@ impl StepBench<'_> {
         {
             return Err(refused("a step over other cards or layers"));
         }
-        if !(1..=most.min(self.planes[0].capacity)).contains(&self.rows())
-            || (self.kind.coded && cards != PAIR_CARDS)
-        {
+        let alone = !self.kind.coded && self.rows() == 1;
+        if !(1..=most).contains(&self.rows()) || (!alone && cards != PAIR_CARDS) {
             return Err(refused(
-                "a step of no or too many rows, or coded off a pair of cards",
+                "a step of no or too many rows, or of several or over codes off a pair of cards",
             ));
         }
         if self.kind.unsure.is_some() && self.unsure.len() != cards {
@@ -844,7 +902,8 @@ impl StepBench<'_> {
                 desk.parts.over(&[down], own.pair, self.rows(), to)?,
             ]);
         }
-        if self.kind.coded {
+        let several = matches!(self.planes[rank].products, StepProducts::Several { .. });
+        if self.kind.coded || several {
             let middle = close(own.pair, pair.up.rows);
             let from = close(own.row, pair.up.columns);
             return Ok([
@@ -1153,24 +1212,47 @@ impl StepBench<'_> {
         Ok(scores.into_iter().chain(narrow).collect())
     }
 
-    /// The experts of each row, on the first card for both.
-    fn route(&self, id: usize) -> io::Result<Dispatch> {
+    /// The experts of each row, on the first card for both. The program names the matrices of one row, so each row of an exact
+    /// step has a packet. Launches beside each other may lose a cache line that both write, and the ten words of two rows lie in
+    /// one, so the packets are in stages of rows that share none.
+    fn route(&self, id: usize) -> io::Result<Vec<Vec<Dispatch>>> {
         let (near, tables) = (self.near(), &self.tables.layers[id]);
-        let lists = || RoutedLists {
-            places: tables.places,
-            lists: [0, 1].map(|rank| self.planes.get(rank).map_or(0, |card| card.own.listed)),
-        };
-        StepRoute {
+        let route = StepRoute {
             scores: near.scores,
             corrections: tables.corrections,
-            lists: (!self.kind.coded).then(lists),
+            lists: None,
             weights: near.weights,
             picks: near.numbers,
             fault: self.host.fault,
             powers: self.own(0).powers,
             rows: self.rows(),
+        };
+        if self.kind.coded {
+            return Ok(vec![vec![route.packet()?]]);
         }
-        .packet()
+        let of = |row: usize| {
+            let list = |rank: usize| self.planes.get(rank).map_or(0, |card| card.own.listed(row));
+            StepRoute {
+                scores: past(route.scores, row * NEMOCHONK_EXPERTS),
+                lists: Some(RoutedLists {
+                    places: tables.places,
+                    lists: [0, 1].map(list),
+                }),
+                weights: past(route.weights, row * GATES),
+                picks: past(route.picks, row * GATES),
+                fault: match self.host.routed {
+                    Some(first) => first + (row * FAULT_LINE) as u64,
+                    None => past(route.fault, row),
+                },
+                rows: 1,
+                ..route
+            }
+            .packet()
+        };
+        let firsts = 0..ROUTES_APART.min(self.rows());
+        let stages =
+            firsts.map(|first| (first..self.rows()).step_by(ROUTES_APART).map(of).collect());
+        stages.collect()
     }
 
     /// When every up product takes the token by its number, all banks can read the same tiles, in step order.
@@ -1183,13 +1265,13 @@ impl StepBench<'_> {
             && layer.banks.iter().all(|bank| picks(&bank.base.up))
     }
 
-    /// The stages of a card's experts behind the route. Each is one packet.
+    /// The stages of a card's experts behind the route. Over codes each is one packet, and in FP32 one a row.
     fn experts(
         &self,
         id: usize,
         rank: usize,
         layer: &ExpertLayer,
-    ) -> io::Result<VecDeque<Dispatch>> {
+    ) -> io::Result<VecDeque<Vec<Dispatch>>> {
         let (own, near) = (self.own(rank), self.near());
         if !self.kind.coded {
             if layer.banks.iter().any(|bank| bank.turned) {
@@ -1198,10 +1280,18 @@ impl StepBench<'_> {
             let mut pairs = layer.experts.iter();
             let pair = pairs.find(|pair| pair.up.rank == rank);
             let ProductPair { up, down } = pair.ok_or_else(|| refused("a card without experts"))?;
-            let downs = own.listed + (GATES * LISTED_BYTES) as u64;
+            let ups = (0..self.rows()).map(|row| {
+                let to = past(own.hidden, row * GATES * PAIR_WORDS);
+                listed_products(*up, own.listed(row), to, true)
+            });
+            let downs = (0..self.rows()).map(|row| {
+                let list = own.listed(row) + (GATES * LISTED_BYTES) as u64;
+                let to = past(near.picks, row * GATES * LATENT_WORDS);
+                listed_products(*down, list, to, false)
+            });
             return Ok(VecDeque::from([
-                listed_products(*up, own.listed, own.hidden, true)?,
-                listed_products(*down, downs, near.picks, false)?,
+                ups.collect::<io::Result<_>>()?,
+                downs.collect::<io::Result<_>>()?,
             ]));
         }
         let bank = layer.banks.get(rank);
@@ -1272,11 +1362,11 @@ impl StepBench<'_> {
             ]
         };
         let mut packets = VecDeque::with_capacity(4);
-        packets.push_back(gather.packet()?);
+        packets.push_back(vec![gather.packet()?]);
         if !self.shared_latents(layer) {
-            packets.push_back(quantized(&rows, latents)?);
+            packets.push_back(vec![quantized(&rows, latents)?]);
         }
-        packets.extend([ups, downs]);
+        packets.extend([vec![ups], vec![downs]]);
         Ok(packets)
     }
 
@@ -1663,12 +1753,15 @@ impl StepBench<'_> {
         } else {
             None
         };
-        desk.aside.stage([self.route(id)?].into_iter().chain(codes));
+        let mut routes = self.route(id)?.into_iter();
+        let first = routes.next().into_iter().flatten();
+        desk.aside.stage(first.chain(codes));
+        routes.for_each(|stage| desk.aside.stage(stage));
         if self.paired() {
             desk.aside.step_post(self.signal(id, StepEvent::Routed))?;
         }
-        for packet in self.experts(id, 0, layer)? {
-            desk.aside.stage([packet]);
+        for stage in self.experts(id, 0, layer)? {
+            desk.aside.stage(stage);
         }
         if self.paired() {
             desk.aside.wait(self.signal(id, StepEvent::Picked))?;
@@ -1818,9 +1911,10 @@ impl StepBench<'_> {
         } else {
             None
         };
-        desk.aside.stage([latents].into_iter().chain(gather));
-        for packet in experts {
-            desk.aside.stage([packet]);
+        desk.aside
+            .stage([latents].into_iter().chain(gather.into_iter().flatten()));
+        for stage in experts {
+            desk.aside.stage(stage);
         }
         desk.aside.step_post(self.signal(id, StepEvent::Picked))
     }

@@ -6,7 +6,8 @@
 
 use super::block::ExpertBank;
 use super::decode::{
-    QUEUES, StepBench, StepForm, StepHost, StepPlanes, StepProducts, WrittenStep, constants,
+    EXACT_ROWS, FAULT_LINE, QUEUES, StepBench, StepForm, StepHost, StepPlanes, StepProducts,
+    WrittenStep, constants,
 };
 use super::host::{Decays, IndexNorm, QueryNorm, StoredRowDecoder};
 use super::plan::{
@@ -19,6 +20,7 @@ use super::plan_tests::{
     run_of, same, shared_pair,
 };
 use super::price::{DENSE_PAIR, ROUTED_MATRICES, SPARSE_MATRICES, index_room, residual_vectors};
+use super::round::SCRIPT_BYTES;
 use super::script::{Room, Script};
 use super::sparse::{INDEX_WORDS, NANO_CHOSEN_POSITIONS, NANO_INDEX_COLUMNS, NANO_INDEX_HEADS};
 use super::sparse_tests::{self, COLUMNS};
@@ -136,6 +138,8 @@ struct Spread {
     code: u32,
     /// Whether the steps may read codes.
     coded: bool,
+    /// The seats whose rows an exact step may take at once.
+    seats: usize,
     /// Whether the routed layers have their second branch.
     routed: bool,
 }
@@ -143,7 +147,7 @@ struct Spread {
 impl Spread {
     fn products(self) -> StepProducts {
         match (self.coded, self.code) {
-            (false, _) => StepProducts::Exact,
+            (false, _) => StepProducts::exact(self.seats),
             (true, 30) => StepProducts::Mixed,
             (true, _) => StepProducts::Codes,
         }
@@ -174,6 +178,7 @@ const ALONE: Spread = Spread {
     halves: false,
     code: 0,
     coded: false,
+    seats: 1,
     routed: true,
 };
 
@@ -428,6 +433,8 @@ impl World {
         let row = memory.space("row", NANO.vocabulary);
         let host = StepHost {
             fault: memory.space("fault", MOST_STEP_ROWS),
+            routed: matches!(spread.products(), StepProducts::Several { .. })
+                .then(|| memory.space("routed", EXACT_ROWS * FAULT_LINE / 4)),
             page: memory.space("page", 1),
             before: 0,
         };
@@ -675,6 +682,7 @@ const HALVED: Spread = Spread {
     halves: true,
     code: 14,
     coded: false,
+    seats: 1,
     routed: true,
 };
 
@@ -710,6 +718,157 @@ fn bf16_layers_of_a_step_over_codes_follow_the_definition() {
         };
         // The last of these rows choose among their positions, with the query as the exact step asks it.
         steps(spread, NANO_CHOSEN_POSITIONS - 1);
+    }
+}
+
+/// The same pair, whose exact steps take several rows.
+const SEVERAL: Spread = Spread {
+    coded: false,
+    seats: EXACT_ROWS,
+    ..HALF
+};
+
+/// A lone row in the planes of many follows the definition as in its own, whichever queue is ahead.
+#[test]
+fn a_lone_row_among_the_planes_of_several_follows_the_definition() {
+    steps(SEVERAL, NANO_CHOSEN_POSITIONS - 1);
+}
+
+/// The experts of each row of an exact step are a lone row's: what they answer follows the definition, and the reduction finds
+/// the ten of each row. Rows that picked the same expert each have its answer to their own latent row.
+#[test]
+fn each_row_of_an_exact_step_has_its_own_experts() {
+    use crate::kernels::program::{Dispatch, Program};
+
+    const ROWS: usize = 5;
+    // Rows three apart share no cache line, so they are routed beside each other.
+    const ROUTED: [usize; ROWS] = [0, 3, 1, 4, 2];
+    let routed = (0..NANO.layers)
+        .find(|&id| nemochonk_branches(id).unwrap().1 == 2)
+        .unwrap();
+    let mut world = World::of(&[routed], SEVERAL, NANO_CHOSEN_POSITIONS + 16);
+    let kind = StepForm {
+        rows: ROWS,
+        ..exact(false)
+    };
+    let written = world.scripts(1, kind).unwrap();
+    let mut plans = written.into_iter().map(|step| {
+        let [_, aside] = step.scripts;
+        aside.plan
+    });
+    let [near, far] = [(); 2].map(|()| plans.next().unwrap());
+    let word = |packet: &Dispatch, at: usize| {
+        let mut words = packet.arguments.iter();
+        words.find(|(offset, _)| *offset == at).unwrap().1
+    };
+    let Forward::Routed(layer) = &world.layers[0].forward else {
+        unreachable!()
+    };
+    let memory = &mut world.bench.memory;
+    // The second row routes as the first one does.
+    let mut noise = Noise(0x31);
+    let other = noise.row(NEMOCHONK_EXPERTS, 1.);
+    let mut scores = vec![other.clone(), other];
+    scores.resize_with(ROWS, || noise.row(NEMOCHONK_EXPERTS, 1.));
+    let latents = [(); ROWS].map(|()| noise.row(LATENT_WORDS, 1.));
+    let copy = &far[0];
+    assert_eq!(copy.program, Program::CopyFlat);
+    assert_eq!(word(copy, 16) * 4, (ROWS * LATENT_WORDS) as u64);
+    memory.host(word(copy, 8), &latents.concat());
+    for (packet, row) in near.iter().zip(ROUTED) {
+        assert_eq!(packet.program, Program::NanoStepRoute);
+        memory.host(word(packet, 0), &scores[row]);
+    }
+    // The ups of all rows and then their downs run beside each other.
+    let waits = near[..ROWS].iter().map(|packet| packet.barrier);
+    assert!(waits.eq([true, false, true, false, true]));
+    for (plan, first) in [
+        (&near, ROWS),
+        (&near, 2 * ROWS),
+        (&far, 1),
+        (&far, 1 + ROWS),
+    ] {
+        let stage = &plan[first..first + ROWS];
+        assert!(stage[0].barrier && stage[1..].iter().all(|packet| !packet.barrier));
+    }
+    memory.play(&near[..3 * ROWS]);
+    memory.play(&far[..1 + 2 * ROWS]);
+    let reduction = &near[3 * ROWS];
+    assert!(reduction.barrier);
+    assert!(matches!(
+        reduction.program,
+        Program::NanoStepCombine | Program::NanoLoneCombine
+    ));
+    assert_eq!(word(reduction, 0x30), ROWS as u64);
+    let places = memory.load(word(reduction, 8), ROWS * 10);
+    for (row, (scores, latent)) in scores.iter().zip(&latents).enumerate() {
+        let (experts, shares) = expert_route(scores, &layer.bias).unwrap();
+        let weights = word(reduction, 0x10) + (row * 10 * 4) as u64;
+        assert!(same(&memory.load(weights, 10), &shares), "row {row}");
+        for (gate, &expert) in experts.iter().enumerate() {
+            let place = u64::from(places[row * 10 + gate].to_bits());
+            assert_eq!(place, (row * 10 + gate) as u64);
+            let own = word(reduction, 0) + place * (LATENT_WORDS * 4) as u64;
+            let want = made_pair(&layer.experts[expert], latent);
+            assert!(
+                same(&memory.load(own, LATENT_WORDS), &want),
+                "row {row}, gate {gate}"
+            );
+        }
+    }
+}
+
+/// At the most rows an exact step has, no two packets of a stage write to the same place.
+#[test]
+fn the_rows_of_an_exact_step_write_apart() {
+    use crate::kernels::program::Program;
+
+    let routed = (0..NANO.layers)
+        .find(|&id| nemochonk_branches(id).unwrap().1 == 2)
+        .unwrap();
+    let world = World::of(&[routed], SEVERAL, NANO_CHOSEN_POSITIONS + 16);
+    let kind = StepForm {
+        rows: EXACT_ROWS,
+        ..exact(false)
+    };
+    for step in world.scripts(1, kind).unwrap() {
+        let plan = &step.scripts[1].plan;
+        let spans = |program: Program, at: usize, bytes: fn(u32) -> u64| {
+            let own = plan.iter().filter(move |packet| packet.program == program);
+            own.map(move |packet| {
+                let first = packet.arguments[at].1;
+                first..first + bytes(packet.workgroups)
+            })
+            .collect::<Vec<_>>()
+        };
+        let products = spans(Program::NanoProduct, 2, |waves| u64::from(waves) * 16);
+        let lists = [3, 4].map(|at| spans(Program::NanoStepRoute, at, |_| 320));
+        let picks = [5, 9].map(|at| spans(Program::NanoStepRoute, at, |_| 40));
+        let faults = spans(Program::NanoStepRoute, 6, |_| 4);
+        assert_eq!(products.len(), 2 * EXACT_ROWS);
+        // No two launches beside each other write to one cache line, which a card may lose.
+        let routes = plan
+            .iter()
+            .filter(|packet| packet.program == Program::NanoStepRoute);
+        let routes = routes.collect::<Vec<_>>();
+        for stage in routes.chunk_by(|_, next| !next.barrier) {
+            let lines = stage.iter().flat_map(|packet| {
+                let wrote = [(3, 320), (4, 320), (5, 40), (6, 4), (9, 40)];
+                wrote.into_iter().flat_map(|(at, bytes)| {
+                    let first = packet.arguments[at].1;
+                    first / 64..(first + bytes).div_ceil(64)
+                })
+            });
+            let mut lines = lines.collect::<Vec<_>>();
+            let count = lines.len();
+            lines.sort_unstable();
+            lines.dedup();
+            assert_eq!(lines.len(), count, "a line of two rows");
+        }
+        for mut spans in lists.into_iter().chain(picks).chain([faults, products]) {
+            spans.sort_unstable_by_key(|span| span.start);
+            assert!(spans.windows(2).all(|two| two[0].end <= two[1].start));
+        }
     }
 }
 
@@ -786,14 +945,15 @@ fn the_queues_of_a_step_never_wait_for_ever() {
         coded: true,
         ..HALVED
     };
-    for spread in [coded, HALF] {
-        queues_end(&World::of(&ids, spread, NANO_CHOSEN_POSITIONS + 16));
+    for spread in [coded, HALF, SEVERAL] {
+        queues_end(&World::of(&ids, spread, NANO_CHOSEN_POSITIONS + 16), spread);
     }
 }
 
-fn queues_end(world: &World) {
-    let coded = [1, 2, 8, 9, 16, 17, MOST_STEP_ROWS].map(|rows| (rows, true));
-    for (rows, coded) in [(1, false)].into_iter().chain(coded) {
+fn queues_end(world: &World, spread: Spread) {
+    let most = spread.products().rows();
+    let own = [1, 2, 3, 8, 9, 16, 17, 31, most].map(|rows| (rows, spread.coded));
+    for (rows, coded) in [(1, false)].into_iter().chain(own) {
         for (chosen, bank) in [(false, 0), (true, 1)] {
             let kind = StepForm {
                 bank,
@@ -805,6 +965,16 @@ fn queues_end(world: &World) {
             };
             let written = world.scripts(1, kind).unwrap().into_iter();
             let mut scripts = written.flat_map(|step| step.scripts).collect::<Vec<_>>();
+            let bytes = scripts.iter().map(Script::bytes).max().unwrap();
+            let packets = scripts
+                .iter()
+                .map(|script| script.plan.len())
+                .max()
+                .unwrap();
+            assert!(
+                bytes <= SCRIPT_BYTES,
+                "{rows} rows: {bytes} bytes, {packets} packets"
+            );
             // What is asked of the rows, which waits for both halves of the readout.
             scripts[0].ask([vec![copied_quads(0, 0, 1).unwrap()]]);
             for ahead in 0..scripts.len() {
@@ -820,7 +990,8 @@ fn queues_end(world: &World) {
         };
         world.scripts(0, kind).is_err()
     };
-    assert!(refused(0, true) && refused(MOST_STEP_ROWS + 1, true) && refused(2, false));
+    assert!(refused(0, spread.coded) && refused(most + 1, spread.coded));
+    assert!(refused(2, !spread.coded));
 }
 
 /// A lone row runs one program over every type, and the runs of a matrix are one packet where they are evenly apart.

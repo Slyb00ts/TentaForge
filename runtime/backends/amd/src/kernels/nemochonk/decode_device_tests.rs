@@ -289,7 +289,7 @@ fn lengths() -> [usize; MOST_STEP_SEATS] {
 }
 
 /// What a seat answers over its steps, and what it holds behind them.
-type Told = (Vec<String>, Vec<[u8; 32]>);
+pub(super) type Told = (Vec<String>, Vec<[u8; 32]>);
 
 /// Fills every seat with its own tokens.
 fn seated(target: &mut NemochonkTarget) {
@@ -311,7 +311,7 @@ pub(super) fn own(seat: usize, length: usize) -> Vec<u32> {
 
 /// Three steps of every seat, those of the `n`th step in rounds of `groups[n % groups.len()]` seats. A round takes every
 /// `apart`th seat, so it has gaps, is out of order and has other seats than the round before.
-fn told(target: &mut NemochonkTarget, groups: &[&[usize]], apart: usize) -> Vec<Told> {
+pub(super) fn told(target: &mut NemochonkTarget, groups: &[&[usize]], apart: usize) -> Vec<Told> {
     let mut all = vec![(Vec::new(), Vec::new()); MOST_STEP_SEATS];
     seated(target);
     for step in 0..3 {
@@ -439,38 +439,49 @@ fn a_row_of_mixed_types_beside_longer_ones_has_the_bits_it_gets_alone() {
 #[test]
 #[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"]
 fn a_seat_with_no_number_ends_alone() {
-    const SEATS: usize = 5;
-    let mut target = coded(UNIT_FILE, SEATS, 128);
+    the_seat_with_no_number_ends_alone(coded(UNIT_FILE, 5, 128));
+}
+
+/// The first, the middle and the last seat of a target in turn, on each card. All seats step at once, in as many rounds as it takes.
+pub(super) fn the_seat_with_no_number_ends_alone(mut target: NemochonkTarget) {
+    let (seats, _) = target.shape();
+    let last = seats - 1;
+    let length = |seat: usize| 20 + 9 * (seat % 8) + seat / 8;
     let fill = |target: &mut NemochonkTarget| {
-        for seat in 0..SEATS {
+        for seat in 0..seats {
             target.reset(seat).unwrap();
             target
-                .prompt_block(seat, &own(seat, 20 + 9 * seat), false)
+                .prompt_block(seat, &own(seat, length(seat)), false)
                 .unwrap();
         }
     };
-    let rows = std::array::from_fn::<_, SEATS, _>(|seat| (seat, 500 + seat as u32));
+    let rows = (0..seats)
+        .map(|seat| (seat, 500 + seat as u32))
+        .collect::<Vec<_>>();
     fill(&mut target);
     let known = target.decode(&rows).unwrap();
     let known = known
         .iter()
         .map(|row| digest(row.as_ref().unwrap()))
         .collect::<Vec<_>>();
-    let state = (0..SEATS)
+    let state = (0..seats)
         .map(|seat| target.state_digests(seat).unwrap())
         .collect::<Vec<_>>();
-    for (rank, ill) in [(0, 0), (0, 2), (0, 4), (1, 0), (1, 2), (1, 4)] {
+    for (rank, ill) in [0, 1]
+        .into_iter()
+        .flat_map(|rank| [0, seats / 2, last].map(|ill| (rank, ill)))
+    {
         fill(&mut target);
         target.spoil(rank, ill).unwrap();
         // Refused whole: a full seat, a token of no vocabulary, a seat twice, a seat that is none.
-        for (seat, token) in [(4, NANO.vocabulary as u32), (0, 1), (SEATS, 1)] {
-            let mut rows = rows.to_vec();
+        for (seat, token) in [(last, NANO.vocabulary as u32), (0, 1), (seats, 1)] {
+            let mut rows = rows.clone();
             rows.push((seat, token));
-            rows.swap_remove(if seat == 4 { 4 } else { 3 });
+            rows.swap_remove(if seat == last { last } else { last - 1 });
             assert!(target.decode(&rows).is_err(), "seat {seat}, token {token}");
         }
-        for (seat, _) in rows {
-            assert_eq!(target.position(seat), 20 + 9 * seat);
+        for seat in 0..seats {
+            assert_eq!(target.position(seat), length(seat));
         }
         let answers = target.decode(&rows).unwrap();
         for (seat, answer) in answers.iter().enumerate() {
@@ -491,6 +502,7 @@ fn a_seat_with_no_number_ends_alone() {
             "an ended seat steps on"
         );
         assert!(target.decode(&[(1, 1)]).unwrap()[0].is_some());
+        println!("card {rank}, seat {ill} of {seats} ended alone");
     }
     fill(&mut target);
     let again = target.decode(&rows).unwrap();
@@ -591,8 +603,7 @@ fn a_queue_that_stops_ends_the_model() {
 
 /// The time of a step by its rows, which starts when the last one's answer is there. A diagnostic, not a benchmark: no
 /// server is involved.
-fn paces(file: &str) {
-    let mut target = coded(file, MOST_STEP_SEATS, 4096);
+pub(super) fn paces(mut target: NemochonkTarget) {
     for seat in 0..MOST_STEP_SEATS {
         target
             .prompt_block(seat, &own(seat, 1000 + seat), false)
@@ -623,23 +634,23 @@ fn paces(file: &str) {
 #[test]
 #[ignore = "a rate: opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"]
 fn the_pace_of_steps() {
-    paces(UNIT_FILE);
+    paces(coded(UNIT_FILE, MOST_STEP_SEATS, 4096));
 }
 
 #[test]
 #[ignore = "a rate: opens /dev/kfd on both RDNA4 cards and needs the UD-Q3_K_XL and the UD-IQ2_XXS file"]
 fn the_pace_of_steps_over_other_types() {
-    paces(FILE);
-    paces(SMALL_FILE);
+    paces(coded(FILE, MOST_STEP_SEATS, 4096));
+    paces(coded(SMALL_FILE, MOST_STEP_SEATS, 4096));
 }
 
 /// The cards' own time of every stage of a step of so many rows behind about 1,024 tokens, and of every wait in it
 /// (`--diagnostics gpu-stamps` and `gpu-timeline`; a diagnostic, never a gate).
-fn stages(rows: usize) {
+pub(super) fn stages(rows: usize, target: impl FnOnce() -> NemochonkTarget) {
     crate::diagnostics::gpu_stamps();
     crate::diagnostics::timing_grid();
     crate::diagnostics::gpu_timeline(0);
-    let mut target = coded(UNIT_FILE, rows, 2048);
+    let mut target = target();
     let mut picks = Vec::new();
     for seat in 0..rows {
         let row = target.prompt_block(seat, &own(seat, 1000 + seat), true);
@@ -660,11 +671,11 @@ fn stages(rows: usize) {
 #[test]
 #[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"]
 fn the_stages_of_a_step() {
-    stages(1);
+    stages(1, || coded(UNIT_FILE, 1, 2048));
 }
 
 #[test]
 #[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"]
 fn the_stages_of_a_full_step() {
-    stages(MOST_STEP_SEATS);
+    stages(MOST_STEP_SEATS, || coded(UNIT_FILE, MOST_STEP_SEATS, 2048));
 }

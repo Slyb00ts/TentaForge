@@ -30,7 +30,9 @@ use std::ops::Range;
 use tenta_core_types::encoding_code::PLAN_FP8_E4M3;
 use tenta_device::plugin::repr::PrecisionRoleRepr;
 use tenta_device::plugin::repr::precision_role::{KV_CACHE_KEY, KV_CACHE_VALUE};
-use tenta_execution_artifact::{NEMOCHONK_EXPERTS, NanoRowGeometry, nemochonk_branches};
+use tenta_execution_artifact::{
+    ExecutionManifest, NEMOCHONK_EXPERTS, NanoRowGeometry, nemochonk_branches,
+};
 use tenta_quant::NumericRegistry;
 use tenta_schedule::nemochonk::{Alone, normalized_latent, route_rows, routed_rows};
 use tenta_schedule::routed::RoutedOrder;
@@ -1113,6 +1115,124 @@ fn steps_over_codes_take_bf16_beside_the_experts() {
         assert_eq!(steps(&other), None, "{odd}");
         assert!(!admitted(&directory_of(other), true, &ample, 2).coded());
     }
+}
+
+/// Several seats of the original release get exact steps of a row for each of them, 32 at the most, on planes of that many
+/// rows. One seat costs what it did, and a GGUF file in the same types keeps its steps of one row. A byte less on a card or the
+/// host refuses the start with that card, both amounts and what to lower, and says rightly whether one seat would start.
+#[test]
+fn several_seats_of_the_release_step_together_or_not_at_all() {
+    let (release, plan) = (directory_of(original_release).released(), cache_plan());
+    let arena = [1 << 30, 3 << 28];
+    let admitted = |directory: &Directory, count: usize, cards: [u64; 2], host: u64| {
+        let allowance = NemochonkAllowance {
+            cards: cards.to_vec(),
+            weights: None,
+            host,
+        };
+        let seat = NemochonkSeats {
+            units: true,
+            coded: false,
+            tries: false,
+            count,
+            whole: 1,
+            positions: SEAT_POSITIONS,
+            requested: &plan,
+            effective: &plan,
+        };
+        Price::admitted(directory, &laid(&arena, None), &seat, &allowance, 2)
+    };
+    let ample = |directory: &Directory, count: usize| {
+        admitted(directory, count, [u64::MAX; 2], u64::MAX).unwrap()
+    };
+    let stored = directory_of(original_release);
+    for count in [1, 2, 32] {
+        assert_eq!(ample(&stored, count).products(), StepProducts::Exact);
+    }
+    assert_eq!(ample(&release, 1), ample(&stored, 1));
+    let totals = |price: &Price| [0, 1].map(|rank| price.cards[rank].total().unwrap());
+    let mut before = ample(&release, 2);
+    for (count, rows) in [
+        (2, 2),
+        (3, 3),
+        (8, 8),
+        (31, 31),
+        (32, 32),
+        (33, 32),
+        (1024, 32),
+    ] {
+        let price = ample(&release, count);
+        assert_eq!(price.products(), StepProducts::Several { rows });
+        assert!(!price.coded() && !price.tries() && !price.copied());
+        for (wide, narrow) in price.cards.iter().zip(&before.cards) {
+            assert!(wide.step >= narrow.step && wide.scratch >= narrow.scratch);
+            assert_eq!(wide.copies, narrow.copies);
+        }
+        assert!(price.host >= before.host);
+        let least = totals(&price);
+        assert_eq!(admitted(&release, count, least, price.host).unwrap(), price);
+        for rank in 0..2 {
+            let mut cards = least;
+            cards[rank] -= 1;
+            let refusal = admitted(&release, count, cards, price.host).unwrap_err();
+            assert_eq!(refusal.kind(), std::io::ErrorKind::OutOfMemory);
+            let (refusal, [need, room]) = (refusal.to_string(), [least[rank], cards[rank]]);
+            let short = format!(
+                "card {rank} needs {need} bytes and may take {room}, with exact steps of {rows} rows"
+            );
+            assert!(refusal.contains(&short), "{refusal}");
+            let alone = admitted(&release, 1, cards, price.host).is_ok();
+            assert_eq!(
+                refusal.contains("Lower --max-sequences or"),
+                alone,
+                "{refusal}"
+            );
+            assert_eq!(refusal.contains("not even one seat"), !alone, "{refusal}");
+        }
+        let refusal = admitted(&release, count, least, price.host - 1).unwrap_err();
+        assert!(refusal.to_string().contains("the host needs"), "{refusal}");
+        before = price;
+    }
+    // Planes for two seats do not take the room of 32. A card with room for one seat is not filled with more rows.
+    let [one, two, most] = [1, 2, 32].map(|count| ample(&release, count));
+    let most_second = totals(&most)[1];
+    assert!(totals(&two)[1] < most_second && totals(&one)[1] < most_second);
+    let room = [totals(&one)[0], most_second - 1];
+    let refusal = admitted(&release, 32, room, u64::MAX).unwrap_err();
+    assert!(
+        refusal.to_string().contains("one seat of this window fits"),
+        "{refusal}"
+    );
+    let alone = admitted(&release, 1, room, one.host).unwrap();
+    assert_eq!(alone.products(), StepProducts::Exact);
+}
+
+/// The manifest says which file the tensors come from, and one tensor of another origin makes it no release.
+#[test]
+fn only_the_release_steps_several_seats_together() {
+    let (mut manifest, plan) = (super::release_device_tests::manifest(), cache_plan());
+    let seat = NemochonkSeats {
+        units: false,
+        coded: false,
+        tries: false,
+        count: 8,
+        whole: 1,
+        positions: SEAT_POSITIONS,
+        requested: &plan,
+        effective: &plan,
+    };
+    let room = NemochonkAllowance {
+        cards: vec![u64::MAX; 2],
+        weights: None,
+        host: u64::MAX,
+    };
+    let products = |manifest: &ExecutionManifest| {
+        let quote = NemochonkQuote::of(manifest, &room, &seat).unwrap();
+        quote.price.products()
+    };
+    assert_eq!(products(&manifest), StepProducts::Several { rows: 8 });
+    manifest.tensors.last_mut().unwrap().provenance = "gguf".to_owned();
+    assert_eq!(products(&manifest), StepProducts::Exact);
 }
 
 /// The table of a type whose index names eight columns has every literal of its grid, and the mask of every run of signs.

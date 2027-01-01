@@ -10,7 +10,8 @@
 
 use super::block_device_tests::apart;
 use super::decode_device_tests::{
-    long_and_short_rows_share_a_round, own, seats_do_not_see_each_other,
+    long_and_short_rows_share_a_round, own, paces, seats_do_not_see_each_other, stages,
+    the_seat_with_no_number_ends_alone, told,
 };
 use super::device_tests::{allowance, cards, digest};
 use super::matrix_device_tests::{
@@ -25,10 +26,12 @@ use super::price::{
     GAIN, MatrixShape, NemochonkAllowance, NemochonkQuote, NemochonkSeats, TAPS, TOKEN_ROWS,
     matrices, named, residual_vectors,
 };
+use super::queue_device_tests::{SEATS as QUEUED_SEATS, queued_steps};
 use super::step::{MOST_STEP_ROWS, MOST_STEP_SEATS};
 use super::target::NemochonkTarget;
 use super::verify_device_tests::{a_run_with_no_number, runs_that_stay};
 use super::{LATENT_WORDS, NANO, PAIR_WORDS, STREAM_WORDS};
+use crate::kernels::qwen::DispatchRunner;
 use crate::memory::PoolLedger;
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -40,8 +43,8 @@ use tenta_device::plugin::repr::PrecisionRoleRepr;
 use tenta_device::plugin::repr::precision_role::{KV_CACHE_KEY, KV_CACHE_VALUE};
 use tenta_execution_artifact::{
     ExecutionManifest, ManifestTensorDescriptor, NEMOCHONK_BINDING_ID, NEMOCHONK_EXPERTS,
-    NEMOCHONK_PROFILE_NAME, SectionDescriptor, SpanDescriptor, nemochonk_branches,
-    resident_profiles,
+    NEMOCHONK_PROFILE_NAME, NEMOCHONK_RELEASE_SOURCE, SectionDescriptor, SpanDescriptor,
+    nemochonk_branches, resident_profiles,
 };
 
 /// The layers of the release behind each other: `M` a recurrent attention, `*` a sparse one, `-` a dense pair, `E` experts.
@@ -248,7 +251,7 @@ pub(crate) fn manifest() -> ExecutionManifest {
                 alignment: 256,
                 chunks: vec![[1; 32]; length.div_ceil(LEAF) as usize],
                 hash: made_hash("tentaforge-model-tensor", 2),
-                provenance: String::new(),
+                provenance: NEMOCHONK_RELEASE_SOURCE.to_owned(),
             }
         });
     let tensors = tensors.collect::<Vec<_>>();
@@ -417,8 +420,31 @@ fn released_over(
     positions: usize,
     change: impl Fn(&str, &mut Vec<u8>),
 ) -> NemochonkTarget {
+    let target = placed(cards(), (seats, positions), true, change);
+    assert_eq!(
+        target.most_seats(std::iter::empty()),
+        MOST_STEP_ROWS,
+        "the cards have no room for coded steps"
+    );
+    target
+}
+
+/// The whole release on `cards` in their order, with exact steps of a row for each seat, 32 at the most.
+fn released_exactly(cards: Vec<DispatchRunner>, seats: usize, positions: usize) -> NemochonkTarget {
+    let target = placed(cards, (seats, positions), false, |_, _| ());
+    assert!(!target.codes_steps());
+    let most = target.most_seats(std::iter::empty());
+    assert_eq!(most, seats.min(MOST_STEP_SEATS));
+    target
+}
+
+fn placed(
+    cards: Vec<DispatchRunner>,
+    (seats, positions): (usize, usize),
+    coded: bool,
+    change: impl Fn(&str, &mut Vec<u8>),
+) -> NemochonkTarget {
     let (release, blocks, manifest) = (Release::open(), blocks(), manifest());
-    let cards = cards();
     let plan = [KV_CACHE_KEY, KV_CACHE_VALUE].map(|role| {
         PrecisionRoleRepr::request(role, PrecisionRoleRepr::REQUIRED, PLAN_FP8_E4M3, [0; 4])
     });
@@ -427,8 +453,8 @@ fn released_over(
         whole: seats,
         positions,
         units: true,
-        coded: true,
-        tries: true,
+        coded,
+        tries: coded,
         requested: &plan,
         effective: &plan,
     };
@@ -436,12 +462,14 @@ fn released_over(
     let clock = Instant::now();
     let quote = loop {
         let quote = NemochonkQuote::over(&manifest, &allowance(&cards), &seat, usize::MAX);
-        if quote.as_ref().is_ok_and(NemochonkQuote::tries) || clock.elapsed().as_secs() >= 5 {
+        if quote.as_ref().is_ok_and(|quote| quote.tries() == coded)
+            || clock.elapsed().as_secs() >= 5
+        {
             break quote.expect("room for the release");
         }
         std::thread::sleep(Duration::from_millis(50));
     };
-    assert!(!quote.units() && quote.coded() && quote.tries());
+    assert!(!quote.units() && quote.coded() == coded && quote.tries() == coded);
     let budgets = cards.iter().map(|_| None::<PoolLedger>).collect::<Vec<_>>();
     let target = NemochonkTarget::placed_from(cards, &manifest, quote, &budgets, |put| {
         for tensor_of in &manifest.tensors {
@@ -479,13 +507,7 @@ fn released_over(
             assert_eq!(at, tensor_of.offset + tensor_of.length, "{name}");
         }
     });
-    let target = target.expect("a bound target");
-    assert_eq!(
-        target.most_seats(std::iter::empty()),
-        MOST_STEP_ROWS,
-        "the cards have no room for coded steps"
-    );
-    target
+    target.expect("a bound target")
 }
 
 /// Rows that name their head, correction and lane lie where a card looks for them: the channels of a head in the order of
@@ -699,6 +721,72 @@ fn a_mixed_step_of_the_release_rounds_the_experts_alone() {
         assert!(told(true, together) == exact, "{together} rows a round");
         println!("{together} rows a round have the bits of the exact step");
     }
+}
+
+/// Exact steps of several seats give each row the bits of the one-row steps another load makes, in rounds of every size. Then the
+/// cards change places.
+#[test]
+#[ignore = "opens /dev/kfd on both RDNA4 cards and needs the original safetensors of NemoChonk-Nano-95B-A7B-Preview"]
+fn exact_steps_of_several_seats_have_the_bits_of_single_ones() {
+    let single = {
+        let mut target = released(MOST_STEP_SEATS, 3072);
+        target.step_over_codes(false);
+        assert_eq!(target.most_seats(std::iter::empty()), 1);
+        told(&mut target, &[&[1]], 1)
+    };
+    for turned in [false, true] {
+        let mut order = cards();
+        if turned {
+            order.reverse();
+        }
+        let mut target = released_exactly(order, MOST_STEP_SEATS, 3072);
+        let groups: [&[usize]; 3] = [&[32], &[31, 1], &[17, 15]];
+        assert!(told(&mut target, &groups, 1) == single, "turned {turned}");
+        if !turned {
+            seats_do_not_see_each_other(target);
+        }
+        println!("turned {turned}: the bits of steps of one row");
+    }
+}
+
+#[test]
+#[ignore = "opens /dev/kfd on both RDNA4 cards and needs the original safetensors of NemoChonk-Nano-95B-A7B-Preview"]
+fn an_exact_row_of_the_release_beside_longer_ones_has_the_bits_it_gets_alone() {
+    long_and_short_rows_share_a_round(released_exactly(cards(), MOST_STEP_SEATS, 3072));
+}
+
+#[test]
+#[ignore = "opens /dev/kfd on both RDNA4 cards and needs the original safetensors of NemoChonk-Nano-95B-A7B-Preview"]
+fn a_seat_with_no_number_ends_alone_among_exact_ones() {
+    the_seat_with_no_number_ends_alone(released_exactly(cards(), 5, 128));
+    the_seat_with_no_number_ends_alone(released_exactly(cards(), MOST_STEP_SEATS + 2, 128));
+}
+
+#[test]
+#[ignore = "opens /dev/kfd on both RDNA4 cards and needs the original safetensors of NemoChonk-Nano-95B-A7B-Preview"]
+fn queued_exact_steps_of_the_release_are_the_steps_alone() {
+    queued_steps(released_exactly(cards(), QUEUED_SEATS, 4096));
+}
+
+#[test]
+#[ignore = "a rate: opens /dev/kfd on both RDNA4 cards and needs the original safetensors of NemoChonk-Nano-95B-A7B-Preview"]
+fn the_pace_of_exact_steps_of_the_release() {
+    paces(released_exactly(cards(), MOST_STEP_SEATS, 4096));
+}
+
+/// Those of eight rows and those of 32, each in a process of its own: the stamps of a process are never taken down.
+#[test]
+#[ignore = "opens /dev/kfd on both RDNA4 cards and needs the original safetensors of NemoChonk-Nano-95B-A7B-Preview"]
+fn the_stages_of_an_exact_step_of_eight_rows() {
+    stages(8, || released_exactly(cards(), 8, 2048));
+}
+
+#[test]
+#[ignore = "opens /dev/kfd on both RDNA4 cards and needs the original safetensors of NemoChonk-Nano-95B-A7B-Preview"]
+fn the_stages_of_an_exact_step_of_32_rows() {
+    stages(MOST_STEP_SEATS, || {
+        released_exactly(cards(), MOST_STEP_SEATS, 2048)
+    });
 }
 
 #[test]

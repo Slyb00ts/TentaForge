@@ -33,7 +33,8 @@ use std::io;
 use std::ops::Range;
 use tenta_device::plugin::repr::PrecisionRoleRepr;
 use tenta_execution_artifact::{
-    ExecutionManifest, NEMOCHONK_EXPERTS, NanoRowGeometry, nemochonk_branches,
+    ExecutionManifest, NEMOCHONK_EXPERTS, NEMOCHONK_RELEASE_SOURCE, NanoRowGeometry,
+    nemochonk_branches,
 };
 use tenta_tensor_parallel::TensorParallelResult;
 use tenta_tensor_parallel::nemochonk::{
@@ -57,7 +58,11 @@ impl PlacedTensor {
 
 /// The tensors of the target by name.
 #[derive(Clone, Debug, Default)]
-pub(super) struct Directory(BTreeMap<String, PlacedTensor>);
+pub(super) struct Directory {
+    tensors: BTreeMap<String, PlacedTensor>,
+    /// Whether they are those of the original release, and not of a GGUF file in the same types.
+    original: bool,
+}
 
 impl Directory {
     pub(super) fn of(manifest: &ExecutionManifest) -> io::Result<Self> {
@@ -70,14 +75,29 @@ impl Directory {
             };
             table.insert(tensor.name.clone(), stored);
         }
-        Ok(Self(table))
+        let mut origins = manifest.tensors.iter().map(|tensor| &tensor.provenance);
+        Ok(Self {
+            original: !table.is_empty() && origins.all(|from| from == NEMOCHONK_RELEASE_SOURCE),
+            tensors: table,
+        })
     }
     #[cfg(test)]
     pub(super) fn made(tensors: impl IntoIterator<Item = (String, PlacedTensor)>) -> Self {
-        Self(tensors.into_iter().collect())
+        Self {
+            tensors: tensors.into_iter().collect(),
+            original: false,
+        }
+    }
+    /// The same tensors, out of the original release.
+    #[cfg(test)]
+    pub(super) fn released(self) -> Self {
+        Self {
+            original: true,
+            ..self
+        }
     }
     pub(super) fn get(&self, name: &str) -> io::Result<&PlacedTensor> {
-        self.0
+        self.tensors
             .get(name)
             .ok_or_else(|| refused(&format!("the file has no {name}")))
     }
@@ -167,7 +187,7 @@ impl Directory {
         }
         // The other matrices have to be what the matrix units take, as they would be beside `Q8_0` in the place of BF16.
         let mut others = self.clone();
-        for stored in others.0.values_mut() {
+        for stored in others.tensors.values_mut() {
             if stored.is_half() {
                 stored.geometry.ggml_type = 8;
             }
@@ -214,7 +234,7 @@ impl Directory {
     }
     /// The residual and gain vectors the host keeps in binary32.
     pub(super) fn vectors(&self) -> impl Iterator<Item = (&str, &PlacedTensor)> {
-        self.0.iter().filter_map(|(name, stored)| {
+        self.tensors.iter().filter_map(|(name, stored)| {
             let mixes =
                 name.ends_with(".hc_attn_mix.weight") || name.ends_with(".hc_ffn_mix.weight");
             (stored.geometry.rows == 1 || mixes).then_some((name.as_str(), stored))
@@ -656,11 +676,9 @@ impl Price {
         Ok(self)
     }
 
-    /// The price with steps that read codes, for several seats at once.
-    pub(super) fn with_codes(mut self, directory: &Directory) -> io::Result<Self> {
+    /// The price with steps of other products than a lone exact row's.
+    fn with_steps(mut self, products: StepProducts) -> io::Result<Self> {
         let heads = self.paired()?;
-        let products = directory.steps()?;
-        let products = products.ok_or_else(|| refused("steps over codes for another file"))?;
         let (_, exact) = round_bytes(&heads, self.positions, StepProducts::Exact)?;
         let (steps, host) = round_bytes(&heads, self.positions, products)?;
         for (card, step) in self.cards.iter_mut().zip(steps) {
@@ -669,6 +687,20 @@ impl Price {
         }
         self.host += host - exact;
         self.products = products;
+        Ok(self)
+    }
+
+    /// The price with exact steps of a row for each of `seats`, [`super::decode::EXACT_ROWS`] at the most. One seat costs what
+    /// [`Self::of`] says. The planes hold that many rows and no more, and the sheet of tiles rounds them up to whole tiles.
+    pub(super) fn with_seats(self, seats: usize) -> io::Result<Self> {
+        self.with_steps(StepProducts::exact(seats))
+    }
+
+    /// The price with steps that read codes, for several seats at once.
+    pub(super) fn with_codes(mut self, directory: &Directory) -> io::Result<Self> {
+        let products = directory.steps()?;
+        let products = products.ok_or_else(|| refused("steps over codes for another file"))?;
+        self = self.with_steps(products)?;
         // Products in FP32 are whole, and the second card has those of its heads and the shared pairs without more copies.
         if products == StepProducts::Codes || directory.parts()? {
             self = self.with_rows(directory)?;
@@ -694,10 +726,12 @@ impl Price {
     /// refused for the readout.
     /// Blocks on the matrix units and steps that read codes are priced where the seats ask for them, the file has the types
     /// and they fit, and a verify's rows where they fit beside those.
+    /// A pair gives several seats of the original release exact steps of a row for each. Where those do not fit, the start is
+    /// refused and not served a row at a time.
     ///
     /// # Errors
     ///
-    /// As [`Self::of`], or the refusal of [`Self::admit`] with all heads on the first card.
+    /// As [`Self::of`], or the refusal of [`Self::admit`]: with the steps of several seats, or with all heads on the first card.
     pub(super) fn admitted(
         directory: &Directory,
         ways: &[LaidWeights],
@@ -737,6 +771,31 @@ impl Price {
             if let Some(price) = fitting(&price)? {
                 return Ok(price);
             }
+        }
+        if pair && directory.original && seat.count > 1 {
+            let price = of(PAIR_CARDS)?.with_seats(seat.count)?;
+            if let Some(price) = fitting(&price)? {
+                return Ok(price);
+            }
+            let alone = NemochonkSeats {
+                count: 1,
+                whole: 1,
+                ..*seat
+            };
+            let alone = Self::admitted(directory, ways, &alone, allowance, most).is_ok();
+            let advice = if alone {
+                "Lower --max-sequences or --positions: one seat of this window fits (--max-sequences 1)"
+            } else {
+                "Lower --positions: not even one seat of this window fits (--max-sequences 1)"
+            };
+            let refusal = |short: io::Error| {
+                let rows = price.products.rows();
+                let said = format!(
+                    "{short}, with exact steps of {rows} rows. {advice}. Cards count from 0 in the order of --devices"
+                );
+                io::Error::new(short.kind(), said)
+            };
+            return price.admit(allowance).map_err(refusal).map(|()| price);
         }
         for stepping in (2..=most).rev() {
             if let Some(price) = fitting(&of(stepping)?)? {

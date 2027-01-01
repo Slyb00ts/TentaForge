@@ -14,7 +14,7 @@ use super::verify_device_tests::Spoiled;
 use std::time::Instant;
 use tenta_device::plugin::repr::{GreedyPickRepr, SampledPickRepr, SamplingParamsRepr};
 
-const SEATS: usize = 9;
+pub(super) const SEATS: usize = 9;
 /// The seats of each round. Some join and some leave, and the order changes.
 const ROUNDS: [&[usize]; 9] = [
     &[0, 1, 2, 3, 4],
@@ -79,8 +79,8 @@ fn filled(target: &mut NemochonkTarget) -> Vec<u32> {
     (0..SEATS as u32).map(|seat| 700 + seat).collect()
 }
 
-fn queued_steps(file: &str) {
-    let mut target = coded(file, SEATS, 4096);
+/// [`SEATS`] seats of 4096 positions.
+pub(super) fn queued_steps(mut target: NemochonkTarget) {
     for ill in [None, Some(3)] {
         let spoil = |target: &mut NemochonkTarget| {
             if let Some(seat) = ill {
@@ -155,13 +155,13 @@ fn queued_steps(file: &str) {
 #[test]
 #[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"]
 fn a_queued_step_is_the_step_alone() {
-    queued_steps(UNIT_FILE);
+    queued_steps(coded(UNIT_FILE, SEATS, 4096));
 }
 
 #[test]
 #[ignore = "opens /dev/kfd on both RDNA4 cards and needs NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf"]
 fn a_queued_step_over_two_bit_types_is_the_step_alone() {
-    queued_steps(SMALL_FILE);
+    queued_steps(coded(SMALL_FILE, SEATS, 4096));
 }
 
 /// Three steps of the first `count` seats behind prompts of their own lengths, a few of them past the choice, the last one from the picks
