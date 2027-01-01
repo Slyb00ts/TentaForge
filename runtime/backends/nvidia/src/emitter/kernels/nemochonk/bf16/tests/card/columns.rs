@@ -15,6 +15,8 @@ use super::*;
 use crate::emitter::kernels::nemochonk::bf16::columns::*;
 use std::ops::Range;
 
+mod exchange;
+
 const QUARTERS: usize = super::super::super::columns::QUARTERS as usize;
 /// Columns that a turn of the program reads.
 const TURN: usize = 128;

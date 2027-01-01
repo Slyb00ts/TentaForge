@@ -56,7 +56,11 @@ fn noise(seed: &mut u32) -> f32 {
 
 impl Bench {
     fn new() -> Self {
-        let card = Driver::load().unwrap().open(0).unwrap();
+        Self::on(0)
+    }
+
+    fn on(ordinal: u32) -> Self {
+        let card = Driver::load().unwrap().open(ordinal).unwrap();
         let target = crate::engine::target_of(&card).unwrap();
         let modules = ModuleMap::new();
         let load = |kernel: PtxKernel| {
