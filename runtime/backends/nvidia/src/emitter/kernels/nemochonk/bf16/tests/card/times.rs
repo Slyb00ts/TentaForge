@@ -33,14 +33,14 @@ const READING: &str = "20";
 type Reading = (Instant, [f64; 2]);
 
 /// The clock and the power of card 0, read by a process of their own until this is dropped.
-struct Recorder {
+pub(super) struct Recorder {
     child: Child,
     readings: Arc<Mutex<Vec<Reading>>>,
     reader: Option<JoinHandle<()>>,
 }
 
 impl Recorder {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let card = Driver::load().unwrap().pci_address(0).unwrap();
         let mut child = Command::new("nvidia-smi")
             .args(["-i", &card, "-lms", READING])
@@ -137,11 +137,18 @@ fn every_form_has_every_place_in_both_orders() {
 }
 
 /// A form of a line: its name, its products and its launch.
-type Form<'a> = (String, f64, Box<dyn Fn() + 'a>);
+pub(super) type Form<'a> = (String, f64, Box<dyn Fn() + 'a>);
 
 /// Launches the forms of a line in turn and prints for each the time of a launch over all rounds, over those forwards and over those
-/// backwards, and the clock and the power while it ran.
-fn in_turn(bench: &Bench, recorder: &Recorder, line: &str, forms: &[Form<'_>]) {
+/// backwards, and the clock and the power while it ran. Twice as many rounds as forms, or a multiple, give each every place.
+pub(super) fn in_turn(
+    bench: &Bench,
+    recorder: &Recorder,
+    line: &str,
+    forms: &[Form<'_>],
+    rounds: usize,
+) {
+    assert!(rounds > 0 && rounds.is_multiple_of(2 * forms.len()));
     // launches one behind another until the time is over, and when they ran
     let run = |form: usize, least: Duration| {
         bench.card.synchronize().unwrap();
@@ -161,7 +168,7 @@ fn in_turn(bench: &Bench, recorder: &Recorder, line: &str, forms: &[Form<'_>]) {
         run(form, WARM / forms.len() as u32);
     }
     let mut runs = vec![[Vec::new(), Vec::new()]; forms.len()];
-    for round in 0..2 * forms.len() {
+    for round in 0..rounds {
         for form in order(round, forms.len()) {
             runs[form][round % 2].push(run(form, WINDOW));
         }
@@ -255,7 +262,7 @@ fn the_time_of_the_products_in_turn() {
             let launch = || exact.launch(&exact_grid, &exact_args, None).unwrap();
             forms.push(("exact".to_owned(), work, Box::new(launch)));
             let line = format!("{shape:?} {tokens} tokens, own stripe {}", own.grid[0]);
-            in_turn(&bench, &recorder, &line, &forms);
+            in_turn(&bench, &recorder, &line, &forms, 2 * forms.len());
         }
     }
 }
@@ -355,7 +362,7 @@ fn the_time_of_the_quarters_in_turn() {
             "{shape:?} {TOKENS} tokens, own stripe {}",
             quarter.grid.grid[0]
         );
-        in_turn(&bench, &recorder, &line, &forms);
+        in_turn(&bench, &recorder, &line, &forms, 2 * forms.len());
     }
 }
 
@@ -467,7 +474,7 @@ fn the_time_of_the_experts_in_turn() {
                 forms.push((format!("{lay:?}, exact"), work, Box::new(launch)));
             }
             let line = format!("{expert:?} {COUNT} by {each}");
-            in_turn(&bench, &recorder, &line, &forms);
+            in_turn(&bench, &recorder, &line, &forms, 2 * forms.len());
         }
     }
 }

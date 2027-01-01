@@ -15,7 +15,7 @@ use super::*;
 /// Quarters of a sum, on any number of cards.
 pub const QUARTERS: u32 = 4;
 /// Bytes at which the program reads.
-const READ: usize = 16;
+pub(super) const READ: usize = 16;
 
 /// Rows in a buffer: the byte of the first one, and the columns from one to the next.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,20 +83,25 @@ impl Quarter {
             return None;
         }
         let [weights, input] = lines.map(|own| u32::try_from(own.stride).ok());
-        let blocks = count.div_ceil(TOKENS_A_BLOCK);
-        let stripe = (STRIPE / (TOKENS_A_BLOCK * 2 * width)).clamp(1, blocks);
-        let grid = [stripe, rows / ROWS_A_BLOCK, blocks.div_ceil(stripe)];
-        let held = grid[1..].iter().all(|&n| n <= u32::from(u16::MAX));
-        held.then_some(QuarterLaunch {
+        Some(QuarterLaunch {
             views,
             words: [rows, width, count, part, weights?, input?],
-            grid: LaunchConfig {
-                grid,
-                block: [32, 4, 1],
-                dynamic_shared_bytes: 0,
-            },
+            grid: spread([rows, width], count)?,
         })
     }
+}
+
+/// The blocks of a launch over some columns of a matrix, in the stripes of [`nano_bf16_grid`].
+pub(super) fn spread([rows, width]: [u32; 2], count: u32) -> Option<LaunchConfig> {
+    let blocks = count.div_ceil(TOKENS_A_BLOCK);
+    let stripe = (STRIPE / (TOKENS_A_BLOCK * 2 * width)).clamp(1, blocks);
+    let grid = [stripe, rows / ROWS_A_BLOCK, blocks.div_ceil(stripe)];
+    let held = grid[1..].iter().all(|&n| n <= u32::from(u16::MAX));
+    held.then_some(LaunchConfig {
+        grid,
+        block: [32, 4, 1],
+        dynamic_shared_bytes: 0,
+    })
 }
 
 /// The launch of [`nano_bf16_quarters`] over so many sums. Pass the first byte of each quarter with the length of its buffer, and the

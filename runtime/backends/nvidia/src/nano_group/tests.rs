@@ -7,6 +7,7 @@
 use super::wide::{Seen, WideRun};
 use super::*;
 use crate::driver::Driver;
+use crate::emitter::kernels::nano_chain::{TILE, TileKind};
 use crate::nano_arena::{
     NanoCopies, NanoSeatPlan, NanoTargetUpload, RowToken, SeatRows, SpanRow, SpanRun, SpanToken,
 };
@@ -18,6 +19,112 @@ use tenta_execution_artifact as artifact;
 use tenta_execution_artifact::nemochonk_branches;
 use tenta_pool_runtime::transfer::CopyDirection;
 use tenta_serving::producer::{ManifestProducer, OriginalModelProduction, WeightBridges};
+
+/// The byte of the first tile of a part of a BF16 matrix, and the bytes from its tiles of 16 rows to the next ones, as the chain of a group
+/// finds them. The prompt's products over the same tiles are tested with these places. How many rows follow the part moves no tile.
+pub(crate) fn bf16_part(
+    at: u64,
+    columns: usize,
+    own_rows: Range<usize>,
+    own_columns: Range<usize>,
+) -> (u64, usize) {
+    let shape = [own_rows.end, columns / TILE];
+    let part = places::Matrix::new(at, shape, TileKind::Bf16).part(own_rows, own_columns);
+    (part.at, part.unit)
+}
+
+/// A part of a BF16 matrix begins, goes on and ends with its own tiles. The places that it should have are counted tile by tile as the load
+/// lays them: 1,024 bytes each, those of 16 rows behind one another. The parts are single tiles at every corner, rows and columns at both ends,
+/// the shares of two and four ranks, and the quarters of the divided matrices, whole and as a group stores them: 384 columns of `wo` in
+/// 512, before the padding or behind it.
+#[test]
+fn a_part_of_a_bf16_matrix_begins_and_ends_with_its_own_tiles() {
+    use tenta_tensor_parallel::nemochonk::group::part_columns;
+    const AT: u64 = 0x7000_0040;
+    let (mut before, mut behind) = (0, 0);
+    let check = |[rows, columns]: [usize; 2], own_rows: Range<usize>, own: Range<usize>| {
+        let mut places = BTreeMap::new();
+        let mut next = AT;
+        for row in (0..rows).step_by(16) {
+            for column in (0..columns).step_by(32) {
+                places.insert((row, column), next);
+                next += 1024;
+            }
+        }
+        let case = format!("{own_rows:?} by {own:?} of {rows} by {columns}");
+        let (at, unit) = bf16_part(AT, columns, own_rows.clone(), own.clone());
+        assert_eq!(at, places[&(own_rows.start, own.start)], "{case}");
+        let below = places.get(&(own_rows.start + 16, own.start));
+        assert!(
+            below.is_none_or(|&below| below == at + unit as u64),
+            "{case}"
+        );
+        let whole = places::Matrix::new(AT, [rows, columns / 32], TileKind::Bf16);
+        let part = whole.part(own_rows.clone(), own.clone());
+        assert_eq!((part.at, part.unit), (at, unit), "{case}");
+        assert_eq!(
+            [part.rows, 32 * part.tiles],
+            [own_rows.len(), own.len()],
+            "{case}"
+        );
+        for (down, row) in own_rows.clone().step_by(16).enumerate() {
+            for (across, column) in own.clone().step_by(32).enumerate() {
+                let found = at + (down * unit + across * 1024) as u64;
+                assert_eq!(found, places[&(row, column)], "{case}: {row}, {column}");
+                if down % 2 == 0 {
+                    assert_eq!(part.job(down / 2, across), found, "{case}: {row}, {column}");
+                }
+            }
+        }
+        // the last tile ends where the next one would begin, and that of the whole matrix with its last byte
+        let last = at + ((own_rows.len() / 16 - 1) * unit + own.len() / 32 * 1024) as u64;
+        assert_eq!(
+            last,
+            places[&(own_rows.end - 16, own.end - 32)] + 1024,
+            "{case}"
+        );
+        if own_rows.end == rows && own.end == columns {
+            assert_eq!(last, AT + 2 * (rows * columns) as u64, "{case}");
+        }
+    };
+    for shape in [
+        [64, 768],
+        [768, 3072],
+        [3072, 1536],
+        [3072, 4096],
+        [3072, 12_288],
+    ] {
+        let [rows, columns] = shape;
+        for own_rows in [0..rows, 0..16, 16..48, rows - 16..rows] {
+            for own in [0..columns, 0..32, 32..96, columns - 32..columns] {
+                check(shape, own_rows.clone(), own);
+            }
+        }
+        for ranks in [2, 4] {
+            for rank in 0..ranks {
+                let share = rows / ranks;
+                check(shape, rank * share..(rank + 1) * share, 0..columns);
+            }
+        }
+    }
+    for columns in [1536, 4096, 12_288] {
+        for part in part_columns(columns).unwrap() {
+            check([3072, columns], 0..3072, part.own.clone());
+            let inside = part.own.start - part.stored.start..part.own.end - part.stored.start;
+            if columns == 1536 {
+                assert_eq!((inside.len(), part.stored.len()), (384, 512));
+                before += usize::from(inside == (128..512));
+                behind += usize::from(inside == (0..384));
+            }
+            check([3072, part.stored.len()], 0..3072, inside);
+        }
+    }
+    assert_eq!(
+        [before, behind],
+        [2, 2],
+        "the padding before and behind the quarters of `wo`"
+    );
+}
 
 /// A load that takes the model's bytes.
 trait Upload: Sized {

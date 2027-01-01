@@ -233,6 +233,7 @@ fn a_weight_of_the_domain_is_below_its_limit() {
 
 mod columns;
 mod experts;
+mod tiles;
 
 /// Hardware runs. Every other GPU process of the card must be stopped first.
 #[cfg(any(target_os = "linux", target_os = "windows"))]

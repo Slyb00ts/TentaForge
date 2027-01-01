@@ -1,0 +1,842 @@
+// =============================================================================
+// File: tiles.rs
+// Description: BF16 products of a Nano prompt from the decode rows' own tiles on a card: bits against the order of the file, faults, time.
+// Example: cargo test --release -p tenta-backend-nvidia --features nvidia bf16::tests::card::columns::tiles -- --ignored --test-threads 1
+// =============================================================================
+
+//! Every bank here is laid by the program that lays the matrices of a tensor group at its load. What a launch must not read beside its tiles
+//! has no numbers and infinities: a wrong place shows in the sums, and no launch may store beside its outputs.
+
+use super::super::times::{Form, Recorder, in_turn};
+use super::*;
+use crate::emitter::kernels::nano_chain::jobs::{Job, Leaves, Product, Steps};
+use crate::emitter::kernels::nano_chain::{
+    CUTS, GROUP, MOST_ROWS, ROW, RUN, RowForm, TileKind, nano_chain_arrange_bf16,
+    nano_chain_arrange_grid, nano_chain_grid, nano_chain_numbers,
+};
+use crate::emitter::kernels::nemochonk::bf16::tiles::*;
+use crate::nano_group::tests::bf16_part;
+use tenta_tensor_parallel::nemochonk::group::part_columns;
+
+const TILE: usize = BYTES as usize;
+const COLUMNS: usize = super::super::super::super::tiles::COLUMNS as usize;
+/// Passes on both sides of a block's end, and of 2,048 rows.
+const PASSES: [usize; 6] = [1, 127, 128, 129, 2048, 2049];
+
+/// The program that lays a bank, and those of the tiles for whole sums, activated ones and quarters.
+struct Tiler {
+    lay: Arc<LoadedKernel>,
+    makes: [Arc<LoadedKernel>; 3],
+}
+
+/// Which of those programs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Make {
+    Sums,
+    Activated,
+    Quarter,
+}
+
+impl Make {
+    const fn stored(self) -> Stored {
+        match self {
+            Self::Activated => Stored::Activated,
+            _ => Stored::Sums,
+        }
+    }
+}
+
+/// A bank on the card and where its first tile lies.
+type Bank<'a> = (&'a DeviceBuffer, Tiles);
+
+impl Tiler {
+    fn new(bench: &Bench) -> Self {
+        let load = |kernel: PtxKernel| {
+            let loaded = bench
+                .modules
+                .load(&bench.card, &kernel.descriptor, &kernel.image);
+            loaded.unwrap()
+        };
+        let makes = [
+            (Stored::Sums, Lift::Exponents),
+            (Stored::Activated, Lift::Exponents),
+            (Stored::Sums, Lift::Kept),
+        ]
+        .map(|(stored, lift)| load(nano_bf16_tiles(bench.target, stored, lift).unwrap()));
+        let registers = makes.each_ref().map(|own| own.attributes().registers);
+        println!("tiles: {registers:?} registers");
+        Self {
+            lay: load(nano_chain_arrange_bf16(bench.target).unwrap()),
+            makes,
+        }
+    }
+
+    /// Rows of the file as the load lays them, behind a tile of bad values and before another.
+    fn bank(&self, bench: &Bench, weights: &[u16], columns: usize) -> DeviceBuffer {
+        let rows = weights.len() / columns;
+        let bytes = 2 * weights.len();
+        let bad: Vec<u16> = (0..TILE / 2).map(|i| BAD[i % BAD.len()]).collect();
+        let bad = halves(&bad);
+        let bank = bench.card.alloc(bytes + 2 * TILE).unwrap();
+        for at in [0, TILE + bytes] {
+            bank.view(at, TILE).unwrap().write(&bad).unwrap();
+        }
+        let file = bench.given(&halves(weights));
+        let own = bank.view(TILE, bytes).unwrap();
+        let args = [
+            Arg::Ptr(&file),
+            Arg::View(&own),
+            Arg::U32(2 * columns as u32),
+            Arg::U32((columns / COLUMNS) as u32),
+            Arg::U32(rows as u32),
+        ];
+        let grid = nano_chain_arrange_grid(rows, columns / COLUMNS).unwrap();
+        self.lay.launch(&grid, &args, None).unwrap();
+        bench.card.synchronize().unwrap();
+        bank
+    }
+
+    /// The bytes of a launch, or none where it is refused. Nothing is stored before or behind them.
+    fn made(
+        &self,
+        bench: &Bench,
+        make: Make,
+        whole: MatrixShare,
+        bank: Bank<'_>,
+        (input, lines): (&DeviceBuffer, Lines),
+        tokens: usize,
+    ) -> Option<Vec<u8>> {
+        const ROOM: usize = 4096;
+        let stored = make.stored();
+        let size = tokens * whole.rows as usize * stored.bytes();
+        let own = TileShare {
+            whole,
+            quarter: make == Make::Quarter,
+        };
+        let sizes = [bank.0.len(), input.len(), size];
+        let launch = own.launch(tokens, bank.1, lines, sizes, stored)?;
+        let out = bench.card.alloc(size + 2 * ROOM).unwrap();
+        out.fill(0x5a).unwrap();
+        let [on, given] = launch.views;
+        let on = bank.0.view(on[0], on[1]).unwrap();
+        let given = input.view(given[0], given[1]).unwrap();
+        let to = out.view(ROOM, size).unwrap();
+        let views = [&on, &given, &to].map(Arg::View);
+        let args: Vec<Arg<'_>> = views
+            .into_iter()
+            .chain(launch.words.map(Arg::U32))
+            .collect();
+        self.makes[make as usize]
+            .launch(&launch.grid, &args, None)
+            .unwrap();
+        let mut raw = vec![0; out.len()];
+        out.read(&mut raw).unwrap();
+        let beside = raw[..ROOM].iter().chain(&raw[ROOM + size..]);
+        assert!(beside.copied().all(|b| b == 0x5a), "stores beside its sums");
+        Some(raw[ROOM..ROOM + size].to_vec())
+    }
+}
+
+/// The tiles of some rows and columns of a matrix of `columns` columns whose first tile lies at `at`, where the decode rows find them.
+fn part_of(at: usize, columns: usize, own_rows: Range<usize>, own: Range<usize>) -> Tiles {
+    let (at, unit) = bf16_part(at as u64, columns, own_rows, own);
+    Tiles {
+        at: at as usize,
+        unit,
+    }
+}
+
+/// A matrix without its columns outside of `own`: no number stands there.
+fn alone(weights: &[u16], columns: usize, own: &Range<usize>) -> Vec<u16> {
+    let value = |(i, &weight)| {
+        if own.contains(&(i % columns)) {
+            weight
+        } else {
+            BAD[i % BAD.len()]
+        }
+    };
+    weights.iter().enumerate().map(value).collect()
+}
+
+/// Rows at a stride of 64 values more than they have, bad ones between them.
+fn rows_given(
+    bench: &Bench,
+    input: &[u16],
+    columns: usize,
+    own: Range<usize>,
+) -> (DeviceBuffer, Lines) {
+    let stride = own.len() + 64;
+    let given = bench.given(&halves(&placed(input, columns, own, stride, 3)));
+    let at = 2 * BEFORE;
+    (given, Lines { at, stride })
+}
+
+/// Every shape of the release, narrow ones among them: a product from the tiles has the bytes of the product from the file's order, its sums
+/// and its activated rows, in every pass and from the shares of two and four ranks.
+#[test]
+#[ignore = "opens card 0"]
+fn tiles_have_the_bits_of_the_file() {
+    let bench = Bench::new();
+    let tiler = Tiler::new(&bench);
+    for shape in SHAPES {
+        let (whole, [rows, columns]) = (matrix(shape), shape.map(|n| n as usize));
+        let most = PASSES[PASSES.len() - 1];
+        let [weights, input] = made([rows, columns], most);
+        let file = bench.given(&halves(&weights));
+        let tight = bench.given(&halves(&input));
+        let bank = tiler.bank(&bench, &weights, columns);
+        let (given, lines) = rows_given(&bench, &input, columns, 0..columns);
+        for (make, kind) in [(Make::Sums, 1), (Make::Activated, 3)] {
+            let want = bench.product(kind, whole, (&file, 0), &tight, most);
+            let wide = rows * make.stored().bytes();
+            let of = |whole, tiles, tokens| {
+                let bank = (&bank, tiles);
+                let found = tiler.made(&bench, make, whole, bank, (&given, lines), tokens);
+                found.unwrap()
+            };
+            for tokens in PASSES {
+                let tiles = part_of(TILE, columns, 0..rows, 0..columns);
+                let case = format!("{shape:?} {make:?}, {tokens} rows");
+                assert!(of(whole, tiles, tokens) == want[..tokens * wide], "{case}");
+            }
+            for ranks in [2, 4] {
+                let own = rows / ranks;
+                let share = MatrixShare {
+                    rows: own as u32,
+                    ..whole
+                };
+                for rank in 0..ranks {
+                    let lines = rank * own..(rank + 1) * own;
+                    let tiles = part_of(TILE, columns, lines, 0..columns);
+                    let found = of(share, tiles, 130);
+                    let part = wide / ranks;
+                    for (token, found) in found.chunks(part).enumerate() {
+                        let want = &want[token * wide + rank * part..][..part];
+                        assert!(found == want, "{shape:?} rank {rank} of {ranks}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// How a card may hold a quarter of a matrix: the columns that it stores, and the quarter's own among them.
+fn held(columns: usize, quarter: usize) -> [(Range<usize>, Range<usize>); 2] {
+    let parts = part_columns(columns).unwrap();
+    let part = &parts[quarter];
+    let width = columns / QUARTERS;
+    assert_eq!(part.own, quarter * width..(quarter + 1) * width);
+    [
+        (0..columns, part.own.clone()),
+        (part.stored.clone(), part.own.clone()),
+    ]
+}
+
+/// A quarter from tiles has the bits of a quarter from the file's order: among the tiles of a whole matrix, and in whole steps of 256 columns as a
+/// group stores it. So a quarter of `wo` lies beside 128 columns of padding, and two of the four begin behind them.
+#[test]
+#[ignore = "opens card 0"]
+fn a_quarter_reads_its_tiles_beside_the_padding() {
+    let bench = Bench::new();
+    let (tiler, group) = (Tiler::new(&bench), Group::new(&bench));
+    let mut padded = [0; 2];
+    for shape in DIVIDED {
+        let [rows, columns] = shape.map(|n| n as usize);
+        let [weights, input] = made([rows, columns], 2049);
+        for quarter in 0..QUARTERS {
+            let mut want = None;
+            for (stored, own) in held(columns, quarter) {
+                let bank = taken(&alone(&weights, columns, &own), columns, stored.clone());
+                let bank = tiler.bank(&bench, &bank, stored.len());
+                let (given, lines) = rows_given(&bench, &input, columns, own.clone());
+                let want = want.get_or_insert_with(|| {
+                    let file = bench.given(&halves(&taken(&weights, columns, own.clone())));
+                    let tight = bench.given(&halves(&taken(&input, columns, own.clone())));
+                    let on = Lines {
+                        at: 0,
+                        stride: own.len(),
+                    };
+                    let quarter = Quarter {
+                        whole: matrix(shape),
+                        cards: 4,
+                        from: own.start as u32,
+                    };
+                    let sums = group.lifted(&bench, quarter, 2049, [(&file, on), (&tight, on)]);
+                    bytes_of(&sums.unwrap())
+                });
+                let inside = own.start - stored.start..own.end - stored.start;
+                padded[0] += usize::from(inside.start > 0 && stored.len() < columns);
+                padded[1] += usize::from(inside.end < stored.len() && stored.len() < columns);
+                let tiles = part_of(TILE, stored.len(), 0..rows, inside);
+                for tokens in [1, 129, 2048, 2049] {
+                    let bank = (&bank, tiles);
+                    let make = Make::Quarter;
+                    let whole = matrix(shape);
+                    let found = tiler.made(&bench, make, whole, bank, (&given, lines), tokens);
+                    assert!(
+                        found.unwrap() == want[..4 * tokens * rows],
+                        "{shape:?} quarter {quarter} of {stored:?}, {tokens} rows"
+                    );
+                }
+            }
+        }
+    }
+    assert_eq!(
+        padded,
+        [2, 2],
+        "the quarters of `wo` behind and before their padding"
+    );
+}
+
+/// Rows of one value and zeros give every weight back, so each column meets its own, whatever another program makes of it. The weights are
+/// all codes of the domain.
+#[test]
+#[ignore = "opens card 0"]
+fn every_weight_meets_its_column() {
+    let bench = Bench::new();
+    let tiler = Tiler::new(&bench);
+    let limit = (WEIGHT_LIMIT.to_bits() >> 16) as u16;
+    let codes: Vec<u16> = (0..limit).flat_map(|code| [code, 0x8000 | code]).collect();
+    for (shape, quarter) in [
+        ([128, 768], None),
+        ([64, 3072], None),
+        ([192, 1536], Some(1)),
+        ([128, 4096], Some(3)),
+    ] {
+        let [rows, columns] = shape.map(|n| n as usize);
+        let weights: Vec<u16> = codes.iter().cycle().take(rows * columns).copied().collect();
+        assert!(weights.len() > codes.len());
+        let width = quarter.map_or(columns, |_| columns / QUARTERS);
+        let from = quarter.unwrap_or(0) * width;
+        let bank = tiler.bank(&bench, &weights, columns);
+        let mut ones = vec![0_u16; width * width];
+        (0..width).for_each(|token| ones[token * width + token] = 0x3f80);
+        let ones = bench.given(&halves(&ones));
+        let lines = Lines {
+            at: 0,
+            stride: width,
+        };
+        let make = quarter.map_or(Make::Sums, |_| Make::Quarter);
+        let by = if quarter.is_some() { DOWN } else { 1. };
+        let tiles = part_of(TILE, columns, 0..rows, from..from + width);
+        let bank = (&bank, tiles);
+        let back = tiler.made(&bench, make, matrix(shape), bank, (&ones, lines), width);
+        for (token, own) in floats(&back.unwrap()).chunks(rows).enumerate() {
+            for (row, found) in own.iter().enumerate() {
+                let want = value(weights[row * columns + from + token]);
+                // in FP32 a lifted weight is exact, and so is the scale taken off in binary64
+                let found = f64::from(*found) * f64::from(by);
+                assert!(
+                    found == f64::from(want),
+                    "{shape:?}: {found:e} for {want:e}, row {row}, column {}",
+                    from + token
+                );
+            }
+        }
+    }
+}
+
+/// Weights that no load lets through are read as they are too: a matrix row with one of them has the bytes that the file's order gives, and every
+/// such code is in one. So have rows of a pass without numbers.
+#[test]
+#[ignore = "opens card 0"]
+fn codes_outside_the_domain_have_the_same_bytes() {
+    const SHAPE: [u32; 2] = [9216, 768];
+    let bench = Bench::new();
+    let tiler = Tiler::new(&bench);
+    let limit = (WEIGHT_LIMIT.to_bits() >> 16) as u16;
+    let codes: Vec<u16> = (limit..0x8000)
+        .flat_map(|code| [code, 0x8000 | code])
+        .collect();
+    let [rows, columns] = SHAPE.map(|n| n as usize);
+    let [weights, mut input] = made([rows, columns], 130);
+    for (token, bad) in [(3, 0x7fc0), (64, 0x7f80), (129, 0xff80)] {
+        input[token * columns + token * 5] = bad;
+    }
+    let given = bench.given(&halves(&input));
+    let lines = Lines {
+        at: 0,
+        stride: columns,
+    };
+    let (mut spoilt, mut whole) = (0, 0);
+    for codes in codes.chunks(rows) {
+        let mut weights = weights.clone();
+        for (row, code) in codes.iter().enumerate() {
+            weights[row * columns + row * 7 % columns] = *code;
+        }
+        let file = bench.given(&halves(&weights));
+        let bank = tiler.bank(&bench, &weights, columns);
+        let want = bench.product(1, matrix(SHAPE), (&file, 0), &given, 130);
+        for sum in floats(&want) {
+            *if sum.is_finite() {
+                &mut whole
+            } else {
+                &mut spoilt
+            } += 1;
+        }
+        let bank = (&bank, part_of(TILE, columns, 0..rows, 0..columns));
+        let make = Make::Sums;
+        let found = tiler.made(&bench, make, matrix(SHAPE), bank, (&given, lines), 130);
+        assert!(found.unwrap() == want);
+    }
+    println!(
+        "{} codes: {whole} sums of numbers and {spoilt} without",
+        codes.len()
+    );
+    assert!(whole > 0 && spoilt > 0);
+}
+
+/// The sum of a decode product by its definition: four chains of columns by turns of four, each in ascending order.
+fn defined(weights: &[u16], values: &[f32]) -> f32 {
+    let mut chains = [0_f32; 4];
+    for (column, (weight, x)) in weights.iter().zip(values).enumerate() {
+        let own = &mut chains[column / 4 % 4];
+        *own = value(*weight).mul_add(*x, *own);
+    }
+    let [a, b, c, d] = chains;
+    (a + b) + (c + d)
+}
+
+/// The decode product and the prompt's quarter read one bank, in which nothing moves between them: the part of a whole matrix by the step
+/// between its tiles, and a quarter beside its padding. Each has the sums of its own definition.
+#[test]
+#[ignore = "opens card 0"]
+fn decode_rows_and_a_prompt_read_one_bank() {
+    const PASS: usize = 11;
+    const FORM: RowForm = RowForm::Numbers;
+    let bench = Bench::new();
+    let (tiler, group) = (Tiler::new(&bench), Group::new(&bench));
+    let kernel = nano_chain_numbers(bench.target).unwrap();
+    let chain = bench
+        .modules
+        .load(&bench.card, &kernel.descriptor, &kernel.image)
+        .unwrap();
+    let zeros = |bytes: usize| bench.given(&vec![0; bytes]);
+    let shape = DIVIDED[0];
+    let [rows, columns] = shape.map(|n| n as usize);
+    let [weights, input] = made([rows, columns], 129);
+    let mut seed = 99;
+    let values: Vec<f32> = (0..PASS * columns).map(|_| noise(&mut seed)).collect();
+    for (stored, own) in (0..QUARTERS).flat_map(|quarter| held(columns, quarter)) {
+        let case = format!("{own:?} of {stored:?}");
+        let bank = taken(&alone(&weights, columns, &own), columns, stored.clone());
+        let bank = tiler.bank(&bench, &bank, stored.len());
+        let read = || {
+            let mut raw = vec![0; bank.len()];
+            bank.read(&mut raw).unwrap();
+            raw
+        };
+        let before = read();
+        let inside = own.start - stored.start..own.end - stored.start;
+        let tiles = part_of(TILE, stored.len(), 0..rows, inside);
+
+        // the rows of the pass in groups of eight, by tiles of the quarter's own columns
+        let across = own.len() / COLUMNS;
+        let step = across * FORM.tile();
+        let mut laid = vec![0_u8; PASS.div_ceil(GROUP) * step];
+        for (row, values) in values.chunks(columns).enumerate() {
+            for (column, x) in values[own.clone()].iter().enumerate() {
+                let at = row / GROUP * step
+                    + column / COLUMNS * FORM.tile()
+                    + row % GROUP * FORM.cell()
+                    + column % COLUMNS * 4;
+                laid[at..at + 4].copy_from_slice(&x.to_le_bytes());
+            }
+        }
+        let laid = bench.given(&laid);
+        let out = zeros(4 * PASS * rows);
+        let jobs: Vec<u8> = (0..rows / 32)
+            .flat_map(|job| {
+                let product = Product {
+                    weights: bank.address() + (tiles.at + job * 2 * tiles.unit) as u64,
+                    unit: tiles.unit,
+                    tiles: across,
+                    codes: laid.address(),
+                    scales: 0,
+                    steps: Steps {
+                        codes: step,
+                        scales: 0,
+                    },
+                    pick: 0,
+                    expert: 0,
+                    row: None,
+                    leaves: Leaves::Rows {
+                        to: out.address() + (job * 32 * 4) as u64,
+                        step: 4 * rows,
+                    },
+                };
+                *Job::product(TileKind::Bf16, &product).counts(0).bytes()
+            })
+            .collect();
+        let count = rows / 32;
+        let list: Vec<u8> = (0..count as u32).flat_map(u32::to_le_bytes).collect();
+        let (table, list) = (bench.given(&jobs), bench.given(&list));
+        let [counters, lost, peers] = [256, 4, 64].map(zeros);
+        let header = zeros(MOST_ROWS * (RUN + ROW));
+        let mut args: Vec<Arg<'_>> = [&table, &list, &counters, &lost, &header, &peers, &peers]
+            .map(Arg::Ptr)
+            .into();
+        // a group of one that hears nobody, all rows, the stamp of the pass and no jobs left out
+        args.extend([0, 1, PASS as u32, 0, 7, 0].map(Arg::U32));
+        args.extend([0; CUTS].map(Arg::U32));
+        let decode = || {
+            out.fill(0).unwrap();
+            counters.fill(0).unwrap();
+            chain
+                .launch(&nano_chain_grid(count).unwrap(), &args, None)
+                .unwrap();
+            bench.card.synchronize().unwrap();
+            let [mut sums, mut word] = [out.len(), 4].map(|bytes| vec![0; bytes]);
+            out.read(&mut sums).unwrap();
+            lost.read(&mut word).unwrap();
+            assert_eq!(word, [0; 4], "a lost pass");
+            floats(&sums)
+        };
+        let sums = decode();
+        for (row, sums) in sums.chunks(rows).enumerate() {
+            let values = &values[row * columns..][own.clone()];
+            for (line, sum) in sums.iter().enumerate() {
+                let want = defined(&weights[line * columns..][own.clone()], values);
+                assert_eq!(
+                    sum.to_bits(),
+                    want.to_bits(),
+                    "{case}: row {row}, line {line}"
+                );
+            }
+        }
+
+        let tight = bench.given(&halves(&taken(&input, columns, own.clone())));
+        let on = Lines {
+            at: 0,
+            stride: own.len(),
+        };
+        let file = bench.given(&halves(&taken(&weights, columns, own.clone())));
+        let quarter = Quarter {
+            whole: matrix(shape),
+            cards: 4,
+            from: own.start as u32,
+        };
+        let want = group.lifted(&bench, quarter, 129, [(&file, on), (&tight, on)]);
+        let want = bytes_of(&want.unwrap());
+        let make = Make::Quarter;
+        let found = tiler.made(
+            &bench,
+            make,
+            matrix(shape),
+            (&bank, tiles),
+            (&tight, on),
+            129,
+        );
+        assert!(found.unwrap() == want, "{case}");
+        assert!(
+            same(&decode(), &sums),
+            "{case}: a decode row behind the prompt"
+        );
+        assert!(read() == before, "{case}: the bank moved");
+    }
+}
+
+/// Columns of an instruction as a lane would have them that takes its bytes of a tile as they lie: columns 2 and 3 of every four in the second
+/// eight.
+const AS_THEY_LIE: [usize; 16] = [0, 1, 4, 5, 8, 9, 12, 13, 2, 3, 6, 7, 10, 11, 14, 15];
+
+/// Each fault moves sums: a wrong step between units, a neighbour's tile on either side, a start inside a tile, the two rows of a piece changed, and
+/// rows that were never laid. Columns that change their eights on both sides move sums as well, though every product is there.
+#[test]
+#[ignore = "opens card 0"]
+fn a_wrong_place_of_the_tiles_is_seen() {
+    let bench = Bench::new();
+    let tiler = Tiler::new(&bench);
+    let shape = [3072, 1536];
+    let [rows, columns] = shape.map(|n| n as usize);
+    let [weights, input] = made([rows, columns], 130);
+    // room behind the last tile, for the launches that go too far
+    let long = [weights.clone(), weights[..64 * columns].to_vec()].concat();
+    let bank = tiler.bank(&bench, &long, columns);
+    let right = part_of(TILE, columns, 0..rows, 384..768);
+    let turned: Vec<u16> = (0..long.len())
+        .map(|i| long[((i / columns) ^ 8) * columns + i % columns])
+        .collect();
+    let turned = tiler.bank(&bench, &turned, columns);
+    let plain = bench.given(&[vec![0; TILE], halves(&long)].concat());
+    let (given, lines) = rows_given(&bench, &input, columns, 384..768);
+    let of = |bank: &DeviceBuffer, tiles: Tiles, lines: Lines| {
+        let make = Make::Quarter;
+        let found = tiler.made(
+            &bench,
+            make,
+            matrix(shape),
+            (bank, tiles),
+            (&given, lines),
+            129,
+        );
+        words(&found.unwrap())
+    };
+    let want = of(&bank, right, lines);
+    let Tiles { at, unit } = right;
+    for (fault, bank, tiles, lines) in [
+        (
+            "a step too long",
+            &bank,
+            Tiles {
+                at,
+                unit: unit + TILE,
+            },
+            lines,
+        ),
+        (
+            "a step too short",
+            &bank,
+            Tiles {
+                at,
+                unit: unit - TILE,
+            },
+            lines,
+        ),
+        (
+            "the next tile",
+            &bank,
+            Tiles {
+                at: at + TILE,
+                unit,
+            },
+            lines,
+        ),
+        (
+            "the tile before",
+            &bank,
+            Tiles {
+                at: at - TILE,
+                unit,
+            },
+            lines,
+        ),
+        (
+            "the next unit",
+            &bank,
+            Tiles {
+                at: at + unit,
+                unit,
+            },
+            lines,
+        ),
+        (
+            "a start inside a tile",
+            &bank,
+            Tiles { at: at + 16, unit },
+            lines,
+        ),
+        ("rows changed in a piece", &turned, right, lines),
+        ("rows that nobody laid", &plain, right, lines),
+        (
+            "another stride of the rows",
+            &bank,
+            right,
+            Lines {
+                stride: lines.stride - 8,
+                ..lines
+            },
+        ),
+    ] {
+        let found = of(bank, tiles, lines);
+        let other = found.iter().zip(&want).filter(|(a, b)| a != b).count();
+        println!("{fault}: {other} of {} sums other", want.len());
+        assert!(other > want.len() / 2, "{fault} is not seen");
+    }
+    let moved = |values: &[u16]| -> Vec<u16> {
+        let sixteen = values.as_chunks::<16>().0;
+        sixteen
+            .iter()
+            .flat_map(|own| AS_THEY_LIE.map(|i| own[i]))
+            .collect()
+    };
+    let sums = [false, true].map(|lie| {
+        let [bank, rows] = [&weights, &input].map(|values| {
+            let values = if lie { moved(values) } else { values.clone() };
+            bench.given(&halves(&values))
+        });
+        words(&bench.product(1, matrix(shape), (&bank, 0), &rows, 130))
+    });
+    let other = sums[0].iter().zip(&sums[1]).filter(|(a, b)| a != b).count();
+    println!(
+        "columns as they lie in a tile: {other} of {} sums other",
+        sums[0].len()
+    );
+    assert!(other > 0);
+}
+
+/// Every BF16 matrix of the original release that a prompt multiplies, laid as a load lays it: its sums, its activated rows and its quarters have
+/// the bytes of the file's order.
+#[test]
+#[ignore = "opens card 0 and reads the BF16 matrices of NemoChonk Nano's original release, 9 GB"]
+fn the_release_has_the_same_bits_from_its_tiles() {
+    const PASS: usize = 129;
+    let bench = Bench::new();
+    let (tiler, group) = (Tiler::new(&bench), Group::new(&bench));
+    let (mut seen, mut quarters) = (0, 0);
+    // the projections of the sparse attention keep their own product, so those of the heads have five shapes
+    let heads = ["wq", "wk", "wv", "wo_gate", "wo"].map(|name| format!(".attention.{name}.weight"));
+    let pairs = [
+        ".ffn.ffn.w1.weight",
+        ".ffn.ffn.w2.weight",
+        ".shared_experts.w1.weight",
+        ".shared_experts.w2.weight",
+        ".routed_expert_down_proj.weight",
+        ".routed_expert_up_proj.weight",
+    ];
+    let heads = heads
+        .iter()
+        .flat_map(|end| SHAPES[..5].iter().map(move |&shape| (end.as_str(), shape)));
+    let pairs = pairs
+        .into_iter()
+        .flat_map(|end| SHAPES.iter().map(move |&shape| (end, shape)));
+    let ends: Vec<_> = heads.chain(pairs).collect();
+    of_the_release(&ends, |which, name, weights| {
+        let shape = ends[which].1;
+        let (whole, [rows, columns]) = (matrix(shape), shape.map(|n| n as usize));
+        let mut seed = which as u32 + 40 * seen;
+        let input: Vec<u16> = (0..PASS)
+            .flat_map(|token| row_of(token, columns, &mut seed))
+            .map(f32_to_bf16_bits)
+            .collect();
+        let (file, given) = (bench.given(&halves(weights)), bench.given(&halves(&input)));
+        let bank = tiler.bank(&bench, weights, columns);
+        let lines = Lines {
+            at: 0,
+            stride: columns,
+        };
+        let all = part_of(TILE, columns, 0..rows, 0..columns);
+        for (make, kind) in [(Make::Sums, 1), (Make::Activated, 3)] {
+            let want = bench.product(kind, whole, (&file, 0), &given, PASS);
+            let found = tiler.made(&bench, make, whole, (&bank, all), (&given, lines), PASS);
+            assert!(found.unwrap() == want, "{name}: {make:?}");
+        }
+        if DIVIDED.contains(&shape) {
+            let width = columns / QUARTERS;
+            for from in (0..columns).step_by(width) {
+                // one card that holds all columns has the quarter at its place among them
+                let quarter = Quarter {
+                    whole,
+                    cards: 4,
+                    from: from as u32,
+                };
+                let own = taken(weights, columns, from..from + width);
+                let own = bench.given(&halves(&own));
+                let on = Lines {
+                    at: 0,
+                    stride: width,
+                };
+                let rows_on = Lines {
+                    at: 2 * from,
+                    stride: columns,
+                };
+                let want = group.lifted(&bench, quarter, PASS, [(&own, on), (&given, rows_on)]);
+                let want = bytes_of(&want.unwrap());
+                let tiles = part_of(TILE, columns, 0..rows, from..from + width);
+                let make = Make::Quarter;
+                let found =
+                    tiler.made(&bench, make, whole, (&bank, tiles), (&given, rows_on), PASS);
+                assert!(found.unwrap() == want, "{name} from {from}");
+                quarters += 1;
+            }
+        }
+        seen += 1;
+    });
+    println!("{seen} matrices and {quarters} quarters of the release, the same bytes");
+    assert_eq!(seen, 280);
+    assert_eq!(quarters, 4 * (32 + 28 + 4));
+}
+
+/// **Diagnostic**: every product from the file's order and from the tiles, in turning order under the power limit. Narrow ones,
+/// the quarters of four cards beside their padding and the shares of one card among them.
+#[test]
+#[ignore = "opens card 0 for two minutes and reads its clock and power"]
+fn the_time_of_the_tiles_in_turn() {
+    const ROUNDS: usize = 12;
+    let bench = Bench::new();
+    let (tiler, group) = (Tiler::new(&bench), Group::new(&bench));
+    let recorder = Recorder::new();
+    let mut seed = 7;
+    let whole = [
+        [768, 3072],
+        [3072, 768],
+        [1024, 3072],
+        [3072, 1536],
+        [3072, 3072],
+        [4096, 3072],
+        [3072, 4096],
+        [12_288, 3072],
+        [3072, 12_288],
+    ];
+    let lines = whole.map(|shape| (shape, false)).into_iter();
+    for (shape, quarter) in lines.chain(DIVIDED.map(|shape| (shape, true))) {
+        let [rows, columns] = shape.map(|n| n as usize);
+        // the second quarter of a card in four, as the group stores it
+        let (stored, own) = if quarter {
+            held(columns, 1)[1].clone()
+        } else {
+            (0..columns, 0..columns)
+        };
+        let mut random = |count: usize, size: f32| -> Vec<u16> {
+            let values = (0..count).map(|_| f32_to_bf16_bits(size * noise(&mut seed)));
+            values.collect()
+        };
+        let weights = random(rows * stored.len(), 0.02);
+        let inside = own.start - stored.start..own.end - stored.start;
+        let file = bench.given(&halves(&taken(&weights, stored.len(), inside.clone())));
+        let bank = tiler.bank(&bench, &weights, stored.len());
+        let tiles = part_of(TILE, stored.len(), 0..rows, inside);
+        for tokens in [512, 2048, 4096] {
+            let input = bench.given(&halves(&random(tokens * own.len(), 1.)));
+            let bytes = 4 * tokens * rows;
+            let out = bench.card.alloc(bytes).unwrap();
+            let on = Lines {
+                at: 0,
+                stride: own.len(),
+            };
+            let share = TileShare {
+                whole: matrix(shape),
+                quarter,
+            };
+            let sizes = [bank.len(), input.len(), bytes];
+            let launch = share
+                .launch(tokens, tiles, on, sizes, Stored::Sums)
+                .unwrap();
+            let [view, _] = launch.views;
+            let view = bank.view(view[0], view[1]).unwrap();
+            let args = [Arg::View(&view), Arg::Ptr(&input), Arg::Ptr(&out)];
+            let args: Vec<Arg<'_>> = args.into_iter().chain(launch.words.map(Arg::U32)).collect();
+            let (control, words) = if quarter {
+                let own = Quarter {
+                    whole: matrix(shape),
+                    cards: 4,
+                    from: own.start as u32,
+                };
+                let sizes = [file.len(), input.len(), bytes];
+                let launch = own.launch(tokens, [on; 2], sizes).unwrap();
+                (&group.quarter, launch.words.to_vec())
+            } else {
+                let words = nano_bf16_words(matrix(shape), tokens as u32).unwrap();
+                (&bench.products[1], words.to_vec())
+            };
+            let of_file = [Arg::Ptr(&file), Arg::Ptr(&input), Arg::Ptr(&out)];
+            let of_file: Vec<Arg<'_>> = of_file
+                .into_iter()
+                .chain(words.into_iter().map(Arg::U32))
+                .collect();
+            let work = (rows * own.len() * tokens) as f64;
+            let grid = launch.grid;
+            let mut forms: Vec<Form<'_>> = vec![(
+                "file".to_owned(),
+                work,
+                Box::new(|| control.launch(&grid, &of_file, None).unwrap()),
+            )];
+            let kernel = &tiler.makes[if quarter { Make::Quarter } else { Make::Sums } as usize];
+            let launch = || kernel.launch(&grid, &args, None).unwrap();
+            forms.push(("tiles".to_owned(), work, Box::new(launch)));
+            let cut = if quarter { "a quarter of " } else { "" };
+            let line = format!("{cut}{shape:?} {tokens} tokens");
+            in_turn(&bench, &recorder, &line, &forms, ROUNDS);
+        }
+    }
+}

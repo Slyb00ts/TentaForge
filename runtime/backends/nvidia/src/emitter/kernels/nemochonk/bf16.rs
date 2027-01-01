@@ -34,6 +34,8 @@ use crate::emitter::kernels::nano_prefill::activated;
 #[cfg(test)]
 pub(crate) mod columns;
 pub mod experts;
+#[cfg(test)]
+pub(crate) mod tiles;
 
 /// Weight rows and tokens of a block, and columns that it holds of them at a time.
 const ROWS_A_BLOCK: u32 = 64;
@@ -97,6 +99,30 @@ pub(crate) enum Lift {
     #[cfg(test)]
     Kept,
     Exponents,
+}
+
+/// How the weights lie.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Bank {
+    /// In the order of the file.
+    File,
+    /// In the tiles of the decode rows ([`tiles`]).
+    #[cfg(test)]
+    Tiles,
+}
+
+/// A copy of each thread into every stage.
+struct Piece {
+    from: Reg,
+    to: Reg,
+    /// Its bytes in the shared memory of a stage.
+    at: u32,
+    /// Bytes in card memory from `from` to those of the first stage.
+    far: u32,
+    /// Bytes in card memory from a stage to the next.
+    stage: u32,
+    copy: &'static str,
+    bytes: u32,
 }
 
 /// A matrix, or a share of its rows, as a launch sees it.
@@ -260,6 +286,10 @@ pub fn nano_bf16_product(
     stored: Stored,
     lift: Lift,
 ) -> Result<PtxKernel, EmitError> {
+    product(target, stored, lift, Bank::File)
+}
+
+fn product(target: Target, stored: Stored, lift: Lift, bank: Bank) -> Result<PtxKernel, EmitError> {
     let (name, divided) = match (stored, lift) {
         #[cfg(test)]
         (Stored::Sums, Lift::None) => ("nano_bf16_product", false),
@@ -274,6 +304,11 @@ pub fn nano_bf16_product(
         (Stored::Sums, Lift::Exponents) => ("nano_bf16_product_lifted", false),
         (Stored::Activated, Lift::Exponents) => ("nano_bf16_product_lifted_up", false),
     };
+    let name = match bank {
+        Bank::File => name,
+        #[cfg(test)]
+        Bank::Tiles => tiles::name(stored, lift)?,
+    };
     let mut k = KernelBuilder::new(target, name)?;
     k.exact_block([32, 4, 1])?;
     k.shared(2 * HELD, 0);
@@ -283,8 +318,17 @@ pub fn nano_bf16_product(
     for name in ["rows", "columns", "tokens", "part"] {
         k.param(name, ArgKind::U32)?;
     }
-    let strides = ["weight_stride", "input_stride"];
-    for name in strides.iter().filter(|_| divided) {
+    // the rows of which operand lie at a stride of their own
+    let strides: &[(usize, &str)] = match bank {
+        Bank::File if divided => &[(0, "weight_stride"), (1, "input_stride")],
+        Bank::File => &[],
+        #[cfg(test)]
+        Bank::Tiles => {
+            k.param(tiles::UNIT, ArgKind::U32)?;
+            &[(1, "input_stride")]
+        }
+    };
+    for (_, name) in strides {
         k.param(name, ArgKind::U32)?;
     }
     let [weights, input, out] = ["weights", "input", "out"].map(|name| k.ld_param(name));
@@ -323,15 +367,21 @@ pub fn nano_bf16_product(
     k.line(format!("sub.u32 {last}, {tokens}, 1;"));
     k.line(format!("mul.wide.u32 {pitch}, {columns}, 2;"));
     let mut pitches = [pitch; 2];
-    if divided {
-        for (pitch, name) in pitches.iter_mut().zip(strides) {
-            let stride = k.ld_param(name)?;
-            *pitch = k.reg(RegClass::B64);
-            k.line(format!("mul.wide.u32 {pitch}, {stride}, 2;"));
-        }
+    for &(which, name) in strides {
+        let stride = k.ld_param(name)?;
+        let pitch = k.reg(RegClass::B64);
+        pitches[which] = pitch;
+        k.line(format!("mul.wide.u32 {pitch}, {stride}, 2;"));
     }
-    let mut pieces = Vec::new();
-    for i in 0..(ROWS_A_BLOCK + TOKENS_A_BLOCK) / 16 {
+    let (mut pieces, lines) = match bank {
+        Bank::File => (Vec::new(), 0),
+        #[cfg(test)]
+        Bank::Tiles => {
+            let pieces = tiles::pieces(&mut k, [row, thread, held], weights)?;
+            (pieces, ROWS_A_BLOCK / 16)
+        }
+    };
+    for i in lines..(ROWS_A_BLOCK + TOKENS_A_BLOCK) / 16 {
         let from = k.reg(RegClass::B64);
         let token_line = i.checked_sub(ROWS_A_BLOCK / 16);
         let (base, first, own, pitch) = match token_line {
@@ -346,14 +396,26 @@ pub fn nano_bf16_product(
         k.line(format!("cvt.u64.u32 {from}, {tmp};"));
         k.line(format!("mad.lo.u64 {from}, {from}, {pitch}, {base};"));
         k.line(format!("mad.wide.u32 {from}, {eight}, 16, {from};"));
-        pieces.push((from, 16 * i * LINE));
+        pieces.push(Piece {
+            from,
+            to,
+            at: 16 * i * LINE,
+            far: 0,
+            stage: LINE,
+            copy: "cp.async.cg.shared.global",
+            bytes: 16,
+        });
     }
     let bring = |k: &mut KernelBuilder, stage: u32, ahead: u32| {
-        for &(from, at) in &pieces {
+        for piece in &pieces {
             k.line(format!(
-                "cp.async.cg.shared.global [{to}+{}], [{from}+{}], 16;",
-                stage * HELD + at,
-                ahead * LINE
+                "{} [{}+{}], [{}+{}], {};",
+                piece.copy,
+                piece.to,
+                stage * HELD + piece.at,
+                piece.from,
+                piece.far + ahead * piece.stage,
+                piece.bytes
             ));
         }
         k.line("cp.async.commit_group;");
@@ -464,8 +526,9 @@ pub fn nano_bf16_product(
             k.label(&format!("part_goes_on_{stage}_{step}"))?;
         }
     }
-    for (from, _) in &pieces {
-        k.line(format!("add.u64 {from}, {from}, {};", 2 * LINE));
+    // pieces that lie at one address have it together
+    for Piece { from, stage, .. } in pieces.iter().filter(|piece| piece.far == 0) {
+        k.line(format!("add.u64 {from}, {from}, {};", 2 * stage));
     }
     // a turn always ends a part
     add_part(&mut k);
