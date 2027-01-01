@@ -7,7 +7,7 @@
 use super::*;
 use crate::kernels::nemochonk::host_tests::{made_exact_quote, made_quote};
 use crate::kernels::nemochonk::release_device_tests::manifest;
-use tenta_core_types::encoding_code::PLAN_MXFP4;
+use tenta_core_types::encoding_code::{PLAN_BF16, PLAN_MXFP4};
 
 const R9700: u32 = crate::discovery::R9700_GFX_TARGET_VERSION;
 
@@ -138,6 +138,8 @@ fn a_plan_has_to_require_the_fp8_cache() {
 fn a_role_the_engine_does_not_compute_is_never_taken_silently() {
     let not_computed = [
         (role::PROMPT_ACTIVATION, PLAN_FP8_E4M3, [0; 4]),
+        // One BF16 term, which the original release's prompt has but no plan gets yet.
+        (role::PROMPT_ACTIVATION, PLAN_BF16, [1, 0, 0, 0]),
         (role::DECODE_ACTIVATION, PLAN_FP8_E4M3, [0; 4]),
         (role::TENSOR_PARALLEL_EXCHANGE, PLAN_FP8_E4M3, [0; 4]),
         (role::RECURRENT_STATE, PLAN_MXFP4, [0; 4]),
@@ -284,6 +286,11 @@ fn a_file_with_bf16_matrices_codes_its_steps_only_on_demand() {
     let lanes =
         |ask: fn(u32, u32, [u64; 4]) -> Role| ask(role::VERIFY_LANES, Role::NATIVE, [8, 0, 0, 0]);
 
+    // Nothing a plan can ask for gives this release's prompt one BF16 term.
+    let half = preferred(role::PROMPT_ACTIVATION, PLAN_BF16, [1, 0, 0, 0]);
+    for entries in [&[][..], &[half], &[half, steps(required)]] {
+        assert!(!load(entries, &ample).1.single());
+    }
     let (answers, exact) = load(&[steps(preferred), lanes(preferred)], &ample);
     assert!(!exact.coded() && !exact.tries());
     for answer in &answers.unwrap()[2..] {

@@ -32,6 +32,8 @@
 //! - `seats` is the memory of the seats: a record of the recurrent state for each one, and the blocks of the cache.
 //! - `decode` builds the packets of a step, `step` what a card decides in it in the host's place, and `round` runs the
 //!   steps, two at once at the most.
+//! - `single` has the packets of a prompt of the original release on activations of one BF16 term, which the host leads
+//!   too (ADR-0050 amendment of 2027-01-01 on the release's BF16 prompt). Only tests ask for it yet.
 //! - `prompt` writes a call of several seats' tokens, which may stop behind a layer and go on later.
 //! - `script` is one card's submission with the turns between its packets, and `tables` what the packets read beside the
 //!   matrices. Steps and prompt blocks share both.
@@ -65,6 +67,7 @@ mod rows;
 mod sample;
 mod script;
 mod seats;
+mod single;
 mod sparse;
 mod step;
 mod tables;
@@ -104,6 +107,8 @@ mod queue_device_tests;
 pub(crate) mod release_device_tests;
 #[cfg(test)]
 mod rows_device_tests;
+#[cfg(test)]
+mod single_device_tests;
 #[cfg(test)]
 mod sparse_device_tests;
 #[cfg(test)]

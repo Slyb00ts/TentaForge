@@ -9,6 +9,7 @@
 
 use super::rows::READ_BEHIND;
 use super::seats::ENTRY_BYTES;
+use super::single;
 use super::sparse::NANO_CHOSEN_POSITIONS;
 use super::step::StepNorm;
 use super::{BLOCK_ROWS, GATES, LATENT_WORDS, PAIR_WORDS, STREAM_WORDS, refused};
@@ -622,6 +623,17 @@ impl Sheet {
             limit,
         }
     }
+    /// Places other words behind the records, from a whole record on, and answers their address.
+    pub(super) fn put(&mut self, words: Vec<u32>) -> io::Result<u64> {
+        let before = self.words.len();
+        self.words.extend(words);
+        let end = self.words.len().next_multiple_of(TILE_RECORD);
+        if end > self.limit * TILE_RECORD {
+            return Err(refused("a launch of too many records"));
+        }
+        self.words.resize(end, 0);
+        Ok(past(self.address, before))
+    }
     #[cfg(test)]
     pub(super) fn words(&self) -> &[u32] {
         &self.words
@@ -847,17 +859,19 @@ impl BlockBuffers {
 }
 
 /// Every matrix over the same rows, one packet a matrix, and the words of all results. The rows of one matrix
-/// lie together.
+/// lie together. With `noted` the matrices from that one on are multiplied in BF16, with the fault words there ([`single`]).
 pub(super) fn product_stage(
     rows: usize,
     buffers: BlockBuffers,
     matrices: &[ProductMatrix],
     sheet: &mut Sheet,
+    noted: Option<(usize, u64)>,
 ) -> io::Result<(Vec<Dispatch>, usize)> {
     let mut stage = Vec::with_capacity(matrices.len());
     let mut used = 0;
-    for &matrix in matrices {
-        if !matrix.storage.tiled() {
+    for (at, &matrix) in matrices.iter().enumerate() {
+        let noted = noted.filter(|(first, _)| at >= *first);
+        if noted.is_none() && !matrix.storage.tiled() {
             // Nothing takes several rows of the type at once, so each has a packet of its own.
             for row in 0..rows {
                 let product = Product {
@@ -878,7 +892,12 @@ pub(super) fn product_stage(
             first: past(buffers.results, used),
             stride: matrix.rows,
         };
-        stage.extend(over_rows(sheet, &[matrix], rows, from, to, false)?);
+        match noted {
+            Some((_, faults)) => {
+                stage.push(single::grouped_rows(matrix, rows, from, to, false, faults)?);
+            }
+            None => stage.extend(over_rows(sheet, &[matrix], rows, from, to, false)?),
+        }
         used += rows * matrix.rows;
     }
     Ok((stage, used))
@@ -943,7 +962,8 @@ pub(super) struct RecurrentHome {
 
 /// One card's packets for a recurrent block, in two launches. The host writes the exponents while the first runs.
 pub(super) struct RecurrentStages {
-    /// The products, the convolution and the unit rows. They touch no rate.
+    /// The products, the convolution and the unit rows. They touch no rate. Products in BF16 are here alone, for the
+    /// convolution writes the seat's past rows, and the host has to read the fault words before that.
     pub(super) mixed: Stages,
     /// The strengths, the delta rule, and its gate with the norm.
     pub(super) stepped: Stages,
@@ -965,12 +985,13 @@ fn packet(
 /// One card's heads of a recurrent layer over `rows` consecutive rows. The convolution and the delta rule walk the
 /// rows in order inside their programs, from the state the last block left in the seat's record. No head reads another one, so the heads
 /// may lie on any cards. The first card's normed rows go to their place in its plane, those of another card to its
-/// results, packed.
+/// results, packed. With `noted`, the address of the fault words, all projections but the strengths are BF16 ones.
 pub(super) fn recurrent_stages(
     rows: usize,
     buffers: BlockBuffers,
     home: &RecurrentHome,
     sheet: &mut Sheet,
+    noted: Option<u64>,
 ) -> io::Result<RecurrentStages> {
     let mut stages = home.behind_products(rows, buffers)?;
     let heads = home.heads.len();
@@ -989,7 +1010,15 @@ pub(super) fn recurrent_stages(
         if runs.iter().map(|run| run.rows).sum::<usize>() != bands * heads * width {
             return Err(refused("a matrix without the rows of its heads"));
         }
-        first.extend(over_rows(sheet, runs, rows, from, to, false)?);
+        match noted.filter(|_| width > 1) {
+            Some(faults) => first.extend(single::grouped_runs(runs, rows, from, to, faults)?),
+            None => first.extend(over_rows(sheet, runs, rows, from, to, false)?),
+        }
+    }
+    if noted.is_some() {
+        stages
+            .stepped
+            .splice(0..0, std::mem::take(&mut stages.mixed));
     }
     stages.mixed.insert(0, first);
     Ok(stages)
@@ -1213,13 +1242,15 @@ impl RecurrentHome {
     }
 }
 
-/// The output product of a recurrent block over the normed rows of all heads, which lie on the first card.
+/// The output product of a recurrent block over the normed rows of all heads, which lie on the first card. It is a BF16 one
+/// with `noted`, the address of the fault words.
 pub(super) fn recurrent_output(
     rows: usize,
     buffers: BlockBuffers,
     home: &RecurrentHome,
     output: ProductMatrix,
     sheet: &mut Sheet,
+    noted: Option<u64>,
 ) -> io::Result<Vec<Dispatch>> {
     if home.heads.start != 0 {
         return Err(refused("the output product runs on the first card"));
@@ -1233,6 +1264,9 @@ pub(super) fn recurrent_output(
         first: buffers.results,
         stride: STREAM_WORDS,
     };
+    if let Some(faults) = noted {
+        return single::grouped_runs(&[output], rows, from, to, faults);
+    }
     let packet = over_rows(sheet, &[output], rows, from, to, false)?;
     Ok(packet.into_iter().collect())
 }
@@ -1308,8 +1342,8 @@ pub(super) struct Picks {
     /// The rows of the block whose shared pair this card runs.
     pub(super) shared: Range<usize>,
     /// The shared pair's products, then the experts'.
-    ups: [Vec<Product>; 2],
-    downs: [Vec<Product>; 2],
+    pub(super) ups: [Vec<Product>; 2],
+    pub(super) downs: [Vec<Product>; 2],
     /// The sorted position of each expert row.
     pub(super) placed: Vec<usize>,
     /// The words of activations and of results.

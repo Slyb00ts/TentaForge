@@ -441,6 +441,8 @@ fn priced(
         units: answers.iter().any(codes_a_prompt),
         coded: asks_steps(answers, manifest)?,
         tries: answers.iter().any(verifies),
+        // [`resolve_plan`] answers no plan for it yet.
+        single: false,
         requested: &cache(plan),
         effective: &cache(answers),
     };

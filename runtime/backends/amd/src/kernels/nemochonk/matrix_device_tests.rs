@@ -15,11 +15,11 @@ use super::plan::{
     half_rows, lone_product, over_rows,
 };
 use super::plan_tests::{self, Noise};
+use super::single;
+pub(super) use super::single::ExpertRows;
 use super::{LATENT_WORDS, PAIR_WORDS};
 use crate::discovery::Device;
-use crate::kernels::program::{
-    Dispatch, NANO_BF16_EXPERT_ROWS, NANO_BF16_ROWS, NANO_LIVE_LIST, Program,
-};
+use crate::kernels::program::{Dispatch, NANO_LIVE_LIST};
 use crate::kernels::qwen::DispatchRunner;
 use crate::memory::MemoryBuffer;
 use crate::submit::NativeContext;
@@ -1635,8 +1635,7 @@ impl Faults {
     }
 }
 
-/// BF16 rows of whole runs of 64 columns by 128 token rows a workgroup, rounded to the nearest even. `faults` are cleared words, one a
-/// token row: a one says that the row has a value BF16 does not hold or a sum that is not finite.
+/// [`single::grouped_rows`] of a matrix its program takes.
 pub(super) fn grouped_rows(
     matrix: ProductMatrix,
     rows: usize,
@@ -1645,33 +1644,7 @@ pub(super) fn grouped_rows(
     activated: bool,
     faults: u64,
 ) -> Dispatch {
-    assert!(faults != 0 && faults.is_multiple_of(4));
-    assert!(matrix.columns.is_multiple_of(64) && matrix.rows.is_multiple_of(NANO_BF16_ROWS));
-    assert!(matrix.storage.code == 30 && matrix.skipped == 0 && rows > 0);
-    let groups = rows.div_ceil(NANO_BF16_ROWS);
-    let workgroups = matrix.rows / NANO_BF16_ROWS * groups;
-    // the bounds of the program's division and of its 24-bit products
-    assert!((workgroups * groups) as u64 <= u64::from(u32::MAX));
-    assert!(from.stride.max(to.stride) * 4 < 1 << 24);
-    let pair = |low: usize, high: usize| low as u64 | (high as u64) << 32;
-    Dispatch {
-        program: match activated {
-            false => Program::NanoBf16Grouped,
-            true => Program::NanoBf16GroupedUp,
-        },
-        barrier: true,
-        workgroups: workgroups as u32,
-        arguments: vec![
-            (0x00, matrix.weights),
-            (0x08, from.first),
-            (0x10, to.first),
-            (0x18, pair(matrix.columns, 0)),
-            (0x20, pair(rows, matrix.rows)),
-            (0x28, pair(from.stride * 4, to.stride * 4)),
-            (0x30, groups as u64 | super::plan::tile_magic(groups) << 32),
-            (0x38, faults),
-        ],
-    }
+    single::grouped_rows(matrix, rows, from, to, activated, faults).unwrap()
 }
 
 /// The definition of [`grouped_rows`] over `tokens` that the host has rounded, token behind token: the routers' program sums each span
@@ -2507,66 +2480,16 @@ fn a_step_of_the_bf16_unit_keeps_to_a_bound() {
     }
 }
 
-/// A product of MXFP4 experts in BF16: where the card's records lie and how many there are, where slots and their source rows start,
-/// and the words of both sides.
-pub(super) struct ExpertRows {
-    pub(super) records: (u64, usize),
-    /// FP32 source rows for the up product, BF16 rows slot behind slot for the down product, with the bytes between two.
-    pub(super) from: (u64, usize),
-    /// BF16 rows of the up product, FP32 rows of the down product.
-    pub(super) to: (u64, usize),
-    pub(super) list: u64,
-    pub(super) faults: u64,
-}
-
-/// Token rows of a record of [`expert_rows`].
-pub(super) const EXPERT_RECORD: usize = 64;
-
+/// [`single::expert_rows`] of experts its program takes.
 pub(super) fn expert_rows(matrix: ProductMatrix, rows: &ExpertRows, up: bool) -> Dispatch {
-    assert!(matrix.storage.code == 39 && matrix.skipped == 0);
-    assert!(matrix.columns >= 256 && matrix.columns.is_multiple_of(128));
-    assert!(matrix.rows.is_multiple_of(NANO_BF16_EXPERT_ROWS) && rows.records.1 > 0);
-    assert!(rows.list != 0 && rows.faults != 0 && rows.to.1 < 1 << 24);
-    let groups = matrix.rows / NANO_BF16_EXPERT_ROWS;
-    let workgroups = groups * rows.records.1;
-    assert!((workgroups * groups) as u64 <= u64::from(u32::MAX));
-    let pair = |low: usize, high: usize| low as u64 | (high as u64) << 32;
-    Dispatch {
-        program: match up {
-            false => Program::NanoBf16Expert,
-            true => Program::NanoBf16ExpertUp,
-        },
-        barrier: true,
-        workgroups: workgroups as u32,
-        arguments: vec![
-            (0x00, matrix.weights),
-            (0x08, rows.from.0),
-            (0x10, rows.to.0),
-            (0x18, rows.records.0),
-            (0x20, groups as u64 | super::plan::tile_magic(groups) << 32),
-            (0x28, pair(matrix.columns, matrix.stride())),
-            (0x30, pair(rows.from.1, rows.to.1)),
-            (0x38, rows.list),
-            (0x40, rows.faults),
-        ],
-    }
+    single::expert_rows(matrix, rows, up).unwrap()
 }
 
-/// The records of some experts, each the bytes its matrix lies behind the first and its token rows. An expert's rows start a token tile,
-/// and a slot's output row has the slot's number.
+/// The records of some experts, each the bytes its matrix lies behind the first and its token rows. A slot's output row has the
+/// slot's number.
 pub(super) fn expert_records(experts: &[(usize, usize)], pitch: usize) -> Vec<u32> {
-    let (mut words, mut tile) = (Vec::new(), 0);
-    for &(far, rows) in experts {
-        for first in (0..rows).step_by(EXPERT_RECORD) {
-            let to = (tile * TILE_ROWS * pitch) as u64;
-            let some = (rows - first).min(EXPERT_RECORD);
-            let far = far as u64;
-            words.extend([far as u32, (far >> 32) as u32, to as u32, (to >> 32) as u32]);
-            words.extend([tile as u32, some as u32, 0, 0]);
-            tile += some.div_ceil(TILE_ROWS);
-        }
-    }
-    words
+    let experts = experts.iter().map(|&(far, rows)| (far as u64, rows));
+    single::expert_records(&experts.collect::<Vec<_>>(), pitch, false)
 }
 
 /// The value of an MXFP4 digit.

@@ -529,6 +529,7 @@ fn uploaded(
         units,
         coded: units,
         tries: units,
+        single: false,
         requested: &plan,
         effective: &plan,
     };

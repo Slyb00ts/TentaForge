@@ -525,8 +525,8 @@ impl NemochonkTarget {
         rows
     }
 
-    /// Runs a call in the exact products, whose blocks the host leads, or token by token where a type has no tile program.
-    /// In a block a value that is no number ends the target.
+    /// Runs a call in the blocks the host leads, or token by token where a type has no tile program. In a block a value that is
+    /// no number ends the target, except for a row that a BF16 product noted, which ends the seat.
     fn led(&mut self, pass: &mut PromptCall) -> io::Result<()> {
         let team = Team::lease();
         for (of, part) in pass.blocks.iter().flatten() {
@@ -543,7 +543,10 @@ impl NemochonkTarget {
                 // The prediction head reads all of them.
                 let wanted = if self.has_head() { part.rows } else { wanted };
                 let tokens = &run.tokens[within];
-                let hidden = self.block(&team, seat, tokens, wanted)?;
+                let Some(hidden) = self.block(&team, seat, tokens, wanted)? else {
+                    run.dead = true;
+                    continue;
+                };
                 if self.head.is_some() {
                     run.before =
                         self.head_stores_given(seat, tokens, &hidden, run.before.take())?;

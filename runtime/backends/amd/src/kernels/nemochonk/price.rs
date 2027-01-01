@@ -19,6 +19,7 @@ use super::plan::{
 use super::round::{PLAN_BYTES, round_bytes, unsure_bytes, waiting_behind};
 use super::script::LedPlaces;
 use super::seats::{CacheBlock, RecordShape, STANDING_RECORDS, SeatRoomShape};
+use super::single::{self, SingleProduct};
 use super::sparse::{
     INDEX_WORDS, NANO_CHOSEN_POSITIONS, NANO_INDEX_COLUMNS, NANO_INDEX_HEADS, SCORED_POSITIONS,
 };
@@ -207,6 +208,22 @@ impl Directory {
             any |= shared && !self.get(&name)?.is_half();
         }
         Ok(any)
+    }
+    /// Whether a prompt can run on activations of one BF16 term: over the original release alone, whose experts are in MXFP4,
+    /// with a program for every matrix that reads them. The other matrices keep their tiles.
+    pub(super) fn takes_single(&self) -> io::Result<bool> {
+        let mut all = self.original && self.tiled()?;
+        for (name, rows, columns) in matrices()? {
+            let code = self.matrix(&name, rows, columns)?.1.code;
+            all &= match single::product_of(&name)? {
+                SingleProduct::Exact => true,
+                SingleProduct::Grouped => single::takes_grouped(code, rows, columns),
+                SingleProduct::Expert => {
+                    single::takes_expert(code, rows / NEMOCHONK_EXPERTS, columns)
+                }
+            };
+        }
+        Ok(all)
     }
     /// Whether every matrix but the readout has a tile program, so that a prompt can run in blocks the host leads.
     pub(super) fn tiled(&self) -> io::Result<bool> {
@@ -399,6 +416,8 @@ pub(crate) struct NemochonkSeats<'a> {
     pub(crate) coded: bool,
     /// Whether steps that read codes are to have room for rows that may be taken back, which a verify needs.
     pub(crate) tries: bool,
+    /// Whether the prompt is asked for activations of one BF16 term.
+    pub(crate) single: bool,
     pub(crate) requested: &'a [PrecisionRoleRepr],
     pub(crate) effective: &'a [PrecisionRoleRepr],
 }
@@ -1001,6 +1020,7 @@ pub(crate) struct NemochonkQuote {
     pub(super) arena: Vec<u64>,
     pub(super) price: Price,
     pub(super) room: SeatRoomShape,
+    pub(super) single: bool,
 }
 
 impl NemochonkQuote {
@@ -1047,7 +1067,10 @@ impl NemochonkQuote {
         let price = Price::admitted(&directory, &ways, seat, allowance, most)?;
         let LaidWeights { whole, halves } = ways.swap_remove(price.stepping() - 1);
         let arena = halves.filter(|_| price.is_halved()).unwrap_or(whole);
+        // Its rows, records and fault words lie in the buffers of the exact blocks, so it has no price of its own.
+        let single = seat.single && !price.units() && directory.takes_single()?;
         Ok(Self {
+            single,
             directory,
             arena,
             price,
@@ -1074,6 +1097,11 @@ impl NemochonkQuote {
     /// do not allow it.
     pub(crate) fn units(&self) -> bool {
         self.price.units()
+    }
+
+    /// Whether it runs its prompt on activations of one BF16 term. Either every matrix that takes them does, or none.
+    pub(crate) fn single(&self) -> bool {
+        self.single
     }
 
     /// Whether its steps read codes, for several seats at once.

@@ -8,6 +8,7 @@ use super::host::{Decays, IndexNorm, Landed};
 use super::plan::*;
 use super::rows::{POWERS, VISIT_WORDS};
 use super::seats::{BLOCK_POSITIONS, CacheBlock, ENTRY_BYTES};
+use super::single;
 use super::sparse::{
     HEADS, INDEX_WORDS, LedPlanes, NANO_CHOSEN_POSITIONS, NANO_INDEX_COLUMNS, NANO_INDEX_HEADS,
     NANO_SUM_RUN, SCORE_TILE, SCORED_POSITIONS, listed_at, scored_words,
@@ -85,6 +86,31 @@ pub(super) fn made_pair(pair: &ProductPair, x: &[f32]) -> Vec<f32> {
     made(&pair.down, &made(&pair.up, x, true), false)
 }
 
+/// The nearest BF16 values, of two as near the one whose last bit is even. They are as FP32 words.
+fn halved(row: &[f32]) -> Vec<f32> {
+    let near = |v: &f32| {
+        let bits = v.to_bits();
+        let up = u32::from(bits & 0xffff > 0x8000 - (bits >> 16 & 1));
+        f32::from_bits(((bits >> 16) + up) << 16)
+    };
+    row.iter().map(near).collect()
+}
+
+/// [`made`] over the rounded row.
+fn made_in_half(matrix: &ProductMatrix, x: &[f32], activated: bool) -> Vec<f32> {
+    made(matrix, &halved(x), activated)
+}
+
+fn made_pair_in_half(pair: &ProductPair, x: &[f32]) -> Vec<f32> {
+    made_in_half(&pair.down, &made_in_half(&pair.up, x, true), false)
+}
+
+/// The same in BF16, whose program it does not name.
+fn in_half(matrix: ProductMatrix) -> ProductMatrix {
+    let storage = TileStorage::of(30).unwrap();
+    ProductMatrix { storage, ..matrix }
+}
+
 /// Words of one head's state matrix.
 pub(super) const HEAD_STATE: usize = HEAD_WORDS * 128;
 
@@ -142,13 +168,18 @@ struct Space {
 /// Plays a launch packet by packet. The addressing of each program is its assembly's. The arithmetic is a plain
 /// form of it, which the definitions below share, so equal bits prove the addresses and not the kernels. Refused:
 /// an address outside a buffer, a word read before anything wrote it, two packets of one stage that touch a word
-/// one of them writes, and a 64-byte line that two packets of one stage write.
+/// one of them writes, a 64-byte line that two packets of one stage write, and any use but a copy of what a BF16 product wrote
+/// before the host has read its fault words and found none ([`confirmed`]).
 #[derive(Default)]
 pub(super) struct Memory {
     spaces: Vec<Space>,
     packet: u32,
     /// The first packet of the running stage.
     stage: u32,
+    /// The packets whose words nobody may use: BF16 products whose fault words the host has not read, or has found set, and the
+    /// copies of what they wrote.
+    doubted: Vec<u32>,
+    copying: bool,
 }
 
 impl Memory {
@@ -189,7 +220,17 @@ impl Memory {
             space.name
         );
         space.read[word] = packet;
-        space.values[word]
+        let (name, value) = (space.name, space.values[word]);
+        if self.doubted.contains(&wrote) {
+            assert!(
+                self.copying,
+                "{name} word {word} is used before its fault words are read"
+            );
+            if !self.doubted.contains(&packet) {
+                self.doubted.push(packet);
+            }
+        }
+        value
     }
     fn get(&mut self, address: u64) -> f32 {
         f32::from_bits(self.bits(address))
@@ -262,6 +303,7 @@ impl Memory {
     fn alone(&mut self) {
         self.packet += 1;
         self.stage = self.packet;
+        self.copying = false;
     }
     pub(super) fn host(&mut self, address: u64, values: &[f32]) {
         self.alone();
@@ -318,6 +360,12 @@ impl Memory {
             self.step(packet);
         }
     }
+    /// Notes a row with a value that is no number.
+    fn note(&mut self, fault: u64, row: &[f32]) {
+        if row.iter().any(|value| !value.is_finite()) {
+            self.put_bits(fault, 1);
+        }
+    }
     /// The convolution of `rows` behind the past rows at `history`, and the unit norm of their first vectors.
     fn mix(
         &mut self,
@@ -368,6 +416,10 @@ impl Memory {
         let word = |at: usize| u32::from_le_bytes(block[at..at + 4].try_into().unwrap()) as usize;
         let single = |at: usize| f32::from_bits(word(at) as u32);
         let groups = packet.workgroups as usize;
+        self.copying = packet.program == Program::CopyFlat;
+        if single::activations(packet, 0).is_some() {
+            self.doubted.push(self.packet);
+        }
         match packet.program {
             Program::NanoProductTiles | Program::NanoExpertTiles | Program::NanoWideTiles => {
                 let grouped = packet.program == Program::NanoProductTiles;
@@ -406,6 +458,64 @@ impl Memory {
                         let to = out + record[1] + slot as u64 * long(56);
                         for r in 0..rows {
                             self.put(past(to, r), made_word(key, r, &row, activated));
+                        }
+                    }
+                }
+            }
+            Program::NanoBf16Grouped | Program::NanoBf16GroupedUp => {
+                let (weights, x, out, faults) = (long(0), long(8), long(16), long(0x38));
+                let (columns, rows, height) = (word(0x18), word(0x20), word(0x24));
+                let (from, to, parts) = (word(0x28), word(0x2c), word(0x30));
+                assert!(word(0x1c) == 0 && parts == rows.div_ceil(128));
+                assert_eq!(groups, height / 128 * parts);
+                assert!((0..groups).all(|g| divided(g, parts, word(0x34)) == g / parts));
+                let activated = packet.program == Program::NanoBf16GroupedUp;
+                for row in 0..rows {
+                    let values = halved(&self.row(x + (row * from) as u64, columns));
+                    self.note(past(faults, row), &values);
+                    for r in 0..height {
+                        let value = made_word((weights / 4) as usize, r, &values, activated);
+                        self.put(past(out + (row * to) as u64, r), value);
+                    }
+                }
+            }
+            Program::NanoBf16Expert | Program::NanoBf16ExpertUp => {
+                let (weights, x, out, records) = (long(0), long(8), long(16), long(0x18));
+                let (parts, columns, from, to) = (word(0x20), word(0x28), word(0x30), word(0x34));
+                let (list, faults) = (long(0x38), long(0x40));
+                assert!(groups.is_multiple_of(parts));
+                assert!((0..groups).all(|g| divided(g, parts, word(0x24)) == g / parts));
+                let up = packet.program == Program::NanoBf16ExpertUp;
+                for record in 0..groups / parts {
+                    let record = records + (record * 32) as u64;
+                    let [far, place] = [0, 8].map(|at| self.long(record + at));
+                    let [tile, rows] = [4, 5].map(|i| self.bits(past(record, i)) as usize);
+                    assert!((1..=single::RECORD_ROWS).contains(&rows));
+                    let key = ((weights + far) / 4) as usize;
+                    for i in 0..rows {
+                        let slot = tile * 16 + i;
+                        let source = self.bits(past(list, slot)) as usize;
+                        assert!(source < BLOCK_ROWS, "slot {slot} has no row");
+                        let values = if up {
+                            halved(&self.row(x + (source * from) as u64, columns))
+                        } else {
+                            let pairs = self.row(x + (slot * from) as u64, columns / 2);
+                            let pairs = pairs.into_iter().map(f32::to_bits);
+                            let halves = pairs.flat_map(|two| [two << 16, two >> 16 << 16]);
+                            halves.map(f32::from_bits).collect()
+                        };
+                        self.note(past(faults, source), &values);
+                        let values = (0..parts * 256).map(|r| made_word(key, r, &values, up));
+                        let values = values.collect::<Vec<_>>();
+                        let to = out + place + (i * to) as u64;
+                        if up {
+                            let halves = halved(&values);
+                            for (at, two) in halves.as_chunks::<2>().0.iter().enumerate() {
+                                let bits = two[0].to_bits() >> 16 | two[1].to_bits();
+                                self.put_bits(past(to, at), bits);
+                            }
+                        } else {
+                            self.put_row(to, &values);
                         }
                     }
                 }
@@ -1011,6 +1121,16 @@ fn side(m: &mut Memory) -> Side {
 }
 
 impl Side {
+    /// The fault words of the next launch, which the host clears.
+    fn faults(&self, m: &mut Memory) -> u64 {
+        let faults = past(self.host, FAULT);
+        m.host_bits(faults, [0; BLOCK_ROWS]);
+        faults
+    }
+    /// The rows that the last launch, of this card alone, noted.
+    fn noted(&self, m: &mut Memory) -> Vec<usize> {
+        confirmed(m, std::slice::from_ref(self))
+    }
     /// Where a launch finds word `first` of its rows.
     fn rows(&self, first: usize) -> u64 {
         past(self.buffers.input, NANO_CHOSEN_POSITIONS + first)
@@ -1029,14 +1149,62 @@ impl Side {
         }
         let plan = landed(stages, self.host, self.buffers.results, used).unwrap();
         m.run(&plan);
+        if !m.doubted.is_empty() {
+            assert!(self.noted(m).is_empty(), "a launch noted a row");
+        }
         m.load(self.host, used)
     }
+}
+
+/// The rows that the last launch noted on any of its cards. Where there are none, what its products wrote may be used from now on.
+/// Otherwise nobody may, until something else is written there.
+fn confirmed(m: &mut Memory, sides: &[Side]) -> Vec<usize> {
+    let doubted = std::mem::take(&mut m.doubted);
+    let mut rows = Vec::new();
+    for side in sides {
+        let words = m.load(past(side.host, FAULT), BLOCK_ROWS);
+        let own = words.iter().enumerate();
+        rows.extend(own.filter_map(|(row, word)| (word.to_bits() != 0).then_some(row)));
+    }
+    if !rows.is_empty() {
+        m.doubted = doubted;
+    }
+    rows
+}
+
+/// Runs the turns of BF16 products as the engine does, and answers the launches that ran and the rows the last one noted.
+fn in_turns(
+    m: &mut Memory,
+    sides: &[Side],
+    cards: Vec<(usize, single::ProductTurns, usize)>,
+) -> (usize, Vec<usize>) {
+    for (rank, ..) in &cards {
+        // A turn that leaves no answers copies a quad all the same.
+        m.host(sides[*rank].buffers.results, &[0.; 4]);
+    }
+    let mut ran = 0;
+    for launch in single::launches(cards) {
+        for (rank, stages, words) in launch {
+            let side = &sides[rank];
+            let plan = landed(stages, side.host, side.buffers.results, words).unwrap();
+            single::checked(&plan, side.buffers.hidden).unwrap();
+            m.run(&plan);
+        }
+        ran += 1;
+        let noted = confirmed(m, sides);
+        if !noted.is_empty() {
+            return (ran, noted);
+        }
+    }
+    (ran, Vec::new())
 }
 
 /// The recurrent layer row by row, from its definition.
 pub(super) struct Recurrence {
     history: [Vec<f32>; 3],
     held: Vec<f32>,
+    /// Whether all products but the strengths read BF16 rows.
+    single: bool,
 }
 
 impl Recurrence {
@@ -1045,6 +1213,7 @@ impl Recurrence {
         Self {
             history: std::array::from_fn(|_| vec![0.; MIXED_WORDS]),
             held: vec![0.; DECAYS * HEAD_STATE],
+            single: false,
         }
     }
     /// Whether a card holds its part of the past rows and of the state.
@@ -1066,8 +1235,9 @@ impl Recurrence {
         decays: &[f32],
         x: &[f32],
     ) -> Vec<f32> {
+        let product = if self.single { made_in_half } else { made };
         let now = [query, key, value]
-            .map(|matrix| made(matrix, x, false))
+            .map(|matrix| product(matrix, x, false))
             .concat();
         let [a, b, c] = &self.history;
         let mut mixed = (0..MIXED_WORDS)
@@ -1088,7 +1258,7 @@ impl Recurrence {
         let delta = stepped(&mut self.held, &mixed, &rates);
         let gated = delta
             .iter()
-            .zip(made(gate, x, false))
+            .zip(product(gate, x, false))
             .map(|(v, gate)| v * (gate * logistic(gate)))
             .collect::<Vec<_>>();
         let normed = gated
@@ -1099,7 +1269,7 @@ impl Recurrence {
             .zip(gain)
             .map(|(v, gain)| v * gain)
             .collect::<Vec<_>>();
-        made(output, &normed, false)
+        product(output, &normed, false)
     }
 }
 
@@ -1169,7 +1339,7 @@ pub(super) fn homes(
 
 /// Every cut of `total` rows against the definition, with the heads on `cards` cards. The launches and the host's
 /// writes between them are the engine's.
-fn recurrent_rows(total: usize, cuts: &[&[usize]], cards: usize) {
+fn recurrent_rows(total: usize, cuts: &[&[usize]], cards: usize, single: bool) {
     let mut noise = Noise(7);
     let xs = noise.row(total * STREAM_WORDS, 2.);
     let decays = noise.row(total * DECAYS, 0.5);
@@ -1180,8 +1350,15 @@ fn recurrent_rows(total: usize, cuts: &[&[usize]], cards: usize) {
     let matrices =
         RECURRENT_MATRICES.map(|(_, rows, columns)| matrix(0, rows, columns, keys.next().unwrap()));
     // As in the files: only the strengths are in a type no wide tile reads.
-    let matrices = matrices.map(|of| if of.rows == 72 { of } else { wide(of) });
-    let mut known = Recurrence::empty();
+    let matrices = matrices.map(|of| match of.rows {
+        _ if single => in_half(of),
+        72 => of,
+        _ => wide(of),
+    });
+    let mut known = Recurrence {
+        single,
+        ..Recurrence::empty()
+    };
     let want = xs
         .as_chunks::<STREAM_WORDS>()
         .0
@@ -1219,14 +1396,23 @@ fn recurrent_rows(total: usize, cuts: &[&[usize]], cards: usize) {
                 m.host(past(home.planes, planes.ones), &[1.; 256]);
                 m.host(side.rows(0), xs);
                 let mut sheet = Sheet::at(side.table);
-                let stages = recurrent_stages(rows, side.buffers, home, &mut sheet).unwrap();
+                let noted = single.then(|| side.faults(&mut m));
+                let stages = recurrent_stages(rows, side.buffers, home, &mut sheet, noted).unwrap();
                 if rank == 0 {
                     let output = matrices[5];
-                    outputs =
-                        recurrent_output(rows, side.buffers, home, output, &mut sheet).unwrap();
+                    outputs = recurrent_output(rows, side.buffers, home, output, &mut sheet, noted)
+                        .unwrap();
                 }
                 m.host_bits(side.table, sheet.words().iter().copied());
-                m.run(&kept(stages.mixed).unwrap());
+                if single {
+                    // The products alone: nothing of the seat is written yet.
+                    m.host(side.buffers.results, &[0.; 4]);
+                    side.launch(&mut m, None, stages.mixed, 4);
+                    assert!(side.noted(&mut m).is_empty());
+                    assert!(m.untouched(past(home.planes, planes.convolved.first), 1));
+                } else {
+                    m.run(&kept(stages.mixed).unwrap());
+                }
                 // The host writes the exponents beside that launch, so none of its packets may touch a rate.
                 let rates = planes.rates;
                 let words = rates.end() - rates.first;
@@ -1284,14 +1470,18 @@ fn recurrent_rows(total: usize, cuts: &[&[usize]], cards: usize) {
 /// Blocks of any cut leave the rows, the past rows and the state that the definition gives row by row.
 #[test]
 fn recurrent_blocks_follow_the_definition() {
-    recurrent_rows(12, &[&[12], &[1, 9, 2]], 1);
+    for single in [false, true] {
+        recurrent_rows(12, &[&[12], &[1, 9, 2]], 1, single);
+    }
 }
 
 /// The same with the heads on several cards.
 #[test]
 fn the_heads_of_a_recurrent_block_may_lie_on_any_cards() {
     for cards in [2, 3, 6] {
-        recurrent_rows(9, &[&[9], &[1, 8]], cards);
+        for single in [false, true] {
+            recurrent_rows(9, &[&[9], &[1, 8]], cards, single);
+        }
     }
 }
 
@@ -1299,11 +1489,12 @@ fn the_heads_of_a_recurrent_block_may_lie_on_any_cards() {
 #[test]
 #[ignore = "256 rows through the packet interpreter: run it in release"]
 fn a_full_recurrent_block_follows_the_definition() {
-    for cards in [1, 2] {
+    for (cards, single) in [(1, false), (2, false), (1, true), (2, true)] {
         recurrent_rows(
             BLOCK_ROWS,
             &[&[256], &[200, 56], &[5, 128, 1, 77, 45]],
             cards,
+            single,
         );
     }
 }
@@ -1371,7 +1562,7 @@ fn a_part_of_no_whole_heads_is_refused() {
         }
     };
     let taken = |home: &RecurrentHome, rows: usize| {
-        recurrent_stages(rows, buffers, home, &mut Sheet::at(0)).is_ok()
+        recurrent_stages(rows, buffers, home, &mut Sheet::at(0), None).is_ok()
     };
     assert!(taken(&home(0..24), 1) && taken(&home(0..12), 256) && taken(&home(20..24), 7));
     assert!(!taken(&home(0..12), 0) && !taken(&home(0..12), 257));
@@ -1387,10 +1578,10 @@ fn a_part_of_no_whole_heads_is_refused() {
     assert!(!taken(&short, 1));
     let output = matrix(0, STREAM_WORDS, DELTA_WORDS, 1);
     let ends = |heads: Range<usize>| {
-        recurrent_output(1, buffers, &home(heads), output, &mut Sheet::at(0)).is_ok()
+        recurrent_output(1, buffers, &home(heads), output, &mut Sheet::at(0), None).is_ok()
     };
     assert!(ends(0..12) && !ends(12..24));
-    let stages = recurrent_stages(1, buffers, &home(0..12), &mut Sheet::at(0)).unwrap();
+    let stages = recurrent_stages(1, buffers, &home(0..12), &mut Sheet::at(0), None).unwrap();
     assert!(stages.mixed[0].len() == 5 && kept(stages.mixed[..1].to_vec()).is_err());
     assert!(
         kept(stages.mixed).is_ok() && kept(stages.stepped).is_ok() && kept(Vec::new()).is_err()
@@ -1437,8 +1628,13 @@ fn wide_spread(ranks: usize) -> Vec<ProductPair> {
 }
 
 /// Every pick runs its own expert over its own latent on the expert's card, and every shared row runs once. `among`
-/// experts share all picks, so few of them make full tiles.
-fn routed_blocks(cases: &[(usize, usize)], among: usize, spread: fn(usize) -> Vec<ProductPair>) {
+/// experts share all picks, so few of them make full tiles. With `single` the pairs read BF16 rows.
+fn routed_blocks(
+    cases: &[(usize, usize)],
+    among: usize,
+    spread: fn(usize) -> Vec<ProductPair>,
+    single: bool,
+) {
     let mut noise = Noise(99);
     let mut bias = noise.row(NEMOCHONK_EXPERTS, 0.1);
     let apart = NEMOCHONK_EXPERTS / among;
@@ -1446,72 +1642,145 @@ fn routed_blocks(cases: &[(usize, usize)], among: usize, spread: fn(usize) -> Ve
     bias.iter_mut().step_by(apart).for_each(|v| *v += 2.);
     for &(rows, ranks) in cases {
         let scores = noise.row(rows * NEMOCHONK_EXPERTS, 4.);
-        let latents = noise.row(rows * LATENT_WORDS, 2.);
-        let y = noise.row(rows * STREAM_WORDS, 2.);
         let (_, order) = route_rows(&scores, &bias, TILE_TOKENS).unwrap();
-        let experts = spread(ranks);
-        let shared = (0..ranks).map(shared_pair).collect::<Vec<_>>();
-        let shares = level_shares(rows, &order, &shared, &experts).unwrap();
-        let mut m = Memory::default();
-        let sides = (0..ranks).map(|_| side(&mut m)).collect::<Vec<_>>();
-        for (side, share) in sides.iter().zip(&shares) {
-            let own = share.rows.start * STREAM_WORDS..share.rows.end * STREAM_WORDS;
-            m.host(side.rows(0), &latents);
-            m.host(side.rows(latents.len()), &y[own]);
+        let chosen = scores.chunks(NEMOCHONK_EXPERTS);
+        let chosen = chosen.flat_map(|scores| expert_route(scores, &bias).unwrap().0);
+        let chosen = chosen.collect::<Vec<_>>();
+        routed_block(&mut noise, (rows, ranks), (&order, &chosen), spread, single);
+    }
+}
+
+/// The turns of a block's picks in BF16, with every card's table and fault words in place.
+fn turns_of(
+    m: &mut Memory,
+    sides: &[Side],
+    picks: &[Picks],
+) -> Vec<(usize, single::ProductTurns, usize)> {
+    let mut all = Vec::new();
+    for (rank, (side, picks)) in sides.iter().zip(picks).enumerate() {
+        let (mut sheet, faults) = (Sheet::at(side.table), side.faults(m));
+        if picks.used > 0 {
+            let turns = single::routed_turns(picks, side.buffers, &mut sheet, faults).unwrap();
+            m.host_bits(side.table, sheet.words().iter().copied());
+            all.push((rank, turns, picks.used));
         }
-        let buffers = sides.iter().map(|side| side.buffers).collect::<Vec<_>>();
-        let picks = routed_picks(rows, &order, &shares, &experts, &buffers).unwrap();
-        let mut left = Vec::new();
-        for (side, picks) in sides.iter().zip(&picks) {
-            left.push(if picks.used == 0 {
-                Vec::new()
-            } else {
-                let mut sheet = Sheet::at(side.table);
-                let stages = picks.stages(&mut sheet).unwrap();
-                side.launch(&mut m, Some(&sheet), stages, picks.used)
-            });
-        }
-        let raw = left.iter().map(Vec::as_slice).collect::<Vec<_>>();
-        let found = Landed::find(&picks, &raw, rows, &order).unwrap();
-        for row in 0..rows {
-            let scores = &scores[row * NEMOCHONK_EXPERTS..][..NEMOCHONK_EXPERTS];
-            let (chosen, _) = expert_route(scores, &bias).unwrap();
-            for (gate, &expert) in chosen.iter().enumerate() {
-                let latent = &latents[row * LATENT_WORDS..][..LATENT_WORDS];
-                let want = made_pair(&experts[expert], latent);
-                assert!(
-                    same(found.picks[row * GATES + gate], &want),
-                    "row {row} gate {gate} of {rows} on {ranks}"
-                );
+    }
+    all
+}
+
+/// One block whose slots, ten a row, have the experts `chosen`.
+fn routed_block(
+    noise: &mut Noise,
+    (rows, ranks): (usize, usize),
+    (order, chosen): (&RoutedOrder, &[usize]),
+    spread: fn(usize) -> Vec<ProductPair>,
+    single: bool,
+) {
+    let latents = noise.row(rows * LATENT_WORDS, 2.);
+    let y = noise.row(rows * STREAM_WORDS, 2.);
+    let experts = spread(ranks);
+    let shared = (0..ranks).map(shared_pair);
+    let shared = shared.map(|pair| match single {
+        true => ProductPair {
+            up: in_half(pair.up),
+            down: in_half(pair.down),
+        },
+        false => pair,
+    });
+    let shared = shared.collect::<Vec<_>>();
+    let level = if single {
+        single::level_shares
+    } else {
+        level_shares
+    };
+    let pair_of = if single { made_pair_in_half } else { made_pair };
+    let shares = level(rows, order, &shared, &experts).unwrap();
+    let mut m = Memory::default();
+    let sides = (0..ranks).map(|_| side(&mut m)).collect::<Vec<_>>();
+    for (side, share) in sides.iter().zip(&shares) {
+        let own = share.rows.start * STREAM_WORDS..share.rows.end * STREAM_WORDS;
+        m.host(side.rows(0), &latents);
+        m.host(side.rows(latents.len()), &y[own]);
+    }
+    let buffers = sides.iter().map(|side| side.buffers).collect::<Vec<_>>();
+    let picks = routed_picks(rows, order, &shares, &experts, &buffers).unwrap();
+    let left = if single {
+        let turns = turns_of(&mut m, &sides, &picks);
+        assert!(in_turns(&mut m, &sides, turns).1.is_empty());
+        let all = sides.iter().zip(&picks);
+        all.map(|(side, picks)| m.load(side.host, picks.used))
+            .collect()
+    } else {
+        let all = sides.iter().zip(&picks);
+        let left = all.map(|(side, picks)| {
+            if picks.used == 0 {
+                return Vec::new();
             }
-            let want = made_pair(&shared[0], &y[row * STREAM_WORDS..][..STREAM_WORDS]);
+            let mut sheet = Sheet::at(side.table);
+            let stages = picks.stages(&mut sheet).unwrap();
+            side.launch(&mut m, Some(&sheet), stages, picks.used)
+        });
+        left.collect::<Vec<_>>()
+    };
+    let raw = left.iter().map(Vec::as_slice).collect::<Vec<_>>();
+    let found = Landed::find(&picks, &raw, rows, order).unwrap();
+    for row in 0..rows {
+        for (gate, &expert) in chosen[row * GATES..][..GATES].iter().enumerate() {
+            let latent = &latents[row * LATENT_WORDS..][..LATENT_WORDS];
+            let want = pair_of(&experts[expert], latent);
             assert!(
-                same(found.shared[row], &want),
-                "shared row {row} of {rows} on {ranks}"
+                same(found.picks[row * GATES + gate], &want),
+                "row {row} gate {gate} of {rows} on {ranks}"
             );
         }
+        let want = pair_of(&shared[0], &y[row * STREAM_WORDS..][..STREAM_WORDS]);
+        assert!(
+            same(found.shared[row], &want),
+            "shared row {row} of {rows} on {ranks}"
+        );
     }
 }
 
 #[test]
 fn routed_blocks_run_every_pick_once() {
-    routed_blocks(&[(1, 1), (5, 2), (19, 3)], NEMOCHONK_EXPERTS, spread);
+    routed_blocks(&[(1, 1), (5, 2), (19, 3)], NEMOCHONK_EXPERTS, spread, false);
 }
 
 /// The same with tiles of sixteen rows: full ones, ones with a rest of either width, and single picks.
 #[test]
 fn routed_blocks_run_every_pick_once_in_wide_tiles() {
-    routed_blocks(&[(1, 1), (19, 3)], NEMOCHONK_EXPERTS, wide_spread);
-    routed_blocks(&[(16, 1), (29, 2), (41, 3)], 16, wide_spread);
+    routed_blocks(&[(1, 1), (19, 3)], NEMOCHONK_EXPERTS, wide_spread, false);
+    routed_blocks(&[(16, 1), (29, 2), (41, 3)], 16, wide_spread, false);
+}
+
+/// The same over BF16 rows, whose experts start tiles of their own between the two products and leave their answers packed.
+#[test]
+fn routed_blocks_in_bf16_run_every_pick_once() {
+    routed_blocks(&[(1, 1), (19, 3)], NEMOCHONK_EXPERTS, wide_spread, true);
+    routed_blocks(&[(16, 1), (29, 2), (70, 2)], 16, wide_spread, true);
 }
 
 #[test]
 #[ignore = "256 rows through the packet interpreter: run it in release"]
 fn full_routed_blocks_run_every_pick_once() {
     let cases = [(256, 1), (256, 2), (200, 2), (77, 3)];
-    routed_blocks(&cases, NEMOCHONK_EXPERTS, spread);
-    routed_blocks(&cases, NEMOCHONK_EXPERTS, wide_spread);
-    routed_blocks(&cases, 16, wide_spread);
+    routed_blocks(&cases, NEMOCHONK_EXPERTS, spread, false);
+    for single in [false, true] {
+        routed_blocks(&cases, NEMOCHONK_EXPERTS, wide_spread, single);
+        routed_blocks(&cases, 16, wide_spread, single);
+    }
+    // The experts' rows of the first card go in two parts here.
+    let order = worst();
+    let mut chosen = vec![0; BLOCK_ROWS * GATES];
+    for (expert, span) in order.offsets.windows(2).enumerate() {
+        for &slot in &order.order[span[0] as usize..span[1] as usize] {
+            chosen[slot as usize] = expert;
+        }
+    }
+    let of = (&order, chosen.as_slice());
+    for ranks in [1, 2] {
+        routed_block(&mut Noise(5), (BLOCK_ROWS, ranks), of, wide_spread, true);
+    }
 }
 
 /// Rows of a block led by the host, on two cards: which positions each attends to, and what each card leaves of it. A row
@@ -1683,7 +1952,7 @@ fn dense_pairs_and_products_follow_the_definition() {
         let stages = pair_stages(rows, side.buffers, &pair, &mut sheet).unwrap();
         let dense = side.launch(&mut m, Some(&sheet), stages, rows * STREAM_WORDS);
         let mut sheet = Sheet::at(side.table);
-        let (stage, used) = product_stage(rows, side.buffers, &matrices, &mut sheet).unwrap();
+        let (stage, used) = product_stage(rows, side.buffers, &matrices, &mut sheet, None).unwrap();
         assert_eq!(used, rows * (NEMOCHONK_EXPERTS + LATENT_WORDS));
         let plain = side.launch(&mut m, Some(&sheet), vec![stage], used);
         let (scores, latents) = plain.split_at(rows * NEMOCHONK_EXPERTS);
@@ -2027,6 +2296,279 @@ fn the_worst_block_fills_its_buffers() {
     assert!(landed(stages, 1 << 41, 1 << 40, picks[0].used).is_ok());
 }
 
+/// The same block in BF16, on one card and on a pair: the results are full, the records and the lists fit where the tiles'
+/// records lie, and experts whose rows do not fit between their two products beside the others' go behind them.
+#[test]
+fn the_worst_block_in_bf16_fits_the_same_buffers() {
+    let half = |rank: usize| ProductPair {
+        up: in_half(matrix(rank, PAIR_WORDS, STREAM_WORDS, 5)),
+        down: in_half(matrix(rank, STREAM_WORDS, PAIR_WORDS, 6)),
+    };
+    let buffers = BlockBuffers {
+        input: 0,
+        hidden: 1 << 30,
+        results: 1 << 40,
+    };
+    for ranks in [1, 2] {
+        let experts = wide_spread(ranks);
+        let mut shares = vec![Share {
+            rows: 0..BLOCK_ROWS,
+            pair: half(0),
+        }];
+        shares.extend((1..ranks).map(|rank| Share {
+            rows: BLOCK_ROWS..BLOCK_ROWS,
+            pair: half(rank),
+        }));
+        let order = worst();
+        let picks = routed_picks(BLOCK_ROWS, &order, &shares, &experts, &vec![buffers; ranks]);
+        let mut count = Vec::new();
+        for picks in picks.unwrap() {
+            let mut sheet = Sheet::at(1 << 50);
+            let turns = single::routed_turns(&picks, buffers, &mut sheet, 1 << 42).unwrap();
+            assert!(sheet.words().len() <= TILE_LIMIT * TILE_RECORD);
+            count.push(turns.len());
+            for launch in single::launches(vec![(0, turns, picks.used)]) {
+                for (_, stages, words) in launch {
+                    let plan = landed(stages, 1 << 41, 1 << 40, words).unwrap();
+                    single::checked(&plan, buffers.hidden).unwrap();
+                }
+            }
+        }
+        // Behind 256 shared rows is room for 5,120 slots: all experts need twice that, and those of the first card 6,144. Two waves
+        // are an up, a down beside the next up, and a down.
+        assert_eq!(count, [vec![3], vec![3, 2]][ranks - 1]);
+    }
+}
+
+/// A value that is no number in a latent row, or in one of the shared pair, sets the word of its row of the block and no
+/// other one, whichever card meets it. No down runs on any card then, and the next block over the same buffers reads nothing that
+/// the noted one left.
+#[test]
+fn a_bf16_block_notes_the_row_of_the_block() {
+    let mut noise = Noise(0xfa17);
+    let bias = noise.row(NEMOCHONK_EXPERTS, 0.1);
+    let (rows, ranks) = (140, 2);
+    let scores = noise.row(rows * NEMOCHONK_EXPERTS, 4.);
+    let (_, order) = route_rows(&scores, &bias, TILE_TOKENS).unwrap();
+    let experts = wide_spread(ranks);
+    let shared = [0, 1].map(|rank| ProductPair {
+        up: in_half(shared_pair(rank).up),
+        down: in_half(shared_pair(rank).down),
+    });
+    let shares = single::level_shares(rows, &order, &shared, &experts).unwrap();
+    assert!(shares.iter().all(|share| !share.rows.is_empty()));
+    for (row, latent) in [(3, true), (139, true), (3, false), (139, false)] {
+        let mut latents = noise.row(rows * LATENT_WORDS, 2.);
+        let mut y = noise.row(rows * STREAM_WORDS, 2.);
+        if latent {
+            latents[row * LATENT_WORDS + 7] = f32::INFINITY;
+        } else {
+            // the largest number, which rounds to an infinity
+            y[row * STREAM_WORDS + 7] = -f32::MAX;
+        }
+        let mut m = Memory::default();
+        let sides = [side(&mut m), side(&mut m)];
+        let buffers = sides.map(|side| side.buffers);
+        let picks = routed_picks(rows, &order, &shares, &experts, &buffers).unwrap();
+        let give = |m: &mut Memory, latents: &[f32], y: &[f32]| {
+            for (side, share) in sides.iter().zip(&shares) {
+                let own = share.rows.start * STREAM_WORDS..share.rows.end * STREAM_WORDS;
+                m.host(side.rows(0), latents);
+                m.host(side.rows(latents.len()), &y[own]);
+            }
+        };
+        give(&mut m, &latents, &y);
+        let turns = turns_of(&mut m, &sides, &picks);
+        let (ran, mut all) = in_turns(&mut m, &sides, turns);
+        all.dedup();
+        assert_eq!((ran, all), (1, vec![row]), "latent {latent}");
+        for side in &sides {
+            // The quad the host put there, and nothing behind it.
+            assert!(m.untouched(past(side.buffers.results, 4), RESULT_WORDS - 4));
+        }
+        // No row of the next block is ill.
+        latents[row * LATENT_WORDS + 7] = 1.;
+        y[row * STREAM_WORDS + 7] = 1.;
+        give(&mut m, &latents, &y);
+        let turns = turns_of(&mut m, &sides, &picks);
+        assert_eq!(in_turns(&mut m, &sides, turns), (2, Vec::new()));
+        for (side, picks) in sides.iter().zip(&picks) {
+            m.load(side.host, picks.used);
+        }
+    }
+}
+
+/// Products and pairs over BF16 rows answer each row as the row alone beside a router that stays exact, and a release
+/// gets none with a matrix whose error is not bounded.
+#[test]
+fn dense_pairs_in_bf16_follow_the_definition() {
+    let mut noise = Noise(0xd6);
+    let pair = ProductPair {
+        up: in_half(matrix(0, 12_288, STREAM_WORDS, 77)),
+        down: in_half(matrix(0, STREAM_WORDS, 12_288, 78)),
+    };
+    let matrices = [
+        in_half(matrix(0, NEMOCHONK_EXPERTS, STREAM_WORDS, 80)),
+        in_half(matrix(0, LATENT_WORDS, STREAM_WORDS, 81)),
+    ];
+    let mut m = Memory::default();
+    let side = side(&mut m);
+    for rows in [1, 21, 129] {
+        let x = noise.row(rows * STREAM_WORDS, 2.);
+        m.host(side.rows(0), &x);
+        let faults = side.faults(&mut m);
+        let turns = single::pair_turns(rows, side.buffers, &pair, faults).unwrap();
+        let sides = std::slice::from_ref(&side);
+        let cards = vec![(0, turns, rows * STREAM_WORDS)];
+        assert_eq!(in_turns(&mut m, sides, cards), (2, Vec::new()));
+        let dense = m.load(side.host, rows * STREAM_WORDS);
+        let mut sheet = Sheet::at(side.table);
+        let noted = Some((1, side.faults(&mut m)));
+        let (stage, used) =
+            product_stage(rows, side.buffers, &matrices, &mut sheet, noted).unwrap();
+        let plain = side.launch(&mut m, Some(&sheet), vec![stage], used);
+        assert!(side.noted(&mut m).is_empty());
+        let (scores, latents) = plain.split_at(rows * NEMOCHONK_EXPERTS);
+        for (row, x) in x.as_chunks::<STREAM_WORDS>().0.iter().enumerate() {
+            let of = |all: &[f32], width: usize| all[row * width..][..width].to_vec();
+            let scores = of(scores, NEMOCHONK_EXPERTS);
+            let latents = of(latents, LATENT_WORDS);
+            assert!(same(
+                &of(&dense, STREAM_WORDS),
+                &made_pair_in_half(&pair, x)
+            ));
+            assert!(same(&scores, &made(&matrices[0], x, false)));
+            assert!(same(&latents, &made_in_half(&matrices[1], x, false)));
+        }
+    }
+    let good = in_half(matrix(0, 256, 256, 1));
+    let lines = Lines {
+        first: 1 << 20,
+        stride: 256,
+    };
+    let taken = |matrix: ProductMatrix, rows: usize, faults: u64| {
+        single::grouped_rows(matrix, rows, lines, lines, false, faults).is_ok()
+    };
+    let narrow = |columns: usize| ProductMatrix { columns, ..good };
+    assert!(taken(good, 256, 64) && taken(narrow(128), 1, 64));
+    assert!(!taken(narrow(0), 1, 64) && !taken(narrow(160), 1, 64));
+    // The program runs over 64 columns, but no release with a matrix that narrow gets a BF16 prompt.
+    assert!(taken(narrow(64), 1, 64) && !single::takes_grouped(30, 256, 64));
+    assert!(single::takes_grouped(30, 256, 128) && !single::takes_grouped(30, 256, 160));
+    assert!(!taken(ProductMatrix { rows: 64, ..good }, 1, 64));
+    assert!(!taken(
+        ProductMatrix {
+            skipped: 64,
+            ..good
+        },
+        1,
+        64
+    ));
+    assert!(!taken(wide(good), 1, 64) && !taken(matrix(0, 256, 256, 1), 1, 64));
+    assert!(!taken(good, 0, 64) && !taken(good, 1, 0) && !taken(good, 1, 2));
+}
+
+/// A fault in any turn ends the block there, whichever card noted it: also where only one card has another wave of experts.
+#[test]
+#[ignore = "256 rows through the packet interpreter: run it in release"]
+fn no_turn_starts_behind_a_noted_row_of_either_card() {
+    let (ranks, order) = (2, worst());
+    let experts = wide_spread(ranks);
+    let pair = |rank: usize| ProductPair {
+        up: in_half(shared_pair(rank).up),
+        down: in_half(shared_pair(rank).down),
+    };
+    let half = BLOCK_ROWS / 2;
+    let shares = [0..half, half..BLOCK_ROWS].into_iter().enumerate();
+    let shares = shares.map(|(rank, rows)| Share {
+        rows,
+        pair: pair(rank),
+    });
+    let shares = shares.collect::<Vec<_>>();
+    let mut noise = Noise(0x2a);
+    let rows = noise.row(BLOCK_ROWS * (LATENT_WORDS + STREAM_WORDS), 2.);
+    for (rank, turn) in [(0, 0), (1, 0), (0, 1), (1, 1), (0, 2)] {
+        let mut m = Memory::default();
+        let sides = [side(&mut m), side(&mut m)];
+        for side in &sides {
+            m.host(side.rows(0), &rows);
+            m.host(side.buffers.results, &[0.; 4]);
+        }
+        let buffers = sides.each_ref().map(|side| side.buffers);
+        let picks = routed_picks(BLOCK_ROWS, &order, &shares, &experts, &buffers).unwrap();
+        let turns = turns_of(&mut m, &sides, &picks);
+        let count = [0, 1].map(|rank: usize| turns[rank].1.len());
+        assert_eq!(count, [3, 2]);
+        let mut ran = 0;
+        for (at, launch) in single::launches(turns).into_iter().enumerate() {
+            for (rank, stages, words) in launch {
+                let side = &sides[rank];
+                let plan = landed(stages, side.host, side.buffers.results, words).unwrap();
+                m.run(&plan);
+            }
+            if at == turn {
+                m.host_bits(past(sides[rank].host, FAULT + 200), [1]);
+            }
+            ran += 1;
+            let noted = confirmed(&mut m, &sides);
+            if !noted.is_empty() {
+                assert_eq!(noted, [200]);
+                break;
+            }
+        }
+        assert_eq!(ran, turn + 1);
+        // The last answers of each card come from its last turn.
+        for (rank, (side, picks)) in sides.iter().zip(&picks).enumerate() {
+            let last = past(side.buffers.results, picks.used - LATENT_WORDS);
+            let untouched = m.untouched(last, LATENT_WORDS);
+            assert_eq!(
+                untouched,
+                turn + 1 < count[rank],
+                "card {rank}, turn {turn}"
+            );
+        }
+    }
+}
+
+/// A launch that would use what one of its BF16 products wrote is refused before any card sees it.
+#[test]
+fn a_launch_that_does_not_wait_for_its_fault_words_is_refused() {
+    let pair = ProductPair {
+        up: in_half(matrix(0, 12_288, STREAM_WORDS, 77)),
+        down: in_half(matrix(0, STREAM_WORDS, 12_288, 78)),
+    };
+    let buffers = BlockBuffers {
+        input: 0,
+        hidden: 1 << 30,
+        results: 1 << 40,
+    };
+    let turns = single::pair_turns(9, buffers, &pair, 1 << 42).unwrap();
+    let [up, down] = [0, 1].map(|turn: usize| turns[turn].concat());
+    let of = |stages: Stages| {
+        let plan = landed(stages, 1 << 41, 1 << 40, 4).unwrap();
+        single::checked(&plan, buffers.hidden)
+    };
+    for stages in [
+        vec![up.clone()],
+        vec![down.clone()],
+        vec![down.clone(), up.clone()],
+    ] {
+        assert!(of(stages).is_ok());
+    }
+    assert!(of(vec![up.clone(), down.clone()]).is_err());
+    assert!(of(vec![[up.clone(), down].concat()]).is_err());
+    // Another program behind it, which might read anything.
+    let exact = ProductPair {
+        up: wide(pair.up),
+        down: wide(pair.down),
+    };
+    let mut sheet = Sheet::at(1 << 43);
+    let other = pair_stages(9, buffers, &exact, &mut sheet).unwrap();
+    assert!(of(other.clone()).is_ok());
+    assert!(of([other.clone(), vec![up.clone()]].concat()).is_ok());
+    assert!(of([vec![up], other].concat()).is_err());
+}
+
 /// 128 experts have 17 rows each and the other 384 have one: no order has more tiles of sixteen rows.
 fn worst() -> RoutedOrder {
     let (mut shared, mut lone) = (0..17 * 128_u32, 128..NEMOCHONK_EXPERTS as u32);
@@ -2344,13 +2886,13 @@ fn a_readout_without_a_tile_program_reads_only_the_final_hidden_row() {
         skipped: 0,
     };
     assert!(!head.storage.tiled());
-    let (stage, used) = product_stage(1, buffers, &[head], &mut sheet).unwrap();
+    let (stage, used) = product_stage(1, buffers, &[head], &mut sheet, None).unwrap();
     assert_eq!(used, head.rows);
     assert_eq!(stage.len(), 1);
     assert!(sheet.bytes().is_empty());
     assert_eq!(stage[0].arguments[3], (24, (13u64 << 32) | 12));
     // Several rows have a packet each.
-    let (stage, used) = product_stage(2, buffers, &[head], &mut sheet).unwrap();
+    let (stage, used) = product_stage(2, buffers, &[head], &mut sheet, None).unwrap();
     assert_eq!((stage.len(), used), (2, 2 * head.rows));
     assert!(sheet.bytes().is_empty());
 }

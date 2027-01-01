@@ -420,7 +420,7 @@ fn released_over(
     positions: usize,
     change: impl Fn(&str, &mut Vec<u8>),
 ) -> NemochonkTarget {
-    let target = placed(cards(), (seats, positions), true, change);
+    let target = placed(cards(), (seats, positions), (true, false), change);
     assert_eq!(
         target.most_seats(std::iter::empty()),
         MOST_STEP_ROWS,
@@ -430,18 +430,31 @@ fn released_over(
 }
 
 /// The whole release on `cards` in their order, with exact steps of a row for each seat, 32 at the most.
-fn released_exactly(cards: Vec<DispatchRunner>, seats: usize, positions: usize) -> NemochonkTarget {
-    let target = placed(cards, (seats, positions), false, |_, _| ());
+pub(super) fn released_exactly(
+    cards: Vec<DispatchRunner>,
+    seats: usize,
+    positions: usize,
+) -> NemochonkTarget {
+    let target = placed(cards, (seats, positions), (false, false), |_, _| ());
     assert!(!target.codes_steps());
     let most = target.most_seats(std::iter::empty());
     assert_eq!(most, seats.min(MOST_STEP_SEATS));
     target
 }
 
-fn placed(
+/// The whole release with a prompt over one BF16 term, one seat of it with its whole window. With `coded` its steps read codes.
+pub(super) fn released_single(
     cards: Vec<DispatchRunner>,
     (seats, positions): (usize, usize),
     coded: bool,
+) -> NemochonkTarget {
+    placed(cards, (seats, positions), (coded, true), |_, _| ())
+}
+
+fn placed(
+    cards: Vec<DispatchRunner>,
+    (seats, positions): (usize, usize),
+    (coded, single): (bool, bool),
     change: impl Fn(&str, &mut Vec<u8>),
 ) -> NemochonkTarget {
     let (release, blocks, manifest) = (Release::open(), blocks(), manifest());
@@ -450,11 +463,12 @@ fn placed(
     });
     let seat = NemochonkSeats {
         count: seats,
-        whole: seats,
+        whole: if single { 1 } else { seats },
         positions,
         units: true,
         coded,
         tries: coded,
+        single,
         requested: &plan,
         effective: &plan,
     };
@@ -470,6 +484,7 @@ fn placed(
         std::thread::sleep(Duration::from_millis(50));
     };
     assert!(!quote.units() && quote.coded() == coded && quote.tries() == coded);
+    assert_eq!(quote.single(), single);
     let budgets = cards.iter().map(|_| None::<PoolLedger>).collect::<Vec<_>>();
     let target = NemochonkTarget::placed_from(cards, &manifest, quote, &budgets, |put| {
         for tensor_of in &manifest.tensors {
@@ -567,23 +582,28 @@ fn the_release_is_admitted_at_its_price() {
     let plan = [KV_CACHE_KEY, KV_CACHE_VALUE].map(|role| {
         PrecisionRoleRepr::request(role, PrecisionRoleRepr::REQUIRED, PLAN_FP8_E4M3, [0; 4])
     });
-    let over = |cards: &[u64], (count, positions): (usize, usize), coded: bool, tries: bool| {
-        let allowance = NemochonkAllowance {
-            cards: cards.to_vec(),
-            weights: None,
-            host: 2 << 30,
+    let asked =
+        |cards: &[u64], (count, positions): (usize, usize), [coded, tries, single]: [bool; 3]| {
+            let allowance = NemochonkAllowance {
+                cards: cards.to_vec(),
+                weights: None,
+                host: 2 << 30,
+            };
+            let seat = NemochonkSeats {
+                count,
+                whole: count,
+                positions,
+                units: true,
+                coded,
+                tries,
+                single,
+                requested: &plan,
+                effective: &plan,
+            };
+            NemochonkQuote::over(&manifest, &allowance, &seat, usize::MAX)
         };
-        let seat = NemochonkSeats {
-            count,
-            whole: count,
-            positions,
-            units: true,
-            coded,
-            tries,
-            requested: &plan,
-            effective: &plan,
-        };
-        NemochonkQuote::over(&manifest, &allowance, &seat, usize::MAX)
+    let over = |cards: &[u64], seats: (usize, usize), coded: bool, tries: bool| {
+        asked(cards, seats, [coded, tries, false])
     };
     for coded in [false, true] {
         let error = over(&[CARD], (1, 2048), coded, coded).unwrap_err();
@@ -603,6 +623,11 @@ fn the_release_is_admitted_at_its_price() {
         "codes {least:?}, exact {:?}",
         need(&over(&[CARD; 2], seats, false, false).unwrap())
     );
+    // A prompt over one BF16 term takes no byte more on a card or in the host.
+    let single = asked(&[CARD; 2], seats, [false, false, true]).unwrap();
+    let exact = over(&[CARD; 2], seats, false, false).unwrap();
+    assert!(single.single() && !exact.single());
+    assert_eq!((&single.price, &single.arena), (&exact.price, &exact.arena));
     let bare = over(&least, seats, true, true).unwrap();
     assert!(bare.coded() && !bare.tries());
     for rank in 0..2 {

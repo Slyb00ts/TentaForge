@@ -21,6 +21,7 @@ use super::price::{
 };
 use super::script::clear_waves;
 use super::seats::{BLOCK_POSITIONS, STANDING_RECORDS, SeatRoomShape};
+use super::single::{self, SingleProduct};
 use super::sparse::NANO_CHOSEN_POSITIONS;
 use super::step::{GatheredRecords, MOST_STEP_ROWS, StepGather, embeds, gathered, gathered_downs};
 use super::target::{Twin, layer_key, twin_parts};
@@ -575,6 +576,7 @@ fn quote_of(positions: usize, units: bool) -> NemochonkQuote {
         units,
         coded: units,
         tries: units,
+        single: false,
         count: 1,
         whole: 1,
         positions,
@@ -592,6 +594,7 @@ fn quote_of(positions: usize, units: bool) -> NemochonkQuote {
         arena,
         price,
         room: SeatRoomShape::whole(1, positions),
+        single: false,
     }
 }
 
@@ -626,6 +629,7 @@ fn bf16_ends_are_priced_at_their_own_rows() {
             units: true,
             coded: true,
             tries: true,
+            single: false,
             count: 1,
             whole: 1,
             positions: 4096,
@@ -686,6 +690,7 @@ fn a_start_is_admitted_at_its_price_and_not_below_it() {
         units: false,
         coded: false,
         tries: false,
+        single: false,
         count: 1,
         whole: 1,
         positions,
@@ -783,6 +788,7 @@ fn a_start_is_admitted_at_its_price_and_not_below_it() {
         units: false,
         coded: false,
         tries: false,
+        single: false,
         count: 1,
         whole: 1,
         positions: 64,
@@ -805,6 +811,7 @@ fn the_recurrent_heads_go_where_there_is_room() {
         units: false,
         coded: false,
         tries: false,
+        single: false,
         count: 1,
         whole: 1,
         positions: SEAT_POSITIONS,
@@ -895,6 +902,7 @@ fn a_prompt_goes_to_the_units_where_they_take_the_file() {
         units,
         coded: false,
         tries: false,
+        single: false,
         count: 1,
         whole: 1,
         positions: SEAT_POSITIONS,
@@ -936,6 +944,7 @@ fn a_prompt_goes_to_the_units_where_they_take_the_file() {
     let asked = NemochonkSeats {
         coded: true,
         tries: true,
+        single: false,
         ..seat(true)
     };
     let start = |cards: &[u64]| {
@@ -1038,6 +1047,77 @@ fn original_release(name: &str) -> u32 {
     }
 }
 
+/// A prompt has one BF16 term over every matrix of the original release that takes it or over none: 280 of them and the experts.
+/// A GGUF file in the same types has none, nor has a release with one matrix in another type.
+#[test]
+fn a_bf16_prompt_takes_the_release_whole_or_not_at_all() {
+    let of = |product: SingleProduct| {
+        let all = matrices().unwrap().into_iter().map(|(name, ..)| name);
+        let own = all.filter(|name| single::product_of(name).unwrap() == product);
+        own.collect::<Vec<_>>()
+    };
+    let grouped = of(SingleProduct::Grouped);
+    assert_eq!(grouped.len(), 280);
+    let ends = |key: &str| grouped.iter().filter(|name| name.ends_with(key)).count();
+    for key in ["attn_q", "attn_k", "attn_v", "attn_gate", "attn_output"] {
+        assert_eq!(ends(&format!(".{key}.weight")), 32, "{key}");
+    }
+    let [dense, routed] = [4, 28];
+    assert_eq!(
+        (ends(".ffn_up.weight"), ends(".ffn_down.weight")),
+        (dense, dense)
+    );
+    for key in [
+        "ffn_up_shexp",
+        "ffn_down_shexp",
+        "ffn_latent_down",
+        "ffn_latent_up",
+    ] {
+        assert_eq!(ends(&format!(".{key}.weight")), routed, "{key}");
+    }
+    assert_eq!(of(SingleProduct::Expert).len() * NEMOCHONK_EXPERTS, 28_672);
+    let exact = of(SingleProduct::Exact);
+    for key in [
+        "ssm_beta",
+        "ffn_gate_inp",
+        "indexer.proj",
+        "indexer.attn_k",
+        "indexer.attn_q_b",
+    ] {
+        assert!(
+            exact
+                .iter()
+                .any(|name| name.ends_with(&format!(".{key}.weight"))),
+            "{key}"
+        );
+    }
+    assert!(exact.iter().any(|name| name == READOUT.0));
+    let release = directory_of(original_release);
+    assert!(!release.takes_single().unwrap());
+    assert!(release.released().takes_single().unwrap());
+    assert!(
+        !directory_of(mxfp4_release)
+            .released()
+            .takes_single()
+            .unwrap()
+    );
+    for (odd, code) in [
+        ("blk.0.attn_gate.weight", 0),
+        ("blk.9.ffn_latent_up.weight", 8),
+        ("blk.9.ffn_up_exps.weight", 30),
+        ("blk.9.ffn_gate_inp.weight", 13),
+    ] {
+        let other = directory_of(|name| {
+            if name == odd {
+                code
+            } else {
+                original_release(name)
+            }
+        });
+        assert!(!other.released().takes_single().unwrap(), "{odd}");
+    }
+}
+
 /// A pair steps over codes where BF16 lies beside the experts. The second card has no copies for products that stay whole,
 /// the planes have room for their FP32 rows, and a byte less on either card refuses the codes before anything is allocated.
 #[test]
@@ -1048,6 +1128,7 @@ fn steps_over_codes_take_bf16_beside_the_experts() {
         units: true,
         coded,
         tries: coded,
+        single: false,
         count: 1,
         whole: 1,
         positions: SEAT_POSITIONS,
@@ -1134,6 +1215,7 @@ fn several_seats_of_the_release_step_together_or_not_at_all() {
             units: true,
             coded: false,
             tries: false,
+            single: false,
             count,
             whole: 1,
             positions: SEAT_POSITIONS,
@@ -1215,6 +1297,7 @@ fn only_the_release_steps_several_seats_together() {
         units: false,
         coded: false,
         tries: false,
+        single: false,
         count: 8,
         whole: 1,
         positions: SEAT_POSITIONS,
@@ -1380,6 +1463,7 @@ fn cold_host_refusal_does_not_start_workers() {
         units: false,
         coded: false,
         tries: false,
+        single: false,
         count: 1,
         whole: 1,
         positions: SEAT_POSITIONS,

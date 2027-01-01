@@ -28,6 +28,7 @@ use super::script::{Joint, LedPlaces, finished};
 use super::seats::{
     BLOCK_POSITIONS, BlockHomes, CacheBlock, RecordShape, SeatRoom, SeatRoomShape, Shortage,
 };
+use super::single;
 use super::sparse::{
     HEADS, INDEX_WORDS, LedPlanes, NANO_CHOSEN_POSITIONS, NANO_INDEX_HEADS, listed_at,
 };
@@ -84,6 +85,9 @@ pub(super) struct PairCard {
     pub(super) runner: DispatchRunner,
     /// The queue the experts of a step run on, beside the one of everything else.
     pub(super) aside: DispatchRunner,
+    /// Whether it fails to drop its answers.
+    #[cfg(test)]
+    pub(super) stuck: bool,
 }
 
 /// A buffer of a priced size, refused where the allocator maps more.
@@ -145,9 +149,11 @@ impl PairCard {
             led,
             runner,
             aside,
+            #[cfg(test)]
+            stuck: false,
         })
     }
-    fn buffers(&self) -> BlockBuffers {
+    pub(super) fn buffers(&self) -> BlockBuffers {
         BlockBuffers {
             input: self.input.va(),
             hidden: self.led.hidden,
@@ -187,6 +193,33 @@ impl PairCard {
     }
     fn sheet(&self) -> Sheet {
         Sheet::at(self.table.va())
+    }
+    /// The fault words of the next launch's BF16 products, one a row of the block.
+    fn faults(&self) -> u64 {
+        plan::past(self.results.va(), FAULT)
+    }
+    /// Takes the fault words back to zero, and answers whether one was not. The card is idle.
+    fn take_faults(&mut self) -> io::Result<bool> {
+        let mut any = false;
+        for row in 0..BLOCK_ROWS {
+            let at = (FAULT + row) * 4;
+            if self.results.read_u32_volatile(at)? != 0 {
+                any = true;
+                self.results.write_u32_volatile(at, 0)?;
+            }
+        }
+        Ok(any)
+    }
+    /// Writes over the answers it copied to the host, also those of products that noted nothing. They are no numbers until the next
+    /// launch leaves its own. The card is idle.
+    fn discard(&mut self) -> io::Result<()> {
+        #[cfg(test)]
+        if self.stuck {
+            return Err(refused("a card keeps its answers"));
+        }
+        let answers = self.results.f32_window_mut(0, plan::RESULT_WORDS)?;
+        answers.fill(f32::NAN);
+        Ok(())
     }
     /// Writes token rows `first` words behind the start of the launch's rows. The card is idle.
     fn write_rows(&mut self, first: usize, rows: &[f32]) -> io::Result<()> {
@@ -370,6 +403,7 @@ impl Arenas {
             arena,
             price,
             room: shape,
+            ..
         } = quote;
         let (shape, positions) = (*shape, shape.window);
         if layout.arena_bytes() != *arena {
@@ -576,7 +610,7 @@ impl Arenas {
         quote: NemochonkQuote,
         change: impl FnOnce(&mut [PairCard]),
     ) -> io::Result<NemochonkTarget> {
-        let turned = quote.turned();
+        let (turned, single) = (quote.turned(), quote.single());
         let NemochonkQuote {
             directory, price, ..
         } = quote;
@@ -590,7 +624,13 @@ impl Arenas {
             ..
         } = self;
         change(&mut cards);
-        let mut grid = PairCards { cards };
+        let mut grid = PairCards {
+            cards,
+            single,
+            noted: false,
+            #[cfg(test)]
+            watch: Default::default(),
+        };
         // The price has the copies for either.
         let readers = if price.copied() { grid.cards.len() } else { 1 };
         let vectors = grid.vectors(layout, &directory)?;
@@ -1234,6 +1274,7 @@ fn rows_of(x: &[f32]) -> io::Result<usize> {
 }
 
 pub(super) const NO_NUMBER: &str = "a block's result is no number";
+const NOTED: &str = "a BF16 product of a block noted a row";
 
 /// The host rows a layer keeps from one of its launches to a later one. Each buffer stays between layers for its pages.
 #[derive(Default)]
@@ -1283,6 +1324,13 @@ fn retained_rows_stay_inside_the_plan_after_a_short_cut() {
 /// The cards, in rank order. No launch is in flight between two calls.
 pub(super) struct PairCards {
     pub(super) cards: Vec<PairCard>,
+    /// Whether the blocks the host leads read activations of one BF16 term ([`single`]).
+    single: bool,
+    /// Whether a launch of the running block, which ended on every card, noted a row in its fault words. Nothing else went
+    /// wrong then, and the block is of one seat.
+    pub(super) noted: bool,
+    #[cfg(test)]
+    pub(super) watch: super::single_device_tests::Watch,
 }
 
 impl PairCards {
@@ -1304,6 +1352,8 @@ impl PairCards {
         plans: &[(usize, Vec<Dispatch>)],
         work: impl FnOnce(&mut [PairCard]) -> io::Result<()>,
     ) -> io::Result<()> {
+        #[cfg(test)]
+        let clock = std::time::Instant::now();
         let mut outcome = Ok(());
         let mut pending = Vec::with_capacity(plans.len());
         for (rank, plan) in plans {
@@ -1326,7 +1376,70 @@ impl PairCards {
             let waited = finished(&mut self.cards[rank].runner, &ticket, plan, None);
             outcome = outcome.and(waited);
         }
+        #[cfg(test)]
+        self.watch.cards(clock.elapsed());
         outcome
+    }
+
+    /// [`Self::launch_beside`] for packets among which BF16 products may be. The fault words of its cards are zero before it
+    /// and read once all of them are idle, before anybody uses a result: no packet of the launch may. Behind a noted row no card
+    /// keeps an answer.
+    fn launch_noting(
+        &mut self,
+        plans: &[(usize, Vec<Dispatch>)],
+        work: impl FnOnce(&mut [PairCard]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        if !self.single {
+            return self.launch_beside(plans, work);
+        }
+        for (rank, _) in plans {
+            let card = self.cards.get_mut(*rank);
+            let card = card.ok_or_else(|| refused("a launch on no card"))?;
+            if card.take_faults()? {
+                return Err(refused("a fault word nobody read"));
+            }
+        }
+        for (rank, plan) in plans {
+            single::checked(plan, self.cards[*rank].buffers().hidden)?;
+        }
+        #[cfg(test)]
+        let tried = self.tried(plans)?;
+        self.launch_beside(plans, work)?;
+        #[cfg(test)]
+        if let Some((rank, row)) = tried.or_else(|| self.watch.strikes(plans)) {
+            self.cards[rank]
+                .results
+                .write_u32_volatile((FAULT + row) * 4, 1)?;
+        }
+        let mut any = false;
+        for (rank, _) in plans {
+            any |= self.cards[*rank].take_faults()?;
+        }
+        if any {
+            // First: where a card fails to, that is no fault of the seat, and the target ends.
+            self.cards.iter_mut().try_for_each(PairCard::discard)?;
+            self.noted = true;
+            return Err(refused(NOTED));
+        }
+        Ok(())
+    }
+
+    /// Runs the turns of BF16 products on some cards, each with the words of answers it leaves. A turn starts once no card noted a
+    /// row in the one before it.
+    fn launch_in_turns(
+        &mut self,
+        cards: Vec<(usize, single::ProductTurns, usize)>,
+    ) -> io::Result<()> {
+        for launch in single::launches(cards) {
+            let mut plans = Vec::with_capacity(launch.len());
+            for (rank, stages, words) in launch {
+                let card = self.cards.get_mut(rank);
+                let card = card.ok_or_else(|| refused("a launch on no card"))?;
+                plans.push((rank, card.landed(None, stages, words)?));
+            }
+            self.launch_noting(&plans, |_| Ok(()))?;
+        }
+        Ok(())
     }
 
     /// The words each card left in host memory.
@@ -1399,6 +1512,17 @@ impl PairCards {
         matrices: &[ProductMatrix; N],
         x: &[f32],
     ) -> io::Result<[&[f32]; N]> {
+        self.project_from(team, matrices, N, x)
+    }
+
+    /// [`Self::project`] where the matrices from number `half` on take BF16 rows in a prompt that has them.
+    fn project_from<const N: usize>(
+        &mut self,
+        team: &Team,
+        matrices: &[ProductMatrix; N],
+        half: usize,
+        x: &[f32],
+    ) -> io::Result<[&[f32]; N]> {
         let columns = matrices.first().map_or(0, |matrix| matrix.columns);
         if columns == 0
             || x.is_empty()
@@ -1410,7 +1534,7 @@ impl PairCards {
             return Err(refused("a product over rows of another width"));
         }
         let rows = x.len() / columns;
-        let used = self.multiply(matrices, rows, x)?;
+        let used = self.multiply(matrices, half, rows, x)?;
         let mut rest = self.numbers(team, used)?;
         Ok(matrices.map(|matrix| {
             let (own, tail) = rest.split_at(rows * matrix.rows);
@@ -1423,15 +1547,18 @@ impl PairCards {
     fn multiply(
         &mut self,
         matrices: &[ProductMatrix],
+        half: usize,
         rows: usize,
         x: &[f32],
     ) -> io::Result<usize> {
+        let noting = self.single && half < matrices.len();
         let card = self.first()?;
         card.write_rows(0, x)?;
         let mut sheet = card.sheet();
-        let (stage, used) = plan::product_stage(rows, card.buffers(), matrices, &mut sheet)?;
+        let noted = noting.then(|| (half, card.faults()));
+        let (stage, used) = plan::product_stage(rows, card.buffers(), matrices, &mut sheet, noted)?;
         let plan = card.landed(Some(&sheet), vec![stage], used)?;
-        self.launch(&[(0, plan)])?;
+        self.launch_noting(&[(0, plan)], |_| Ok(()))?;
         Ok(used)
     }
 
@@ -1451,7 +1578,7 @@ impl PairCards {
             card.write_rows(0, hidden)?;
             let mut sheet = card.sheet();
             let own = std::slice::from_ref(part);
-            let (stage, used) = plan::product_stage(count, card.buffers(), own, &mut sheet)?;
+            let (stage, used) = plan::product_stage(count, card.buffers(), own, &mut sheet, None)?;
             plans.push((part.rank, card.landed(Some(&sheet), vec![stage], used)?));
         }
         self.launch(&plans)?;
@@ -1514,7 +1641,8 @@ impl PairCards {
 
     /// The recurrent attention of one layer over a block. The programs walk the rows in order, from the state the
     /// last block left. Each card steps its own heads in two launches, and the host computes the exponents while the
-    /// first one runs. The first card then multiplies the normed rows of all heads by the output matrix.
+    /// first one runs. The first card then multiplies the normed rows of all heads by the output matrix. Where the prompt has
+    /// BF16 rows, the first launch is their products alone: no state is written before their fault words are read.
     fn recurrent(&mut self, team: &Team, layer: &RecurrentLayer, x: &[f32]) -> io::Result<&[f32]> {
         let rows = rows_of(x)?;
         let words = rows * STREAM_WORDS;
@@ -1523,15 +1651,18 @@ impl PairCards {
         let mut mixed = Vec::with_capacity(count);
         let mut stepped = Vec::with_capacity(count);
         let mut closing = None;
+        let noting = self.single;
         for (rank, (card, home)) in self.cards.iter_mut().zip(&layer.homes).enumerate() {
             let buffers = card.buffers();
             let mut sheet = card.sheet();
-            let mut stages = plan::recurrent_stages(rows, buffers, home, &mut sheet)?;
+            let noted = noting.then(|| card.faults());
+            let mut stages = plan::recurrent_stages(rows, buffers, home, &mut sheet, noted)?;
             let mut left = rows * home.heads.len() * HEAD_WORDS;
             if rank == 0 {
                 let output = layer.outputs.first();
                 let output = *output.ok_or_else(|| refused("a layer without its output"))?;
-                let output = plan::recurrent_output(rows, buffers, home, output, &mut sheet)?;
+                let output =
+                    plan::recurrent_output(rows, buffers, home, output, &mut sheet, noted)?;
                 if count == 1 {
                     stages.stepped.push(output);
                     left = words;
@@ -1541,7 +1672,13 @@ impl PairCards {
                 }
             }
             card.record(&sheet)?;
-            mixed.push((rank, plan::kept(stages.mixed)?));
+            let plan = if noting {
+                // The products end beside each other, so a copy of one quad that nobody reads waits for them.
+                card.landed(None, stages.mixed, 4)?
+            } else {
+                plan::kept(stages.mixed)?
+            };
+            mixed.push((rank, plan));
             let plan = if left == 0 {
                 plan::kept(stages.stepped)?
             } else {
@@ -1549,7 +1686,7 @@ impl PairCards {
             };
             stepped.push((rank, plan));
         }
-        self.launch_beside(&mixed, |cards| {
+        self.launch_noting(&mixed, |cards| {
             let exponents = host::abreast(team, rows, |row| {
                 layer
                     .decays
@@ -1561,11 +1698,11 @@ impl PairCards {
                 .take(count)
                 .try_for_each(|card| card.write_exponents(&exponents))
         })?;
-        self.launch(&stepped)?;
+        self.launch_noting(&stepped, |_| Ok(()))?;
         if let Some(output) = closing {
             self.gather(team, rows, &layer.homes)?;
             let plan = self.first()?.landed(None, vec![output], words)?;
-            self.launch(&[(0, plan)])?;
+            self.launch_noting(&[(0, plan)], |_| Ok(()))?;
         }
         self.numbers(team, words)
     }
@@ -1703,8 +1840,14 @@ impl PairCards {
     /// The dense feed-forward pair: every up with its activation, then every down.
     fn dense(&mut self, team: &Team, pair: &ProductPair, y: &[f32]) -> io::Result<&[f32]> {
         let rows = rows_of(y)?;
+        let noting = self.single;
         let card = self.first()?;
         card.write_rows(0, y)?;
+        if noting {
+            let turns = single::pair_turns(rows, card.buffers(), pair, card.faults())?;
+            self.launch_in_turns(vec![(0, turns, rows * STREAM_WORDS)])?;
+            return self.numbers(team, rows * STREAM_WORDS);
+        }
         let mut sheet = card.sheet();
         let stages = plan::pair_stages(rows, card.buffers(), pair, &mut sheet)?;
         self.alone(team, &sheet, stages, rows * STREAM_WORDS)
@@ -1722,11 +1865,18 @@ impl PairCards {
         shortcut: &[f32],
     ) -> io::Result<&'r [f32]> {
         let rows = rows_of(y)?;
-        let [scores, narrow] = self.project(team, &layer.inputs, shortcut)?;
+        let noting = self.single;
+        // The router is exact in either prompt.
+        let [scores, narrow] = self.project_from(team, &layer.inputs, 1, shortcut)?;
         let (weights, order) = host::route_block(team, scores, &layer.bias, rows)
             .ok_or_else(|| refused("a row without its experts"))?;
         let narrow = scores.len()..scores.len() + narrow.len();
-        let shares = plan::level_shares(rows, &order, &layer.shared, &layer.experts)?;
+        let level = if noting {
+            single::level_shares
+        } else {
+            plan::level_shares
+        };
+        let shares = level(rows, &order, &layer.shared, &layer.experts)?;
         self.relay(narrow.clone())?;
         for (card, share) in self.cards.iter_mut().zip(&shares) {
             let own = share.rows.start * STREAM_WORDS..share.rows.end * STREAM_WORDS;
@@ -1734,15 +1884,7 @@ impl PairCards {
         }
         let buffers = self.cards.iter().map(PairCard::buffers).collect::<Vec<_>>();
         let picks = plan::routed_picks(rows, &order, &shares, &layer.experts, &buffers)?;
-        let mut plans = Vec::with_capacity(picks.len());
-        for (rank, (card, picks)) in self.cards.iter_mut().zip(&picks).enumerate() {
-            if picks.used > 0 {
-                let mut sheet = card.sheet();
-                let stages = picks.stages(&mut sheet)?;
-                plans.push((rank, card.landed(Some(&sheet), stages, picks.used)?));
-            }
-        }
-        self.launch(&plans)?;
+        self.picked(&picks)?;
         let Retained {
             shared, latents, ..
         } = retained;
@@ -1752,10 +1894,35 @@ impl PairCards {
         Landed::find(&picks, &self.landed(&used)?, rows, &order)
             .and_then(|landed| landed.reduce(team, &weights, &layer.gain, shared, latents))
             .ok_or_else(|| refused(NO_NUMBER))?;
-        let [wide] = self.project(team, &[layer.widen], latents)?;
+        let [wide] = self.project_from(team, &[layer.widen], 0, latents)?;
         host::add_rows(team, shared, wide)
             .ok_or_else(|| refused("a routed block does not reduce"))?;
         Ok(shared.as_slice())
+    }
+
+    /// Runs each card's picks of a block whose rows are in place, and leaves the answers in its host memory.
+    pub(super) fn picked(&mut self, picks: &[plan::Picks]) -> io::Result<()> {
+        let noting = self.single;
+        let (mut plans, mut turns) = (Vec::with_capacity(picks.len()), Vec::new());
+        for (rank, (card, picks)) in self.cards.iter_mut().zip(picks).enumerate() {
+            if picks.used == 0 {
+                continue;
+            }
+            let mut sheet = card.sheet();
+            if noting {
+                let own = single::routed_turns(picks, card.buffers(), &mut sheet, card.faults())?;
+                card.record(&sheet)?;
+                turns.push((rank, own, picks.used));
+            } else {
+                let stages = picks.stages(&mut sheet)?;
+                plans.push((rank, card.landed(Some(&sheet), stages, picks.used)?));
+            }
+        }
+        if noting {
+            self.launch_in_turns(turns)
+        } else {
+            self.launch(&plans)
+        }
     }
 
     /// Bytes that the first card reads, through card copies: the host reads card memory itself at tens of
@@ -1880,6 +2047,13 @@ struct Hands<'a> {
 
 impl RowOperators<io::Error> for Hands<'_> {
     fn attention(&mut self, layer: usize, _: bool, x: &[f32]) -> io::Result<&[f32]> {
+        #[cfg(test)]
+        self.grid
+            .watch
+            .begins(match self.layers.get(layer).map(|layer| &layer.attention) {
+                Some(TokenMixer::Sparse(_)) => "sparse",
+                _ => "recurrent",
+            });
         match self.layers.get(layer).map(|layer| &layer.attention) {
             Some(TokenMixer::Recurrent(layer)) => self.grid.recurrent(self.team, layer, x),
             Some(TokenMixer::Sparse(layer)) => {
@@ -1895,6 +2069,10 @@ impl RowOperators<io::Error> for Hands<'_> {
         y: &[f32],
         shortcut: Option<&[f32]>,
     ) -> io::Result<&[f32]> {
+        #[cfg(test)]
+        self.grid
+            .watch
+            .begins(["dense", "routed"][usize::from(shortcut.is_some())]);
         match (self.layers.get(layer).map(|layer| &layer.forward), shortcut) {
             (Some(Forward::Dense(pairs)), None) => match pairs.first() {
                 Some(pair) => self.grid.dense(self.team, pair, y),
@@ -1951,8 +2129,8 @@ struct Held {
 /// A loaded target with its seats.
 pub(crate) struct NemochonkTarget {
     pub(super) grid: PairCards,
-    /// The prompt blocks on the integer matrix unit, where the plan asked for them. Without them a prompt runs the exact
-    /// products in the blocks the host leads.
+    /// The prompt blocks on the integer matrix unit, where the plan asked for them. Without them a prompt runs in the blocks
+    /// the host leads, with the exact products or with those over one BF16 term.
     pub(super) units: Option<Units>,
     /// The codes the blocks on them read.
     pub(super) width: CodeWidth,
@@ -2657,14 +2835,16 @@ impl NemochonkTarget {
         super::prompt::overlaid(&self.placed, parts)
     }
 
-    /// The last `wanted` hidden rows of one block of the exact products, which the host leads, at a position of a seat.
+    /// The last `wanted` hidden rows of one block that the host leads, at a position of a seat. None where a BF16 product of it
+    /// noted a row: the block is of this seat alone, so the seat has ended and its state is worth nothing, and every other
+    /// seat goes on.
     pub(super) fn block(
         &mut self,
         team: &Team,
         seat: (usize, usize),
         tokens: &[u32],
         wanted: usize,
-    ) -> io::Result<Vec<f32>> {
+    ) -> io::Result<Option<Vec<f32>>> {
         let rows = tokens.len();
         let embeddings = self.embedded(team, tokens, &[(seat.0, seat.1..seat.1 + rows)])?;
         self.retained.reserve(rows)?;
@@ -2674,6 +2854,7 @@ impl NemochonkTarget {
             card.seated(self.seats.entry(rank, seat.0), &list)?;
         }
         let vectors = &self.vectors;
+        self.grid.noted = false;
         let mut hands = Hands {
             grid: &mut self.grid,
             retained: &mut self.retained,
@@ -2682,7 +2863,7 @@ impl NemochonkTarget {
             seats: &mut self.seats,
             seat,
         };
-        advance_rows(
+        let hidden = advance_rows(
             team,
             &mut self.space,
             &embeddings,
@@ -2696,7 +2877,11 @@ impl NemochonkTarget {
             },
             &mut hands,
             || refused("a residual row is no number"),
-        )
+        );
+        match hidden {
+            Err(_) if self.grid.noted => Ok(None),
+            hidden => hidden.map(Some),
+        }
     }
 
     // ---- the seats -------------------------------------------------------------------------------
@@ -3120,6 +3305,64 @@ impl NemochonkTarget {
     }
 }
 
+/// What the tests of BF16 products see of the cards.
+#[cfg(test)]
+impl PairCards {
+    /// Tells the watch of a launch, and puts the fault it is to have in place: it marks every card's staged answers and writes over
+    /// rows that the launch reads, or answers the word to set behind it.
+    fn tried(&mut self, plans: &[(usize, Vec<Dispatch>)]) -> io::Result<Option<(usize, usize)>> {
+        use super::single_device_tests::Trial;
+        let cards = plans.iter().map(|(rank, plan)| {
+            let hidden = self.cards[*rank].buffers().hidden;
+            let own = plan
+                .iter()
+                .filter_map(|packet| single::activations(packet, hidden));
+            let count = own.fold([0; 2], |count, own| {
+                [0, 1].map(|at| count[at] + usize::from(own[at]))
+            });
+            (*rank, count)
+        });
+        let cards = cards.collect();
+        let Some((rank, trial)) = self.watch.notes(cards) else {
+            return Ok(None);
+        };
+        self.mark()?;
+        match trial {
+            Trial::Word(row) => Ok(Some((rank, row))),
+            Trial::Rows(first, words) => {
+                self.give(rank, first, &vec![3e38; words])?;
+                Ok(None)
+            }
+        }
+    }
+
+    /// The bits of a staged answer that no product has written since.
+    pub(super) const MARK: u32 = 0x7fc0_a5a5;
+
+    pub(super) fn mark(&mut self) -> io::Result<()> {
+        let marks = Self::MARK.to_le_bytes().repeat(plan::RESULT_WORDS);
+        let mut cards = self.cards.iter_mut();
+        cards.try_for_each(|card| card.staged.write(0, &marks))
+    }
+
+    /// A card's staged answers, and those it copied to the host.
+    pub(super) fn answers(&self, rank: usize) -> io::Result<[Vec<u32>; 2]> {
+        let card = &self.cards[rank];
+        let mut all = [0; 2].map(|byte: u8| vec![byte; plan::RESULT_WORDS * 4]);
+        card.staged.read(0, &mut all[0])?;
+        card.results.read(0, &mut all[1])?;
+        Ok(all.map(|bytes| {
+            let words = bytes.as_chunks::<4>().0.iter();
+            words.map(|&word| u32::from_le_bytes(word)).collect()
+        }))
+    }
+
+    /// Writes rows where the next launch of a card reads them.
+    pub(super) fn give(&mut self, rank: usize, first: usize, rows: &[f32]) -> io::Result<()> {
+        self.cards[rank].write_rows(first, rows)
+    }
+}
+
 #[cfg(test)]
 impl NemochonkTarget {
     /// [`Self::step`] for the vocabulary rows, none for one that met a value that is no number.
@@ -3153,6 +3396,11 @@ impl NemochonkTarget {
             layout.write_verified(0, offset, bytes, put).unwrap();
         });
         arenas.bound(&layout, quote, |_| ())
+    }
+
+    /// Whether the next prompts read one BF16 term, which the target was priced for.
+    pub(super) fn prompt_in_bf16(&mut self, single: bool) {
+        self.grid.single = single;
     }
 
     /// Whether the next steps of one row read codes. The target has room for both ways.
