@@ -569,28 +569,17 @@ pub(super) fn fold(k: &mut KernelBuilder, at: &Frame) -> Result<(), EmitError> {
     put!(k, "shr.u32 {group}, {row}, 3;");
     put!(k, "and.b32 {line_of}, {row}, 7;");
     let to = step(k, codes, group, codes_step);
-    let to = place(k, to, at.warp, TILE_CODES);
-    let to = place(k, to, line_of, CELL as usize);
-    let to = cell(k, to, at.lane);
+    let to = place(k, to, at.warp, at.form.tile());
+    let to = place(k, to, line_of, at.form.cell());
+    let to = cell(k, at, to, at.lane);
     let scale_at = step(k, scales, group, scales_step);
-    let scale_at = place(k, scale_at, at.warp, TILE_SCALES);
+    let scale_at = place(k, scale_at, at.warp, at.form.scales());
     let scale_at = place(k, scale_at, line_of, 4);
     for (t, sum) in sums.into_iter().enumerate() {
         put!(k, "mul.rn.f32 {sum}, {sum}, {mass};");
-        let most = k.reg(RegClass::F32);
-        put!(k, "abs.f32 {most}, {sum};");
-        warp_most(k, most);
-        let rounding = Rounding::of(k, most);
-        let two = rounding.codes(k, sum);
-        let own = k.reg(RegClass::B64);
-        put!(k, "add.u64 {own}, {to}, {};", 2 * TILE_CODES * t);
-        store_codes(k, "", two, own);
-        put!(
-            k,
-            "@{leads} st.global.f32 [{scale_at}+{}], {};",
-            2 * TILE_SCALES * t,
-            rounding.scale
-        );
+        let leaving = Leaving::of(k, at, sum);
+        leaving.value(k, "", sum, to, Some(2 * at.form.tile() * t));
+        leaving.scale(k, leads, scale_at, Some(2 * at.form.scales() * t));
     }
     Ok(())
 }

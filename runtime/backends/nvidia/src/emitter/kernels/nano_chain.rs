@@ -21,8 +21,10 @@
 //! rows and 32 columns in the order in which the integer matrix unit takes them, with their rows' scales. The values are the
 //! file's.
 //!
-//! **Rows are multiplied as 16-bit codes**, two planes of signed bytes with one scale for 32 columns. A tile's sum is an
-//! exact integer, so a row has the same bits in every pass, whatever its neighbours are.
+//! **The rows of a pass have one of two forms** ([`RowForm`]), and a chain is made for one. As 16-bit codes, two planes of signed
+//! bytes with one scale for 32 columns, a tile's sum is an exact integer. As the numbers themselves they meet `BF16` and `MXFP4`
+//! matrices whose values are `f32` without a loss, in sums of one order ([`numbers`]). Either way a row has the same bits in every
+//! pass, whatever its neighbours are.
 
 use super::nano_prefill::activated;
 use super::nemochonk::router::regs;
@@ -41,14 +43,16 @@ mod experts;
 mod heads;
 pub mod jobs;
 mod join;
+mod numbers;
 mod product;
 mod scores;
 mod select;
 mod sparse;
 mod turn;
-pub use arrange::{nano_chain_arrange, nano_chain_arrange_grid};
+pub(crate) use arrange::nano_chain_arrange;
+pub use arrange::{nano_chain_arrange_bf16, nano_chain_arrange_grid};
 pub use heads::{CONSTANTS, HEAD, STATE};
-pub use product::{TILE_FP4, TILE_Q8};
+pub(crate) use product::TileKind;
 pub use scores::{nano_chain_scores, nano_chain_scores_grid};
 pub use select::{CHOICE, SEEN, SHARES};
 pub use turn::{READ, STREAMS, TURN_TILES};
@@ -66,12 +70,8 @@ pub const MOST_ROWS: usize = 32;
 pub const GROUP: usize = 8;
 /// The rows that a turn of the streams or an activation takes in one job.
 pub const BATCH: usize = 4;
-/// The columns that share a scale, and the bytes of their codes for a group of rows and of the group's scales.
+/// The columns of a tile, which share a scale where a row is codes.
 pub const TILE: usize = 32;
-pub const TILE_CODES: usize = 64 * GROUP;
-pub const TILE_SCALES: usize = 4 * GROUP;
-/// The bytes of a row's codes in a tile.
-const CELL: u32 = 64;
 /// The width of the streams and its tiles.
 const WIDTH: u32 = 3072;
 const TILES: u32 = WIDTH / TILE as u32;
@@ -136,20 +136,74 @@ const SHARED: u32 = {
     }
 };
 
+/// How the rows of a pass lie for the products. A chain, the jobs' places and the tiles of its matrices belong to one of the two.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RowForm {
+    /// 16-bit codes with a scale a tile, for `Q8_0` and `MXFP4` matrices.
+    Codes,
+    /// The numbers as they are, for `BF16` and `MXFP4` matrices.
+    Numbers,
+}
+
+impl RowForm {
+    /// The bytes of a row in a tile.
+    pub const fn cell(self) -> usize {
+        match self {
+            Self::Codes => 2 * TILE,
+            Self::Numbers => 4 * TILE,
+        }
+    }
+
+    /// The bytes of a [`GROUP`] of rows in a tile, and of their scales, which numbers do not have.
+    pub const fn tile(self) -> usize {
+        self.cell() * GROUP
+    }
+
+    pub const fn scales(self) -> usize {
+        match self {
+            Self::Codes => 4 * GROUP,
+            Self::Numbers => 0,
+        }
+    }
+
+    /// Whether the chain of these rows multiplies such a matrix.
+    #[must_use]
+    pub const fn takes(self, kind: TileKind) -> bool {
+        matches!(
+            (self, kind),
+            (_, TileKind::Fp4) | (Self::Codes, TileKind::Q8) | (Self::Numbers, TileKind::Bf16)
+        )
+    }
+}
+
 /// The bytes of a row's answer: its best score, the word, the factor that makes scores of the row's sums, and what all
 /// candidates weigh beside the best one.
 pub const ANSWER: usize = 16;
 
-/// What a read of the streams leaves for the products: the codes of the rows, their scales, the energies of the rows by
-/// tile and the rows themselves, not yet divided by their root mean square.
-pub struct ReadPlaces;
+/// What a read of the streams leaves for the products: the rows in their form from the start on, the scales of codes, the energies
+/// of the rows by tile and the rows behind one another, not yet divided by their root mean square.
+#[derive(Clone, Copy, Debug)]
+pub struct ReadPlaces {
+    pub scales: usize,
+    pub energies: usize,
+    pub rows: usize,
+    pub bytes: usize,
+}
 
 impl ReadPlaces {
-    pub const CODES: usize = 0;
-    pub const SCALES: usize = MOST_ROWS / GROUP * TILES as usize * TILE_CODES;
-    pub const ENERGIES: usize = Self::SCALES + MOST_ROWS / GROUP * TILES as usize * TILE_SCALES;
-    pub const ROWS: usize = Self::ENERGIES + MOST_ROWS * TILES as usize * 4;
-    pub const BYTES: usize = Self::ROWS + MOST_ROWS * WIDTH as usize * 4;
+    #[must_use]
+    pub(crate) const fn of(form: RowForm) -> Self {
+        let tiles = MOST_ROWS / GROUP * TILES as usize;
+        let scales = tiles * form.tile();
+        let energies = scales + tiles * form.scales();
+        let rows = energies + MOST_ROWS * TILES as usize * 4;
+        Self {
+            scales,
+            energies,
+            rows,
+            bytes: rows + MOST_ROWS * WIDTH as usize * 4,
+        }
+    }
 }
 
 /// What a job does.
@@ -202,10 +256,12 @@ pub enum Op {
     Count = 21,
     /// Lays the positions that a row takes apart by slices.
     Deal = 22,
+    /// Multiplies 32 rows of a `BF16` matrix.
+    ProductBf16 = 23,
 }
 
 impl Op {
-    const ALL: [Self; 23] = [
+    const ALL: [Self; 24] = [
         Self::Turn,
         Self::ProductQ8,
         Self::ProductFp4,
@@ -229,7 +285,17 @@ impl Op {
         Self::Tell,
         Self::Count,
         Self::Deal,
+        Self::ProductBf16,
     ];
+
+    /// Whether the chain of rows in this form has the job.
+    const fn in_form(self, form: RowForm) -> bool {
+        match self {
+            Self::ProductQ8 => form.takes(TileKind::Q8),
+            Self::ProductBf16 => form.takes(TileKind::Bf16),
+            _ => true,
+        }
+    }
 }
 
 /// Where the fields of a job lie. The first 32 bytes mean the same in every job.
@@ -260,7 +326,7 @@ pub mod leave {
     pub const ROWS: u32 = 0;
     /// In a part of a sum, which the last job sends to every rank.
     pub const SENT: u32 = 1;
-    /// Activated and rounded to codes, for one row of input.
+    /// Activated and in the form of a row that goes into a product, for one row of input.
     pub const CODES: u32 = 2;
     /// As rows of numbers, with the best of each row.
     pub const BEST: u32 = 3;
@@ -280,6 +346,7 @@ pub mod turn_flag {
 
 /// What a block knows whatever its job is.
 struct Frame {
+    form: RowForm,
     job: Reg,
     lane: Reg,
     warp: Reg,
@@ -476,9 +543,12 @@ impl Rounding {
     }
 }
 
-/// Where the codes of column `column` of a tile (0 to 31, in a register) lie in the cell of a row: the matrix unit's lane takes
-/// four neighbours of each half of the tile, the upper plane in front.
-fn cell(k: &mut KernelBuilder, base: Reg, column: Reg) -> Reg {
+/// Where column `column` of a tile (0 to 31, in a register) lies in the cell of a row. Numbers lie in their order. Of codes the
+/// matrix unit's lane takes four neighbours of each half of the tile, the upper plane in front.
+fn cell(k: &mut KernelBuilder, at: &Frame, base: Reg, column: Reg) -> Reg {
+    if at.form == RowForm::Numbers {
+        return place(k, base, column, 4);
+    }
     let [quarter, half, own] = regs(k, RegClass::B32);
     let to = k.reg(RegClass::B64);
     put!(k, "bfe.u32 {quarter}, {column}, 2, 2;");
@@ -493,6 +563,52 @@ fn cell(k: &mut KernelBuilder, base: Reg, column: Reg) -> Reg {
 fn store_codes(k: &mut KernelBuilder, guard: &str, [high, low]: [Reg; 2], to: Reg) {
     put!(k, "{guard}st.global.u8 [{to}], {high};");
     put!(k, "{guard}st.global.u8 [{to}+8], {low};");
+}
+
+/// How a warp leaves its tile of a row for the products: as codes by what [`Rounding`] found of the tile, or as it is.
+enum Leaving {
+    Codes(Rounding),
+    Numbers,
+}
+
+impl Leaving {
+    /// For the lanes' values of one tile.
+    fn of(k: &mut KernelBuilder, at: &Frame, value: Reg) -> Self {
+        if at.form == RowForm::Numbers {
+            return Self::Numbers;
+        }
+        let most = k.reg(RegClass::F32);
+        put!(k, "abs.f32 {most}, {value};");
+        warp_most(k, most);
+        Self::Codes(Rounding::of(k, most))
+    }
+
+    /// Store the tile's scale `far` bytes behind `to`, if it has one.
+    fn scale(&self, k: &mut KernelBuilder, leads: Reg, to: Reg, far: Option<usize>) {
+        if let Self::Codes(rounding) = self {
+            let far = far.map_or_else(String::new, |far| format!("+{far}"));
+            put!(k, "@{leads} st.global.f32 [{to}{far}], {};", rounding.scale);
+        }
+    }
+
+    /// Store the lane's value `far` bytes behind `to`, where its [`cell`] is.
+    fn value(&self, k: &mut KernelBuilder, guard: &str, value: Reg, to: Reg, far: Option<usize>) {
+        match self {
+            Self::Codes(rounding) => {
+                let two = rounding.codes(k, value);
+                let own = far.map_or(to, |far| {
+                    let own = k.reg(RegClass::B64);
+                    put!(k, "add.u64 {own}, {to}, {far};");
+                    own
+                });
+                store_codes(k, guard, two, own);
+            }
+            Self::Numbers => {
+                let far = far.unwrap_or(0);
+                put!(k, "{guard}st.global.f32 [{to}+{far}], {value};");
+            }
+        }
+    }
 }
 
 /// Whether row `index` past the job's first is one of the pass's.
@@ -530,13 +646,21 @@ pub fn nano_chain_grid(jobs: usize) -> Option<LaunchConfig> {
 /// # Errors
 /// Invalid PTX program.
 pub fn nano_chain(target: Target) -> Result<PtxKernel, EmitError> {
-    chain(target, false, false)
+    chain(target, RowForm::Codes, false, false)
+}
+
+/// [`nano_chain`] over rows that are numbers, with the same bindings.
+///
+/// # Errors
+/// Invalid PTX program.
+pub fn nano_chain_numbers(target: Target) -> Result<PtxKernel, EmitError> {
+    chain(target, RowForm::Numbers, false, false)
 }
 
 /// A pass of at most four rows. A pair of columns holds each input row's two byte planes.
 #[cfg(any(test, target_os = "linux", target_os = "windows"))]
 pub(crate) fn nano_chain_few(target: Target, timed: bool) -> Result<PtxKernel, EmitError> {
-    chain(target, timed, true)
+    chain(target, RowForm::Codes, timed, true)
 }
 
 /// The bytes of a job's times: when its block began, when what it waited for was there and when it ended, in nanoseconds.
@@ -545,16 +669,18 @@ pub const TIMES: usize = 32;
 
 /// [`nano_chain`] that leaves the times of every job, [`TIMES`] bytes each, behind one more address: a diagnostic.
 #[cfg(test)]
-pub fn nano_chain_timed(target: Target) -> Result<PtxKernel, EmitError> {
-    chain(target, true, false)
+pub(crate) fn nano_chain_timed(target: Target, form: RowForm) -> Result<PtxKernel, EmitError> {
+    chain(target, form, true, false)
 }
 
-fn chain(target: Target, timed: bool, few: bool) -> Result<PtxKernel, EmitError> {
-    let name = match (timed, few) {
-        (false, false) => "nano_chain",
-        (true, false) => "nano_chain_timed",
-        (false, true) => "nano_chain_few",
-        (true, true) => "nano_chain_few_timed",
+fn chain(target: Target, form: RowForm, timed: bool, few: bool) -> Result<PtxKernel, EmitError> {
+    let name = match (form, timed, few) {
+        (RowForm::Codes, false, false) => "nano_chain",
+        (RowForm::Codes, true, false) => "nano_chain_timed",
+        (RowForm::Codes, false, true) => "nano_chain_few",
+        (RowForm::Codes, true, true) => "nano_chain_few_timed",
+        (RowForm::Numbers, false, _) => "nano_chain_numbers",
+        (RowForm::Numbers, true, _) => "nano_chain_numbers_timed",
     };
     let mut builder = KernelBuilder::new(target, name)?;
     let k = &mut builder;
@@ -605,6 +731,7 @@ fn chain(target: Target, timed: bool, few: bool) -> Result<PtxKernel, EmitError>
     let job = place(k, table, own, JOB);
     let number = k.reg(RegClass::B32);
     let at = Frame {
+        form,
         job,
         lane,
         warp,
@@ -648,17 +775,22 @@ fn chain(target: Target, timed: bool, few: bool) -> Result<PtxKernel, EmitError>
     let op = k.reg(RegClass::B32);
     put!(k, "and.b32 {op}, {word}, 255;");
     let test = k.reg(RegClass::Pred);
-    for kind in Op::ALL {
+    let jobs = || Op::ALL.into_iter().filter(|op| op.in_form(form));
+    for kind in jobs() {
         put!(k, "setp.eq.u32 {test}, {op}, {};", kind as u32);
         put!(k, "@{test} bra.uni op_{};", kind as u32);
     }
     k.line("bra.uni over;");
-    for kind in Op::ALL {
+    for kind in jobs() {
         k.label(&format!("op_{}", kind as u32))?;
         match kind {
             Op::Turn => turn::turn(k, &at)?,
-            Op::ProductQ8 => product::product(k, &at, false, few)?,
-            Op::ProductFp4 => product::product(k, &at, true, few)?,
+            Op::ProductQ8 => product::product(k, &at, TileKind::Q8, few)?,
+            Op::ProductBf16 => numbers::product(k, &at, TileKind::Bf16)?,
+            Op::ProductFp4 => match form {
+                RowForm::Codes => product::product(k, &at, TileKind::Fp4, few)?,
+                RowForm::Numbers => numbers::product(k, &at, TileKind::Fp4)?,
+            },
             Op::Activate => turn::activate(k, &at)?,
             Op::Head => heads::head(k, &at)?,
             Op::Route => experts::route(k, &at)?,

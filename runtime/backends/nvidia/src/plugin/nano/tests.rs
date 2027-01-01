@@ -286,6 +286,65 @@ fn a_plan_has_to_require_the_fp8_cache() {
     }
 }
 
+/// The manifests of the files that a group runs: made ones, with BF16 and with `Q8_0` projections.
+fn group_files() -> [ExecutionManifest; 2] {
+    use tenta_model_formats::QuantizationType;
+    [QuantizationType::Bf16, QuantizationType::Q8_0]
+        .map(|kind| crate::nano_arena::raw_tests::made_manifest(kind.ggml_type()))
+}
+
+/// **The load and the quote of a group answer by the file they are given.** Over BF16 projections `f32` activations are
+/// honoured and an INT8 prompt is refused, over `Q8_0` ones the other way round, and a file of neither is refused.
+///
+/// **Mutation caught:** answers of one form for every file at either seam, which took an INT8 prompt over the release.
+#[test]
+fn a_group_answers_by_the_matrices_of_its_file() {
+    let load = CudaNanoLoad {
+        group: Some(Vec::new()),
+        ..CudaNanoLoad::default()
+    };
+    let pair = [tenta_device::plugin::repr::KvBlockBytesRepr::ENCODING_FP8_E4M3; 2].into();
+    let query = tenta_device::plugin::repr::TensorPlacementQueryRepr::new(4, pair, 2, 4096, 0);
+    let native = Role::request(
+        role::PROMPT_ACTIVATION,
+        Role::REQUIRED,
+        Role::NATIVE,
+        [0; 4],
+    );
+    let coded = Role {
+        encoding: PLAN_Q8_BLOCKS,
+        ..native
+    };
+    let [raw, blocks] = group_files();
+    for (file, honoured, refused) in [(&raw, native, coded), (&blocks, coded, native)] {
+        let plan = plan_with(&[honoured]);
+        let own = load.resolve(file, &plan, RTX_3090).unwrap()[2];
+        assert_eq!(
+            (own.encoding, own.reason),
+            (honoured.encoding, Role::REASON_HONOURED)
+        );
+        let ranks = tensor_placement(file, &query, &plan, RTX_3090).unwrap();
+        assert_eq!(ranks.len(), 4);
+        let plan = plan_with(&[refused]);
+        let why = load.resolve(file, &plan, RTX_3090).unwrap_err();
+        assert!(why.contains("does not compute over"), "{why}");
+        let quoted = tensor_placement(file, &query, &plan, RTX_3090).unwrap_err();
+        assert!(quoted.to_string().contains(&why), "{quoted}");
+    }
+    // one card reads Q5_K projections, and no chain does
+    let other = crate::nano_arena::raw_tests::made_manifest(13);
+    let plan = plan_with(&[]);
+    assert_eq!(
+        load.resolve(&other, &plan, RTX_3090).unwrap_err(),
+        group::NO_FORM
+    );
+    assert!(tensor_placement(&other, &query, &plan, RTX_3090).is_err());
+    let mut load = CudaNanoLoad::default();
+    assert!(load.share(&other, Vec::new()).is_err());
+    assert!(!load.spans());
+    assert!(load.share(&raw, Vec::new()).is_ok());
+}
+
 /// A group starts with a quote per card. The same role must survive both quotes,
 /// while a lone load and an integrated card still refuse it.
 #[test]
@@ -298,17 +357,22 @@ fn the_first_quote_prices_the_groups_move_pool_without_granting_a_load() {
     );
     let plan = plan_with(&[pool]);
     let quoted = resolve_working_set(&plan, RTX_3090, false).unwrap();
-    let group = group::resolve_group_plan(&plan).unwrap();
     assert_eq!(quoted[2].parameters, pool.parameters);
     assert_eq!(quoted[2].reason, Role::REASON_HONOURED);
-    assert_eq!(group[2].parameters, quoted[2].parameters);
-    assert_eq!(group[2].reason, quoted[2].reason);
+    let files = group_files();
+    for file in &files {
+        let group = group::resolve_group_plan(file, &plan).unwrap();
+        assert_eq!(group[2].parameters, quoted[2].parameters);
+        assert_eq!(group[2].reason, quoted[2].reason);
+    }
     assert!(resolve_plan(&plan, RTX_3090).is_err());
     assert!(resolve_working_set(&plan, Some((12, 1)), true).is_err());
     for parameters in [[0; 4], [4 << 30, 1, 0, 0]] {
         let invalid = plan_with(&[Role { parameters, ..pool }]);
         assert!(resolve_working_set(&invalid, RTX_3090, false).is_err());
-        assert!(group::resolve_group_plan(&invalid).is_err());
+        for file in &files {
+            assert!(group::resolve_group_plan(file, &invalid).is_err());
+        }
     }
 }
 
@@ -345,9 +409,11 @@ fn a_role_the_engine_does_not_compute_is_never_taken_silently() {
             [bytes, 0, 0, 0],
         )
     };
-    let answer = group::resolve_group_plan(&plan_with(&[pool(1 << 30)])).unwrap()[2];
-    assert_eq!(answer.reason, Role::REASON_HONOURED);
-    assert_eq!(answer.parameters, [1 << 30, 0, 0, 0]);
+    for file in group_files() {
+        let answer = group::resolve_group_plan(&file, &plan_with(&[pool(1 << 30)])).unwrap()[2];
+        assert_eq!(answer.reason, Role::REASON_HONOURED);
+        assert_eq!(answer.parameters, [1 << 30, 0, 0, 0]);
+    }
     let computed = [
         (role::POOL_ACCOUNTING, [1, 0, 0, 0]),
         (role::PROMPT_PASS, [512, 0, 0, 0]),

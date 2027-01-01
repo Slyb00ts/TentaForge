@@ -209,19 +209,20 @@ pub(super) struct Rounds {
 }
 
 impl Rounds {
-    /// What the rounds take of the host beside the first of so many cards. The others have all but the embeddings.
-    pub fn price(places: &Work, ranks: usize) -> Vec<u64> {
+    /// What the rounds register of host memory: for each of so many cards, and once for the group, where the embeddings are.
+    pub fn price(places: &Work, ranks: usize) -> [Vec<u64>; 2] {
         let passes = places.most_passes(ROUND_ROWS);
         let drawn = passes * drawn_rows(ranks);
         let slot = [
             passes * HEADER,
             passes * NanoGroup::stretch_of(places),
-            WORD + 4,
             drawn * PARAMS_BYTES,
             drawn * SAMPLED_RECORD_BYTES,
         ];
-        let slots = slot.repeat(ROUNDS).into_iter();
-        slots.map(|bytes| bytes as u64).collect()
+        [&slot[..], &[WORD + 4]].map(|slot| {
+            let slots = slot.repeat(ROUNDS).into_iter();
+            slots.map(|bytes| bytes as u64).collect()
+        })
     }
 
     /// None where a card does not wait for a word of the host.

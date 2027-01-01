@@ -5,26 +5,31 @@
 // =============================================================================
 
 use super::*;
-use crate::emitter::kernels::nano_chain::{Op, field, leave};
+use crate::emitter::kernels::nano_chain::{Op, RowForm, TileKind, field, leave};
 use std::collections::{BTreeMap, BTreeSet};
 use tenta_execution_artifact::nemochonk_branches;
 
 const GROUPS: [usize; 3] = [1, 2, 4];
 const BASE: u64 = 1 << 40;
+const FORMS: [RowForm; 2] = [RowForm::Codes, RowForm::Numbers];
 
 /// A card's share of a model whose matrices lie one behind another.
-fn share(ranks: usize, rank: usize) -> Share {
+fn share(form: RowForm, ranks: usize, rank: usize) -> Share {
+    let own = match form {
+        RowForm::Codes => TileKind::Q8,
+        RowForm::Numbers => TileKind::Bf16,
+    };
     let next = std::cell::Cell::new(1_u64 << 44);
     let place = |bytes: usize| next.replace(next.get() + bytes as u64);
-    let matrix = |rows: usize, columns: usize, fp4: bool| {
-        let mut matrix = Matrix::new(0, [rows, columns / TILE], fp4);
+    let matrix = |rows: usize, columns: usize, kind: TileKind| {
+        let mut matrix = Matrix::new(0, [rows, columns / TILE], kind);
         matrix.at = place(matrix.bytes());
         matrix
     };
-    let parts = |rows: usize, columns: usize, fp4: bool| {
+    let parts = |rows: usize, columns: usize, kind: TileKind| {
         let stored = part_columns(columns).unwrap()[0].stored.len();
         (0..SUM_PARTS / ranks)
-            .map(|_| matrix(rows, stored, fp4))
+            .map(|_| matrix(rows, stored, kind))
             .collect::<Vec<_>>()
     };
     let mut kinds = [0, 0];
@@ -35,10 +40,10 @@ fn share(ranks: usize, rank: usize) -> Share {
         let heads = HEADS / ranks;
         let mixer = if sparse {
             Mixer::Sparse {
-                inputs: [256, 256, 128, QUERY_HEADS * CHANNELS].map(|n| matrix(n, WIDTH, false)),
-                output: parts(WIDTH, QUERY_HEADS * CHANNELS, false),
+                inputs: [256, 256, 128, QUERY_HEADS * CHANNELS].map(|n| matrix(n, WIDTH, own)),
+                output: parts(WIDTH, QUERY_HEADS * CHANNELS, own),
                 norm: place(1024),
-                queries: matrix(ASKED, WIDTH, false),
+                queries: matrix(ASKED, WIDTH, own),
                 asks: place(6 * 4 * WIDTH),
                 number,
             }
@@ -51,8 +56,8 @@ fn share(ranks: usize, rank: usize) -> Share {
                 4 * HEADS,
             ];
             Mixer::Heads {
-                inputs: rows.map(|n| matrix(n, WIDTH, false)),
-                output: parts(WIDTH, HEADS * VALUE, false),
+                inputs: rows.map(|n| matrix(n, WIDTH, own)),
+                output: parts(WIDTH, HEADS * VALUE, own),
                 constants: place(heads * CONSTANTS),
                 record: number * heads * HEAD,
             }
@@ -61,16 +66,16 @@ fn share(ranks: usize, rank: usize) -> Share {
         Layer {
             mixer,
             feed: (branch > 0).then(|| Feed {
-                up: matrix(hidden / ranks, WIDTH, false),
-                down: parts(WIDTH, hidden, false),
+                up: matrix(hidden / ranks, WIDTH, own),
+                down: parts(WIDTH, hidden, own),
                 routed: (branch == 2).then(|| Routed {
                     router: place(EXPERTS * WIDTH * 2),
                     biases: place(4 * EXPERTS),
-                    down: matrix(LATENT, WIDTH, false),
-                    up: matrix(WIDTH, LATENT, false),
+                    down: matrix(LATENT, WIDTH, own),
+                    up: matrix(WIDTH, LATENT, own),
                     gains: place(4 * LATENT),
-                    units: matrix(EXPERTS * HIDDEN / ranks, LATENT, true),
-                    answers: parts(EXPERTS * LATENT, HIDDEN, true),
+                    units: matrix(EXPERTS * HIDDEN / ranks, LATENT, TileKind::Fp4),
+                    answers: parts(EXPERTS * LATENT, HIDDEN, TileKind::Fp4),
                 }),
             }),
             turns: [place(TURN), place(TURN)],
@@ -81,15 +86,20 @@ fn share(ranks: usize, rank: usize) -> Share {
         rank,
         layers: layers.collect(),
         first: place(TURN),
-        output: matrix(VOCABULARY / ranks, WIDTH, false),
+        output: matrix(VOCABULARY / ranks, WIDTH, own),
     }
 }
 
-fn tables(ranks: usize, rows: usize) -> Vec<Table> {
-    let work = Work::new(ranks, 1 << 14, [0; 2]).unwrap();
+fn tables(form: RowForm, ranks: usize, rows: usize) -> Vec<Table> {
+    let work = Work::new(form, ranks, 1 << 14, [0; 2]).unwrap();
     (0..ranks)
-        .map(|rank| Table::new(&share(ranks, rank), &work, BASE, rows).unwrap())
+        .map(|rank| Table::new(&share(form, ranks, rank), &work, BASE, rows).unwrap())
         .collect()
+}
+
+fn is_product(job: &Job) -> bool {
+    let products = [Op::ProductQ8, Op::ProductFp4, Op::ProductBf16];
+    products.iter().any(|&own| own as u32 == op(job))
 }
 
 fn op(job: &Job) -> u32 {
@@ -112,7 +122,7 @@ fn raised(job: &Job, ranks: usize) -> Option<Raised> {
         let [flag, counter, jobs] = [field::A[3], field::N[2], field::N[3]].map(|at| job.word(at));
         return Some((everywhere(flag), Some([counter, jobs])));
     }
-    let product = [Op::ProductQ8 as u32, Op::ProductFp4 as u32].contains(&op(job));
+    let product = is_product(job);
     (product && job.word(field::N[4]) == leave::SENT).then(|| {
         let [flag, counter, jobs] = [field::A[5], field::N[8], field::N[9]].map(|at| job.word(at));
         (everywhere(flag), Some([counter, jobs]))
@@ -132,9 +142,9 @@ fn awaited(job: &Job) -> Vec<u32> {
 /// The cards run their tables together, each in order: whoever is next must find what it waits for there.
 #[test]
 fn no_job_waits_for_a_later_one_of_its_card_and_all_cards_come_to_the_end() {
-    for ranks in GROUPS {
+    for (ranks, form) in GROUPS.into_iter().flat_map(|n| FORMS.map(|form| (n, form))) {
         for rows in [1, 5, 32] {
-            let tables = tables(ranks, rows);
+            let tables = tables(form, ranks, rows);
             assert!(tables.iter().all(|t| t.exchanges == tables[0].exchanges));
             let mut flags = BTreeSet::new();
             let mut next = vec![0; ranks];
@@ -185,8 +195,8 @@ fn no_job_waits_for_a_later_one_of_its_card_and_all_cards_come_to_the_end() {
 /// them and none of slices, for its cache lies whole on every card, and one whose rows only go into their rings tells nobody.
 #[test]
 fn a_head_has_a_layer_and_waits_for_nobody_where_it_only_reads() {
-    for ranks in GROUPS {
-        let model = share(ranks, 0);
+    for (ranks, form) in GROUPS.into_iter().flat_map(|n| FORMS.map(|form| (n, form))) {
+        let model = share(form, ranks, 0);
         let sparse = |layer: &&Layer| {
             let routed = layer.feed.as_ref().and_then(|feed| feed.routed.as_ref());
             matches!(layer.mixer, Mixer::Sparse { .. }) && routed.is_some()
@@ -196,16 +206,16 @@ fn a_head_has_a_layer_and_waits_for_nobody_where_it_only_reads() {
             // a card of the head attends with its own heads
             inputs[3].rows /= ranks;
         }
+        let matrix = Matrix::new(1 << 50, [WIDTH, 2 * WIDTH / TILE], model.output.kind);
         let own = Share {
             layers: vec![layer],
             ..model
         };
-        let matrix = Matrix::new(1 << 50, [WIDTH, 2 * WIDTH / TILE], false);
         let join = Join {
             gains: [1 << 51, 1 << 52],
             matrix,
         };
-        let work = Work::new(ranks, 1 << 14, [0; 2]).unwrap();
+        let work = Work::new(form, ranks, 1 << 14, [0; 2]).unwrap();
         for (answers, exchanges) in [(true, 4), (false, 0)] {
             let table = Table::head(&own, &join, &work, BASE, 5, answers).unwrap();
             assert_eq!(table.exchanges, exchanges);
@@ -225,15 +235,15 @@ fn a_head_has_a_layer_and_waits_for_nobody_where_it_only_reads() {
 /// Every tile of a matrix is multiplied once a pass, whoever has it: 40 layers and the output matrix, by columns and rows.
 #[test]
 fn a_pass_multiplies_every_matrix_once() {
-    for ranks in GROUPS {
-        for (rank, table) in tables(ranks, 3).iter().enumerate() {
-            let share = share(ranks, rank);
+    for (ranks, form) in GROUPS.into_iter().flat_map(|n| FORMS.map(|form| (n, form))) {
+        for (rank, table) in tables(form, ranks, 3).iter().enumerate() {
+            let share = share(form, ranks, rank);
+            let own = match form {
+                RowForm::Codes => Op::ProductQ8,
+                RowForm::Numbers => Op::ProductBf16,
+            };
             let mut seen: BTreeMap<u64, u32> = BTreeMap::new();
-            for job in table
-                .jobs
-                .iter()
-                .filter(|job| op(job) == Op::ProductQ8 as u32)
-            {
+            for job in table.jobs.iter().filter(|job| op(job) == own as u32) {
                 let at =
                     u64::from(job.word(field::A[0])) | u64::from(job.word(field::A[0] + 4)) << 32;
                 let spans = job.word(field::N[1]);
@@ -273,7 +283,7 @@ fn a_pass_multiplies_every_matrix_once() {
 #[test]
 fn a_row_of_experts_is_most_of_a_pass() {
     for (ranks, rows, most) in [(4, 1, 75_000), (4, 32, 750_000), (2, 1, 125_000)] {
-        let jobs = tables(ranks, rows)[0].jobs.len();
+        let jobs = tables(RowForm::Codes, ranks, rows)[0].jobs.len();
         assert!(
             jobs < most,
             "{jobs} jobs on one of {ranks} cards for {rows} rows"
@@ -284,8 +294,8 @@ fn a_row_of_experts_is_most_of_a_pass() {
 /// The passes of a card share their jobs: together they have hardly more than the widest one, and each has its own in their order.
 #[test]
 fn the_passes_of_a_card_have_their_jobs_once() {
-    let work = Work::new(4, 1 << 20, [0; 2]).unwrap();
-    let share = share(4, 1);
+    let work = Work::new(RowForm::Codes, 4, 1 << 20, [0; 2]).unwrap();
+    let share = share(RowForm::Codes, 4, 1);
     let tables: Vec<_> = crate::nano_group::PASSES
         .iter()
         .map(|&rows| Table::new(&share, &work, BASE, rows).unwrap())
@@ -314,7 +324,7 @@ fn the_passes_of_a_card_have_their_jobs_once() {
 #[test]
 fn the_scores_of_every_pass_have_room() {
     for (window, prompt) in [(1 << 20, 0), (1 << 20, 60 << 20), (200_000, 0), (4096, 0)] {
-        let work = Work::new(4, window, [512, prompt]).unwrap();
+        let work = Work::new(RowForm::Codes, 4, window, [512, prompt]).unwrap();
         let seen = work.seen;
         let lines = |rows: &[usize]| rows.iter().map(|&n| score_lines(n)).sum::<usize>();
         assert!(seen.lines >= score_lines(window) && seen.rows > 0);
@@ -338,7 +348,7 @@ fn the_scores_of_every_pass_have_room() {
         // a round of clients that all have short texts is cut by its rows alone
         assert_eq!(work.passes([2000; 40]), [0..32, 32..40]);
     }
-    let served = Work::new(4, 1 << 20, [0; 2]).unwrap().seen;
+    let served = Work::new(RowForm::Codes, 4, 1 << 20, [0; 2]).unwrap().seen;
     assert_eq!((served.rows, SLICES * served.apart()), (16, SCORE_ROOM));
 }
 
@@ -348,7 +358,7 @@ fn every_row_is_divided_by_its_own_energies() {
     let address = |job: &Job, at: usize| {
         u64::from(job.word(field::A[at])) | u64::from(job.word(field::A[at] + 4)) << 32
     };
-    for table in tables(4, 3) {
+    for table in FORMS.into_iter().flat_map(|form| tables(form, 4, 3)) {
         for (kind, row) in [
             (Op::Pick, field::N[0]),
             (Op::Keep, field::N[0]),
@@ -369,7 +379,7 @@ fn every_row_is_divided_by_its_own_energies() {
 /// A pass without a choice leaves its jobs out, and nobody else waits for them without saying so.
 #[test]
 fn a_pass_without_a_choice_has_all_that_its_jobs_wait_for() {
-    for table in tables(4, 3) {
+    for table in FORMS.into_iter().flat_map(|form| tables(form, 4, 3)) {
         let chosen = |index: usize| {
             let mut cuts = table.cuts.iter();
             cuts.any(|&first| (first..first + table.cut).contains(&index))

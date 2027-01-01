@@ -16,9 +16,47 @@ use super::*;
 const SPAN: usize = 4;
 /// The bytes of a tile and its rows' scales, by encoding. Those of a span of `Q8_0` lie behind its codes
 /// ([`super::super::nemochonk::int8::int8_threads`] lays it).
-pub const TILE_Q8: usize = CODES_Q8 + 32;
+const TILE_Q8: usize = CODES_Q8 + 32;
 const CODES_Q8: usize = 512;
-pub const TILE_FP4: usize = 256 + 16;
+pub(super) const TILE_FP4: usize = 256 + 16;
+const TILE_BF16: usize = 2 * 16 * TILE;
+
+/// What the tiles of a matrix hold, 16 rows of 32 columns each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TileKind {
+    Q8,
+    Fp4,
+    Bf16,
+}
+
+impl TileKind {
+    /// The bytes of a tile with its rows' scales.
+    #[must_use]
+    pub const fn bytes(self) -> usize {
+        match self {
+            Self::Q8 => TILE_Q8,
+            Self::Fp4 => TILE_FP4,
+            Self::Bf16 => TILE_BF16,
+        }
+    }
+
+    /// The job that multiplies such a matrix.
+    pub(super) const fn op(self) -> Op {
+        match self {
+            Self::Q8 => Op::ProductQ8,
+            Self::Fp4 => Op::ProductFp4,
+            Self::Bf16 => Op::ProductBf16,
+        }
+    }
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Q8 => "q8",
+            Self::Fp4 => "fp4",
+            Self::Bf16 => "bf16",
+        }
+    }
+}
 /// The number whose last bits are a sum's: a whole number added to its bits is added to its value.
 const ADDEND: u32 = 0x4b40_0000;
 
@@ -33,38 +71,100 @@ struct Tile {
     scales: [Reg; 2],
 }
 
+/// What every product begins with.
+pub(super) struct Begun {
+    pub name: &'static str,
+    /// The matrix at the job's first tile, behind the expert that a pick names, and the bytes between two warps' tiles.
+    pub weights: Reg,
+    pub unit: Reg,
+    /// The rows of the pass at their first tile, with their scales, and the bytes from one group of them to the next.
+    pub codes: Reg,
+    pub scales: Reg,
+    pub codes_step: Reg,
+    scales_step: Reg,
+    /// How many times four tiles there are.
+    pub spans: Reg,
+    /// The lane's row of the matrix among eight, and its quarter of a tile's half.
+    pub side: Reg,
+    pub quarter: Reg,
+    /// The rows that the job multiplies.
+    pub rows: Reg,
+    tmp: Reg,
+    test: Reg,
+    slot_pred: Reg,
+}
+
+impl Begun {
+    pub fn of(k: &mut KernelBuilder, at: &Frame, kind: TileKind) -> Result<Self, EmitError> {
+        let name = kind.name();
+        let [weights, codes, scales, pick] = [0, 1, 2, 4].map(|i| at.address(k, field::A[i]));
+        let [unit, spans, codes_step, scales_step, expert, sole] =
+            [0, 1, 2, 3, 6, 7].map(|i| at.number(k, field::N[i]));
+        let [test, slot_pred] = regs(k, RegClass::Pred);
+        let [side, quarter, id, tmp, rows] = regs(k, RegClass::B32);
+        // all rows of the pass, or the one that the job is for
+        put!(k, "mov.u32 {rows}, {};", at.rows);
+        put!(k, "setp.eq.u32 {test}, {sole}, 0;");
+        put!(k, "@{test} bra.uni rows_{name};");
+        put!(k, "setp.gt.u32 {test}, {sole}, {rows};");
+        put!(k, "@{test} bra.uni over;");
+        put!(k, "mov.u32 {rows}, 1;");
+        k.label(&format!("rows_{name}"))?;
+        put!(k, "shr.u32 {side}, {}, 2;", at.lane);
+        put!(k, "and.b32 {quarter}, {}, 3;", at.lane);
+
+        // the rows of the expert that a pick names
+        put!(k, "setp.eq.u64 {test}, {pick}, 0;");
+        put!(k, "@{test} bra.uni placed_{name};");
+        let of = k.reg(RegClass::B64);
+        put!(k, "ld.global.u32 {id}, [{pick}];");
+        put!(k, "mul.wide.u32 {of}, {id}, {expert};");
+        put!(k, "add.u64 {weights}, {weights}, {of};");
+        k.label(&format!("placed_{name}"))?;
+        Ok(Self {
+            name,
+            weights,
+            unit,
+            codes,
+            scales,
+            codes_step,
+            scales_step,
+            spans,
+            side,
+            quarter,
+            rows,
+            tmp,
+            test,
+            slot_pred,
+        })
+    }
+}
+
 pub(super) fn product(
     k: &mut KernelBuilder,
     at: &Frame,
-    fp4: bool,
+    kind: TileKind,
     few: bool,
 ) -> Result<(), EmitError> {
-    let name = if fp4 { "fp4" } else { "q8" };
-    let tile_bytes = if fp4 { TILE_FP4 } else { TILE_Q8 };
-    let [weights, codes, scales, pick] = [0, 1, 2, 4].map(|i| at.address(k, field::A[i]));
-    let [unit, spans, codes_step, scales_step, expert, sole] =
-        [0, 1, 2, 3, 6, 7].map(|i| at.number(k, field::N[i]));
-    let [test, slot_pred] = regs(k, RegClass::Pred);
-    let [side, quarter, id, tmp, rows] = regs(k, RegClass::B32);
-    // all rows of the pass, or the one that the job is for
-    put!(k, "mov.u32 {rows}, {};", at.rows);
-    put!(k, "setp.eq.u32 {test}, {sole}, 0;");
-    put!(k, "@{test} bra.uni rows_{name};");
-    put!(k, "setp.gt.u32 {test}, {sole}, {rows};");
-    put!(k, "@{test} bra.uni over;");
-    put!(k, "mov.u32 {rows}, 1;");
-    k.label(&format!("rows_{name}"))?;
-    put!(k, "shr.u32 {side}, {}, 2;", at.lane);
-    put!(k, "and.b32 {quarter}, {}, 3;", at.lane);
-
-    // the rows of the expert that a pick names
-    put!(k, "setp.eq.u64 {test}, {pick}, 0;");
-    put!(k, "@{test} bra.uni placed_{name};");
-    let of = k.reg(RegClass::B64);
-    put!(k, "ld.global.u32 {id}, [{pick}];");
-    put!(k, "mul.wide.u32 {of}, {id}, {expert};");
-    put!(k, "add.u64 {weights}, {weights}, {of};");
-    k.label(&format!("placed_{name}"))?;
+    let fp4 = kind == TileKind::Fp4;
+    let tile_bytes = kind.bytes();
+    let (tile_codes, tile_scales) = (RowForm::Codes.tile(), RowForm::Codes.scales());
+    let begun = Begun::of(k, at, kind)?;
+    let Begun {
+        name,
+        weights,
+        unit,
+        codes,
+        scales,
+        codes_step,
+        scales_step,
+        spans,
+        side,
+        quarter,
+        rows,
+        tmp,
+        ..
+    } = begun;
     let tile = step(k, weights, at.warp, unit);
     let own = place(k, tile, at.lane, if fp4 { 8 } else { 16 });
     let row_scales = place(k, tile, side, if fp4 { 1 } else { 16 });
@@ -77,7 +177,7 @@ pub(super) fn product(
         put!(k, "shr.u32 {pair_row}, {side}, 1;");
         put!(k, "and.b32 {low}, {side}, 1;");
         put!(k, "setp.lt.u32 {scale_live}, {quarter}, {rows};");
-        let row = place(k, codes, pair_row, CELL as usize);
+        let row = place(k, codes, pair_row, RowForm::Codes.cell());
         let half = place(k, row, low, 8);
         (
             place(k, half, quarter, 16),
@@ -86,7 +186,7 @@ pub(super) fn product(
         )
     } else {
         let first_codes = {
-            let row = place(k, codes, side, CELL as usize);
+            let row = place(k, codes, side, RowForm::Codes.cell());
             place(k, row, quarter, 16)
         };
         // a pair of scales is read from where the pair lies: the one row of a job may be its second
@@ -154,13 +254,13 @@ pub(super) fn product(
                     k,
                     "@{} ld.global.v2.b32 {{{a}, {b}}}, [{first_codes}+{}];",
                     has[0][1],
-                    i * TILE_CODES
+                    i * tile_codes
                 );
                 put!(k, "mov.f32 {scale}, 0f00000000;");
                 put!(
                     k,
                     "@{scale_live} ld.global.f32 {scale}, [{first_scales}+{}];",
-                    i * TILE_SCALES
+                    i * tile_scales
                 );
             } else {
                 let [a, b, c, d] = tile.codes;
@@ -168,13 +268,13 @@ pub(super) fn product(
                     k,
                     "@{} ld.global.v4.b32 {{{a}, {b}, {c}, {d}}}, [{first_codes}+{}];",
                     has[0][1],
-                    i * TILE_CODES
+                    i * tile_codes
                 );
                 let [a, b] = tile.scales;
                 put!(
                     k,
                     "ld.global.v2.f32 {{{a}, {b}}}, [{first_scales}+{}];",
-                    i * TILE_SCALES
+                    i * tile_scales
                 );
             }
         }
@@ -197,8 +297,8 @@ pub(super) fn product(
         for (pointer, by) in [
             (own, SPAN * tile_bytes),
             (row_scales, SPAN * tile_bytes),
-            (first_codes, SPAN * TILE_CODES),
-            (first_scales, SPAN * TILE_SCALES),
+            (first_codes, SPAN * tile_codes),
+            (first_scales, SPAN * tile_scales),
         ] {
             put!(k, "add.u64 {pointer}, {pointer}, {by};");
         }
@@ -284,7 +384,7 @@ pub(super) fn product(
                                 k,
                                 "@{} ld.global.v4.b32 {{{a}, {b}, {c}, {d}}}, [{from}+{}];",
                                 has[group][1],
-                                i * TILE_CODES
+                                i * tile_codes
                             );
                             let two: [Reg; 2] = regs(k, RegClass::F32);
                             put!(
@@ -292,7 +392,7 @@ pub(super) fn product(
                                 "ld.global.v2.f32 {{{}, {}}}, [{factors}+{}];",
                                 two[0],
                                 two[1],
-                                i * TILE_SCALES
+                                i * tile_scales
                             );
                             (words, two)
                         })
@@ -344,10 +444,10 @@ pub(super) fn product(
     k.label(&format!("spans_{name}"))?;
     for (i, set) in sets.iter().enumerate() {
         put!(k, "setp.le.u32 {last}, {left}, 1;");
-        put!(k, "mov.u64 {behind}, {};", SPAN * TILE_CODES);
+        put!(k, "mov.u64 {behind}, {};", SPAN * tile_codes);
         put!(k, "@{last} bra.uni asked_{name}_{i};");
         ask(k, &sets[1 - i]);
-        put!(k, "mov.u64 {behind}, {};", 2 * SPAN * TILE_CODES);
+        put!(k, "mov.u64 {behind}, {};", 2 * SPAN * tile_codes);
         k.label(&format!("asked_{name}_{i}"))?;
         multiply(k, set, behind, &format!("group_{name}_{i}"))?;
         put!(k, "sub.u32 {left}, {left}, 1;");
@@ -355,6 +455,28 @@ pub(super) fn product(
     }
     put!(k, "bra.uni spans_{name};");
     k.label(&format!("summed_{name}"))?;
+    leave(k, at, kind, &begun, &sums, few)
+}
+
+/// Leave the sums of a product as its job says. For each group of rows a lane has those of its matrix row and of the eighth one
+/// behind it: of one input row where the pass has `few`, else of two neighbours.
+pub(super) fn leave(
+    k: &mut KernelBuilder,
+    at: &Frame,
+    kind: TileKind,
+    begun: &Begun,
+    sums: &[[Reg; 4]],
+    few: bool,
+) -> Result<(), EmitError> {
+    let &Begun {
+        name,
+        side,
+        quarter,
+        rows,
+        test,
+        slot_pred,
+        ..
+    } = begun;
     // Read only here: the loop needs the registers.
     let [out, second] = [3, 5].map(|i| at.address(k, field::A[i]));
     let [mode, row_step, base] = [4, 5, 8].map(|i| at.number(k, field::N[i]));
@@ -389,7 +511,7 @@ pub(super) fn product(
     store(k, out);
     put!(k, "setp.ne.u32 {test}, {mode}, {};", leave::BEST);
     put!(k, "@{test} bra.uni left_{name};");
-    if !fp4 {
+    if kind != TileKind::Fp4 {
         // the best of the warp's sixteen words for every row, the first of equals
         let word = k.reg(RegClass::B32);
         put!(k, "add.u32 {word}, {base}, {line};");
@@ -469,20 +591,23 @@ pub(super) fn product(
             put!(k, "selp.f32 {value}, {value}, 0f00000000, {owns};");
             activated(k, value);
         }
-        put!(k, "max.NaN.f32 {most}, {}, {};", values[0], values[1]);
-        warp_most(k, most);
-        let other = other_warp(k, at, &[most]);
-        put!(k, "max.NaN.f32 {most}, {most}, {};", other[0]);
-        let rounding = Rounding::of(k, most);
+        let leaving = if at.form == RowForm::Codes {
+            put!(k, "max.NaN.f32 {most}, {}, {};", values[0], values[1]);
+            warp_most(k, most);
+            let other = other_warp(k, at, &[most]);
+            put!(k, "max.NaN.f32 {most}, {most}, {};", other[0]);
+            Leaving::Codes(Rounding::of(k, most))
+        } else {
+            Leaving::Numbers
+        };
         for (i, value) in values.into_iter().enumerate() {
             let column = k.reg(RegClass::B32);
             put!(k, "add.u32 {column}, {line}, {};", 8 * i);
-            let to = cell(k, out, column);
-            let two = rounding.codes(k, value);
-            store_codes(k, &format!("@{owns} "), two, to);
+            let to = cell(k, at, out, column);
+            leaving.value(k, &format!("@{owns} "), value, to, None);
         }
         put!(k, "setp.eq.u32 {test}, {}, 0;", at.thread);
-        put!(k, "@{test} st.global.f32 [{second}], {};", rounding.scale);
+        leaving.scale(k, test, second, None);
     }
     k.label(&format!("left_{name}"))?;
     Ok(())

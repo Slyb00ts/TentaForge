@@ -217,14 +217,30 @@ impl NanoRankLayout {
     /// # Errors
     /// A number of ranks that [`group_parts`] refuses, or as [`Self::new`].
     pub fn of_group(manifest: &ExecutionManifest, limits: &[u64]) -> TensorParallelResult<Self> {
+        Self::group(manifest, limits, true)
+    }
+
+    /// [`Self::of_group`] for a group whose passes are all divided: no rank has a matrix whole for rows of its own, so each has
+    /// its share of those matrices as well.
+    ///
+    /// # Errors
+    /// As [`Self::of_group`].
+    pub fn of_divided_group(
+        manifest: &ExecutionManifest,
+        limits: &[u64],
+    ) -> TensorParallelResult<Self> {
+        Self::group(manifest, limits, false)
+    }
+
+    fn group(
+        manifest: &ExecutionManifest,
+        limits: &[u64],
+        beside: bool,
+    ) -> TensorParallelResult<Self> {
         group_parts(limits.len())?;
         let shares = ExpertShares::equal(limits.len())?;
         Self::place(manifest, limits, &shares, Some(0), |name| {
-            Ok(match name {
-                TOKEN_ROWS => Holder::One(limits.len()),
-                _ if nano_shared_whole(name)? => Holder::Nobody,
-                _ => Holder::Group,
-            })
+            group_holder(name, limits.len(), beside)
         })
     }
 
@@ -839,6 +855,15 @@ fn runs(
     })
 }
 
+/// Who holds the tensor `name` in a group of `ranks` ranks, which have some matrices whole `beside` this layout or none.
+fn group_holder(name: &str, ranks: usize, beside: bool) -> TensorParallelResult<Holder> {
+    Ok(match name {
+        TOKEN_ROWS => Holder::One(ranks),
+        _ if beside && nano_shared_whole(name)? => Holder::Nobody,
+        _ => Holder::Group,
+    })
+}
+
 /// The rank of a span whose stages end at `ends` that holds the tensor `name` of a model of `layers` layers.
 fn stage_of(name: &str, ends: &[usize], layers: usize) -> TensorParallelResult<Holder> {
     let place = |stage: Option<usize>| stage.map_or(Holder::Nobody, Holder::One);
@@ -1224,6 +1249,147 @@ mod tests {
         assert!(layout.add(0, 400, 1, Some(3)).is_err());
         // A layout without one knows no such number.
         assert!(NanoRankLayout::empty(2).add(0, 0, 1, Some(2)).is_err());
+    }
+
+    /// Where the ranks have every byte of a model whose passes are all divided: once where its rows are divided, once on every rank
+    /// where every rank multiplies all of it, and twice only where two parts of a sum store one column step. A matrix that the
+    /// layout with whole ones beside it leaves out is there as well, and an arena has no byte that is not of a tensor.
+    #[test]
+    fn a_divided_group_has_every_byte_where_a_sum_reads_it() {
+        const BF16: u32 = 30;
+        const MXFP4: u32 = 39;
+        let rows = |ggml_type, columns: u64, rows| NanoRowGeometry {
+            ggml_type,
+            columns,
+            rows,
+            stride: match ggml_type {
+                MXFP4 => columns / 32 * 17,
+                _ => columns * 2,
+            },
+        };
+        // a recurrent dense layer and a sparse routed one, whose matrices are as wide as their splits need and no wider
+        let tensors = [
+            ("token_embd.weight", rows(BF16, 32, 64)),
+            ("blk.0.attn_norm.weight", rows(BF16, 64, 1)),
+            ("blk.0.attn_q.weight", rows(BF16, 32, 3072)),
+            ("blk.0.attn_k.weight", rows(BF16, 32, 9216)),
+            ("blk.0.attn_v.weight", rows(BF16, 32, 4608)),
+            ("blk.0.attn_gate.weight", rows(BF16, 32, 1536)),
+            ("blk.0.attn_output.weight", rows(BF16, 1536, 5)),
+            ("blk.0.ffn_up.weight", rows(BF16, 32, 12_288)),
+            ("blk.0.ffn_down.weight", rows(BF16, 12_288, 3)),
+            ("blk.3.attn_q.weight", rows(BF16, 32, 64)),
+            ("blk.3.attn_k.weight", rows(BF16, 32, 16)),
+            ("blk.3.attn_v.weight", rows(BF16, 32, 16)),
+            ("blk.3.attn_output.weight", rows(BF16, 4096, 5)),
+            ("blk.3.indexer.attn_q_b.weight", rows(BF16, 32, 8)),
+            ("blk.3.ffn_gate_inp.weight", rows(BF16, 64, 8)),
+            ("blk.3.ffn_latent_down.weight", rows(BF16, 64, 8)),
+            ("blk.3.ffn_latent_up.weight", rows(BF16, 64, 8)),
+            ("blk.3.ffn_up_shexp.weight", rows(BF16, 32, 4096)),
+            ("blk.3.ffn_down_shexp.weight", rows(BF16, 4096, 3)),
+            ("blk.3.ffn_up_exps.weight", rows(MXFP4, 32, 2 * 4096)),
+            ("blk.3.ffn_down_exps.weight", rows(MXFP4, 4096, 6)),
+            ("output.weight", rows(BF16, 32, 256)),
+        ];
+        for ranks in [1, 2, 4] {
+            let laid = |beside| {
+                let mut layout = NanoRankLayout::empty(ranks);
+                layout.aside = Some(0);
+                let mut start = 0;
+                for (name, shape) in &tensors {
+                    layout.tensors.insert((0, start), *shape);
+                    match group_holder(name, ranks, beside).unwrap() {
+                        Holder::Group => {
+                            let split = nano_split(name, shape).unwrap();
+                            layout.divide((0, start), *shape, split).unwrap();
+                        }
+                        holder => {
+                            for (length, rank) in runs(holder, shape).unwrap() {
+                                layout.add(0, start, length, rank).unwrap();
+                            }
+                        }
+                    }
+                    start += shape.bytes();
+                }
+                (layout, start as usize)
+            };
+            let (layout, all) = laid(false);
+            let sizes = [layout.aside_bytes(), layout.loading_bytes()];
+            let sizes: Vec<_> = { layout.arena_bytes().iter().chain(&sizes) }
+                .map(|&bytes| bytes as usize)
+                .collect();
+            // three digits of a byte's own number go where the byte goes, so an arena tells what it has at each place
+            let mut from: Vec<_> = sizes.iter().map(|&bytes| vec![0_usize; bytes]).collect();
+            let mut writes: Vec<_> = sizes.iter().map(|&bytes| vec![0_u8; bytes]).collect();
+            assert!(all < 1 << 24);
+            for digit in 0..3 {
+                let source: Vec<_> = (0..all).map(|at| (at >> (8 * digit)) as u8).collect();
+                for (index, chunk) in source.chunks(65_521).enumerate() {
+                    let put = |arena: usize, at: u64, part: &[u8]| {
+                        for (at, &byte) in (at as usize..).zip(part) {
+                            from[arena][at] |= usize::from(byte) << (8 * digit);
+                            writes[arena][at] += 1;
+                        }
+                        Ok(())
+                    };
+                    layout
+                        .write_verified(0, (index * 65_521) as u64, chunk, put)
+                        .unwrap();
+                }
+            }
+            let mut copies = vec![vec![0_u8; all]; sizes.len()];
+            let mut bare = 0;
+            for (arena, writes) in writes.iter().enumerate() {
+                for (at, &count) in writes.iter().enumerate() {
+                    match count {
+                        3 => copies[arena][from[arena][at]] += 1,
+                        0 => bare += 1,
+                        _ => panic!("arena {arena} has two bytes at {at}"),
+                    }
+                }
+            }
+            // what no tensor has is less than a step of 256 bytes before each of them
+            assert!(bare < 256 * tensors.len() * sizes.len());
+            let (beside, _) = laid(true);
+            let mut start = 0;
+            for (name, shape) in &tensors {
+                let end = start + shape.bytes() as usize;
+                let split = nano_split(name, shape).unwrap();
+                let parts = (split == NanoSplit::Columns)
+                    .then(|| part_columns(shape.columns as usize).unwrap());
+                for byte in start..end {
+                    let own: Vec<_> = copies.iter().map(|copies| copies[byte]).collect();
+                    let (cards, [aside, load]) = own.split_last_chunk().unwrap();
+                    let sum: u8 = cards.iter().sum();
+                    match (split, &parts) {
+                        _ if *name == TOKEN_ROWS => assert_eq!((sum, aside, load), (0, &1, &0)),
+                        (NanoSplit::Load, _) => assert_eq!((sum, aside, load), (0, &0, &1)),
+                        (NanoSplit::Every, _) => assert!(cards.iter().all(|&own| own == 1)),
+                        (NanoSplit::Rows { .. }, _) => assert_eq!((sum, load), (1, &0), "{name}"),
+                        (NanoSplit::Columns, parts) => {
+                            let at = (byte - start) as u64 % shape.stride;
+                            let column = (at * shape.columns / shape.stride) as usize;
+                            let parts = parts.as_ref().unwrap();
+                            let own = parts.iter().filter(|part| part.own.contains(&column));
+                            assert_eq!(own.count(), 1, "{name}");
+                            let kept = parts.iter().filter(|part| part.stored.contains(&column));
+                            assert_eq!((usize::from(sum), load), (kept.count(), &0), "{name}");
+                        }
+                    }
+                }
+                // the layout beside whole matrices leaves out just those, and no rank of the divided one lacks its share
+                let left = nano_shared_whole(name).unwrap();
+                let find =
+                    |layout: &NanoRankLayout, rank| layout.share(rank, 0, start as u64).is_ok();
+                let divided = *name != TOKEN_ROWS && split != NanoSplit::Load;
+                for rank in 0..ranks {
+                    assert_eq!(find(&layout, rank), divided, "{name}");
+                    assert_eq!(find(&beside, rank), divided && !left, "{name}");
+                }
+                start = end;
+            }
+        }
     }
 
     /// What only the load reads comes to it whole, whatever chunks it is cut into, and no rank has a place of it.

@@ -41,9 +41,10 @@ use crate::driver::{
     Stream, StreamKind,
 };
 use crate::emitter::kernels::nano_chain::{
-    ANSWER, BLOCK_POSITIONS, CUTS, GROUP, MOST_ROWS, ROW, RUN, SEEN, nano_chain, nano_chain_few,
-    nano_chain_grid, row, run,
+    ANSWER, BLOCK_POSITIONS, CUTS, GROUP, MOST_ROWS, ROW, RUN, RowForm, SEEN, nano_chain,
+    nano_chain_few, nano_chain_grid, nano_chain_numbers, row, run,
 };
+use crate::emitter::{EmitError, PtxKernel};
 use crate::engine::{EngineError, target_of};
 use crate::nano_seats::NanoSeatPlaces;
 use crate::row_staging::RowStaging;
@@ -243,13 +244,17 @@ impl NanoGroup {
             layers.map(WideLayer::of).collect::<Option<Vec<_>>>()
         });
         let wide_layers = wide_layers.collect::<Option<Vec<_>>>();
-        let wide_layers = wide_layers.filter(|_| coded_prompt);
+        let wide_layers = wide_layers.filter(|_| coded_prompt && rows.is_some());
+        let form = held.first().ok_or("a Nano group of no card")?.share.form();
+        if coded_prompt && form == RowForm::Numbers {
+            return Err("INT8 prompts over a Nano file whose projections are BF16".into());
+        }
         let count = held.len();
         let prompt = match &wide_layers {
             Some(_) => Wide::work(count, &seats),
             None => [0; 2],
         };
-        let places = Work::new(count, seats.window * block_positions(count), prompt)?;
+        let places = Work::new(form, count, seats.window * block_positions(count), prompt)?;
         let records = SlotRanges::open(&cards, Seats::slots(&seats))?;
         let modules = ModuleMap::new();
         let zeroed = |card: &Arc<Card>, bytes: usize| {
@@ -259,8 +264,8 @@ impl NanoGroup {
         };
         let works = cards.iter().map(|card| zeroed(card, places.bytes));
         let works: Vec<_> = works.collect::<Result<_, _>>()?;
-        let wide = match &wide_layers {
-            Some(_) => {
+        let wide = match rows.filter(|_| wide_layers.is_some()) {
+            Some(rows) => {
                 let own = works.iter();
                 let own = own.map(|work| work.alias(places.prompt, prompt.iter().sum()));
                 let own = own.collect::<Result<_, _>>()?;
@@ -284,15 +289,21 @@ impl NanoGroup {
         let mut caches = Vec::new();
         for (index, (card, held, work, blocks, passes)) in laid.into_iter().enumerate() {
             let target = target_of(&card)?;
-            let kernel =
-                nano_chain_few(target, false).map_err(|e| EngineError(format!("{e:?}")))?;
-            let few = modules
-                .load(&card, &kernel.descriptor, &kernel.image)
-                .map_err(error)?;
-            let kernel = nano_chain(target).map_err(|e| EngineError(format!("{e:?}")))?;
-            let chain = modules
-                .load(&card, &kernel.descriptor, &kernel.image)
-                .map_err(error)?;
+            let load = |kernel: Result<PtxKernel, EmitError>| {
+                let kernel = kernel.map_err(|e| EngineError(format!("{e:?}")))?;
+                let loaded = modules.load(&card, &kernel.descriptor, &kernel.image);
+                loaded.map_err(error)
+            };
+            let (few, chain) = match form {
+                RowForm::Codes => (
+                    load(nano_chain_few(target, false))?,
+                    load(nano_chain(target))?,
+                ),
+                RowForm::Numbers => {
+                    let chain = load(nano_chain_numbers(target))?;
+                    (Arc::clone(&chain), chain)
+                }
+            };
             ranks.push(Rank {
                 #[cfg(test)]
                 timed: None,

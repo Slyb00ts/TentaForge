@@ -169,15 +169,16 @@ pub(super) fn turn(k: &mut KernelBuilder, at: &Frame) -> Result<(), EmitError> {
         }
     }
     k.label("turn_reads")?;
-    // where the row's codes, scales, energies and numbers go
+    // where the row for the products, its scales, energies and numbers go
+    let left_at = ReadPlaces::of(at.form);
     let [group, line] = regs(k, RegClass::B32);
     put!(k, "shr.u32 {group}, {row}, 3;");
     put!(k, "and.b32 {line}, {row}, 7;");
     put!(k, "mad.lo.u32 {tmp}, {group}, {TILES}, {own_tile};");
-    let codes = place(k, places, tmp, TILE_CODES);
-    let codes = place(k, codes, line, CELL as usize);
-    let codes = cell(k, codes, at.lane);
-    let scales = place(k, places, tmp, TILE_SCALES);
+    let codes = place(k, places, tmp, at.form.tile());
+    let codes = place(k, codes, line, at.form.cell());
+    let codes = cell(k, at, codes, at.lane);
+    let scales = place(k, places, tmp, at.form.scales());
     let scales = place(k, scales, line, 4);
     put!(k, "mad.lo.u32 {tmp}, {row}, {TILES}, {own_tile};");
     let energies = place(k, places, tmp, 4);
@@ -189,9 +190,9 @@ pub(super) fn turn(k: &mut KernelBuilder, at: &Frame) -> Result<(), EmitError> {
         if side == 1 {
             put!(k, "@!{twice} bra.uni turn_next;");
         }
-        let far = side * ReadPlaces::BYTES;
+        let far = side * left_at.bytes;
         for t in 0..HELD {
-            let [value, energy, most] = regs(k, RegClass::F32);
+            let [value, energy] = regs(k, RegClass::F32);
             put!(k, "mul.rn.f32 {value}, {}, {};", read[0], old[0][t]);
             for stream in 1..3 {
                 put!(
@@ -206,31 +207,18 @@ pub(super) fn turn(k: &mut KernelBuilder, at: &Frame) -> Result<(), EmitError> {
             put!(
                 k,
                 "@{leads} st.global.f32 [{energies}+{}], {energy};",
-                far + ReadPlaces::ENERGIES + 4 * t
+                far + left_at.energies + 4 * t
             );
             put!(k, "mul.rn.f32 {value}, {value}, {};", gains[t]);
             put!(
                 k,
                 "st.global.f32 [{numbers}+{}], {value};",
-                far + ReadPlaces::ROWS + 128 * t
+                far + left_at.rows + 128 * t
             );
-            put!(k, "abs.f32 {most}, {value};");
-            warp_most(k, most);
-            let rounding = Rounding::of(k, most);
-            put!(
-                k,
-                "@{leads} st.global.f32 [{scales}+{}], {};",
-                far + ReadPlaces::SCALES + TILE_SCALES * t,
-                rounding.scale
-            );
-            let two = rounding.codes(k, value);
-            let to = k.reg(RegClass::B64);
-            put!(
-                k,
-                "add.u64 {to}, {codes}, {};",
-                far + ReadPlaces::CODES + TILE_CODES * t
-            );
-            store_codes(k, "", two, to);
+            let leaving = Leaving::of(k, at, value);
+            let to = far + left_at.scales + at.form.scales() * t;
+            leaving.scale(k, leads, scales, Some(to));
+            leaving.value(k, "", value, codes, Some(far + at.form.tile() * t));
         }
     }
     k.label("turn_next")?;
@@ -243,7 +231,7 @@ pub(super) fn turn(k: &mut KernelBuilder, at: &Frame) -> Result<(), EmitError> {
 }
 
 /// Add the pieces of 64 rows of a product for up to [`BATCH`] rows of the pass, divide them by the root mean square of the row
-/// that went in, activate them if asked and round them to codes.
+/// that went in, activate them if asked and leave them for the products.
 ///
 /// `A`: the first piece, the energies of the rows, the codes and the scales of the job's first tile. `N`: whether
 /// to activate, the first row, the bytes between two of them and between two rows, and between two
@@ -274,22 +262,18 @@ pub(super) fn activate(k: &mut KernelBuilder, at: &Frame) -> Result<(), EmitErro
     put!(k, "@!{does} bra.uni active_done;");
     activated(k, value);
     k.label("active_done")?;
-    let most = k.reg(RegClass::F32);
-    put!(k, "abs.f32 {most}, {value};");
-    warp_most(k, most);
-    let rounding = Rounding::of(k, most);
+    let leaving = Leaving::of(k, at, value);
     put!(k, "shr.u32 {group}, {row}, 3;");
     put!(k, "and.b32 {line}, {row}, 7;");
     let to = step(k, codes, group, codes_step);
-    let to = place(k, to, at.warp, TILE_CODES);
-    let to = place(k, to, line, CELL as usize);
-    let to = cell(k, to, at.lane);
-    let two = rounding.codes(k, value);
-    store_codes(k, "", two, to);
+    let to = place(k, to, at.warp, at.form.tile());
+    let to = place(k, to, line, at.form.cell());
+    let to = cell(k, at, to, at.lane);
+    leaving.value(k, "", value, to, None);
     let to = step(k, scales, group, scales_step);
-    let to = place(k, to, at.warp, TILE_SCALES);
+    let to = place(k, to, at.warp, at.form.scales());
     let to = place(k, to, line, 4);
-    put!(k, "@{leads} st.global.f32 [{to}], {};", rounding.scale);
+    leaving.scale(k, leads, to, None);
     put!(k, "add.u32 {row}, {row}, 1;");
     put!(k, "sub.u32 {left}, {left}, 1;");
     put!(k, "setp.ne.u32 {more}, {left}, 0;");
@@ -349,27 +333,16 @@ pub(super) fn latent(k: &mut KernelBuilder, at: &Frame) -> Result<(), EmitError>
     put!(k, "add.rn.f32 {energy}, {energy}, 0f{:08X};", bits(1e-5));
     put!(k, "sqrt.rn.f32 {energy}, {energy};");
     put!(k, "div.rn.f32 {energy}, 0f3f800000, {energy};");
-    let to = place(k, codes, at.warp, TILE_CODES);
-    let to = cell(k, to, at.lane);
-    let scale_at = place(k, scales, at.warp, TILE_SCALES);
+    let to = place(k, codes, at.warp, at.form.tile());
+    let to = cell(k, at, to, at.lane);
+    let scale_at = place(k, scales, at.warp, at.form.scales());
     for t in 0..HELD {
         let value = pieces[0][t];
         put!(k, "mul.rn.f32 {value}, {value}, {energy};");
         put!(k, "mul.rn.f32 {value}, {value}, {};", gains[t]);
-        let most = k.reg(RegClass::F32);
-        put!(k, "abs.f32 {most}, {value};");
-        warp_most(k, most);
-        let rounding = Rounding::of(k, most);
-        let two = rounding.codes(k, value);
-        let own = k.reg(RegClass::B64);
-        put!(k, "add.u64 {own}, {to}, {};", 2 * TILE_CODES * t);
-        store_codes(k, "", two, own);
-        put!(
-            k,
-            "@{leads} st.global.f32 [{scale_at}+{}], {};",
-            2 * TILE_SCALES * t,
-            rounding.scale
-        );
+        let leaving = Leaving::of(k, at, value);
+        leaving.value(k, "", value, to, Some(2 * at.form.tile() * t));
+        leaving.scale(k, leads, scale_at, Some(2 * at.form.scales() * t));
     }
     Ok(())
 }

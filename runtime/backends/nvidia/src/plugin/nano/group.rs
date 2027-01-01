@@ -13,37 +13,75 @@ use super::{
     refused, resolve_entries, tables, unanswered,
 };
 use super::{admit_window, codes_a_prompt};
+use crate::emitter::kernels::nano_chain::RowForm;
 use crate::engine::EngineLimits;
-use crate::nano_group::{GroupPrice, RANK_BLOCK_BYTES, first_seat_bytes};
+use crate::nano_group::{GroupLoad, GroupPrice, RANK_BLOCK_BYTES, first_seat_bytes};
 use crate::nano_seats::{NanoSeatPlaces, granules};
 use crate::plugin::error::NvidiaResult;
 use crate::plugin::placement;
 use crate::plugin::precision::one_budget;
 use tenta_device::plugin::repr::{
     KvBlockBytesRepr, PrecisionRoleRepr as Role, TensorPlacementQueryRepr as Query,
-    TensorPlacementRepr as Rank, WorkspacePolicyRepr as Policy,
+    TensorPlacementRepr as Rank, WorkspacePolicyRepr as Policy, precision_role as role,
 };
 use tenta_execution_artifact::ExecutionManifest;
 use tenta_pool_runtime::WorkingParts;
 use tenta_tensor_parallel::nemochonk::group::block_positions;
 
-/// What a group computes of each entry of `plan`. Its decode rows read `f32` activations and its prompts INT8 ones or `f32`
-/// ones, over the file's own matrices.
+/// What a group computes of each entry of `plan` over the file of `manifest`.
+///
+/// # Errors
+/// As [`resolve_rows`], or a file with a matrix that no group multiplies.
+pub(crate) fn resolve_group_plan(
+    manifest: &ExecutionManifest,
+    plan: &[Role],
+) -> Result<Vec<Role>, String> {
+    let form = GroupLoad::form(manifest).ok_or(NO_FORM)?;
+    resolve_rows(form, plan)
+}
+
+/// Why a group refuses a file.
+pub(super) const NO_FORM: &str = "a tensor group multiplies MXFP4 experts beside Q8_0 or BF16 projections, and this file has \
+                                  other matrices";
+
+/// What a group computes of each entry of `plan` over a file whose rows have this form ([`GroupLoad::form`]).
+///
+/// Rows of numbers are `f32` in every product, so such a group has the model's own activations in prompts and in decode rows, and
+/// neither INT8 prompts nor the copy of the projections that those read. Rows of codes are 16-bit in every product of the
+/// chain, so `f32` activations that a plan requires are refused there. Neither has an entry for the decode rows' 16-bit codes yet.
 ///
 /// # Errors
 /// As [`super::resolve_plan`], or a required entry that one card or a span computes and a group does not.
-pub(crate) fn resolve_group_plan(plan: &[Role]) -> Result<Vec<Role>, String> {
+fn resolve_rows(form: RowForm, plan: &[Role]) -> Result<Vec<Role>, String> {
+    let computes = |answer: &Role| {
+        let activation = [role::PROMPT_ACTIVATION, role::DECODE_ACTIVATION].contains(&answer.role);
+        let apart = codes_a_turn(answer)
+            || match form {
+                RowForm::Codes => {
+                    activation
+                        && answer.encoding == Role::NATIVE
+                        && answer.requirement == Role::REQUIRED
+                }
+                RowForm::Numbers => codes_a_prompt(answer),
+            };
+        !apart && !copies_spans(answer)
+    };
     let answers = resolve_entries(plan, None, true)?;
     plan.iter()
         .zip(answers)
         .map(|(entry, answer)| {
-            if !codes_a_turn(&answer) && !copies_spans(&answer) {
+            if computes(&answer) {
                 return Ok(answer);
             }
             if entry.requirement == Role::REQUIRED {
                 return Err(format!(
-                    "the plan requires encoding {} for role {}, which a Nano tensor group does not compute",
-                    entry.encoding, entry.role
+                    "the plan requires {} in encoding {}, which a Nano tensor group does not compute over {} projections",
+                    role::name(entry.role).unwrap_or("an unknown role"),
+                    entry.encoding,
+                    match form {
+                        RowForm::Codes => "Q8_0",
+                        RowForm::Numbers => "BF16",
+                    }
                 ));
             }
             Ok(Role::answer(
@@ -139,7 +177,6 @@ impl NanoHolding {
     ) -> NvidiaResult<Vec<Self>> {
         let price = price(manifest, places, cards)?;
         let (ranks, _) = cards;
-        let pinned: u64 = price.pinned.iter().sum();
         // under the byte budget these are its own, mapped as the seats come
         let beside = |buffers: &[u64]| if places.grows { 0 } else { held(buffers) };
         let every = Self {
@@ -154,7 +191,7 @@ impl NanoHolding {
         };
         let mut cards = vec![every; ranks];
         if let Some(first) = cards.first_mut() {
-            first.host = price.embeddings + ranks as u64 * pinned;
+            first.host = price.host_bytes(ranks);
         }
         Ok(cards)
     }
@@ -177,7 +214,7 @@ pub(crate) fn tensor_placement(
     }
     let own = cache_pair();
     let plan = if plan.is_empty() { &own[..] } else { plan };
-    resolve_group_plan(plan).map_err(|why| unanswered(&why))?;
+    resolve_group_plan(manifest, plan).map_err(|why| unanswered(&why))?;
     admit_window(query.seats, query.positions)?;
     let whole = |value: u64| usize::try_from(value).map_err(refused);
     let (seats, ranks) = (whole(query.seats)?, query.ranks as usize);
@@ -196,7 +233,6 @@ pub(crate) fn tensor_placement(
         .passes
         .split_first()
         .ok_or_else(|| unanswered("a group of no pass"))?;
-    let pinned: u64 = price.pinned.iter().sum();
     let parts = WorkingParts {
         code: driver_bytes(capability),
         pass_scratch: allocations(passes),
@@ -205,9 +241,9 @@ pub(crate) fn tensor_placement(
         } else {
             allocations(&[price.names, price.states, price.room])
         },
-        host_held: price.embeddings + ranks as u64 * pinned,
-        // a card maps the page-locked memory of all of them
-        tables: tables(vec![pinned; ranks], plan, capability),
+        host_held: price.host_bytes(ranks),
+        // a card maps the page-locked memory of all of them, each registration by its own pages
+        tables: tables(price.registered(ranks), plan, capability),
         ..WorkingParts::default()
     };
     let working = tenta_pool_runtime::price(&parts, placement::nvidia_charge()).map_err(refused)?;
@@ -239,4 +275,154 @@ pub(crate) fn tensor_placement(
         working_budgeted: working.budgeted + rounding,
     };
     Ok((0..ranks).map(rank).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{PLAN_INT16, PLAN_Q8_BLOCKS, cache_pair};
+    use super::{
+        KvBlockBytesRepr, Query, Role, RowForm, group_places, price, resolve_rows, role,
+        tensor_placement,
+    };
+    use crate::nano_arena::raw_tests::made_manifest;
+    use crate::plugin::runtime_overhead::registration_table_bytes;
+    use tenta_model_formats::QuantizationType;
+    use tenta_tensor_parallel::nemochonk::group::block_positions;
+
+    /// **Every card of a group owes the page tables of every registration that the group makes, each rounded up by itself**, and the
+    /// host's bytes are counted once.
+    ///
+    /// The sizes are those of the driver's rule on an RTX 3090: 2 MiB units and 512 KiB more for a registration, 224 MiB of the
+    /// context's own, and a page of 2 MiB for every whole GiB. All registrations are of one unit, but four of a card with a wide
+    /// pass: two of 4 MiB and two with the embeddings of the card's own rows, 48 MiB over the number of cards.
+    ///
+    /// **Mutation caught:** the registrations of a card added up before they are rounded, which quotes every card a page too little
+    /// at each of these boundaries, and the embeddings of a round counted once a card.
+    #[test]
+    fn every_card_maps_every_registration_by_its_own_pages() {
+        const MIB: u64 = 1 << 20;
+        const SEATS: usize = 2;
+        const POSITIONS: usize = 4096;
+        const CARD: Option<(u32, u32)> = Some((8, 6));
+        let [raw, blocks] = [QuantizationType::Bf16, QuantizationType::Q8_0]
+            .map(|kind| made_manifest(kind.ggml_type()));
+        // a card's registrations of one unit and its larger ones in the card's map, in halves of a MiB
+        let few = 11 * 5;
+        let wide = |ranks: usize| few + 2 * 9 + 2 * (96 / ranks as u64 + 1);
+        let check = |file, ranks: usize, pieces, own| {
+            let window = POSITIONS.div_ceil(block_positions(ranks));
+            let places = group_places(SEATS, window, SEATS * window, false);
+            let price = price(file, &places, (ranks, CARD)).unwrap();
+            let registered = price.registered(ranks);
+            // two rounds have the embeddings of their rows on the first card alone
+            assert_eq!(registered.len(), ranks * pieces + 2);
+            let whole_pages = |bytes: &u64| bytes.next_multiple_of(4096);
+            let card: u64 = price.pinned.iter().map(whole_pages).sum();
+            let once: u64 = price.shared.iter().map(whole_pages).sum();
+            assert_eq!(once, 2 * (128 * 4 * 3072 + 4096));
+            assert_eq!(
+                price.host_bytes(ranks),
+                price.embeddings + ranks as u64 * card + once
+            );
+
+            let mapped = (ranks as u64 * own + 2 * 5) * MIB / 2;
+            let reached = (1024 - 224) * MIB - mapped;
+            let quote = |beside: u64| {
+                let others = Role::request(
+                    role::HOST_REGISTRATIONS,
+                    Role::REQUIRED,
+                    Role::NATIVE,
+                    [beside, 0, 0, 0],
+                );
+                let plan: Vec<_> = cache_pair().into_iter().chain([others]).collect();
+                let pair = [KvBlockBytesRepr::ENCODING_FP8_E4M3; 2].into();
+                let query = Query::new(ranks as u32, pair, SEATS as u64, POSITIONS as u64, 0);
+                let cards = tensor_placement(file, &query, &plan, CARD).unwrap();
+                assert_eq!(cards.len(), ranks);
+                cards
+                    .iter()
+                    .map(|card| card.working_bytes)
+                    .collect::<Vec<_>>()
+            };
+            let [below, at] = std::thread::scope(|scope| {
+                [reached - 1, reached]
+                    .map(|beside| scope.spawn(move || quote(beside)))
+                    .map(|quoted| quoted.join().unwrap())
+            });
+            let page_more: Vec<_> = below.iter().map(|bytes| bytes + 2 * MIB).collect();
+            assert_eq!(at, page_more, "{ranks} cards, {pieces} registrations each");
+            // the same bytes as one registration a card do not reach it
+            let added = vec![price.pinned.iter().sum::<u64>(); ranks];
+            assert_eq!(registration_table_bytes(CARD, added, reached), 0);
+        };
+        // a price walks every job of a group
+        std::thread::scope(|scope| {
+            for ranks in [2, 4] {
+                for (file, pieces, own) in [(&raw, 11, few), (&blocks, 15, wide(ranks))] {
+                    let check = &check;
+                    scope.spawn(move || check(file, ranks, pieces, own));
+                }
+            }
+        });
+    }
+
+    /// A group answers what its rows are: numbers have the model's own activations and no codes, and codes are never called
+    /// `f32` where a plan requires that.
+    ///
+    /// **Mutation caught:** one table of answers for both forms, which would take a required INT8 prompt over BF16 matrices and
+    /// run it in `f32`, or a required `f32` over `Q8_0` ones and run it in codes.
+    #[test]
+    fn a_group_answers_by_the_form_of_its_rows() {
+        let roads = [role::PROMPT_ACTIVATION, role::DECODE_ACTIVATION];
+        let resolve = |form, entries: &[Role]| {
+            let plan: Vec<_> = cache_pair().iter().chain(entries).copied().collect();
+            resolve_rows(form, &plan).map(|answers| answers[2..].to_vec())
+        };
+        let entry =
+            |role, requirement, encoding| Role::request(role, requirement, encoding, [0; 4]);
+        for role in roads {
+            let native = entry(role, Role::REQUIRED, Role::NATIVE);
+            let own = resolve(RowForm::Numbers, &[native]).unwrap()[0];
+            assert_eq!(
+                (own.encoding, own.reason),
+                (Role::NATIVE, Role::REASON_HONOURED)
+            );
+            let why = resolve(RowForm::Codes, &[native]).unwrap_err();
+            assert!(why.contains("Q8_0 projections"), "{why}");
+        }
+        let prompt = [role::PROMPT_ACTIVATION, role::DECODE_ACTIVATION].into_iter();
+        for (role, encoding) in prompt.zip([PLAN_Q8_BLOCKS, PLAN_INT16]) {
+            let why = resolve(RowForm::Numbers, &[entry(role, Role::REQUIRED, encoding)]);
+            let why = why.unwrap_err();
+            assert!(why.contains("BF16 projections"), "{why}");
+            let own = resolve(RowForm::Numbers, &[entry(role, Role::PREFERRED, encoding)]);
+            let own = own.unwrap()[0];
+            assert_eq!(
+                (own.encoding, own.reason),
+                (Role::NATIVE, Role::REASON_NOT_COMPUTED)
+            );
+        }
+        // the matrix unit's prompt over the other file stays as it was
+        let coded = entry(role::PROMPT_ACTIVATION, Role::REQUIRED, PLAN_Q8_BLOCKS);
+        let own = resolve(RowForm::Codes, &[coded]).unwrap()[0];
+        assert_eq!(
+            (own.encoding, own.reason),
+            (PLAN_Q8_BLOCKS, Role::REASON_HONOURED)
+        );
+        // the copy of the projections goes with an INT8 prompt, which neither group reads it for
+        let copied = [u64::from(PLAN_Q8_BLOCKS), role::WEIGHT_COPY_PROMPT, 0, 0];
+        for form in [RowForm::Codes, RowForm::Numbers] {
+            let copy =
+                |requirement| Role::request(role::WEIGHT_COPY, requirement, PLAN_Q8_BLOCKS, copied);
+            let prompt = Role {
+                requirement: Role::PREFERRED,
+                ..coded
+            };
+            assert!(resolve(form, &[prompt, copy(Role::REQUIRED)]).is_err());
+            let own = resolve(form, &[prompt, copy(Role::PREFERRED)]).unwrap()[1];
+            assert_eq!(own.reason, Role::REASON_NOT_COMPUTED);
+        }
+        // the cache is required in FP8 E4M3 over either
+        assert!(resolve_rows(RowForm::Numbers, &[]).is_err());
+    }
 }

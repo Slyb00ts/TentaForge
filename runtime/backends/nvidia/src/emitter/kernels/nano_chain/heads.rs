@@ -390,23 +390,19 @@ pub(super) fn head(k: &mut KernelBuilder, at: &Frame) -> Result<(), EmitError> {
     put!(k, "sqrt.rn.f32 {energy}, {energy};");
     put!(k, "div.rn.f32 {energy}, {gain}, {energy};");
     put!(k, "mul.rn.f32 {answer}, {answer}, {energy};");
-    let most = k.reg(RegClass::F32);
-    put!(k, "abs.f32 {most}, {answer};");
-    warp_most(k, most);
-    let rounding = Rounding::of(k, most);
+    let leaving = Leaving::of(k, at, answer);
     let [group, line_of] = regs(k, RegClass::B32);
     put!(k, "shr.u32 {group}, {row}, 3;");
     put!(k, "and.b32 {line_of}, {row}, 7;");
     let own = step(k, codes, group, codes_step);
-    let own = place(k, own, at.warp, TILE_CODES);
-    let own = place(k, own, line_of, CELL as usize);
-    let own = cell(k, own, at.lane);
-    let two = rounding.codes(k, answer);
-    store_codes(k, "", two, own);
+    let own = place(k, own, at.warp, at.form.tile());
+    let own = place(k, own, line_of, at.form.cell());
+    let own = cell(k, at, own, at.lane);
+    leaving.value(k, "", answer, own, None);
     let own = step(k, scales, group, scales_step);
-    let own = place(k, own, at.warp, TILE_SCALES);
+    let own = place(k, own, at.warp, at.form.scales());
     let own = place(k, own, line_of, 4);
-    put!(k, "@{leads} st.global.f32 [{own}], {};", rounding.scale);
+    leaving.scale(k, leads, own, None);
 
     // the next row stands on what this one left
     put!(k, "mov.b64 {from}, {to};");

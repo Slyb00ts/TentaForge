@@ -38,8 +38,18 @@ pub(in super::super) struct Bench {
 
 impl Bench {
     pub fn open() -> Self {
+        Self::of(RowForm::Codes)
+    }
+
+    /// A card with the chain of rows in this form.
+    pub fn of(form: RowForm) -> Self {
         let card = Driver::load().unwrap().open(0).unwrap();
-        let kernel = nano_chain(crate::engine::target_of(&card).unwrap()).unwrap();
+        let target = crate::engine::target_of(&card).unwrap();
+        let kernel = match form {
+            RowForm::Codes => nano_chain(target),
+            RowForm::Numbers => nano_chain_numbers(target),
+        };
+        let kernel = kernel.unwrap();
         let chain = ModuleMap::new()
             .load(&card, &kernel.descriptor, &kernel.image)
             .unwrap();
@@ -332,8 +342,12 @@ fn a_row_asks_with_its_norm_and_weighs_with_itself() {
     header[at..at + 4].copy_from_slice(&(SEEN as u32).to_le_bytes());
     let header = bench.put(&header);
     let [numbers, own, given] = [&row, &energies, &constants].map(|x| bench.numbers(x));
-    let [choice, codes, scales] =
-        [CHOICE, TILED * TILE_CODES, TILED * TILE_SCALES].map(|n| bench.zeros(n));
+    let [choice, codes, scales] = [
+        CHOICE,
+        TILED * RowForm::Codes.tile(),
+        TILED * RowForm::Codes.scales(),
+    ]
+    .map(|n| bench.zeros(n));
     let from = [&numbers, &own, &given, &choice].map(DeviceBuffer::address);
     let to = [&codes, &scales].map(DeviceBuffer::address);
     bench.run(vec![vec![Job::ask(from, to, 0)]], &header, 1);
@@ -349,7 +363,10 @@ fn a_row_asks_with_its_norm_and_weighs_with_itself() {
     for (i, x) in row.iter().enumerate() {
         let want = (x - mean) / spread * constant(0, i) + constant(1, i);
         let (tile, column) = (i / TILE, i % TILE);
-        let at = tile * TILE_CODES + (column >> 2 & 3) * 16 + (column >> 4) * 4 + (column & 3);
+        let at = tile * RowForm::Codes.tile()
+            + (column >> 2 & 3) * 16
+            + (column >> 4) * 4
+            + (column & 3);
         let code = i32::from(bytes[at] as i8) * 256 + i32::from(bytes[at + 8] as i8);
         let found = f64::from(code) * f64::from(scales[tile * GROUP]);
         assert!((found - want).abs() < 4e-4, "{i}: {found} for {want}");

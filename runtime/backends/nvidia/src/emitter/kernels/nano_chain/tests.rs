@@ -8,18 +8,28 @@ use super::*;
 
 #[test]
 fn the_chain_is_one_kernel_of_whole_jobs() {
-    for target in [Target::Sm86, Target::Sm89] {
-        let kernel = nano_chain(target).unwrap();
+    for (target, form) in [
+        (Target::Sm86, RowForm::Codes),
+        (Target::Sm86, RowForm::Numbers),
+        (Target::Sm89, RowForm::Codes),
+        (Target::Sm89, RowForm::Numbers),
+    ] {
+        let kernel = match form {
+            RowForm::Codes => nano_chain(target).unwrap(),
+            RowForm::Numbers => nano_chain_numbers(target).unwrap(),
+        };
         let bounds = &kernel.descriptor.bounds;
         assert_eq!(bounds.exact_block, Some([THREADS, 1, 1]));
         assert_eq!(bounds.max_local_bytes, 0);
         assert!(bounds.static_shared_bytes <= 8 << 10);
         let text = kernel.image.text();
         for op in Op::ALL {
-            assert_eq!(text.matches(&format!("\nop_{}:", op as u32)).count(), 1);
+            let count = text.matches(&format!("\nop_{}:", op as u32)).count();
+            assert_eq!(count, usize::from(op.in_form(form)), "{op:?} of {form:?}");
         }
         nano_chain_scores(target).unwrap();
-        nano_chain_arrange(target).unwrap();
+        nano_chain_arrange(target, form).unwrap();
+        nano_chain_arrange_bf16(target).unwrap();
     }
 }
 
@@ -40,7 +50,7 @@ fn pairing_the_byte_planes_uses_fewer_matrix_instructions_with_the_same_jobs() {
             let text = paired.image.text();
             let instructions = text.matches("mma.sync.").count();
             assert!(instructions > 0 && instructions < count);
-            for op in Op::ALL {
+            for op in Op::ALL.into_iter().filter(|op| op.in_form(RowForm::Codes)) {
                 assert_eq!(text.matches(&format!("\nop_{}:", op as u32)).count(), 1);
             }
         }
@@ -214,8 +224,8 @@ mod card {
             let cache = bench.zeros(LAYER_BLOCK);
             let header = first_row(&bench, &blocks, &cache);
             let [choice, record] = [CHOICE, RECORD].map(|bytes| bench.zeros(bytes));
-            let codes = bench.zeros(OWN_TILES * TILE_CODES);
-            let scales = bench.zeros(OWN_TILES * TILE_SCALES);
+            let codes = bench.zeros(OWN_TILES * RowForm::Codes.tile());
+            let scales = bench.zeros(OWN_TILES * RowForm::Codes.scales());
             let [raw, energies, norm, choice, record] =
                 [&raw, &energies, &norm, &choice, &record].map(DeviceBuffer::address);
             let layer = Planes {
@@ -225,8 +235,8 @@ mod card {
             };
             let slice = CacheSlice { index: 0, of: 1 };
             let steps = Steps {
-                codes: OWN_TILES * TILE_CODES,
-                scales: OWN_TILES * TILE_SCALES,
+                codes: OWN_TILES * RowForm::Codes.tile(),
+                scales: OWN_TILES * RowForm::Codes.scales(),
             };
             let to = [&codes, &scales].map(DeviceBuffer::address);
             let queries = raw + 4 * CACHE_ROW as u64;
@@ -282,8 +292,8 @@ mod card {
 
         // the rows of the pass as two planes of codes with a scale a tile
         let steps = Steps {
-            codes: TILES * TILE_CODES,
-            scales: TILES * TILE_SCALES,
+            codes: TILES * RowForm::Codes.tile(),
+            scales: TILES * RowForm::Codes.scales(),
         };
         let groups = ROWS.div_ceil(GROUP);
         let mut codes = vec![0_u8; groups * steps.codes];
@@ -294,9 +304,11 @@ mod card {
             for tile in 0..TILES {
                 let factor = (1.5 + chance.number()) * 1e-4;
                 factors[row * TILES + tile] = factor;
-                let at = row / GROUP * steps.scales + tile * TILE_SCALES + row % GROUP * 4;
+                let at =
+                    row / GROUP * steps.scales + tile * RowForm::Codes.scales() + row % GROUP * 4;
                 scales[at..at + 4].copy_from_slice(&factor.to_le_bytes());
-                let cell = row / GROUP * steps.codes + tile * TILE_CODES + row % GROUP * 64;
+                let cell =
+                    row / GROUP * steps.codes + tile * RowForm::Codes.tile() + row % GROUP * 64;
                 for column in 0..TILE {
                     let two = [0; 2].map(|_: i32| i32::from(chance.next() as i8));
                     planes[row * COLUMNS + tile * TILE + column] = two;
@@ -315,15 +327,16 @@ mod card {
                 let out = bench.zeros(ROWS * step);
                 let at = |bytes: usize, buffer: &DeviceBuffer| buffer.address() + bytes as u64;
                 let jobs = (first / 32..HEIGHT / 32).map(|job| {
-                    let part = job * 2 * TILES * TILE_Q8 + tiles.start * TILE_Q8;
+                    let part =
+                        job * 2 * TILES * TileKind::Q8.bytes() + tiles.start * TileKind::Q8.bytes();
                     Job::product(
-                        false,
+                        TileKind::Q8,
                         &Product {
                             weights: at(part, &laid),
-                            unit: TILES * TILE_Q8,
+                            unit: TILES * TileKind::Q8.bytes(),
                             tiles: tiles.len(),
-                            codes: at(tiles.start * TILE_CODES, &codes),
-                            scales: at(tiles.start * TILE_SCALES, &scales),
+                            codes: at(tiles.start * RowForm::Codes.tile(), &codes),
+                            scales: at(tiles.start * RowForm::Codes.scales(), &scales),
                             steps,
                             pick: 0,
                             expert: 0,
@@ -359,6 +372,195 @@ mod card {
                         let sum = if row < rows && line >= first { sum } else { 0. };
                         let case = format!("{columns:?} of row {line} by row {row} of {rows}");
                         assert_eq!(found.to_bits(), sum.to_bits(), "{case}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The value of a code of `MXFP4`, from its meaning alone.
+    fn value_of(code: u8, scale: u8) -> f32 {
+        let size = [0., 0.5, 1., 1.5, 2., 3., 4., 6.][usize::from(code & 7)];
+        let size: f64 = if code & 8 == 0 { size } else { -size };
+        (size * 2_f64.powi(i32::from(scale) - 127)) as f32
+    }
+
+    /// The sum of a product over numbers by its definition: four chains of columns by turns of four, each in ascending order.
+    fn defined(weights: &[f32], values: &[f32]) -> f32 {
+        let mut chains = [0_f32; 4];
+        for (column, (weight, value)) in weights.iter().zip(values).enumerate() {
+            let own = &mut chains[column / 4 % 4];
+            *own = weight.mul_add(*value, *own);
+        }
+        let [a, b, c, d] = chains;
+        (a + b) + (c + d)
+    }
+
+    /// Rows of numbers have the sums of the definition over the file's `BF16` and `MXFP4` rows, bit for bit: alone, beside any
+    /// others, beside ones that are no numbers, where a job takes one of them, over a part of the columns, and for numbers and
+    /// scales at both ends of their range. The best of sixteen words is the first of the greatest.
+    #[test]
+    #[ignore = "opens card 0"]
+    fn rows_of_numbers_have_the_sums_of_the_definition() {
+        const COLUMNS: usize = 256;
+        const HEIGHT: usize = 64;
+        const TILES: usize = COLUMNS / TILE;
+        const FORM: RowForm = RowForm::Numbers;
+        let bench = Bench::of(FORM);
+        let mut chance = Chance(0x0dd5_ee75_1234_cafe);
+        let numbers = |chance: &mut Chance, count: usize| -> Vec<f32> {
+            let one = |_| {
+                let value = chance.number();
+                // some lie below the normal numbers, and some are zero
+                match chance.next() % 16 {
+                    0 => value * 1e-41,
+                    1 => 0.,
+                    2 => value * 1e30,
+                    _ => value,
+                }
+            };
+            (0..count).map(one).collect()
+        };
+        let mut rows = numbers(&mut chance, MOST_ROWS * COLUMNS);
+        for (row, value) in [(3, f32::NAN), (12, f32::INFINITY), (31, f32::NEG_INFINITY)] {
+            rows[row * COLUMNS + 7] = value;
+        }
+        let steps = Steps {
+            codes: TILES * FORM.tile(),
+            scales: 0,
+        };
+        let mut laid_rows = vec![0_u8; MOST_ROWS / GROUP * steps.codes];
+        for (at, value) in rows.iter().enumerate() {
+            let (row, column) = (at / COLUMNS, at % COLUMNS);
+            let to = row / GROUP * steps.codes
+                + column / TILE * FORM.tile()
+                + row % GROUP * FORM.cell()
+                + column % TILE * 4;
+            laid_rows[to..to + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        let laid_rows = bench.put(&laid_rows);
+        let header = bench.zeros(MOST_ROWS * (RUN + ROW));
+        for kind in [TileKind::Bf16, TileKind::Fp4] {
+            let mut weights = Vec::with_capacity(HEIGHT * COLUMNS);
+            let mut file = Vec::new();
+            for _ in 0..HEIGHT * TILES {
+                if kind == TileKind::Bf16 {
+                    let own = numbers(&mut chance, TILE);
+                    let own = own.iter().map(|x| (x.to_bits() >> 16) as u16);
+                    for word in own {
+                        file.extend(word.to_le_bytes());
+                        weights.push(f32::from_bits(u32::from(word) << 16));
+                    }
+                } else {
+                    let ends = [0, 1, 2, 252];
+                    let which = chance.next() as usize % 32;
+                    let common = 100 + (chance.next() % 26) as u8;
+                    let scale = ends.get(which).copied().unwrap_or(common);
+                    let codes: [u8; 16] = std::array::from_fn(|_| chance.next() as u8);
+                    file.push(scale);
+                    file.extend(codes);
+                    let halves = [0, 4].map(|shift| codes.map(|code| code >> shift & 15));
+                    let own = halves.as_flattened().iter();
+                    weights.extend(own.map(|&code| value_of(code, scale)));
+                }
+            }
+            let laid = bench.zeros(file.len());
+            let program = match kind {
+                TileKind::Bf16 => nano_chain_arrange_bf16(bench.target()),
+                _ => nano_chain_arrange(bench.target(), FORM),
+            };
+            let from = bench.put(&file);
+            let stride = file.len() / HEIGHT;
+            let mut args = vec![Arg::Ptr(&from), Arg::Ptr(&laid)];
+            args.extend([stride, TILES, HEIGHT].map(|n| Arg::U32(n as u32)));
+            let grid = nano_chain_arrange_grid(HEIGHT, TILES).unwrap();
+            bench.launch(&program.unwrap(), &grid, &args);
+            for (columns, count, sole) in [
+                (0..COLUMNS, 1, None),
+                (0..COLUMNS, 2, None),
+                (0..COLUMNS, 5, None),
+                (0..COLUMNS, 11, None),
+                (0..COLUMNS, MOST_ROWS, None),
+                (128..COLUMNS, 7, None),
+                (0..128, MOST_ROWS, None),
+                (0..COLUMNS, 14, Some(13)),
+                (0..COLUMNS, 13, Some(13)),
+            ] {
+                let tiles = columns.start / TILE..columns.end / TILE;
+                let step = 4 * HEIGHT;
+                let out = bench.put(&vec![0x5a; MOST_ROWS * step]);
+                let best = bench.zeros(MOST_ROWS * 8 * HEIGHT / 16);
+                // a job of one row has that row's place, and no steps to others
+                let first = sole.unwrap_or(0);
+                let place = first / GROUP * steps.codes + first % GROUP * FORM.cell();
+                let jobs = (0..HEIGHT / 32).map(|job| {
+                    let part = (job * 2 * TILES + tiles.start) * kind.bytes();
+                    let to = out.address() + (job * 32 * 4) as u64;
+                    let leaves = if kind == TileKind::Bf16 {
+                        Leaves::Best {
+                            to,
+                            step,
+                            best: best.address() + (job * 2 * 8) as u64,
+                            each: 8 * HEIGHT / 16,
+                            first: (1000 + job * 32) as u32,
+                        }
+                    } else {
+                        Leaves::Rows { to, step }
+                    };
+                    let product = Product {
+                        weights: laid.address() + part as u64,
+                        unit: TILES * kind.bytes(),
+                        tiles: tiles.len(),
+                        codes: laid_rows.address() + (place + tiles.start * FORM.tile()) as u64,
+                        scales: 0,
+                        steps: if sole.is_some() {
+                            Steps {
+                                codes: 0,
+                                scales: 0,
+                            }
+                        } else {
+                            steps
+                        },
+                        pick: 0,
+                        expert: 0,
+                        row: sole,
+                        leaves,
+                    };
+                    Job::product(kind, &product)
+                });
+                bench.run(vec![jobs.collect()], &header, count);
+                let found = floats(&out);
+                let best = words(&best);
+                let made = if sole.is_some() {
+                    usize::from(count > first)
+                } else {
+                    count
+                };
+                for (row, found) in found.chunks(HEIGHT).enumerate() {
+                    let case = format!("{kind:?}, row {row} of {count}, {columns:?}, {sole:?}");
+                    if row >= made {
+                        let own = found.iter();
+                        assert!(own.clone().all(|x| x.to_bits() == 0x5a5a_5a5a), "{case}");
+                        continue;
+                    }
+                    let values = &rows[(first + row) * COLUMNS..][columns.clone()];
+                    let own = weights
+                        .chunks(COLUMNS)
+                        .map(|own| defined(&own[columns.clone()], values));
+                    let want: Vec<f32> = own.collect();
+                    for (line, (found, want)) in found.iter().zip(&want).enumerate() {
+                        let same =
+                            found.to_bits() == want.to_bits() || found.is_nan() && want.is_nan();
+                        assert!(same, "{case}, line {line}: {found} for {want}");
+                    }
+                    if kind == TileKind::Bf16 && want.iter().all(|x| !x.is_nan()) {
+                        for (group, own) in want.chunks(16).enumerate() {
+                            let most = own.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                            let at = own.iter().position(|&x| x == most).unwrap();
+                            let at = (1000 + 16 * group + at) as u32;
+                            let to = 2 * (row * HEIGHT / 16 + group);
+                            assert_eq!(best[to..to + 2], [most.to_bits(), at], "{case}");
+                        }
                     }
                 }
             }
@@ -523,13 +725,13 @@ mod card {
                     );
                 }
                 let made = [
-                    bench.zeros(OWN_TILES * TILE_CODES),
-                    bench.zeros(OWN_TILES * TILE_SCALES),
+                    bench.zeros(OWN_TILES * RowForm::Codes.tile()),
+                    bench.zeros(OWN_TILES * RowForm::Codes.scales()),
                 ];
                 let [none, header] = [CHOICE, MOST_ROWS * (RUN + ROW)].map(|n| bench.zeros(n));
                 let steps = Steps {
-                    codes: OWN_TILES * TILE_CODES,
-                    scales: OWN_TILES * TILE_SCALES,
+                    codes: OWN_TILES * RowForm::Codes.tile(),
+                    scales: OWN_TILES * RowForm::Codes.scales(),
                 };
                 let folds = (0..CHUNK_HEADS).map(|head| {
                     let from = FoldRecords {
@@ -540,8 +742,8 @@ mod card {
                     };
                     let tile = head * CHANNELS / TILE;
                     let to = [
-                        made[0].address() + (tile * TILE_CODES) as u64,
-                        made[1].address() + (tile * TILE_SCALES) as u64,
+                        made[0].address() + (tile * RowForm::Codes.tile()) as u64,
+                        made[1].address() + (tile * RowForm::Codes.scales()) as u64,
                     ];
                     Job::fold(&from, none.address(), Folded::Codes { to, steps }, 0)
                 });
@@ -577,7 +779,7 @@ mod card {
                     let want = want.sum::<f64>() / mass;
                     let tile = (head * CHANNELS + i) / TILE;
                     let column = i % TILE;
-                    let at = tile * TILE_CODES
+                    let at = tile * RowForm::Codes.tile()
                         + (column >> 2 & 3) * 16
                         + (column >> 4) * 4
                         + (column & 3);

@@ -8,13 +8,13 @@
 //! readout lies at one place of every card, because every card has the streams whole. A ring is a seat's cache for the head's
 //! only layer: it stands twice in the seat's blocks, so the rows that a row sees never break at its end.
 
-use super::load::{HeldHead, head_of, share_of_head};
+use super::load::{HeldHead, head_form, head_of, share_of_head};
 use super::places::{Join, Matrix, Share, VOCABULARY, WIDTH, Work};
 use super::table::{JobBook, Table};
 use super::{GroupRow, Kind, NanoGroup, PASSES, Pass, error};
 use crate::driver::DeviceBuffer;
 use crate::emitter::kernels::nano_chain::{
-    BLOCK_POSITIONS, LAYER_BLOCK, MOST_ROWS, ROW, RUN, TILE, row,
+    BLOCK_POSITIONS, LAYER_BLOCK, MOST_ROWS, ROW, RUN, RowForm, TILE, TileKind, row,
 };
 use crate::engine::EngineError;
 use crate::nano_arena::{Drafts, HeadInput, HeadPick, READOUT, Readout};
@@ -282,10 +282,14 @@ const BESIDE: [usize; 3] = [
 pub fn nano_group_head_bytes(head: &NanoMtpHead, ranks: usize) -> Result<u64, EngineError> {
     let layout = NanoRankLayout::of_head_group(head, ranks).map_err(error)?;
     let own = layout.arena_bytes().iter().copied().max();
-    // the output matrix is the model's, and no job's size asks where it lies
-    let output = Matrix::new(0, [VOCABULARY / ranks, WIDTH / TILE], false);
+    // the output matrix is the model's, of the head's own kind, and no job's size asks where it lies
+    let kind = match head_form(head) {
+        RowForm::Codes => TileKind::Q8,
+        RowForm::Numbers => TileKind::Bf16,
+    };
+    let output = Matrix::new(0, [VOCABULARY / ranks, WIDTH / TILE], kind);
     let ((share, join), constants) = share_of_head(head, &layout, output)?;
-    let work = Work::new(ranks, READ_ROWS, [0; 2])?;
+    let work = Work::new(share.form(), ranks, READ_ROWS, [0; 2])?;
     let mut bytes = vec![own.ok_or("a Nano head over no card")? as usize, constants];
     bytes.extend(BESIDE);
     let mut book = JobBook::default();

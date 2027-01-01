@@ -11,8 +11,8 @@ use crate::emitter::kernels::nano_chain::jobs::{
 };
 use crate::emitter::kernels::nano_chain::{
     ANSWER, BATCH, BLOCK_POSITIONS, CHOICE, CHUNK, CHUNK_HEADS, CONSTANTS, CUTS, FLAG, HEAD, JOB,
-    LAYER_BLOCK, LINE, MOST_ROWS, PICK_ROW, PICKS, READ, RECORD, ReadPlaces, SHARES, SLICES, TILE,
-    TURN_TILES, turn_flag,
+    LAYER_BLOCK, LINE, MOST_ROWS, PICK_ROW, PICKS, READ, RECORD, ReadPlaces, RowForm, SHARES,
+    SLICES, TILE, TURN_TILES, turn_flag,
 };
 use crate::engine::EngineError;
 use std::collections::HashMap;
@@ -78,6 +78,7 @@ impl JobBook {
 /// Where the rows of a read lie for a product.
 #[derive(Clone, Copy)]
 struct Rows {
+    form: RowForm,
     codes: u64,
     scales: u64,
     steps: Steps,
@@ -87,10 +88,9 @@ struct Rows {
 impl Rows {
     /// So many tiles from one on.
     fn part(self, tile: usize, tiles: usize) -> Self {
-        use crate::emitter::kernels::nano_chain::{TILE_CODES, TILE_SCALES};
         Self {
-            codes: self.codes + (tile * TILE_CODES) as u64,
-            scales: self.scales + (tile * TILE_SCALES) as u64,
+            codes: self.codes + (tile * self.form.tile()) as u64,
+            scales: self.scales + (tile * self.form.scales()) as u64,
             tiles,
             ..self
         }
@@ -154,6 +154,9 @@ impl Table {
         cache: Cache,
         build: impl FnOnce(&mut Builder<'_>) -> Result<(), EngineError>,
     ) -> Result<Self, EngineError> {
+        if share.form() != work.form {
+            return Err("a Nano share of matrices that its rows do not meet".into());
+        }
         let parts = group_parts(share.ranks).map_err(|e| EngineError(e.to_string()))?;
         let parts = parts.get(share.rank).cloned();
         let mut b = Builder {
@@ -230,23 +233,34 @@ impl Builder<'_> {
 
     /// The first or the second read of the last turn.
     fn read(&self, side: usize) -> Rows {
-        let at = self.at(self.work.reads + side * ReadPlaces::BYTES);
+        let form = self.work.form;
+        let places = ReadPlaces::of(form);
+        let at = self.at(self.work.reads + side * places.bytes);
         let tiles = WIDTH / TILE;
         Rows {
-            codes: at + ReadPlaces::CODES as u64,
-            scales: at + ReadPlaces::SCALES as u64,
-            steps: Codes { at: 0, tiles }.steps(),
+            form,
+            codes: at,
+            scales: at + places.scales as u64,
+            steps: Codes { form, at: 0, tiles }.steps(),
             tiles,
         }
     }
 
     fn energies(&self, side: usize) -> u64 {
-        self.at(self.work.reads + side * ReadPlaces::BYTES + ReadPlaces::ENERGIES)
+        let places = ReadPlaces::of(self.work.form);
+        self.at(self.work.reads + side * places.bytes + places.energies)
+    }
+
+    /// The first row of numbers that the first or the second read of the last turn left.
+    fn numbers(&self, side: usize) -> u64 {
+        let places = ReadPlaces::of(self.work.form);
+        self.at(self.work.reads + side * places.bytes + places.rows)
     }
 
     fn rows_of(&self, codes: &Codes) -> Rows {
         let [at, scales] = codes.tile(0);
         Rows {
+            form: codes.form,
             codes: self.at(at),
             scales: self.at(scales),
             steps: codes.steps(),
@@ -265,7 +279,7 @@ impl Builder<'_> {
         (0..matrix.jobs())
             .map(|job| {
                 Job::product(
-                    matrix.fp4,
+                    matrix.kind,
                     &Product {
                         weights: matrix.job(job, first_tile),
                         unit: matrix.unit,
@@ -417,7 +431,7 @@ impl Builder<'_> {
 
     /// The readouts of the rows for the prediction head, from the read behind the last layer.
     fn leaves(&mut self, ready: Stage) {
-        let numbers = self.at(self.work.reads + ReadPlaces::ROWS);
+        let numbers = self.numbers(0);
         let energies = self.energies(0);
         let jobs: Vec<_> = (0..self.rows)
             .map(|row| Job::leave(numbers, energies, row))
@@ -709,7 +723,7 @@ impl Builder<'_> {
         behind: Vec<Job>,
     ) -> Result<[Stage; 2], EngineError> {
         let begins = self.jobs.len();
-        let places = self.at(self.work.reads);
+        let numbers = self.numbers(0);
         let energies = self.energies(0);
         let choice = self.at(self.work.choices);
         let seen = self.work.seen;
@@ -719,7 +733,7 @@ impl Builder<'_> {
         let of = move |row: usize| [choice + (row * CHOICE) as u64, scores];
         let asks: Vec<_> = (0..self.rows)
             .map(|row| {
-                let numbers = places + (ReadPlaces::ROWS + row * 4 * WIDTH) as u64;
+                let numbers = numbers + (row * 4 * WIDTH) as u64;
                 let own = energies + (row * WIDTH / TILE * 4) as u64;
                 let codes = self.work.asked.row(0, row).map(|place| self.at(place));
                 Job::ask([numbers, own, asks, of(row)[0]], codes, row)
@@ -921,7 +935,7 @@ impl Builder<'_> {
 
     /// Choose the experts of every row and round what goes into them.
     fn route(&mut self, ready: Stage, routed: &Routed) -> [Stage; 2] {
-        let numbers = self.at(self.work.reads + ReadPlaces::BYTES + ReadPlaces::ROWS);
+        let numbers = self.numbers(1);
         let scores = self.at(self.work.scores);
         let line = 4 * EXPERTS;
         let raw = self.at(self.work.down);
@@ -974,7 +988,7 @@ impl Builder<'_> {
         leaves: Leaves,
     ) -> Job {
         Job::product(
-            matrix.fp4,
+            matrix.kind,
             &Product {
                 weights: matrix.job(job, 0),
                 unit: matrix.unit,

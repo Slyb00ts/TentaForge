@@ -58,6 +58,23 @@ impl Upload for NanoTargetUpload {
 /// go to `output` too, where there is one.
 fn loaded<L: Upload, T>(
     count: usize,
+    output: Option<&mut Vec<u8>>,
+    open: impl FnOnce(
+        &artifact::ResidentMetadataContext<'_>,
+        &tenta_core_types::ContentHash,
+        &[u8],
+        &[Arc<Card>],
+    ) -> Result<L, EngineError>,
+    then: impl FnOnce(L, &artifact::ExecutionManifest, &[Arc<Card>]) -> T,
+) -> T {
+    let path = tenta_test_models::path("whole/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf");
+    loaded_from(path, count, output, open, then)
+}
+
+/// [`loaded`] of the file or the release at `path`.
+fn loaded_from<L: Upload, T>(
+    path: &str,
+    count: usize,
     mut output: Option<&mut Vec<u8>>,
     open: impl FnOnce(
         &artifact::ResidentMetadataContext<'_>,
@@ -67,9 +84,7 @@ fn loaded<L: Upload, T>(
     ) -> Result<L, EngineError>,
     then: impl FnOnce(L, &artifact::ExecutionManifest, &[Arc<Card>]) -> T,
 ) -> T {
-    let path = std::path::Path::new(tenta_test_models::path(
-        "whole/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf",
-    ));
+    let path = std::path::Path::new(path);
     let schema = ManifestProducer::decoder_binding_schema().unwrap();
     let mut original = OriginalModelProduction::prepare(
         tenta_serving::moe_artifact::RoutedEngine::Declared,
@@ -182,12 +197,293 @@ pub(crate) fn sealed(count: usize, places: NanoSeatPlaces) -> NanoGroup {
 /// The model over the first `count` cards, with seats of so many positions.
 fn group(count: usize, seats: usize, positions: usize) -> NanoGroup {
     let places = seats_of(count, seats, positions);
-    let mut group = sealed(count, places);
-    for seat in 0..seats {
+    with_seats(sealed(count, places), places)
+}
+
+/// A group of so many cards and seats of so many positions, over one of the two files.
+type Open = fn(usize, usize, usize) -> NanoGroup;
+
+/// [`group`] over the original release.
+fn release(count: usize, seats: usize, positions: usize) -> NanoGroup {
+    let places = seats_of(count, seats, positions);
+    let path = tenta_test_models::path("whole/release");
+    let group = loaded_from(path, count, None, GroupLoad::open, |load, manifest, _| {
+        NanoGroup::new(load, manifest, places, false).unwrap()
+    });
+    with_seats(group, places)
+}
+
+fn with_seats(mut group: NanoGroup, places: NanoSeatPlaces) -> NanoGroup {
+    for seat in 0..places.seats {
         group.take(seat).unwrap();
         group.place_seat(seat, &blocks_of(&places, seat)).unwrap();
     }
     group
+}
+
+/// What a server asks of a group, over the rows of numbers that the original release has.
+mod over_the_release {
+    use super::*;
+
+    #[test]
+    #[ignore = "opens the first four cards and reads the whole original release"]
+    fn a_seat_goes_on_from_a_state_that_a_prompt_kept() {
+        super::a_seat_goes_on_from_a_state_that_a_prompt_kept_over(release);
+    }
+
+    #[test]
+    #[ignore = "opens the first four cards and reads the whole original release"]
+    fn a_seat_comes_back_from_host_memory_as_it_left() {
+        super::a_seat_comes_back_from_host_memory_as_it_left_over(release);
+    }
+
+    #[test]
+    #[ignore = "opens the first four cards and reads the whole original release"]
+    fn long_prompts_of_one_call_have_the_bits_of_prompts_alone() {
+        super::long_prompts_of_one_call_have_the_bits_of_prompts_alone_over(release);
+    }
+
+    #[test]
+    #[ignore = "opens the first four cards and reads the whole original release"]
+    fn rows_that_choose_their_positions_have_the_same_bits_alone_and_together() {
+        super::rows_that_choose_their_positions_have_the_same_bits_alone_and_together_over(release);
+    }
+
+    #[test]
+    #[ignore = "opens the first four cards and reads the whole original release"]
+    fn rounds_behind_one_another_have_the_picks_of_rounds_alone() {
+        super::rounds_behind_one_another_have_the_picks_of_rounds_alone_over(release);
+    }
+
+    /// A diagnostic. The widest pass is that of a prompt.
+    #[test]
+    #[ignore = "opens the first four cards and reads the whole original release"]
+    fn a_pass_behind_a_long_text_is_timed_by_its_stages() {
+        let runs = [1, MOST_ROWS];
+        super::a_pass_behind_a_long_text_is_timed_by_its_stages_over(release, &[1024, 7168], &runs);
+    }
+}
+
+/// The original release over four cards, whose projections are BF16 and whose rows are `f32`, has the words of an independent
+/// reference on the CPU that multiplies the same weights with `f32` activations, and its rows have the same bits decoded alone,
+/// beside others and as a prompt in any cut, on both sides of the first choice of positions.
+#[test]
+#[ignore = "opens the first four cards and reads the whole original release"]
+fn the_original_release_has_the_words_of_the_reference() {
+    const TOKENS: [u32; 16] = [
+        1, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418, 34037, 23665, 37, 3, 21424, 4,
+    ];
+    /// The reference's best word behind each of them.
+    const BEST: [u32; 16] = [
+        1035, 1032, 4803, 1322, 1058, 1294, 1482, 1058, 1418, 1913, 4784, 1073, 1327, 32909, 1044,
+        34,
+    ];
+    /// Its words behind the text.
+    const GREEDY: [u32; 3] = [34, 1073, 2731];
+    /// Rows, and the logarithm of the sum of the powers of all scores behind them, in `f64` with an FP8 E4M3 cache.
+    const POWERS: [(usize, f64); 3] = [
+        (1, 13.314_647_150),
+        (3, 15.123_044_550),
+        (16, 35.517_476_213),
+    ];
+    /// What the second token costs behind the first.
+    const COST: f64 = 16.449_569_456;
+    /// `f32` sums in another order. The reference's own `f32` lies up to 0.000003 beside its `f64`.
+    const APART: f64 = 0.01;
+    const SEATS: usize = 4;
+    const LONG: usize = 2600;
+    let places = seats_of(4, SEATS, 4096);
+    let release = tenta_test_models::path("whole/release");
+    let mut before = Vec::new();
+    let mut priced = 0;
+    let mut registered = Vec::new();
+    let locked = crate::driver::pinned_live_bytes();
+    let mut group = loaded_from(
+        release,
+        4,
+        None,
+        |context, address, metadata, cards| {
+            before.extend(cards.iter().map(|card| card.free_memory().unwrap()));
+            let target = target_of(&cards[0]).unwrap();
+            let mut price = |ranks| {
+                let places = seats_of(ranks, SEATS, 4096);
+                let price = GroupPrice::of(context.manifest.unwrap(), &places, ranks, target);
+                let price = price.unwrap();
+                let cache = (places.blocks * RANK_BLOCK_BYTES) as u64;
+                let rest = [price.names, price.states, price.room, cache];
+                let every = price.weights.iter().chain(&price.passes).chain(&rest);
+                let held = crate::engine::held_allocations(every.copied(), false);
+                let weights: u64 = price.weights.iter().sum();
+                registered = price.registered(ranks);
+                (weights, held.iter().sum::<u64>())
+            };
+            // the weights alone are more than one card or either of two has, and the price says so before any memory is taken
+            for ranks in [1, 2] {
+                let (weights, all) = price(ranks);
+                eprintln!("{ranks} cards: {weights} bytes of weights on each, {all} in all");
+                assert!(weights > cards[0].info().total_memory);
+            }
+            let (weights, all) = price(4);
+            eprintln!("4 cards: {weights} bytes of weights on each, {all} in all");
+            priced = all;
+            GroupLoad::open(context, address, metadata, cards)
+        },
+        |load, manifest, _| NanoGroup::new(load, manifest, places, false).unwrap(),
+    );
+    assert!(group.wide.is_none());
+    // the host gave what the price says, and a registration with one card takes its page tables of every other
+    let locked = crate::driver::pinned_live_bytes() - locked;
+    eprintln!("{} registrations of {locked} bytes", registered.len());
+    assert_eq!(locked, registered.iter().sum::<u64>());
+    let cards = group.ranks.iter().map(|rank| Arc::clone(rank.work.card()));
+    let cards: Vec<_> = cards.collect();
+    let free = || {
+        cards
+            .iter()
+            .map(|card| card.measured_free_memory().unwrap())
+    };
+    let without: Vec<_> = free().collect();
+    let more = cards[0].alloc_pinned(2 << 30).unwrap();
+    let tables: Vec<_> = without
+        .iter()
+        .zip(free())
+        .map(|(own, left)| own - left)
+        .collect();
+    drop(more);
+    eprintln!("page tables of 2 GiB more: {tables:?}");
+    assert!(
+        tables.iter().all(|own| [4 << 20, 6 << 20].contains(own)),
+        "{tables:?}"
+    );
+    for seat in 0..SEATS {
+        group.take(seat).unwrap();
+        group.place_seat(seat, &blocks_of(&places, seat)).unwrap();
+    }
+    let powers = |scores: &[f32]| {
+        let sum: f64 = scores.iter().map(|&score| f64::from(score).exp()).sum();
+        sum.ln()
+    };
+    let bits = |scores: &[f32]| scores.iter().map(|own| own.to_bits()).collect::<Vec<_>>();
+    let mut wrong = Vec::new();
+    let (mut picks, mut last) = (Vec::new(), Vec::new());
+    for (at, &token) in TOKENS.iter().enumerate() {
+        let own = next(&mut group, 0, token);
+        last = group.scores(0).unwrap();
+        let all = powers(&last);
+        eprintln!("{at}: {} for {}, {all:.9}", own[0], BEST[at]);
+        if own[0] != BEST[at] {
+            wrong.push(format!("word {at} is {}", own[0]));
+        }
+        if let Some((_, equal)) = POWERS.iter().find(|(rows, _)| *rows == at + 1) {
+            eprintln!("  the reference has {equal:.9}, {:+.9}", all - equal);
+            if (all - equal).abs().is_nan() || (all - equal).abs() > APART {
+                wrong.push(format!("the scores behind {} rows have {all}", at + 1));
+            }
+        }
+        if at == 0 {
+            let cost = loss_of(&last, TOKENS[1]);
+            eprintln!("  token {} costs {cost:.9} for {COST:.9}", TOKENS[1]);
+            if (cost - COST).abs().is_nan() || (cost - COST).abs() > APART {
+                wrong.push(format!("the second token costs {cost}"));
+            }
+        }
+        picks.push(own);
+    }
+    let mut greedy = vec![picks[15][0]];
+    while greedy.len() < GREEDY.len() {
+        let token = *greedy.last().unwrap();
+        greedy.push(next(&mut group, 0, token)[0]);
+    }
+    eprintln!("behind the text {greedy:?} for {GREEDY:?}");
+    if greedy != GREEDY {
+        wrong.push(format!("the words behind the text are {greedy:?}"));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+
+    // the same rows beside three other seats
+    for seat in 0..SEATS {
+        group.reset(seat).unwrap();
+    }
+    for (&token, own) in TOKENS.iter().zip(&picks) {
+        let rows: Vec<_> = (0..SEATS)
+            .map(|seat| decode_row(&group, seat, token + 7 * seat as u32))
+            .collect();
+        assert_eq!(group.step(&rows).unwrap()[0], *own, "beside other seats");
+    }
+    // the same rows of a prompt
+    let ids = TOKENS.map(RowToken::Id);
+    for end in 1..=ids.len() {
+        let own = read(&mut group, 1, &[&ids[..end]], None);
+        assert_eq!(own, picks[end - 1..end], "a prompt of {end}");
+    }
+    assert_eq!(bits(&group.scores(0).unwrap()), bits(&last));
+    let cut = read(&mut group, 1, &[&ids[..1], &ids[1..3], &ids[3..]], None);
+    assert_eq!(cut, [picks[0], picks[2], picks[15]]);
+    // the same rows of guesses beside another seat's, whose wrong end is taken back
+    let runs = [&[1322, 7435, 1719, 1449, 9, 9][..], &[1322, 9]];
+    for seat in [2, 3] {
+        group.reset(seat).unwrap();
+        for (&token, own) in TOKENS[..4].iter().zip(&picks) {
+            assert_eq!(next(&mut group, seat, token), *own);
+        }
+    }
+    let run = |seat: usize| SpanRun {
+        seat,
+        position: 4,
+        tokens: runs[seat - 2],
+    };
+    let tried = group.verify(&[run(2), run(3)]).unwrap();
+    assert_eq!(tried[..4], picks[4..8]);
+    assert_eq!(tried[6], picks[4]);
+    group.keep(&[(2, 4), (3, 1)]).unwrap();
+    for (seat, from) in [(2, 8), (3, 5)] {
+        for (&token, own) in TOKENS[from..].iter().zip(&picks[from..]) {
+            assert_eq!(next(&mut group, seat, token), *own, "behind a guess");
+        }
+    }
+
+    let words: Vec<_> = TOKENS.iter().copied().cycle().take(LONG).collect();
+    group.reset(0).unwrap();
+    let began = Instant::now();
+    let decoded: Vec<_> = words
+        .iter()
+        .map(|&word| next(&mut group, 0, word))
+        .collect();
+    let spent = began.elapsed().as_secs_f32();
+    let scores = bits(&group.scores(0).unwrap());
+    eprintln!("{LONG} decode rows in {spent:.2} s");
+    let ids: Vec<_> = words.iter().map(|&word| RowToken::Id(word)).collect();
+    for cuts in [&[][..], &[1], &[2047], &[2048], &[2049], &[700, 1500, 2599]] {
+        let mut chunks = Vec::new();
+        let mut first = 0;
+        for &end in cuts.iter().chain([&LONG]) {
+            chunks.push(&ids[first..end]);
+            first = end;
+        }
+        let began = Instant::now();
+        let own = read(&mut group, 2, &chunks, None);
+        let spent = began.elapsed().as_secs_f32();
+        let ends = cuts.iter().chain([&LONG]);
+        let equal: Vec<_> = ends.map(|&end| decoded[end - 1]).collect();
+        assert_eq!(own, equal, "cuts {cuts:?}");
+        assert_eq!(bits(&group.scores(0).unwrap()), scores, "cuts {cuts:?}");
+        eprintln!("cuts {cuts:?}: {spent:.2} s");
+    }
+    // what the cards gave behind all of these rows is what the price said, but for what the driver takes for itself
+    let mut over = Vec::new();
+    // the states of guesses are lent from memory that nobody was promised, which a server counts for itself
+    let lent = usize::MAX - group.seats().unwrap().lent();
+    let priced = priced + (lent * records::slot_bytes(places::HEADS / 4)) as u64;
+    eprintln!("{lent} slots of guesses");
+    for (rank, before) in group.ranks.iter().zip(before) {
+        let card = rank.work.card();
+        let taken = before - card.free_memory().unwrap();
+        let apart = taken as i64 - priced as i64;
+        let ordinal = card.info().ordinal;
+        eprintln!("card {ordinal}: {taken} bytes taken for {priced}, {apart:+}");
+        over.push(apart);
+    }
+    assert!(over.iter().all(|own| own.abs() <= 8 << 20), "{over:?}");
 }
 
 /// The share of a card reads rows of the whole matrices even when the prompt path has never opened.
@@ -386,9 +682,13 @@ fn a_wide_prompt_has_the_words_of_decode_rows_and_its_own_bits_in_any_cut() {
 #[test]
 #[ignore = "opens the first four cards and reads the whole MXFP4 model"]
 fn a_seat_goes_on_from_a_state_that_a_prompt_kept() {
+    a_seat_goes_on_from_a_state_that_a_prompt_kept_over(group);
+}
+
+fn a_seat_goes_on_from_a_state_that_a_prompt_kept_over(open: Open) {
     let (words, _) = text();
     let window = 32_768;
-    let mut group = group(4, 4, window);
+    let mut group = open(4, 4, window);
     let places = seats_of(4, 4, window);
     let ids: Vec<_> = words.iter().map(|&token| RowToken::Id(token)).collect();
     let ids: Vec<_> = ids.iter().copied().cycle().take(20_000).collect();
@@ -406,7 +706,9 @@ fn a_seat_goes_on_from_a_state_that_a_prompt_kept() {
         let own = &ids[..rows];
         group.keeps_at(0, None);
         let whole = read(&mut group, 0, &[own], None);
-        assert!(!group.has_kept(0, at) && !group.stands_in_a_prompt(0));
+        assert!(!group.has_kept(0, at));
+        // the last row of a wide prompt is a decode row, and where none is wide a decode row is a prompt's
+        assert_eq!(group.stands_in_a_prompt(0), group.wide.is_none());
         // the rows up to there, none of which is a decode row
         group.reset(1).unwrap();
         let chunk = SeatRows {
@@ -472,9 +774,13 @@ fn a_seat_goes_on_from_a_state_that_a_prompt_kept() {
 #[test]
 #[ignore = "opens the first four cards and reads the whole MXFP4 model"]
 fn a_seat_comes_back_from_host_memory_as_it_left() {
+    a_seat_comes_back_from_host_memory_as_it_left_over(group);
+}
+
+fn a_seat_comes_back_from_host_memory_as_it_left_over(open: Open) {
     let (words, _) = text();
     let window = 32_768;
-    let mut group = group(4, 4, window);
+    let mut group = open(4, 4, window);
     let places = seats_of(4, 4, window);
     let ids: Vec<_> = words.iter().map(|&token| RowToken::Id(token)).collect();
     let ids: Vec<_> = ids.iter().copied().cycle().take(17_000).collect();
@@ -619,10 +925,14 @@ fn a_wide_prompt_is_timed() {
 #[test]
 #[ignore = "opens the first four cards and reads the whole MXFP4 model"]
 fn long_prompts_of_one_call_have_the_bits_of_prompts_alone() {
+    long_prompts_of_one_call_have_the_bits_of_prompts_alone_over(group);
+}
+
+fn long_prompts_of_one_call_have_the_bits_of_prompts_alone_over(open: Open) {
     const LENGTHS: [usize; 5] = [5000, 5117, 4933, 4801, 5043];
     const BEGUN: usize = 1024;
     let (words, _) = text();
-    let mut group = group(4, LENGTHS.len(), 8192);
+    let mut group = open(4, LENGTHS.len(), 8192);
     let ids = words.iter().map(|&token| RowToken::Id(token));
     let ids: Vec<_> = ids.cycle().take(9000).collect();
     let prompt = |seat: usize| &ids[701 * seat..][..LENGTHS[seat]];
@@ -1875,9 +2185,13 @@ fn the_head_guesses_the_words_of_a_text() {
 #[test]
 #[ignore = "opens the first four cards and reads the whole MXFP4 model"]
 fn rows_that_choose_their_positions_have_the_same_bits_alone_and_together() {
+    rows_that_choose_their_positions_have_the_same_bits_alone_and_together_over(group);
+}
+
+fn rows_that_choose_their_positions_have_the_same_bits_alone_and_together_over(open: Open) {
     let (words, _) = text();
     let window = 12_288;
-    let mut group = group(4, 9, window);
+    let mut group = open(4, 9, window);
     let ids: Vec<_> = words
         .iter()
         .cycle()
@@ -2153,7 +2467,7 @@ fn the_inside_of_a_pass_is_written() {
             let kernel = if rows <= GROUP / 2 {
                 nano_chain_few(target, true).unwrap()
             } else {
-                nano_chain_timed(target).unwrap()
+                nano_chain_timed(target, RowForm::Codes).unwrap()
             };
             let chain = modules.load(&card, &kernel.descriptor, &kernel.image);
             rank.timed = Some((chain.unwrap(), card.alloc(count * TIMES).unwrap()));
@@ -2193,10 +2507,11 @@ fn time_stages(group: &mut NanoGroup, words: &[u32], seats: usize, length: usize
         for rank in group.ranks.iter_mut().filter(|_| timed == 1) {
             let card = Arc::clone(rank.work.card());
             let target = target_of(&card).unwrap();
-            let kernel = if all <= GROUP / 2 {
+            let form = rank.held.share.form();
+            let kernel = if form == RowForm::Codes && all <= GROUP / 2 {
                 nano_chain_few(target, true).unwrap()
             } else {
-                nano_chain_timed(target).unwrap()
+                nano_chain_timed(target, form).unwrap()
             };
             let chain = modules.load(&card, &kernel.descriptor, &kernel.image);
             rank.timed = Some((chain.unwrap(), card.alloc(count * TIMES).unwrap()));
@@ -2222,7 +2537,7 @@ fn time_stages(group: &mut NanoGroup, words: &[u32], seats: usize, length: usize
     let pass = &group.ranks[0].passes[&all];
     let jobs = pass.jobs();
     let (count, ends) = (pass.count, pass.ends.clone());
-    for rank in &mut group.ranks {
+    for (index, rank) in group.ranks.iter_mut().enumerate() {
         let (_, buffer) = rank.timed.take().unwrap();
         let mut times = vec![0; count * TIMES];
         buffer.read(&mut times).unwrap();
@@ -2234,6 +2549,7 @@ fn time_stages(group: &mut NanoGroup, words: &[u32], seats: usize, length: usize
             .collect();
         // by kind: how much the pass grew behind its stages, and its blocks' busy time
         let mut kinds = [[0_u64; 2]; 32];
+        let mut order = Vec::with_capacity(ends.len());
         let mut first = 0;
         // jobs that a pass leaves out have no times
         let begins = times.iter().map(|own| own[0]).filter(|&at| at > 0);
@@ -2243,6 +2559,8 @@ fn time_stages(group: &mut NanoGroup, words: &[u32], seats: usize, length: usize
             let last = times[first..end].iter().map(|own| own[2]).max();
             let last = last.unwrap_or(0);
             kinds[kind][0] += last.saturating_sub(ended);
+            let grew = last.saturating_sub(ended) / 1000;
+            order.push(format!("{kind}x{} {grew}", end - first));
             ended = ended.max(last);
             for own in &times[first..end] {
                 kinds[kind][1] += own[2].saturating_sub(own[1]);
@@ -2253,6 +2571,10 @@ fn time_stages(group: &mut NanoGroup, words: &[u32], seats: usize, length: usize
         let kinds = kinds
             .map(|(kind, own)| format!("{kind}: {} us, busy {} us", own[0] / 1000, own[1] / 1000));
         eprintln!("  {}", kinds.collect::<Vec<_>>().join("; "));
+        // the stages of the first card in their order, by kind and jobs
+        if index == 0 {
+            eprintln!("  {}", order.join(", "));
+        }
     }
 }
 
@@ -2260,13 +2582,21 @@ fn time_stages(group: &mut NanoGroup, words: &[u32], seats: usize, length: usize
 #[test]
 #[ignore = "opens the first four cards and reads the whole MXFP4 model"]
 fn a_pass_behind_a_long_text_is_timed_by_its_stages() {
+    a_pass_behind_a_long_text_is_timed_by_its_stages_over(group, &[1024, 7168, 28_672], &[1, 3]);
+}
+
+fn a_pass_behind_a_long_text_is_timed_by_its_stages_over(
+    open: Open,
+    lengths: &[usize],
+    runs: &[usize],
+) {
     let (words, _) = text();
-    let mut group = group(4, 1, 32_768);
+    let mut group = open(4, 1, 32_768);
     let ids: Vec<_> = words.iter().map(|&token| RowToken::Id(token)).collect();
-    for length in [1024, 7168, 28_672] {
+    for &length in lengths {
         let prompt: Vec<_> = ids.iter().copied().cycle().take(length).collect();
         read(&mut group, 0, &[&prompt], None);
-        for rows in [1, 3] {
+        for &rows in runs {
             time_stages(&mut group, &words, 1, length, rows);
         }
     }
@@ -2299,14 +2629,19 @@ fn a_pass_of_many_seats_is_timed_by_its_stages() {
 #[test]
 #[ignore = "opens card 0"]
 fn a_card_builds_the_programs_of_a_group() {
-    use crate::emitter::kernels::nano_chain::nano_chain_arrange;
+    use crate::emitter::kernels::nano_chain::{
+        nano_chain_arrange, nano_chain_arrange_bf16, nano_chain_numbers,
+    };
     let card = Driver::load().unwrap().open(0).unwrap();
     let target = target_of(&card).unwrap();
     let modules = ModuleMap::new();
     let kernels = [
         nano_chain(target).unwrap(),
         nano_chain_few(target, false).unwrap(),
-        nano_chain_arrange(target).unwrap(),
+        nano_chain_arrange(target, RowForm::Codes).unwrap(),
+        nano_chain_numbers(target).unwrap(),
+        nano_chain_arrange(target, RowForm::Numbers).unwrap(),
+        nano_chain_arrange_bf16(target).unwrap(),
     ];
     for kernel in &kernels {
         let text = std::env::temp_dir().join(format!("{}.ptx", kernel.descriptor.name));
@@ -2323,10 +2658,14 @@ fn a_card_builds_the_programs_of_a_group() {
 #[test]
 #[ignore = "opens the first four cards and reads the whole MXFP4 model"]
 fn rounds_behind_one_another_have_the_picks_of_rounds_alone() {
+    rounds_behind_one_another_have_the_picks_of_rounds_alone_over(group);
+}
+
+fn rounds_behind_one_another_have_the_picks_of_rounds_alone_over(open: Open) {
     const SEATS: usize = 40;
     const TURNS: usize = 12;
     let (words, _) = text();
-    let mut group = group(4, SEATS, 4 * block_positions(4));
+    let mut group = open(4, SEATS, 4 * block_positions(4));
     assert!(group.chains(), "the cards wait for no word of the host");
     let begins = |group: &mut NanoGroup| {
         for seat in 0..SEATS {

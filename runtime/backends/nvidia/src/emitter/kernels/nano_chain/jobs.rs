@@ -1,10 +1,10 @@
 // =============================================================================
 // File: jobs.rs
 // Description: The jobs of a Nano chain as its table has them.
-// Example: let job = Job::product(true, &product).behind(0, counter, 96).counts(done);
+// Example: let job = Job::product(TileKind::Fp4, &product).behind(0, counter, 96).counts(done);
 // =============================================================================
 
-use super::{JOB, Op, field};
+use super::{JOB, Op, TileKind, field};
 
 /// One line of a chain's table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -49,7 +49,7 @@ pub enum Leaves {
         counter: usize,
         jobs: usize,
     },
-    /// One row's codes, activated, and their scale.
+    /// One row, activated, in the form of the pass's rows, and the scale of its codes.
     Codes { to: u64, scale: u64 },
     /// As [`Self::Rows`], and the best word of each warp's sixteen, `each` bytes from row to row. `first` is the job's first word.
     Best {
@@ -228,7 +228,7 @@ impl Job {
     }
 
     #[must_use]
-    pub fn product(fp4: bool, p: &Product) -> Self {
+    pub(crate) fn product(kind: TileKind, p: &Product) -> Self {
         use super::leave;
         let (mode, to, step, second, first, each) = match p.leaves {
             Leaves::Rows { to, step } => (leave::ROWS, to, step, 0, 0, 0),
@@ -255,9 +255,8 @@ impl Job {
                 first,
             } => (leave::BEST, to, step, best, first, each),
         };
-        let op = if fp4 { Op::ProductFp4 } else { Op::ProductQ8 };
         Self::new(
-            op,
+            kind.op(),
             &[p.weights, p.codes, p.scales, to, p.pick, second],
             &[
                 p.unit,

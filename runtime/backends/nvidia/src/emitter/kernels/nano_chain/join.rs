@@ -68,26 +68,15 @@ pub(super) fn join(k: &mut KernelBuilder, at: &Frame) -> Result<(), EmitError> {
     put!(k, "add.rn.f32 {energy}, {energy}, 0f{:08X};", bits(1e-5));
     put!(k, "sqrt.rn.f32 {energy}, {energy};");
     put!(k, "div.rn.f32 {energy}, 0f3f800000, {energy};");
-    let to = place(k, codes, at.warp, TILE_CODES);
-    let to = cell(k, to, at.lane);
-    let scale_at = place(k, scales, at.warp, TILE_SCALES);
+    let to = place(k, codes, at.warp, at.form.tile());
+    let to = cell(k, at, to, at.lane);
+    let scale_at = place(k, scales, at.warp, at.form.scales());
     for (t, (value, gain)) in values.into_iter().zip(gains).enumerate() {
         put!(k, "mul.rn.f32 {value}, {value}, {energy};");
         put!(k, "mul.rn.f32 {value}, {value}, {gain};");
-        let most = k.reg(RegClass::F32);
-        put!(k, "abs.f32 {most}, {value};");
-        warp_most(k, most);
-        let rounding = Rounding::of(k, most);
-        let two = rounding.codes(k, value);
-        let own = k.reg(RegClass::B64);
-        put!(k, "add.u64 {own}, {to}, {};", 2 * TILE_CODES * t);
-        store_codes(k, "", two, own);
-        put!(
-            k,
-            "@{leads} st.global.f32 [{scale_at}+{}], {};",
-            2 * TILE_SCALES * t,
-            rounding.scale
-        );
+        let leaving = Leaving::of(k, at, value);
+        leaving.value(k, "", value, to, Some(2 * at.form.tile() * t));
+        leaving.scale(k, leads, scale_at, Some(2 * at.form.scales() * t));
     }
     Ok(())
 }

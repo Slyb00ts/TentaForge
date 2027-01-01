@@ -1,14 +1,14 @@
 // =============================================================================
 // File: places.rs
 // Description: Where a card of a Nano tensor group keeps its share of the model and the work of a pass.
-// Example: let work = Work::new(ranks)?; let place = base + work.streams as u64;
+// Example: let work = Work::new(form, ranks, window, prompt)?; let place = base + work.streams as u64;
 // =============================================================================
 
 use crate::emitter::kernels::nano_chain::jobs::Steps;
 use crate::emitter::kernels::nano_chain::{
     ANSWER, CACHE_ROW, CHOICE, CHUNK, CUTS, FLAG, GROUP, HEAD, LAYER_BLOCK, LINE, MOST_ROWS,
-    PICK_ROW, PICKS, READ, RECORD, ROW, RUN, ReadPlaces, SEEN, SLICES, STREAMS, TILE, TILE_CODES,
-    TILE_FP4, TILE_Q8, TILE_SCALES,
+    PICK_ROW, PICKS, READ, RECORD, ROW, RUN, ReadPlaces, RowForm, SEEN, SLICES, STREAMS, TILE,
+    TileKind,
 };
 use crate::engine::EngineError;
 use std::ops::Range;
@@ -52,20 +52,20 @@ pub(super) struct Matrix {
     pub at: u64,
     pub rows: usize,
     pub tiles: usize,
-    pub fp4: bool,
+    pub kind: TileKind,
     /// The bytes from the tiles of 16 rows to the next ones.
     pub unit: usize,
 }
 
 impl Matrix {
     /// A whole matrix at an address.
-    pub const fn new(at: u64, [rows, tiles]: [usize; 2], fp4: bool) -> Self {
+    pub const fn new(at: u64, [rows, tiles]: [usize; 2], kind: TileKind) -> Self {
         Self {
             at,
             rows,
             tiles,
-            fp4,
-            unit: tiles * if fp4 { TILE_FP4 } else { TILE_Q8 },
+            kind,
+            unit: tiles * kind.bytes(),
         }
     }
 
@@ -82,7 +82,7 @@ impl Matrix {
 
     /// The bytes of a tile.
     pub const fn tile(&self) -> usize {
-        if self.fp4 { TILE_FP4 } else { TILE_Q8 }
+        self.kind.bytes()
     }
 
     #[cfg(test)]
@@ -100,9 +100,10 @@ impl Matrix {
     }
 }
 
-/// Codes of the rows of a pass with their scales, by group of rows.
+/// The rows of a pass in their form for the products, by group of rows, and behind them the scales of codes.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Codes {
+    pub form: RowForm,
     pub at: usize,
     pub tiles: usize,
 }
@@ -110,22 +111,22 @@ pub(super) struct Codes {
 impl Codes {
     const GROUPS: usize = MOST_ROWS / GROUP;
 
-    const fn bytes(tiles: usize) -> usize {
-        Self::GROUPS * tiles * (TILE_CODES + TILE_SCALES)
+    const fn bytes(form: RowForm, tiles: usize) -> usize {
+        Self::GROUPS * tiles * (form.tile() + form.scales())
     }
 
     pub const fn steps(&self) -> Steps {
         Steps {
-            codes: self.tiles * TILE_CODES,
-            scales: self.tiles * TILE_SCALES,
+            codes: self.tiles * self.form.tile(),
+            scales: self.tiles * self.form.scales(),
         }
     }
 
     /// Where the codes of a tile and their scales lie, those of the first row of the first group.
     pub const fn tile(&self, tile: usize) -> [usize; 2] {
         [
-            self.at + tile * TILE_CODES,
-            self.at + Self::GROUPS * self.tiles * TILE_CODES + tile * TILE_SCALES,
+            self.at + tile * self.form.tile(),
+            self.at + Self::GROUPS * self.tiles * self.form.tile() + tile * self.form.scales(),
         ]
     }
 
@@ -134,7 +135,7 @@ impl Codes {
         let [codes, scales] = self.tile(tile);
         let steps = self.steps();
         [
-            codes + row / GROUP * steps.codes + row % GROUP * TILE_CODES / GROUP,
+            codes + row / GROUP * steps.codes + row % GROUP * self.form.cell(),
             scales + row / GROUP * steps.scales + row % GROUP * 4,
         ]
     }
@@ -209,6 +210,8 @@ pub(crate) const SCORE_ROOM: usize = 64 << 20;
 /// everybody who reads it, by way of the exchange between them.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Work {
+    /// How the rows lie for the products.
+    pub form: RowForm,
     /// What the host writes before a pass.
     pub header: usize,
     pub embeddings: usize,
@@ -270,7 +273,12 @@ pub(super) const HEADER: usize = MOST_ROWS * (RUN + ROW);
 impl Work {
     /// The work of passes whose seats have at most `window` positions, with that of a prompt's attention: what it has for itself, and
     /// its room for scores.
-    pub fn new(ranks: usize, window: usize, prompt: [usize; 2]) -> Result<Self, EngineError> {
+    pub fn new(
+        form: RowForm,
+        ranks: usize,
+        window: usize,
+        prompt: [usize; 2],
+    ) -> Result<Self, EngineError> {
         if ranks == 0 || !SUM_PARTS.is_multiple_of(ranks) {
             return Err("a Nano group has one, two or four ranks".into());
         }
@@ -281,7 +289,8 @@ impl Work {
             at
         };
         let codes = |take: &mut dyn FnMut(usize) -> usize, tiles: usize| Codes {
-            at: take(Codes::bytes(tiles)),
+            form,
+            at: take(Codes::bytes(form, tiles)),
             tiles,
         };
         let parts = SUM_PARTS / ranks;
@@ -298,6 +307,7 @@ impl Work {
             slot
         };
         Ok(Self {
+            form,
             header: take(HEADER),
             embeddings: take(row(WIDTH)),
             lost: take(4),
@@ -305,7 +315,7 @@ impl Work {
             counters: take(4 * COUNTERS),
             peers: take(8 * SUM_PARTS),
             streams: take(MOST_ROWS * STREAMS),
-            reads: take(2 * ReadPlaces::BYTES),
+            reads: take(2 * ReadPlaces::of(form).bytes),
             mixer: take(PIECES * row(most)),
             pair: take(PIECES * row(DENSE / ranks)),
             down: take(PIECES * row(LATENT)),
@@ -316,7 +326,7 @@ impl Work {
             up: take(row(WIDTH)),
             scores: take(row(EXPERTS)),
             picks: take(MOST_ROWS * PICK_ROW),
-            units: std::array::from_fn(|_| take(Codes::bytes(unit_tiles))),
+            units: std::array::from_fn(|_| take(Codes::bytes(form, unit_tiles))),
             unit_tiles,
             answers: take(parts * PICKS * row(LATENT)),
             records: take(MOST_ROWS * QUERY_HEADS * (SLICES / ranks) * RUNS * RECORD),
@@ -380,6 +390,7 @@ impl Work {
 
     pub const fn units(&self, pick: usize) -> Codes {
         Codes {
+            form: self.form,
             at: self.units[pick],
             tiles: self.unit_tiles,
         }
@@ -469,6 +480,16 @@ pub(super) struct Share {
     /// The constants of the turn that begins a pass.
     pub first: u64,
     pub output: Matrix,
+}
+
+impl Share {
+    /// The form that the rows have for the matrices, by the output's. A load lays no matrix that this form does not meet.
+    pub const fn form(&self) -> RowForm {
+        match self.output.kind {
+            TileKind::Q8 | TileKind::Fp4 => RowForm::Codes,
+            TileKind::Bf16 => RowForm::Numbers,
+        }
+    }
 }
 
 /// What stands in front of the prediction head's layer: the gains of the embedding and of the readout, and the matrix that takes

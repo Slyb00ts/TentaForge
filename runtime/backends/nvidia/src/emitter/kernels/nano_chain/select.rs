@@ -252,9 +252,9 @@ pub(super) fn ask(k: &mut KernelBuilder, at: &Frame) -> Result<(), EmitError> {
     put!(k, "div.rn.f32 {spread}, 0f3f800000, {spread};");
 
     let own = place(k, constants, at.thread, 4);
-    let to = place(k, codes, at.warp, TILE_CODES);
-    let to = cell(k, to, at.lane);
-    let scale_at = place(k, scales, at.warp, TILE_SCALES);
+    let to = place(k, codes, at.warp, at.form.tile());
+    let to = cell(k, at, to, at.lane);
+    let scale_at = place(k, scales, at.warp, at.form.scales());
     let weights: [Reg; QUERIES] = regs(k, RegClass::F32);
     for weight in weights {
         put!(k, "mov.f32 {weight}, 0f00000000;");
@@ -277,20 +277,9 @@ pub(super) fn ask(k: &mut KernelBuilder, at: &Frame) -> Result<(), EmitError> {
             put!(k, "sub.rn.f32 {value}, {value}, {mean};");
             put!(k, "mul.rn.f32 {value}, {value}, {spread};");
             put!(k, "fma.rn.f32 {value}, {value}, {gain}, {bias};");
-            let most = k.reg(RegClass::F32);
-            put!(k, "abs.f32 {most}, {value};");
-            warp_most(k, most);
-            let rounding = Rounding::of(k, most);
-            let two = rounding.codes(k, value);
-            let own = k.reg(RegClass::B64);
-            put!(k, "add.u64 {own}, {to}, {};", 2 * TILE_CODES * (first + t));
-            store_codes(k, "", two, own);
-            put!(
-                k,
-                "@{leads} st.global.f32 [{scale_at}+{}], {};",
-                2 * TILE_SCALES * (first + t),
-                rounding.scale
-            );
+            let leaving = Leaving::of(k, at, value);
+            leaving.value(k, "", value, to, Some(2 * at.form.tile() * (first + t)));
+            leaving.scale(k, leads, scale_at, Some(2 * at.form.scales() * (first + t)));
         }
     }
     for weight in weights {

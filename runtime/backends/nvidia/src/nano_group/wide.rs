@@ -34,11 +34,12 @@ use super::error;
 use super::gather::{self, Gather, LayerRoom, PassSeat, Prefix, Rooms};
 use super::head::GroupHead;
 use super::load::Embeddings;
-use super::places::{LATENT, Layer, Mixer, WIDTH, record_bytes};
+use super::places::{LATENT, Layer, Matrix, Mixer, WIDTH, record_bytes};
 use crate::driver::{
     Arg, Card, DeviceBuffer, DriverError, Event, LoadedKernel, ModuleMap, PinnedBuffer, Stream,
     StreamKind,
 };
+use crate::emitter::kernels::nano_chain::TileKind;
 use crate::emitter::kernels::nemochonk::block::heads::{
     ANSWER, CONSTANTS, PAST, PLANE_ROW, RATES, RECORD, nano_history_heads, nano_history_heads_grid,
     nano_recurrence_heads, nano_recurrence_heads_grid,
@@ -189,9 +190,10 @@ pub(super) struct WideExperts {
 impl WideLayer {
     /// What the wide pass reads of a card's share of a layer: none where the experts are no tiles of `MXFP4`.
     pub fn of(layer: &Layer) -> Option<Self> {
+        let of_fp4 = |own: &Matrix| own.kind == TileKind::Fp4;
         let experts = match layer.feed.as_ref().and_then(|feed| feed.routed.as_ref()) {
             None => None,
-            Some(own) if own.units.fp4 && own.answers.iter().all(|part| part.fp4) => {
+            Some(own) if [&own.units].into_iter().chain(&own.answers).all(of_fp4) => {
                 Some(WideExperts {
                     units: own.units.at,
                     answers: own.answers.iter().map(|part| part.at).collect(),

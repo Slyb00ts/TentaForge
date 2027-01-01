@@ -1004,7 +1004,7 @@ impl CudaNanoLoad {
         target: Option<(u32, u32)>,
     ) -> Result<Vec<Role>, String> {
         if self.group.is_some() {
-            resolve_group_plan(plan)
+            resolve_group_plan(manifest, plan)
         } else {
             let answers = resolve_plan(plan, target)?;
             within_the_file(
@@ -1025,9 +1025,7 @@ impl CudaNanoLoad {
         cards: Vec<Arc<Card>>,
     ) -> NvidiaResult<()> {
         if !GroupLoad::takes(manifest) {
-            return Err(unanswered(
-                "a tensor group multiplies Q8_0 matrices and MXFP4 experts, and this file has others",
-            ));
+            return Err(unanswered(group::NO_FORM));
         }
         self.group = Some(cards);
         Ok(())
