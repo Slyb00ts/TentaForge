@@ -31,6 +31,8 @@ use super::router::regs;
 use super::*;
 use crate::emitter::kernels::nano_prefill::activated;
 
+#[cfg(test)]
+pub(crate) mod columns;
 pub mod experts;
 
 /// Weight rows and tokens of a block, and columns that it holds of them at a time.
@@ -91,6 +93,9 @@ pub(crate) enum Lift {
     /// tests alone.
     #[cfg(test)]
     None,
+    /// The sums keep both lifts, and the rows of the operands lie at strides of their own: a quarter of a matrix ([`columns`]).
+    #[cfg(test)]
+    Kept,
     Exponents,
 }
 
@@ -255,13 +260,19 @@ pub fn nano_bf16_product(
     stored: Stored,
     lift: Lift,
 ) -> Result<PtxKernel, EmitError> {
-    let name = match (stored, lift) {
+    let (name, divided) = match (stored, lift) {
         #[cfg(test)]
-        (Stored::Sums, Lift::None) => "nano_bf16_product",
+        (Stored::Sums, Lift::None) => ("nano_bf16_product", false),
         #[cfg(test)]
-        (Stored::Activated, Lift::None) => "nano_bf16_product_up",
-        (Stored::Sums, Lift::Exponents) => "nano_bf16_product_lifted",
-        (Stored::Activated, Lift::Exponents) => "nano_bf16_product_lifted_up",
+        (Stored::Activated, Lift::None) => ("nano_bf16_product_up", false),
+        #[cfg(test)]
+        (Stored::Sums, Lift::Kept) => ("nano_bf16_quarter", true),
+        #[cfg(test)]
+        (Stored::Activated, Lift::Kept) => {
+            return Err(EmitError::BadOperand("a lifted sum under the function"));
+        }
+        (Stored::Sums, Lift::Exponents) => ("nano_bf16_product_lifted", false),
+        (Stored::Activated, Lift::Exponents) => ("nano_bf16_product_lifted_up", false),
     };
     let mut k = KernelBuilder::new(target, name)?;
     k.exact_block([32, 4, 1])?;
@@ -270,6 +281,10 @@ pub fn nano_bf16_product(
         k.param(name, ArgKind::Ptr)?;
     }
     for name in ["rows", "columns", "tokens", "part"] {
+        k.param(name, ArgKind::U32)?;
+    }
+    let strides = ["weight_stride", "input_stride"];
+    for name in strides.iter().filter(|_| divided) {
         k.param(name, ArgKind::U32)?;
     }
     let [weights, input, out] = ["weights", "input", "out"].map(|name| k.ld_param(name));
@@ -307,13 +322,21 @@ pub fn nano_bf16_product(
     k.line(format!("mad.lo.u32 {to}, {tmp}, 16, {to};"));
     k.line(format!("sub.u32 {last}, {tokens}, 1;"));
     k.line(format!("mul.wide.u32 {pitch}, {columns}, 2;"));
+    let mut pitches = [pitch; 2];
+    if divided {
+        for (pitch, name) in pitches.iter_mut().zip(strides) {
+            let stride = k.ld_param(name)?;
+            *pitch = k.reg(RegClass::B64);
+            k.line(format!("mul.wide.u32 {pitch}, {stride}, 2;"));
+        }
+    }
     let mut pieces = Vec::new();
     for i in 0..(ROWS_A_BLOCK + TOKENS_A_BLOCK) / 16 {
         let from = k.reg(RegClass::B64);
         let token_line = i.checked_sub(ROWS_A_BLOCK / 16);
-        let (base, first, own) = match token_line {
-            None => (weights, row, i),
-            Some(own) => (input, token, own),
+        let (base, first, own, pitch) = match token_line {
+            None => (weights, row, i, pitches[0]),
+            Some(own) => (input, token, own, pitches[1]),
         };
         k.line(format!("add.u32 {tmp}, {first}, {line};"));
         k.line(format!("add.u32 {tmp}, {tmp}, {};", 16 * own));
@@ -373,7 +396,7 @@ pub fn nano_bf16_product(
         k.line(format!("mov.b32 {total}, 0f80000000;"));
     }
     // two BF16 values: 2^24, 2^7 and the zero whose addition changes nothing
-    let lifts = (lift == Lift::Exponents).then(|| {
+    let lifts = (divided || lift == Lift::Exponents).then(|| {
         [0x4b80_4b80_u32, 0x4300_4300, 0x8000_8000].map(|bits| {
             let word = k.reg(RegClass::B32);
             k.line(format!("mov.b32 {word}, 0x{bits:08x};"));

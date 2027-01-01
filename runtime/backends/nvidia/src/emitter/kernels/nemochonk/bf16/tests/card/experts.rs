@@ -19,6 +19,12 @@ const BLOCK: usize = 32;
 const DIGITS: [f64; 8] = [0., 0.5, 1., 1.5, 2., 3., 4., 6.];
 const LEAST: f64 = f64::from_bits(0x36a0_0000_0000_0000);
 
+/// Which of sixteen columns lies at each place of an instruction, in the digits and in the rows alike: the definition of the decision for
+/// every target and layout, written down here and not read from the program. An `sm_86` takes the first eight places before the others.
+const PLACES: [usize; 16] = [0, 1, 4, 5, 8, 9, 12, 13, 2, 3, 6, 7, 10, 11, 14, 15];
+/// The order of the file, which the dense product has.
+const FILE: [usize; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+
 /// A tensor of the release: its file, where it starts and its bytes.
 type Place = (usize, u64, usize);
 
@@ -208,8 +214,16 @@ impl Cards {
     }
 
     /// The definition for the matrix rows `picked` and every row of `input`. The sums of every block come from the product of the
-    /// dense matrices, another program of the unit, over a matrix that has one block a row. The host scales and adds them.
-    fn defined(&self, made: &Made, matrix: usize, picked: &[usize], input: &[u16]) -> Vec<f32> {
+    /// dense matrices, another program of the unit, over a matrix that has one block a row. That program has the order of the file, so the
+    /// host lays the digits and the rows by `places`. The host scales and adds the sums.
+    fn defined(
+        &self,
+        made: &Made,
+        matrix: usize,
+        picked: &[usize],
+        input: &[u16],
+        places: &[usize; 16],
+    ) -> Vec<f32> {
         let columns = made.expert.shape()[1] as usize;
         let blocks = columns / BLOCK;
         let rows = (picked.len() * blocks).next_multiple_of(64);
@@ -218,14 +232,17 @@ impl Cards {
             let (digits, _) = made.row(matrix, row);
             for (b, block) in digits.chunks(BLOCK).enumerate() {
                 let to = &mut alone[(i * blocks + b) * columns + b * BLOCK..][..BLOCK];
-                for (to, code) in to.iter_mut().zip(block) {
-                    *to = f32_to_bf16_bits(digit(*code) as f32);
+                for (i, to) in to.iter_mut().enumerate() {
+                    *to = f32_to_bf16_bits(digit(block[i / 16 * 16 + places[i % 16]]) as f32);
                 }
             }
         }
         let share = super::super::matrix([rows as u32, columns as u32]);
         let bank = self.bench.given(&halves(&alone));
-        let given = self.bench.given(&halves(input));
+        let laid: Vec<u16> = (0..input.len())
+            .map(|i| input[i / 16 * 16 + places[i % 16]])
+            .collect();
+        let given = self.bench.given(&halves(&laid));
         let tokens = input.len() / columns;
         let sums = floats(&self.bench.product(1, share, (&bank, 0), &given, tokens));
         let mut all = Vec::new();
@@ -266,12 +283,15 @@ fn needed(found: f32, weights: &[f64], row: &[u16]) -> f64 {
     (f64::from(found) - sum).abs() / (size * 2f64.powi(-24) + LEAST)
 }
 
-/// Every sum is that of the definition to the bit, under every scale of the domain and over rows of every kind. What the up product
-/// stores is the model's function of it.
+/// Every sum is that of the definition to the bit, under every scale of the domain and over rows of every kind, and both layouts of a down
+/// bank have the same bits. What the up product stores is the model's function of it.
+///
+/// **Mutations caught on `sm_86`:** the two eights of an instruction changed for each other in digits and rows together, and in the rows alone.
 #[test]
 #[ignore = "opens card 0"]
 fn experts_hold_their_definition() {
     let cards = Cards::new();
+    let mut down: Vec<Vec<u32>> = Vec::new();
     for (form, &(expert, lay)) in FORMS.iter().enumerate() {
         let rows = expert.shape()[0] as usize;
         for scales in [[61, 126], [0, usize::from(expert.most_scale())]] {
@@ -283,28 +303,28 @@ fn experts_hold_their_definition() {
             let given = cards.bench.given(&halves(&input));
             let jobs: Vec<_> = (0..tokens).map(|token| (1, token)).collect();
             let picked: Vec<usize> = (0..rows).step_by(37).collect();
-            let want = cards.defined(&made, 1, &picked, &input);
+            let [want, file] =
+                [PLACES, FILE].map(|places| cards.defined(&made, 1, &picked, &input, &places));
             let sums = floats(&cards.lines((form, true), &bank, &given, &jobs));
             assert!(sums.iter().all(|sum| sum.is_finite()));
             let of = |i: usize| i / picked.len() * rows + picked[i % picked.len()];
-            let other = want
-                .iter()
-                .enumerate()
-                .filter(|&(i, want)| sums[of(i)].to_bits() != want.to_bits())
-                .count();
+            let other = [&want, &file].map(|want| {
+                let all = want.iter().enumerate();
+                all.filter(|&(i, want)| sums[of(i)].to_bits() != want.to_bits())
+                    .count()
+            });
             println!(
-                "{expert:?} {lay:?} scales {scales:?}: {other} of {} sums other",
-                want.len()
+                "{expert:?} {lay:?} scales {scales:?}: {} of {} sums other, {} in the order of the file",
+                other[0],
+                want.len(),
+                other[1]
             );
-            assert_eq!(other, 0);
+            assert_eq!(other[0], 0);
             let stored = cards.lines((form, false), &bank, &given, &jobs);
             if expert == Expert::Down {
-                assert!(
-                    floats(&stored)
-                        .iter()
-                        .zip(&sums)
-                        .all(|(a, b)| a.to_bits() == b.to_bits())
-                );
+                let bits: Vec<u32> = sums.iter().map(|sum| sum.to_bits()).collect();
+                assert!(words(&stored) == bits);
+                down.push(bits);
                 continue;
             }
             let (coded, rest) = stored.as_chunks::<2>();
@@ -317,6 +337,51 @@ fn experts_hold_their_definition() {
                     (code - want).abs() <= want * 1.01 / 256. + 1e-37,
                     "{code:e} for {want:e}"
                 );
+            }
+        }
+    }
+    // the same experts and rows in both layouts, every sum of them
+    let [rows, more, columns, others] = &down[..] else {
+        panic!("two layouts under two ranges of scales")
+    };
+    assert!(rows == columns && more == others);
+}
+
+/// Two examples of three products: a one, a minus one and `2^-30`. An `sm_86` adds eight places at a time, and the small product is lost
+/// beside a one. In the first example the order of the definition loses it, and that of the file cancels the ones before it comes. In
+/// the second the definition keeps it, and the file loses it. Neither the order of the file nor one with the two eights changed passes
+/// both. A unit that takes all sixteen at once may give every order the same.
+///
+/// **Mutations caught on `sm_86`:** the two eights of an instruction changed for each other in digits and rows together, and in the rows alone.
+#[test]
+#[ignore = "opens card 0"]
+fn the_places_of_an_instruction_are_told_apart() {
+    const SMALL: f32 = f32::from_bits(0x3080_0000);
+    // the columns of the three, then the sum by the definition and by the order of the file
+    const EXAMPLES: [([usize; 3], [f32; 2]); 2] =
+        [([0, 2, 8], [0., SMALL]), ([0, 1, 2], [SMALL, 0.])];
+    let cards = Cards::new();
+    for expert in [Expert::Up, Expert::Down] {
+        let columns = expert.shape()[1] as usize;
+        for (places, sums) in EXAMPLES {
+            let mut made = Made::blank(expert, 1, 127);
+            let (digits, _) = made.row_mut(0);
+            let mut input = vec![0_u16; columns];
+            // the codes of one and of minus one
+            for (column, (code, x)) in places.into_iter().zip([(2, 1.), (10, 1.), (2, SMALL)]) {
+                digits[column] = code;
+                input[column] = f32_to_bf16_bits(x);
+            }
+            // both layouts of a down bank
+            let found = cards.sums(&made, &input)[0];
+            let [want, file] =
+                [PLACES, FILE].map(|order| cards.defined(&made, 0, &[0], &input, &order)[0]);
+            println!(
+                "{expert:?}, columns {places:?}: {found:e}, defined {want:e}, in the order of the file {file:e}"
+            );
+            assert_eq!(found.to_bits(), want.to_bits());
+            if cards.bench.target == Target::Sm86 {
+                assert_eq!([want, file], sums);
             }
         }
     }

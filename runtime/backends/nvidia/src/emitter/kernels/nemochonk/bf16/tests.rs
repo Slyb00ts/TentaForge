@@ -170,6 +170,37 @@ fn a_stage_is_multiplied_while_the_next_one_fills() {
     }
 }
 
+/// The bounds of the decisions if a unit adds the places of an instruction in two steps of eight, as an `sm_86` was found to. Each step
+/// then cuts its eight terms and its result by at most the last place of the largest magnitude, two units each. That is 36 an instruction for
+/// the 34 of a unit that takes sixteen at once. Every width that a launch takes holds with one slice, which is the least a bound has.
+#[test]
+fn two_steps_of_eight_keep_every_bound() {
+    const STEPS: u32 = 2 * 2 * (8 + 1);
+    let needs = |units: u32| f64::from(units) / (1. - f64::from(units) * 2f64.powi(-24));
+    let mut closest = (0, f64::INFINITY);
+    for columns in (NARROWEST..=WIDEST).step_by(2 * STAGE as usize) {
+        let [.., part] = nano_bf16_words(matrix([64, columns]), 1).unwrap();
+        let own = needs(STEPS * part / 16 + columns / part);
+        let room = f64::from(2 * columns / 16 + 1) / own;
+        assert!(room >= 1., "{columns} columns need {own}");
+        if room < closest.1 {
+            closest = (columns, room);
+        }
+    }
+    assert_eq!(closest.0, 768);
+    assert!((needs(96) - 96.000_55).abs() < 1e-5);
+    for (columns, whole, quarters) in [(1536, 168, 153), (4096, 320, 299), (12_288, 384, 315)] {
+        let [.., part] = nano_bf16_words(matrix([64, columns]), 1).unwrap();
+        assert_eq!(STEPS * part / 16 + columns / part, whole);
+        assert_eq!(STEPS * part / 16 + columns / 4 / part + 3, quarters);
+    }
+    // two instructions of a block and one rounding behind each block
+    for (columns, units) in [(768, 96), (4096, 200)] {
+        assert_eq!(2 * STEPS + columns / 32, units);
+        assert!(needs(units) <= f64::from(2 * columns / 16 + 1));
+    }
+}
+
 /// Several lanes and blocks may find a bad value of the same row at once: the word is set by an atomic alone.
 #[test]
 fn a_bad_value_is_told_by_an_atomic_alone() {
@@ -200,6 +231,7 @@ fn a_weight_of_the_domain_is_below_its_limit() {
     assert!(!bf16_weights_fit(&[0]));
 }
 
+mod columns;
 mod experts;
 
 /// Hardware runs. Every other GPU process of the card must be stopped first.

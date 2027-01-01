@@ -13,7 +13,9 @@ use std::io::{Read as _, Seek as _, SeekFrom};
 use std::sync::Arc;
 use std::time::Instant;
 
+mod columns;
 mod experts;
+mod times;
 
 const KINDS: [(Stored, Lift); 4] = [
     (Stored::Sums, Lift::None),
