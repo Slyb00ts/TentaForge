@@ -1,13 +1,12 @@
 // =============================================================================
 // File: nano_draft.metal
-// Description: What stands between two passes of NemoChonk Nano's prediction head on the device: the best token of a readout,
-//              found among the candidates a coarse copy of the output matrix names, and the head's next row of that token.
+// Description: Selects a verified draft's proposal from sidecar candidates or the full BF16 vocabulary
+//              and builds the Nano prediction head's next row.
 // Example: compiled behind nano_tiles.metal by NanoPicks::compile in nano/on_device/picks.rs.
 // =============================================================================
 
-// A draft is proposed, never answered: the target verifies it. So its token may be the best of the candidates and not of
-// the vocabulary, and no sum here has an order another backend must hold. The coarse copy and the rule of the candidates are
-// tenta_quant::coarse_rows.
+// The target verifies every proposed token. The sidecar uses candidates from
+// tenta_quant::coarse_rows. The embedded head reads all BF16 vocabulary rows.
 
 // Field for field the words NanoPicks lays out.
 struct NanoPick {
@@ -139,6 +138,111 @@ kernel void nano_pick_fine(device const uchar *matrix [[buffer(0)]],
 // The loops over columns and candidates state how many loads a lane has under way: one that waits for each took 106 us for a
 // readout's products and 36 for its sureness, where these take 31 and 6 (M5 Max, 2026-12-27, diagnostic).
 
+// The embedded head reads the target's complete BF16 vocabulary. Reduce contiguous groups of
+// 32 tokens, preserving each winner and the softmax mass scaled to its local maximum.
+// An empty group has order zero and contributes no mass to a later reduction.
+struct NanoWinner {
+    uint order;
+    uint token;
+    float maximum;
+    float mass;
+};
+
+inline uint nano_pick_order(float score) {
+    // A tie between opposite signs of zero is settled by token index.
+    const uint bits = score == 0.0f ? 0u : as_type<uint>(score);
+    return (bits & 0x80000000u) != 0 ? ~bits : bits | 0x80000000u;
+}
+
+inline float nano_pick_value(uint order) {
+    return order == 0 ? -INFINITY : as_type<float>((order & 0x80000000u) != 0 ? order & 0x7fffffffu : ~order);
+}
+
+inline NanoWinner nano_pick_union(NanoWinner item) {
+    const uint order = simd_max(item.order);
+    const uint token = simd_min(item.order == order ? item.token : 0xffffffffu);
+    const float top = nano_pick_value(order);
+    const float part = item.order ? item.mass * exp(item.maximum - top) : 0.0f;
+    return NanoWinner{order, token, top, simd_sum(part)};
+}
+
+// Eight lanes per token. Match the per-token products and reduction in nano_pick_fine.
+// The eight SIMD groups exchange their 32 scores once. A tile contains no tail.
+kernel void nano_pick_vocabulary(device const packed_ushort4 *matrix [[buffer(0)]],
+                                 device const packed_float4 *readouts [[buffer(1)]],
+                                 device NanoWinner *blocks [[buffer(2)]],
+                                 constant NanoPick &shape [[buffer(3)]],
+                                 uint2 group [[threadgroup_position_in_grid]],
+                                 uint wave [[simdgroup_index_in_threadgroup]],
+                                 uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float scores[32];
+    const uint index = 32 * wave + lane;
+    const uint first = 32 * group.x;
+    const uint token = first + index / 8;
+    const uint length = 8 * shape.words;
+    device const packed_ushort4 *row = matrix + token * length;
+    device const packed_float4 *input = readouts + group.y * length;
+    float4 four = float4(0.0f);
+    _Pragma("clang loop unroll_count(8)")
+    for (uint at = lane % 8; at < length; at += 8) {
+        const float4 value = as_type<float4>(uint4(ushort4(row[at])) << 16);
+        four = fma(value, float4(input[at]), four);
+    }
+    float score = (four.x + four.y) + (four.z + four.w);
+    score += simd_shuffle_xor(score, 4);
+    score += simd_shuffle_xor(score, 2);
+    score += simd_shuffle_xor(score, 1);
+    if (lane % 8 == 0) scores[index / 8] = score;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (wave != 0) return;
+    score = scores[lane];
+    bool counts = (as_type<uint>(score) & 0x7f800000u) != 0x7f800000u;
+    for (uint i = 0; i < shape.suppressed; ++i) counts = counts && shape.tokens[i] != first + lane;
+    const uint rank = counts ? nano_pick_order(score) : 0;
+    const NanoWinner own = {rank, counts ? first + lane : 0xffffffffu, score, 1.0f};
+    const NanoWinner block = nano_pick_union(own);
+    if (lane == 0) blocks[group.y * (shape.candidates / 32) + group.x] = block;
+}
+
+kernel void nano_pick_blocks(device const NanoWinner *blocks [[buffer(0)]],
+                            device NanoWinner *tiles [[buffer(1)]],
+                            constant NanoPick &shape [[buffer(2)]],
+                            uint2 group [[threadgroup_position_in_grid]],
+                            uint lane [[thread_index_in_simdgroup]]) {
+    const uint at = group.y * (shape.candidates / 1024) + group.x;
+    const NanoWinner tile = nano_pick_union(blocks[32 * at + lane]);
+    if (lane == 0) tiles[at] = tile;
+}
+
+// The last group writes a complete pick and the normalized share for one row.
+// The zero pick and an invalid share turn an all-masked row into no proposal.
+kernel void nano_pick_result(device const NanoWinner *tiles [[buffer(0)]],
+                            device ulong *best [[buffer(1)]],
+                            device float *scores [[buffer(2)]],
+                            constant NanoPick &shape [[buffer(3)]],
+                            uint row [[threadgroup_position_in_grid]],
+                            uint lane [[thread_index_in_simdgroup]]) {
+    const uint count = shape.candidates / 1024;
+    device const NanoWinner *own = tiles + row * count;
+    uint rank = 0;
+    for (uint i = lane; i < count; i += 32) rank = max(rank, own[i].order);
+    const uint order = simd_max(rank);
+    const float top = nano_pick_value(order);
+    float mass = 0.0f;
+    uint winner = 0xffffffffu;
+    for (uint i = lane; i < count; i += 32) {
+        const NanoWinner part = own[i];
+        if (part.order) mass += part.mass * exp(part.maximum - top);
+        if (part.order == order) winner = min(winner, part.token);
+    }
+    const float sum = simd_sum(mass);
+    const uint token = simd_min(winner);
+    if (lane == 0) {
+        best[row] = (ulong(order) << 32) | ulong(~token);
+        scores[row] = order ? 1.0f / sum : as_type<float>(0x7fc00000u);
+    }
+}
+
 // Field for field the words NanoPicks::ends lays out.
 struct NanoEnds {
     uint candidates;   // of one readout
@@ -169,16 +273,24 @@ kernel void nano_pick_ends(device const float *scores [[buffer(0)]],
     device atomic_uint *ended = ending + 5;
     const uint before = simd_broadcast_first(atomic_load_explicit(ended, memory_order_relaxed));
     if (before != 0 && before <= run.pass) return;
-    device const float *own = scores + row * run.candidates;
-    float most = -INFINITY;
-    _Pragma("clang loop unroll_count(16)")
-    for (uint at = lane; at < run.candidates; at += 32) most = max(most, own[at]);
-    most = simd_max(most);
-    float sum = 0.0f;
-    _Pragma("clang loop unroll_count(16)")
-    for (uint at = lane; at < run.candidates; at += 32) sum += exp(own[at] - most);
-    const bool number = isfinite(most);
-    const float share = 1.0f / simd_sum(sum);
+    // The full vocabulary pass writes the share directly. A sidecar always scores at
+    // least two selected tokens and leaves the normalization to this group.
+    float share;
+    if (run.candidates == 1) {
+        share = scores[row];
+    } else {
+        device const float *own = scores + row * run.candidates;
+        float most = -INFINITY;
+        _Pragma("clang loop unroll_count(16)")
+        for (uint at = lane; at < run.candidates; at += 32) most = max(most, own[at]);
+        most = simd_max(most);
+        float sum = 0.0f;
+        _Pragma("clang loop unroll_count(16)")
+        for (uint at = lane; at < run.candidates; at += 32) sum += exp(own[at] - most);
+        const float total = simd_sum(sum);
+        share = isfinite(most) ? 1.0f / total : as_type<float>(0x7fc00000u);
+    }
+    const bool number = isfinite(share);
     float holds = 0.0f;
     if (number) {
         holds = run.holds[14].y;

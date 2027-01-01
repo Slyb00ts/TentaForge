@@ -2047,11 +2047,29 @@ impl AppleBackend {
             usize::try_from(offset).map_err(|_| AppleRefusal::OutOfRange)?,
             usize::try_from(length).map_err(|_| AppleRefusal::OutOfRange)?,
         );
-        let target_arena = &self
+        let resident = self
             .models
             .get(&model)
-            .ok_or(AppleRefusal::UnknownHandle(AppleHandleKind::Model))?
-            .arena;
+            .ok_or(AppleRefusal::UnknownHandle(AppleHandleKind::Model))?;
+        if let crate::model_load::DrafterShape::NanoMtp(head) = &declared {
+            let metadata = resident
+                .metadata
+                .nemochonk
+                .as_ref()
+                .ok_or(AppleRefusal::NoEngine(
+                    "a Nano prediction head requires its Nano target",
+                ))?;
+            head.check_target(metadata)
+                .map_err(|error| AppleRefusal::ModelManifest(error.to_string()))?;
+            if head.release_source().is_some()
+                && resident.precision.prompt_units != Some(crate::nano_price::UnitRows::Half)
+            {
+                return Err(AppleRefusal::NoEngine(
+                    "the embedded Nano prediction head requires FP16 prompt products",
+                ));
+            }
+        }
+        let target_arena = &resident.arena;
         let record = self.engines.get_mut(&model).ok_or(AppleRefusal::NoEngine(
             "the engine was released inside this call",
         ))?;

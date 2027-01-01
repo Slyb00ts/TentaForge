@@ -57,7 +57,7 @@ fn ran(
         .allocate(2 * rows * MODEL_WIDTH * 4)
         .expect("the rows");
     let slots = PickSlots::behind(room.len());
-    room.extend(NanoPicks::room(device).expect("a draft's buffers"));
+    room.extend(NanoPicks::room(device, false).expect("a draft's buffers"));
     let chosen = slots.chosen;
     PickSlots::clear(&mut room[slots.planes..]);
     let mut batch = device.batch_with(&mut room, true).expect("a batch");
@@ -124,7 +124,7 @@ fn a_drafts_token_is_the_best_of_the_candidates() {
                 embedding,
                 suppressed,
             };
-            NanoPicks::compile(device, &target, &gains).expect("the steps")
+            NanoPicks::compile(device, &target, &gains, false).expect("the steps")
         };
         let picks = made(&[]);
         let mut copy = vec![0; coarse_rows::bytes(TOKENS, MODEL_WIDTH)];
@@ -213,7 +213,7 @@ fn a_prompts_rows_are_joined_as_a_drafts() {
         embedding,
         suppressed: &[],
     };
-    let own = NanoPicks::compile(device, &target, &gains).expect("the steps");
+    let own = NanoPicks::compile(device, &target, &gains, false).expect("the steps");
     let (readouts, before) = (draw.halves(4 * MODEL_WIDTH), draw.halves(2 * MODEL_WIDTH));
     let row = |values: &[f32], at: usize| values[at * MODEL_WIDTH..][..MODEL_WIDTH].to_vec();
     let rows = [
@@ -285,7 +285,7 @@ fn a_draft_behind_a_verify_reads_the_rows_it_keeps() {
         embedding,
         suppressed: &[],
     };
-    let own = NanoPicks::compile(device, &target, &gains).expect("the steps");
+    let own = NanoPicks::compile(device, &target, &gains, false).expect("the steps");
     let readouts = draw.halves(WAITING_ROWS * MODEL_WIDTH);
     let row_of = |readouts: &[f32], token: u32| {
         // the same row laid behind a pass of the head that proposed the token
@@ -412,7 +412,7 @@ fn a_draft_ends_where_the_head_is_unsure() {
         embedding,
         suppressed: &[],
     };
-    let own = NanoPicks::compile(device, &target, &gains).expect("the steps");
+    let own = NanoPicks::compile(device, &target, &gains, false).expect("the steps");
     let count = coarse_rows::count(TOKENS);
     let passes = 4;
     // how far the best candidate stands above the others, by pass and row: ln(n) + 5 is a share of 0.993
@@ -539,7 +539,153 @@ fn room_of(device: &MetalDevice, readouts: &[f32]) -> Vec<MetalBuffer> {
     room[wide::INPUT_HALF] = held(device, &float_bytes(readouts)).expect("readouts");
     let bytes = 2 * STEP_ROWS * MODEL_WIDTH * 4;
     room[wide::JOBS_HALF] = device.allocate(bytes).expect("the rows");
-    room.extend(NanoPicks::room(device).expect("a draft's buffers"));
+    room.extend(NanoPicks::room(device, false).expect("a draft's buffers"));
     room.push(device.allocate(256).expect("records"));
     room
+}
+
+/// The embedded head reduces every BF16 logit. The winning token can be the last
+/// row, tied across tiles, or the smallest unmasked index in a uniform vocabulary.
+#[test]
+#[ignore = "opens the Apple GPU"]
+fn the_embedded_head_picks_the_full_bf16_vocabulary_and_keeps_each_rows_share() {
+    use crate::nano_price::VOCABULARY;
+
+    let Some(opened) = open() else { return };
+    let device = &opened.device;
+    let matrix = NanoPlace {
+        at: 0,
+        code: 30,
+        width: MODEL_WIDTH,
+        rows: VOCABULARY,
+        stride: 2 * MODEL_WIDTH,
+    };
+    let mut arena = device.allocate(matrix.bytes()).expect("one BF16 matrix");
+    let last = VOCABULARY - 1;
+    let suppressed = [0, 1023, (last - 1) as u32];
+    let entries = [
+        (0, 0, 63.0_f32),
+        (31, 0, 13.0),
+        (32, 0, 14.0),
+        (1023, 0, 63.0),
+        (1024, 0, 14.0),
+        (last, 0, 14.0),
+        (last, 1, 16.0),
+        (last - 1, 1, 64.0),
+        (31, 1, 14.0),
+        (2049, 3, -1.0),
+        (97, 5, 2.0),
+        (2048, 5, 13.0),
+        (13, 6, 2.0),
+        (9231, 6, 0.5),
+    ];
+    let bits = |value: f32| ((value.to_bits() >> 16) as u16).to_le_bytes();
+    let data = arena.as_bytes_mut();
+    data.fill(0);
+    for row in data.chunks_exact_mut(matrix.stride) {
+        row[6..8].copy_from_slice(&bits(-3.0));
+    }
+    for (row, column, value) in entries {
+        let start = row * matrix.stride + column * 2;
+        data[start..start + 2].copy_from_slice(&bits(value));
+    }
+    // Touch every residue in every input lane, through the very last word. The
+    // contributions are exact multiples of 1/256 and the bias of row 97 is 2.
+    let sign = |i: usize| {
+        if (i ^ (i / 32)).count_ones().is_multiple_of(2) {
+            1.0_f32
+        } else {
+            -1.0_f32
+        }
+    };
+    for column in 32..MODEL_WIDTH {
+        let start = 97 * matrix.stride + column * 2;
+        data[start..start + 2].copy_from_slice(&bits(sign(column) / 16.0));
+    }
+    let gains = [0, 1].map(|_| vec![1.0; MODEL_WIDTH]);
+    let target = HeadTarget {
+        arena: &arena,
+        output: matrix,
+        embedding: matrix,
+        suppressed: &suppressed,
+    };
+    let own = NanoPicks::compile(device, &target, &gains, true).expect("a full vocabulary");
+    let tiles = NanoTiles::compile(device, &[(matrix, false)]).expect("BF16 rows");
+    let run = |columns: &[usize], pass: usize| {
+        let rows = columns.len();
+        let mut readouts = vec![0.0; rows * MODEL_WIDTH];
+        for (row, &column) in columns.iter().enumerate() {
+            let start = row * MODEL_WIDTH;
+            readouts[start + column] = match column {
+                4 => f32::NAN,
+                6 => f32::MAX,
+                _ => 1.0,
+            };
+            if column == 5 {
+                for (i, own) in readouts[start..start + MODEL_WIDTH]
+                    .iter_mut()
+                    .enumerate()
+                    .skip(32)
+                {
+                    *own = sign(i) / 16.0;
+                }
+            }
+        }
+        let mut room = (0..wide::COUNT)
+            .map(|_| device.allocate(256))
+            .collect::<Result<Vec<_>, _>>()
+            .expect("a pass");
+        room[wide::INPUT_HALF] = held(device, &float_bytes(&readouts)).expect("readouts");
+        let slots = PickSlots::behind(room.len());
+        room.extend(NanoPicks::room(device, true).expect("full vocabulary buffers"));
+        PickSlots::clear(&mut room[slots.planes..]);
+        let mut batch = device.batch_with(&mut room, true).expect("a batch");
+        for step in own.tokens((&tiles, &arena), slots, (pass, rows)) {
+            encode(&mut batch, step).expect("a vocabulary reduction");
+        }
+        encode(&mut batch, own.ends(slots, (pass, pass + 1), (rows, 0))).expect("shares");
+        batch.finish_spans().expect("the pick runs");
+        let chosen = room[slots.chosen].as_bytes();
+        let shares = floats(room[slots.shares].as_bytes());
+        let start = pass * STEP_ROWS;
+        for at in 0..DRAFT_PASSES * STEP_ROWS {
+            if !(start..start + rows).contains(&at) {
+                assert_eq!(token(chosen, at), None, "outside the pass");
+            }
+        }
+        (start..start + rows)
+            .map(|at| (token(chosen, at), shares[at].to_bits()))
+            .collect::<Vec<_>>()
+    };
+    let columns: [usize; STEP_ROWS] = std::array::from_fn(|row| row % 7);
+    let many = run(&columns, DRAFT_PASSES - 1);
+    let singles = [0, 1, 2, 3, 4, 5, 6].map(|column| run(&[column], 0)[0]);
+    for (&column, result) in columns.iter().zip(&many) {
+        assert_eq!(*result, singles[column], "order, position and neighbours");
+    }
+    let allowed = (VOCABULARY - suppressed.len()) as f64;
+    let expected = [
+        (
+            32,
+            3.0 + (-1.0_f64).exp() + (allowed - 4.0) * (-14.0_f64).exp(),
+        ),
+        (
+            last as u32,
+            1.0 + (-2.0_f64).exp() + (allowed - 2.0) * (-16.0_f64).exp(),
+        ),
+        (1, allowed),
+        (2049, 1.0 + (allowed - 1.0) * (-2.0_f64).exp()),
+    ];
+    for ((word, value), (winner, mass)) in singles.into_iter().zip(expected) {
+        assert_eq!(word, Some(winner));
+        let relative = (f64::from(f32::from_bits(value)) * mass - 1.0).abs();
+        assert!(relative < 2.0e-6, "relative error {relative}");
+    }
+    assert!(singles[4].0.is_none() && f32::from_bits(singles[4].1).is_nan());
+    let best = 2.0 + (MODEL_WIDTH - 32) as f64 / 256.0;
+    let mass = 1.0 + (13.0 - best).exp() + (allowed - 2.0) * (-best).exp();
+    assert_eq!(singles[5].0, Some(97));
+    assert!((f64::from(f32::from_bits(singles[5].1)) * mass - 1.0).abs() < 2.0e-6);
+    // A single overflowing product cannot win or contaminate a different token.
+    assert_eq!(singles[6], (Some(9231), 1.0_f32.to_bits()));
 }

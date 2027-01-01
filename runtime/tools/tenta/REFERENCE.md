@@ -195,7 +195,7 @@ decode setting creates a lossy copy for supported Gemma models.
 ```text
   --speculation <on|off>    control speculative decoding and prompt lookup
   --drafter <on|off>        enable a compatible model drafter when available
-  --drafter-id <id>         select a pinned drafter from the catalogue
+  --drafter-id <id>         select a catalogue entry, including embedded heads
   --drafter-split <mode>    group or one-card
   --draft-judge <mode>      rejection or equality for sampled requests
   --batched-decode <on|off> batch ready generation steps
@@ -204,6 +204,12 @@ decode setting creates a lossy copy for supported Gemma models.
 Use `--drafter off --speculation off` for plain generation. With
 speculation on, prompt lookup can still propose tokens without a model
 drafter. Loading a drafter does not guarantee its use on every step.
+
+For the original Nano safetensors release on Apple GPU, add
+`--drafter on --drafter-id nemochonk-nano-mtp` to use the prediction head in the model
+with the default FP16 prompt plan. No download is needed.
+Leave the ID unset to run without this head. An ID alone lets automatic
+placement skip a drafter to leave room for more users.
 
 ## Prefix cache
 

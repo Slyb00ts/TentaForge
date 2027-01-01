@@ -1169,9 +1169,13 @@ impl DrafterImage {
             Self::NanoMtp(image) => format!(
                 "tenta drafter={} kind=mtp revision={} image_bytes={} transformation={}",
                 entry.id,
-                entry.revision,
+                if entry.pins_files() {
+                    entry.revision
+                } else {
+                    "embedded"
+                },
                 image.bytes.len(),
-                tenta_serving::mtp::NANO_MTP_TRANSFORMATION,
+                image.transformation(),
             ),
         }
     }
@@ -3129,6 +3133,24 @@ impl DrafterConversion {
 /// drafter is fetched), at most one an entry and directory.
 static DRAFTER_PREFETCH: std::sync::Mutex<Vec<DrafterPrefetch>> = std::sync::Mutex::new(Vec::new());
 
+/// The upload must fit while other models and their conversions are already held.
+/// Its host image is gone when the target and the cache take the same memory.
+/// A transient host copy is never slack for a measured device allocation.
+fn with_drafter_upload(
+    serving: u64,
+    upload: u64,
+    (headroom, granule): (u64, u64),
+    other_host: impl FnOnce() -> u64,
+) -> u64 {
+    if upload == 0 {
+        return serving;
+    }
+    let peak = load_allowance(upload, 0, granule)
+        .saturating_add(headroom)
+        .saturating_add(other_host());
+    serving.max(peak)
+}
+
 /// **The host bytes of the prefetched drafter's converted image, once its conversion is settled**
 /// (zero with none): the RAM ceiling's split reads what the host fell by since the start, and a
 /// conversion still running put a racy share of the drafter's source and image into that reading
@@ -4558,6 +4580,22 @@ pub(crate) type PlacementQuestion<'a> = (
 /// file whose header does not read or that its metadata does not recognise (admission refuses it by name later).
 fn draft_target_of(path: &Path) -> Option<tenta_serving::dflash::DraftTarget> {
     tenta_serving::ModelClass::read_draft_target(path).ok()
+}
+
+// Only a sidecar has a directory. The release's types and offsets follow from its schema.
+// Do not read the target's payloads, synthesize a source digest or consult the download cache here.
+fn nano_head_layout(
+    entry: &'static tenta_serving::dflash::DrafterEntry,
+) -> io::Result<(Option<std::path::PathBuf>, tenta_serving::mtp::NanoMtpHead)> {
+    if entry.id == tenta_serving::dflash::EMBEDDED_NEMOCHONK_MTP {
+        let head = tenta_serving::mtp::NanoMtpHead::from_release()
+            .map_err(|error| refused("planning the embedded Nano head", &error))?;
+        return Ok((None, head));
+    }
+    let directory = crate::drafter_cache::ensure(entry)?;
+    let head = tenta_serving::mtp::pinned_nano_head(entry, &directory)
+        .map_err(|error| refused("reading the pinned head", &error))?;
+    Ok((Some(directory), head))
 }
 
 /// **What the card is, for placement, and what each admitted model would cost on it** — read
@@ -6551,9 +6589,10 @@ impl PluginHost {
                             let head =
                                 tenta_serving::mtp::pinned_nano_head(entry, &directory()?).ok()?;
                             shares_of(&crate::backend::DrafterSizing::NanoMtp {
-                                image_bytes: head.image_bytes(),
                                 window,
+                                image_bytes: head.image_bytes(),
                                 head: Some(&head),
+                                embedded: false,
                             })
                         }
                         _ => None,
@@ -6676,19 +6715,20 @@ impl PluginHost {
                     )
                     .map(|bytes| bytes.map(|bytes| (bytes, attach)))
                 }),
-            tenta_serving::dflash::DrafterKind::Mtp if entry.pins_files() => {
-                crate::drafter_cache::ensure(entry)
+            tenta_serving::dflash::DrafterKind::Mtp
+                if entry.pins_files()
+                    || entry.id == tenta_serving::dflash::EMBEDDED_NEMOCHONK_MTP =>
+            {
+                nano_head_layout(entry)
                     .ok()
-                    .and_then(|directory| {
-                        tenta_serving::mtp::pinned_nano_head(entry, &directory).ok()
-                    })
-                    .and_then(|head| {
+                    .and_then(|(directory, head)| {
                         crate::backend::drafter_device_bytes(
                             self.chosen,
                             &crate::backend::DrafterSizing::NanoMtp {
-                                image_bytes: head.image_bytes(),
                                 window,
+                                image_bytes: head.image_bytes(),
                                 head: Some(&head),
+                                embedded: directory.is_none(),
                             },
                             seats,
                             crate::backend::DrafterTarget {
@@ -6792,18 +6832,19 @@ impl PluginHost {
                     crate::backend::DrafterSizing::DSpine(&dspine_shape),
                 )
             }
-            tenta_serving::dflash::DrafterKind::Mtp if entry.pins_files() => {
-                let directory = crate::drafter_cache::ensure(entry)?;
-                nano_head = tenta_serving::mtp::pinned_nano_head(entry, &directory)
-                    .map_err(|refusal| refused("reading the pinned head", &refusal))?;
-                (
-                    Some(directory),
-                    crate::backend::DrafterSizing::NanoMtp {
-                        image_bytes: nano_head.image_bytes(),
-                        window,
-                        head: Some(&nano_head),
-                    },
-                )
+            tenta_serving::dflash::DrafterKind::Mtp
+                if entry.pins_files()
+                    || entry.id == tenta_serving::dflash::EMBEDDED_NEMOCHONK_MTP =>
+            {
+                let (directory, head) = nano_head_layout(entry)?;
+                nano_head = head;
+                let sizing = crate::backend::DrafterSizing::NanoMtp {
+                    window,
+                    image_bytes: nano_head.image_bytes(),
+                    head: Some(&nano_head),
+                    embedded: directory.is_none(),
+                };
+                (directory, sizing)
             }
             tenta_serving::dflash::DrafterKind::Mtp => {
                 mtp_plan = tenta_serving::mtp::planned(target)
@@ -7161,6 +7202,15 @@ impl PluginHost {
         );
         // **beside the other models of a server of several** (AMD's order of 2026-11-17): their weights and
         // working sets are on the same card, so the drafter's room leaves them too
+        let needed = with_drafter_upload(
+            needed,
+            crate::backend::drafter_upload_bytes(self.chosen, &sizing),
+            (
+                reports.capabilities.driver_headroom,
+                reports.capabilities.allocation_granule,
+            ),
+            || reports.host_held.saturating_add(drafter_image_in_flight()),
+        );
         let room = room.saturating_sub(self.drafter_beside.get());
         if needed > room {
             println!(
@@ -7323,6 +7373,11 @@ impl PluginHost {
             (_, Some(directory), _) => prefetched
                 .and_then(|held| held.into_image())
                 .unwrap_or_else(|| DrafterImage::of_download(entry, directory)),
+            (tenta_serving::dflash::DrafterKind::Mtp, None, Some(model))
+                if entry.id == tenta_serving::dflash::EMBEDDED_NEMOCHONK_MTP =>
+            {
+                tenta_serving::mtp::NanoMtpImage::from_admitted(model).map(DrafterImage::NanoMtp)
+            }
             (tenta_serving::dflash::DrafterKind::Mtp, None, Some(model)) => {
                 tenta_serving::mtp::MtpImage::from_admitted(model).map(DrafterImage::Mtp)
             }
@@ -7398,9 +7453,10 @@ impl PluginHost {
                 DrafterImage::DSpine(image) => crate::backend::DrafterSizing::DSpine(&image.shape),
                 DrafterImage::Mtp(_) => return None,
                 DrafterImage::NanoMtp(image) => crate::backend::DrafterSizing::NanoMtp {
-                    image_bytes: image.head.image_bytes(),
                     window: context,
+                    image_bytes: image.head.image_bytes(),
                     head: Some(&image.head),
+                    embedded: image.head.release_source().is_some(),
                 },
             };
             // a DSpine drafter its group really split carries a share a rank in its plan (never the flag alone), and so
@@ -10869,6 +10925,31 @@ mod tests {
              catalogued for this model file; drop `--drafter on` to serve without it"
         );
         super::uncatalogued_drafter("gemma", false, reason).expect("served without one");
+    }
+
+    #[test]
+    fn the_host_copy_ends_before_the_target_and_is_not_device_slack() {
+        let granule = 16_384;
+        let arena = 1_872_625_664;
+        let image = 1_872_623_616;
+        let slack = 64 * granule;
+        let (driver, other) = (800_000_000, 900_000_000);
+        let upload = arena + image;
+        let peak = upload + driver + other + slack;
+        let room =
+            |serving| super::with_drafter_upload(serving, upload, (driver, granule), || other);
+        assert_eq!(room(peak - 1), peak);
+        assert_eq!(room(peak), peak);
+        assert_eq!(room(60_000_000_000), 60_000_000_000);
+        assert_eq!(
+            super::with_drafter_upload(19, 0, (driver, granule), || panic!()),
+            19
+        );
+        assert_eq!(
+            super::with_drafter_upload(0, u64::MAX, (driver, granule), || other),
+            u64::MAX
+        );
+        assert_eq!(super::load_allowance(arena, 0, granule), arena + slack);
     }
 
     /// **A drafter's load is held to its plan and the peak the plan keeps past the ceiling** (2026-11-16): NVIDIA's
@@ -14365,6 +14446,27 @@ mod drafter_candidate_tests {
 
     fn ids(list: Vec<&'static tenta_serving::dflash::DrafterEntry>) -> Vec<&'static str> {
         list.into_iter().map(|entry| entry.id).collect()
+    }
+
+    #[test]
+    fn the_release_heads_geometry_needs_no_download_and_only_an_explicit_choice_selects_it() {
+        use tenta_serving::dflash::{
+            CATALOGUE, EMBEDDED_NEMOCHONK_MTP, SERVING_NEMOCHONK_MTP, drafter_by_id,
+        };
+        let entry = drafter_by_id(CATALOGUE, EMBEDDED_NEMOCHONK_MTP).unwrap();
+        let mut target = mxfp4_target();
+        target.architecture = entry.target.architecture.to_owned();
+        target.class = entry.target.classes[0];
+        target.predicts = true;
+        let entries =
+            |choice| drafter_candidates(Some(&target), choice, Some(&[SERVING_NEMOCHONK_MTP]));
+        assert!(entries(None).is_empty());
+        assert!(entries(Some(SERVING_NEMOCHONK_MTP)).is_empty());
+        assert_eq!(ids(entries(Some(EMBEDDED_NEMOCHONK_MTP))), [entry.id]);
+        let (directory, head) = super::nano_head_layout(entry).expect("from the published layout");
+        assert!(directory.is_none());
+        assert_eq!(head.image_bytes(), 1_872_623_616);
+        assert!(head.release_source().is_none());
     }
 
     /// **`serve` on the stock Qwen 3.8 27B Q4_K_M file drafts with DFlash 2 FP8, and falls back to

@@ -1417,7 +1417,13 @@ impl ModelClass {
             activation: model.activation_format(),
             decoder_layers: model.decoder_layers,
             hidden: model.hidden,
-            predicts: model.blocks > model.decoder_layers,
+            // Release prediction tensors are kept outside the 40 execution layers. GGUF
+            // targets take a separate sidecar even if they advertise an extra block.
+            predicts: if model.family == tenta_core_types::ModelFamily::NemoChonkNano {
+                document.is_release()
+            } else {
+                model.blocks > model.decoder_layers
+            },
             layout: tenta_model_formats::layout_digest(document),
             vocabulary: tenta_model_formats::vocabulary_digest(document),
             class_prompt_computed: false,
@@ -4641,7 +4647,7 @@ fn nano_original_release() {
     let class = ModelClass::read(path).unwrap();
     assert_eq!(class.kind, ResidentProfileKind::NemoChonkNano);
     assert_eq!(class.bulk, QuantizationType::Mxfp4);
-    assert!(!class.release_cache_fp8 && !class.predicts);
+    assert!(!class.release_cache_fp8 && class.predicts);
     let schema = ManifestProducer::decoder_binding_schema().unwrap();
     let mut body = OriginalModelProduction::prepare(
         crate::moe_artifact::RoutedEngine::Declared,
@@ -4698,7 +4704,10 @@ fn nano_original_release() {
         tenta_speculative::drafter::CATALOGUE,
         &model.draft_target(),
     );
-    assert!(drafters.is_empty(), "{drafters:?}");
+    assert_eq!(
+        drafters.iter().map(|entry| entry.id).collect::<Vec<_>>(),
+        [tenta_speculative::drafter::EMBEDDED_NEMOCHONK_MTP],
+    );
 
     let set = model.source().nano_target().unwrap();
     assert_eq!(set.identity().1, &identity);

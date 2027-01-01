@@ -215,11 +215,13 @@ pub struct DrafterEntry {
 ///   the target's raw embedding and its head before the logit scale and the cap. The exact road's drafter
 ///   ([`SERVING_MUSE_GLIMMER_EXACT_DFLASH`]). Taken only where a backend lists it ([`LISTED_BY_BACKEND`]).
 /// - `ggml-org-nemochonk-nano-mtp`, `unsloth-nemochonk-nano-mtp-q8_0` and `unsloth-nemochonk-nano-mtp-bf16`: NemoChonk
-///   Nano 95B A7B Preview's own prediction head, block 40 of its checkpoint, which every publisher keeps in a sidecar GGUF
+///   Nano 95B A7B Preview's own prediction head, block 40 of its checkpoint, in a sidecar GGUF
 ///   beside the target; resolved 2026-12-21 (TF-P02-142, ADR-0016 amendment of 2026-12-24). The first two hold the same
 ///   `Q8_0` matrices and differ in the storage of the index's weighing (`BF16`, `F32`); the third keeps them in `BF16`. The
 ///   head is the model's, so each drafts for every quantization of it; the first is the default. The sidecar's embedding
 ///   and output head are the target's and are not loaded. Taken only where a backend lists it ([`LISTED_BY_BACKEND`]).
+/// - `nemochonk-nano-mtp` reads the authenticated prediction tensors of the original Nano release.
+///   It fetches no file. A sidecar can only be used with a GGUF target.
 pub const CATALOGUE: &[DrafterEntry] = &[
     MIRAI_QWEN38_27B,
     INCOAI_QWEN38_27B_FP8,
@@ -239,6 +241,7 @@ pub const CATALOGUE: &[DrafterEntry] = &[
     GGML_ORG_NEMOCHONK_NANO_MTP,
     UNSLOTH_NEMOCHONK_NANO_MTP_Q8_0,
     UNSLOTH_NEMOCHONK_NANO_MTP_BF16,
+    RELEASE_NEMOCHONK_NANO_MTP,
 ];
 
 /// **The entry `tenta serve` drafts with when the operator names none and it drafts for the
@@ -300,11 +303,15 @@ pub const SERVING_MUSE_GLIMMER_EXACT_DFLASH: &str = META_MUSE_GLIMMER_30B.id;
 /// backend lists it.
 pub const SERVING_NEMOCHONK_MTP: &str = GGML_ORG_NEMOCHONK_NANO_MTP.id;
 
+/// The head embedded in the Nano release. Select it by name until the backend lists it.
+pub const EMBEDDED_NEMOCHONK_MTP: &str = RELEASE_NEMOCHONK_NANO_MTP.id;
+
 /// **The entries a command takes only where its backend's serving preference lists them, or the operator names them**:
 /// never a file's catalogue default elsewhere (the Bielik drafters run on the Apple GPU alone; the Gemma 4 drafter where a
 /// dense engine hosts it; the Qwen4 drafter on NVIDIA's `Stream` engine), so a start on a backend that does not run one
 /// fetches nothing for it.
-pub const LISTED_BY_BACKEND: [&str; 10] = [
+pub const LISTED_BY_BACKEND: [&str; 11] = [
+    EMBEDDED_NEMOCHONK_MTP,
     SPEAKLEASH_BIELIK_MINITRON_7B.id,
     SPEAKLEASH_BIELIK_11B.id,
     SERVING_GEMMA4_DFLASH,
@@ -838,6 +845,21 @@ const NEMOCHONK_NANO: TargetMatch = TargetMatch {
 /// What the model's publisher and both repositories name its licence.
 const NEMOCHONK_LICENSE: &str = "LicenseRef-mistral-5-ecosystem-open-weight-license";
 
+const RELEASE_NEMOCHONK_NANO_MTP: DrafterEntry = DrafterEntry {
+    id: "nemochonk-nano-mtp",
+    kind: DrafterKind::Mtp,
+    target: TargetMatch {
+        architecture: "nemochonk",
+        vocabularies: &[],
+        classes: &[nemochonk_nano(Encoding::Mxfp4)],
+        lineages: &[],
+    },
+    repository: "",
+    revision: "",
+    license: NEMOCHONK_LICENSE,
+    files: &[],
+};
+
 const GGML_ORG_NEMOCHONK_NANO_MTP: DrafterEntry = DrafterEntry {
     id: "ggml-org-nemochonk-nano-mtp",
     kind: DrafterKind::Mtp,
@@ -1097,6 +1119,13 @@ impl DrafterEntry {
         }
         if !self.pins_files() {
             return target.predicts;
+        }
+        // Only a GGUF target can take an MTP sidecar, even when its vocabulary matches.
+        if self.kind == DrafterKind::Mtp
+            && target.class.kind == Kind::NemoChonkNano
+            && target.predicts
+        {
+            return false;
         }
         let vocabulary: String = target
             .vocabulary
@@ -2059,8 +2088,12 @@ mod drafter_tests {
             assert_eq!(chosen.kind, DrafterKind::DFlash, "{class:?}");
         }
         assert_eq!(
-            CATALOGUE.iter().filter(|entry| !entry.pins_files()).count(),
-            1
+            CATALOGUE
+                .iter()
+                .filter(|entry| !entry.pins_files())
+                .map(|entry| entry.id)
+                .collect::<Vec<_>>(),
+            ["mtp-qwen38-27b", EMBEDDED_NEMOCHONK_MTP]
         );
         assert!(drafter_by_id(CATALOGUE, "mtp-qwen38-27b").is_some());
     }
@@ -2103,6 +2136,17 @@ mod drafter_tests {
         }
         let released = nano(Encoding::Mxfp4, &[], &["NemoChonk-Nano-95B-A7B-Preview"]);
         assert_eq!(ids(&released), named);
+        let mut embedded = released.clone();
+        embedded.predicts = true;
+        assert_eq!(ids(&embedded), [EMBEDDED_NEMOCHONK_MTP]);
+        let head = RELEASE_NEMOCHONK_NANO_MTP;
+        head.admit().expect("the original release has its own head");
+        assert!(!head.pins_files() && LISTED_BY_BACKEND.contains(&head.id));
+        embedded.vocabulary = [0; 32];
+        embedded.lineage.names.clear();
+        assert_eq!(ids(&embedded), [EMBEDDED_NEMOCHONK_MTP]);
+        embedded.class.bulk = Encoding::Iq2Xxs;
+        assert!(ids(&embedded).is_empty());
         let base = &["mistralai/NemoChonk-Nano-95B-A7B-Preview"];
         assert_eq!(ids(&nano(Encoding::Iq2Xxs, base, &["a fine-tune"])), named);
         assert!(ids(&nano(Encoding::Mxfp4, &[], &["another model"])).is_empty());
@@ -2150,6 +2194,13 @@ mod drafter_tests {
         assert_eq!(answered, directory);
         assert!(!directory.exists(), "no directory is created");
         assert!(verify(&MTP_QWEN38_27B_STOCK, &directory).is_ok());
+        let release = &RELEASE_NEMOCHONK_NANO_MTP;
+        assert_eq!(
+            fetch(release, &directory, &mut Refusing, false).unwrap(),
+            directory
+        );
+        assert!(verify(release, &directory).is_ok());
+        assert!(!directory.exists());
     }
 
     /// **`--no-download` stops a drafter fetch before any transport call and before the

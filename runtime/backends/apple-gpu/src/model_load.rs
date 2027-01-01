@@ -824,6 +824,57 @@ pub(crate) fn admit_manifest(
     })
 }
 
+/// A prediction head belongs to one source. The transport's shape names one
+/// attention layer and its shared expert, without the target's recurrence.
+fn check_release_head_snapshot(
+    snapshot: &ModelSnapshotRepr,
+    head: &tenta_execution_artifact::NanoMtpHead,
+) -> AppleResult<()> {
+    use sha2::{Digest, Sha256};
+    use tenta_core_types::{ContentHash, SchemaId};
+    use tenta_device::plugin::repr::{ModelShapeRepr, MoeShapeRepr};
+    let digest = |schema: &str, body: &[u8]| {
+        let domain = SchemaId::of_source(schema).map_err(|_| AppleRefusal::ArtifactHashMismatch)?;
+        hash_repr(&ContentHash::new(domain, Sha256::digest(body).into()))
+    };
+    let config = tenta_execution_artifact::NANO_RELEASE_MTP_TRANSFORMATION.as_bytes();
+    if snapshot.source_artifact_length != head.image_bytes()
+        || snapshot.pinned_model_hash != snapshot.source_artifact_hash
+        || snapshot.pinned_processors_hash != snapshot.source_artifact_hash
+        || snapshot.pinned_configuration_hash != digest("tentaforge-configuration", config)?
+        || snapshot.shape_hash != digest("tentaforge-model-shape", &head.encode())?
+    {
+        return Err(AppleRefusal::ArtifactHashMismatch);
+    }
+    let target = ModelShapeRepr::nemochonk_nano();
+    let context = snapshot.shape.context;
+    let feed_forward = head
+        .tensor("ffn_up_shexp.weight")
+        .ok_or(AppleRefusal::OutOfRange)?
+        .1
+        .rows;
+    let expected = ModelShapeRepr {
+        layers: 1,
+        feed_forward,
+        context,
+        gdp: [0; 4],
+        recurrence_present: 0,
+        recurrence_state: 0,
+        recurrence_key_heads: 0,
+        recurrence_value_heads: 0,
+        recurrence_conv_kernel: 0,
+        recurrence_full_attention_interval: 0,
+        moe: MoeShapeRepr::NONE,
+        ..target
+    };
+    if !(1..=target.context).contains(&context) || snapshot.shape != expected {
+        return Err(AppleRefusal::ModelManifest(
+            "the declared Nano prediction dimensions differ from its release".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// **Admits the manifest of a drafter image** (the model's own MTP head): decoded by the one codec,
 /// its content address equal to `artifact_hash`, its profile the drafter profile the snapshot
 /// declares (by name, version and both hashes) and its model snapshot the one the load declares, a
@@ -854,7 +905,7 @@ pub(crate) fn admit_drafter_manifest(
         tenta_execution_artifact::dspine_profile()
             .map_err(|error| AppleRefusal::ModelManifest(error.to_string()))?
     } else if declared == tenta_execution_artifact::NANO_MTP_PROFILE_NAME {
-        tenta_execution_artifact::nano_mtp_profile_ref()
+        tenta_execution_artifact::nano_mtp_profile_version(snapshot.profile.version)
             .map_err(|error| AppleRefusal::ModelManifest(error.to_string()))?
     } else {
         tenta_execution_artifact::mtp_profile_ref()
@@ -886,6 +937,17 @@ pub(crate) fn admit_drafter_manifest(
     // NemoChonk Nano's head keeps the blocks of its file, as its target does; the attach reads each tensor's own type and
     // refuses one that no product decodes by name
     let own_blocks = declared == tenta_execution_artifact::NANO_MTP_PROFILE_NAME;
+    if own_blocks
+        && manifest.profile.version == tenta_execution_artifact::NANO_RELEASE_MTP_PROFILE_VERSION
+    {
+        let source = snapshot
+            .source_artifact_hash
+            .to_hash()
+            .map_err(|_| AppleRefusal::ArtifactHashMismatch)?;
+        let head = tenta_execution_artifact::admit_nano_release_head(&source, &manifest)
+            .map_err(|error| AppleRefusal::ModelManifest(error.to_string()))?;
+        check_release_head_snapshot(snapshot, &head)?;
+    }
     let admitted = |encoding: u32| {
         computes(encoding)
             || (own_blocks && encoding == tenta_core_types::encoding_code::MXFP4_SOURCE)
@@ -2270,6 +2332,22 @@ impl<A: tenta_pool_runtime::weights::ArenaBuffer> ModelLoad<A> {
             DrafterShape::DSpine(
                 tenta_execution_artifact::decode_dspine_shape(&self.metadata)
                     .map_err(|error| AppleRefusal::ModelManifest(error.to_string()))?,
+            )
+        } else if self.manifest.profile.name == tenta_execution_artifact::NANO_MTP_PROFILE_NAME
+            && self.manifest.profile.version
+                == tenta_execution_artifact::NANO_RELEASE_MTP_PROFILE_VERSION
+        {
+            let source = self
+                .snapshot
+                .source_artifact_hash
+                .to_hash()
+                .map_err(|_| AppleRefusal::ArtifactHashMismatch)?;
+            DrafterShape::NanoMtp(
+                tenta_execution_artifact::NanoMtpHead::decode_release(
+                    &self.metadata,
+                    *source.digest(),
+                )
+                .map_err(|error| AppleRefusal::ModelManifest(error.to_string()))?,
             )
         } else if tenta_execution_artifact::is_nano_mtp_profile(
             &self.manifest.profile.name,

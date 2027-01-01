@@ -1469,8 +1469,10 @@ pub(crate) enum DrafterSizing<'a> {
         /// The positions of one seat's context, which the head's own key/value cache holds.
         window: u64,
     },
-    /// NemoChonk Nano's own head, of a sidecar whose types are its image's size.
+    /// One Nano prediction image, from a sidecar or the target itself.
     NanoMtp {
+        /// An embedded head uses the full vocabulary and keeps no coarse weights.
+        embedded: bool,
         /// The image's bytes (`NanoMtpHead::image_bytes`).
         image_bytes: u64,
         /// The positions of one seat's context, which the head's own sparse attention keeps.
@@ -2879,6 +2881,12 @@ use tenta_backend_apple_gpu::capability::{
 /// verify widths, named through this one import.
 #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
 use tenta_backend_apple_gpu::dspine as apple_dspine;
+
+// The arena and workspace charges for both Nano sources share the same device contract.
+#[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+use tenta_backend_apple_gpu::capability::{
+    NANO_EMBEDDED_HEAD_BESIDE_BYTES, NANO_HEAD_BESIDE_BYTES, nano_embedded_head_arena_bytes,
+};
 
 /// **The verify rows a DSpine drafter's run carries, by live requests, on `backend`'s card** over a
 /// group of `ranks` cards (TF-P02-104 S4: the backend's measured table,
@@ -5624,9 +5632,16 @@ pub(crate) fn drafter_device_bytes(
     if let DrafterSizing::NanoMtp {
         image_bytes,
         window,
+        embedded,
         ..
     } = drafter
     {
+        if *embedded && !backend.is_apple_gpu() {
+            return Some(Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "the selected backend cannot run Nano's embedded prediction head",
+            )));
+        }
         // the NVIDIA engine's rings are its own whatever the seats, beside the rest of its fixed work
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
         if backend == Backend::Nvidia {
@@ -5647,7 +5662,13 @@ pub(crate) fn drafter_device_bytes(
         // what its engine holds past the two
         #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
         let held = if matches!(backend, Backend::AppleGpu) {
-            tenta_backend_apple_gpu::capability::NANO_HEAD_BESIDE_BYTES
+            if *embedded {
+                let arena = nano_embedded_head_arena_bytes(*image_bytes);
+                return Some(Ok(nano_mtp_device_bytes(arena, *window, beside)
+                    .saturating_add(NANO_EMBEDDED_HEAD_BESIDE_BYTES)));
+            } else {
+                NANO_HEAD_BESIDE_BYTES
+            }
         } else {
             0
         };
@@ -6115,7 +6136,9 @@ pub(crate) fn drafter_group_device_bytes(
         (
             Backend::Nvidia,
             DrafterSizing::NanoMtp {
-                head: Some(head), ..
+                head: Some(head),
+                embedded: false,
+                ..
             },
         ) if ranks > 1 => tenta_backend_nvidia::plugin::nano_group_head_bytes(head, ranks)
             .ok()
@@ -6697,11 +6720,32 @@ pub(crate) const fn tower_load_stage_bytes(backend: Backend, span: u64) -> (u64,
     }
 }
 
+/// Unified bytes present together while uploading an embedded head. The host image
+/// is released before sealing, so neither the workspace nor the target is present yet.
+pub(crate) fn drafter_upload_bytes(backend: Backend, drafter: &DrafterSizing<'_>) -> u64 {
+    #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+    if let (
+        Backend::AppleGpu,
+        DrafterSizing::NanoMtp {
+            embedded: true,
+            image_bytes,
+            ..
+        },
+    ) = (backend, drafter)
+    {
+        return nano_embedded_head_arena_bytes(*image_bytes).saturating_add(*image_bytes);
+    }
+    let _ = (backend, drafter);
+    0
+}
+
 /// **What a pinned drafter's load holds past its steady charge until it attaches**, `(card, host)` bytes: the NVIDIA
 /// DFlash drafter's sealed image (`tenta_backend_nvidia::engine::dflash_sealed_image_bytes`), read out of its arena at
 /// the seal and given back once the attach wrote it to the card, so for the target's whole load and at the attach it
 /// stands beside everything the drafter holds; on a card that shares the host's memory it is the card's memory, on a
-/// discrete card host memory. Zero for every other backend and drafter (AMD's split DSpine states its own peak,
+/// discrete card host memory. The Apple upload ends before the target loads. It is
+/// priced separately by [`drafter_upload_bytes`].
+/// Zero for every other backend and drafter (AMD's split DSpine states its own peak,
 /// [`drafter_split_device_bytes`]).
 pub(crate) fn drafter_load_peak_bytes(backend: Backend, drafter: &DrafterSizing<'_>) -> (u64, u64) {
     match (backend, drafter) {
@@ -10496,6 +10540,7 @@ pub(crate) mod drafter_sizing_tests {
         );
         assert_eq!(nano_mtp_device_bytes(IMAGE, u64::MAX, 2), u64::MAX);
         let sizing = DrafterSizing::NanoMtp {
+            embedded: false,
             image_bytes: IMAGE,
             window: 32_768,
             head: None,
@@ -10512,6 +10557,44 @@ pub(crate) mod drafter_sizing_tests {
             [card, host].map(|bytes| bytes.expect("a head").expect("bytes"))
         };
         let [few, many] = [amd(8), amd(40)];
+        let embedded = DrafterSizing::NanoMtp {
+            embedded: true,
+            image_bytes: 1_872_623_616,
+            window: 32_768,
+            head: None,
+        };
+        assert!(
+            drafter_device_bytes(Backend::Amd, &embedded, 8, target)
+                .unwrap()
+                .is_err()
+        );
+        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+        {
+            let device = |shape| {
+                drafter_device_bytes(Backend::AppleGpu, shape, 0, target)
+                    .unwrap()
+                    .unwrap()
+            };
+            assert_eq!(device(&sizing), IMAGE + NANO_HEAD_BESIDE_BYTES);
+            let arena = nano_embedded_head_arena_bytes;
+            assert_eq!(arena(16_384), 32_768);
+            assert_eq!(arena(16_384 - 256), 16_384);
+            assert_eq!(arena(u64::MAX), u64::MAX);
+            assert_eq!(
+                device(&embedded),
+                1_872_625_664 + NANO_EMBEDDED_HEAD_BESIDE_BYTES
+            );
+            assert_eq!(
+                drafter_load_peak_bytes(Backend::AppleGpu, &embedded),
+                (0, 0)
+            );
+            assert_eq!(
+                drafter_upload_bytes(Backend::AppleGpu, &embedded),
+                1_872_625_664 + 1_872_623_616,
+            );
+            assert_eq!(drafter_upload_bytes(Backend::AppleGpu, &sizing), 0);
+            assert_eq!(drafter_load_peak_bytes(Backend::AppleGpu, &sizing), (0, 0));
+        }
         // A copy of three quarters of the first card's half of the output matrix, not of the whole half.
         assert!(few[0] > IMAGE + 400_000_000 && few[0] < IMAGE + 500_000_000);
         assert!(many[0] - few[0] < 32 * 4 * 1024 * 1024, "{few:?} {many:?}");

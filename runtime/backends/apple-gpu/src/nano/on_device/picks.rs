@@ -5,9 +5,9 @@
 // Example: for step in picks.tokens((&tiles, arena), slots, (at, rows)) { encode(&mut batch, step)?; }
 // =============================================================================
 
-//! **A draft's token is the best of some candidates, not of the vocabulary.** The target verifies a draft, so a token missed
-//! costs a draft and no text. The candidates are the best of every [`POOL`] tokens by a coarse copy of the output matrix
-//! ([`tenta_quant::coarse_rows`]), an eighth of its bytes; their own products are whole ones.
+//! Every proposed token is verified by the target. For sidecars, a coarse copy of the output
+//! matrix supplies the best candidates in every [`POOL`] tokens ([`tenta_quant::coarse_rows`]).
+//! The embedded head reads every BF16 row of the target instead, reducing scores and softmax mass.
 //!
 //! **A draft ends where the head is unsure** ([`tenta_pool_runtime::head_chance`]). The device reads the rule behind each pass and
 //! takes the later passes back; the host reads the same shares and says which tokens are proposed.
@@ -149,16 +149,16 @@ impl PassGate {
 
 /// The compiled steps between two passes, and what they read.
 pub(super) struct NanoPicks {
-    planes: MetalPipeline,
-    coarse: MetalPipeline,
-    fine: MetalPipeline,
+    first: MetalPipeline,
+    second: MetalPipeline,
+    third: MetalPipeline,
     rows: MetalPipeline,
     prompt: MetalPipeline,
     ends: MetalPipeline,
     lay: MetalPipeline,
     aside: MetalPipeline,
-    /// The coarse copy of the output matrix.
-    bands: MetalBuffer,
+    /// The sidecar path alone builds a coarse copy of the output matrix.
+    bands: Option<MetalBuffer>,
     /// The gains of the embedding's norm and of the readout's.
     gains: MetalBuffer,
     output: NanoPlace,
@@ -177,6 +177,7 @@ impl NanoPicks {
         device: &MetalDevice,
         target: &HeadTarget<'_>,
         gains: &[Vec<f32>; 2],
+        embedded: bool,
     ) -> AppleResult<Self> {
         let &HeadTarget {
             arena,
@@ -212,22 +213,49 @@ impl NanoPicks {
             }
             Ok(pipeline)
         };
-        let stored = Embedding::new(output, "output.weight")?;
-        let decode = |row: usize, out: &mut [f32]| {
-            out.copy_from_slice(&stored.row(arena.as_bytes(), row as u32)?);
-            Some(())
+        let (first, second, third, bands) = if embedded {
+            if [output, embedding].into_iter().any(|matrix| {
+                matrix.code != 30
+                    || matrix.width != MODEL_WIDTH
+                    || matrix.stride != 2 * MODEL_WIDTH
+                    || matrix.rows != VOCABULARY
+            }) {
+                return Err(refused(
+                    "the embedded head needs the complete BF16 input and output matrices"
+                        .to_owned(),
+                )
+                .into());
+            }
+            (
+                made("nano_pick_vocabulary", output.code, 256)?,
+                made("nano_pick_blocks", 0, 32)?,
+                made("nano_pick_result", 0, 32)?,
+                None,
+            )
+        } else {
+            let stored = Embedding::new(output, "output.weight")?;
+            let decode = |row: usize, out: &mut [f32]| {
+                out.copy_from_slice(&stored.row(arena.as_bytes(), row as u32)?);
+                Some(())
+            };
+            let shape = [output.rows, MODEL_WIDTH];
+            let mut bands = device.allocate(coarse_rows::bytes(shape[0], shape[1]))?;
+            coarse_rows::lay(shape, decode, bands.as_bytes_mut())
+                .ok_or_else(|| refused("the output matrix has no coarse copy".to_owned()))?;
+            (
+                made("nano_pick_planes", 0, 32)?,
+                made("nano_pick_coarse", 0, 32)?,
+                made("nano_pick_fine", output.code, 32)?,
+                Some(bands),
+            )
         };
-        let shape = [output.rows, MODEL_WIDTH];
-        let mut bands = device.allocate(coarse_rows::bytes(shape[0], shape[1]))?;
-        coarse_rows::lay(shape, decode, bands.as_bytes_mut())
-            .ok_or_else(|| refused("the output matrix has no coarse copy".to_owned()))?;
         let mut kept = device.allocate(HEAD_BESIDE[1])?;
         let values = gains.iter().flatten().map(|value| value.to_bits());
         kept.write(&super::super::words(values))?;
         Ok(Self {
-            planes: made("nano_pick_planes", 0, 32)?,
-            coarse: made("nano_pick_coarse", 0, 32)?,
-            fine: made("nano_pick_fine", output.code, 32)?,
+            first,
+            second,
+            third,
             rows: made("nano_pick_rows", embedding.code, 128)?,
             prompt: made("nano_join_prompt", embedding.code, 128)?,
             ends: made("nano_pick_ends", 0, 32)?,
@@ -247,8 +275,11 @@ impl NanoPicks {
     /// # Errors
     ///
     /// A device without the room.
-    pub(super) fn room(device: &MetalDevice) -> Result<Vec<MetalBuffer>, MetalError> {
-        let sizes = HEAD_BESIDE[2..10].iter();
+    pub(super) fn room(
+        device: &MetalDevice,
+        embedded: bool,
+    ) -> Result<Vec<MetalBuffer>, MetalError> {
+        let sizes = crate::nano_price::head_buffers(embedded)[2..10].iter();
         let room = sizes.map(|&own| device.allocate(own));
         let mut room = room.collect::<Result<Vec<_>, _>>()?;
         // behind a pass of the head every row has its own readout
@@ -264,7 +295,11 @@ impl NanoPicks {
 
     /// Candidates of one readout.
     fn candidates(&self) -> usize {
-        coarse_rows::count(self.output.rows)
+        if self.bands.is_none() {
+            self.output.rows
+        } else {
+            coarse_rows::count(self.output.rows)
+        }
     }
 
     fn words(&self, stored: NanoPlace) -> MetalBinding<'static> {
@@ -281,6 +316,65 @@ impl NanoPicks {
         MetalBinding::Inline(super::super::words(words))
     }
 
+    /// Score all original BF16 rows, combine their masses in 1,024-token tiles, then
+    /// write the winning token and probability. Keep the three launch slots of a pass.
+    fn vocabulary<'s>(
+        &'s self,
+        arena: &'s MetalBuffer,
+        own: PickSlots,
+        at: usize,
+        rows: usize,
+    ) -> [Vec<Build<'s>>; 3] {
+        [
+            vec![build(move |set| {
+                let ([readouts], [blocks]) = set.slots([wide::INPUT_HALF], [own.planes])?;
+                Ok(MetalDispatch::checked(
+                    &self.first,
+                    vec![
+                        MetalBinding::ReadAt(self.output.view(arena)?),
+                        MetalBinding::Read(readouts),
+                        MetalBinding::Write(blocks),
+                        self.words(self.output),
+                    ],
+                    [self.output.rows / 32, rows, 1],
+                    [256, 1, 1],
+                ))
+            })],
+            vec![build(move |set| {
+                let ([blocks], [tiles]) = set.slots([own.planes], [own.candidates])?;
+                Ok(MetalDispatch::checked(
+                    &self.second,
+                    vec![
+                        MetalBinding::Read(blocks),
+                        MetalBinding::Write(tiles),
+                        self.words(self.output),
+                    ],
+                    [self.output.rows / 1024, rows, 1],
+                    [32, 1, 1],
+                ))
+            })],
+            vec![build(move |set| {
+                let ([tiles], [chosen, scores]) =
+                    set.slots([own.candidates], [own.chosen, own.scores])?;
+                Ok(MetalDispatch::checked(
+                    &self.third,
+                    vec![
+                        MetalBinding::Read(tiles),
+                        MetalBinding::WriteAt(MetalViewMut::new(
+                            chosen,
+                            at * STEP_ROWS * 8,
+                            STEP_ROWS * 8,
+                        )?),
+                        MetalBinding::Write(scores),
+                        self.words(self.output),
+                    ],
+                    [rows, 1, 1],
+                    [32, 1, 1],
+                ))
+            })],
+        ]
+    }
+
     /// **The tokens that the first `rows` rows of INPUT_HALF propose**, as those of pass `at` of a draft, in steps.
     pub(super) fn tokens<'s>(
         &'s self,
@@ -288,11 +382,14 @@ impl NanoPicks {
         own: PickSlots,
         (at, rows): (usize, usize),
     ) -> [Vec<Build<'s>>; 3] {
+        let Some(bands) = &self.bands else {
+            return self.vocabulary(arena, own, at, rows);
+        };
         [
             vec![build(move |set| {
                 let ([readouts], [planes]) = set.slots([wide::INPUT_HALF], [own.planes])?;
                 Ok(MetalDispatch::checked(
-                    &self.planes,
+                    &self.first,
                     vec![
                         MetalBinding::Read(readouts),
                         MetalBinding::Write(planes),
@@ -305,9 +402,9 @@ impl NanoPicks {
             vec![build(move |set| {
                 let ([planes], [candidates]) = set.slots([own.planes], [own.candidates])?;
                 Ok(MetalDispatch::checked(
-                    &self.coarse,
+                    &self.second,
                     vec![
-                        MetalBinding::Read(&self.bands),
+                        MetalBinding::Read(bands),
                         MetalBinding::Read(planes),
                         MetalBinding::Write(candidates),
                         self.words(self.output),
@@ -333,7 +430,7 @@ impl NanoPicks {
                 ];
                 bindings.extend(tiles.book(self.output.code).map(MetalBinding::Read));
                 Ok(MetalDispatch::checked(
-                    &self.fine,
+                    &self.third,
                     bindings,
                     [self.candidates() / 4, rows, 1],
                     [32, 1, 1],
@@ -356,7 +453,11 @@ impl NanoPicks {
             let each = DRAFT_LAUNCHES * 3;
             let mut words = [0; END_WORDS];
             words[..8].copy_from_slice(&[
-                self.candidates() as u32,
+                if self.bands.is_none() {
+                    1
+                } else {
+                    self.candidates() as u32
+                },
                 at as u32,
                 next as u32,
                 ((at + 1) * each) as u32,

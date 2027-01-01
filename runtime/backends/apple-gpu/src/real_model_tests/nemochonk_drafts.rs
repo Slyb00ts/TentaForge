@@ -51,6 +51,31 @@ fn opened() -> (Stepping, NanoMtpImage) {
 /// Loads `image` as the host does, admitted, written and sealed, and attaches what the seal answers.
 fn attach(stepping: &mut Stepping, image: &NanoMtpImage) -> crate::refusal::AppleResult<()> {
     let load = image.load(WINDOW).expect("the head's load");
+    if image.head.release_source().is_some() {
+        use tenta_device::plugin::repr::ModelSnapshotRepr;
+        load.snapshot
+            .admit()
+            .expect("the embedded head's wire envelope");
+        let refused = |edit: fn(&mut ModelSnapshotRepr)| {
+            let mut other = load.snapshot;
+            edit(&mut other);
+            assert!(
+                crate::model_load::admit_drafter_manifest(&load.manifest, load.hash, &other)
+                    .is_err()
+            );
+        };
+        refused(|s| s.profile.version = 1);
+        refused(|s| s.source_artifact_length -= 1);
+        refused(|s| s.pinned_model_hash = s.shape_hash);
+        refused(|s| s.pinned_processors_hash = s.snapshot_hash);
+        refused(|s| s.pinned_configuration_hash = s.shape_hash);
+        refused(|s| s.shape_hash = s.pinned_configuration_hash);
+        refused(|s| s.shape.vocabulary -= 1);
+        refused(|s| s.shape.feed_forward += 1);
+        refused(|s| s.shape.context = 0);
+        refused(|s| s.shape.context = 1_048_577);
+        refused(|s| s.shape.gdp[1] = 1);
+    }
     let admitted =
         crate::model_load::admit_drafter_manifest(&load.manifest, load.hash, &load.snapshot);
     let admitted = admitted.expect("the head's profile and its encoding are admitted");
@@ -227,32 +252,7 @@ fn against_its_control(stepping: &mut Stepping, report: &mut Report) {
             target[1][VOCABULARY..].to_vec(),
         ),
     ];
-    let bound = stepping.seat(0).model.0.raw;
-    let beside = |seats: usize, most: usize| {
-        let own = executor::backend().with_engine(bound, |engine, device, arena| {
-            engine.heads_behind(device, arena, seats, &rows, most)
-        });
-        own.expect("an engine").expect("the heads' rows")
-    };
-    // a draft of one token, of two and of three: the readout is the last one's
-    let answers = (1..=3).map(|most| {
-        let mut own = beside(1, most);
-        let (tokens, readout) = own.pop().expect("a seat");
-        assert_eq!(tokens.len(), most);
-        (tokens[most - 1], readout)
-    });
-    let answers = answers.collect::<Vec<_>>();
-    for most in 1..=3 {
-        let alone = beside(1, most);
-        for seats in [2, 3, 4, 5, 8] {
-            let own = beside(seats, most);
-            let others = (0..seats).filter(|&seat| own[seat] != alone[0]);
-            let others = others.collect::<Vec<_>>();
-            report.holds(others.is_empty(), || {
-                format!("{most} tokens of {seats} seats: seats {others:?} answer another than a lone one")
-            });
-        }
-    }
+    let answers = behind_rows(stepping, &rows, report);
     let control = read(CONTROL);
     let (control, _) = control.as_chunks::<8>();
     let control = control.iter().map(|&value| f64::from_le_bytes(value));
@@ -415,16 +415,307 @@ fn beside_a_prefix_of_another(stepping: &mut Stepping, image: &NanoMtpImage, rep
     });
 }
 
+fn behind_rows(
+    stepping: &mut Stepping,
+    rows: &[(u32, Vec<f32>)],
+    report: &mut Report,
+) -> Vec<(u32, Vec<f32>)> {
+    let bound = stepping.seat(0).model.0.raw;
+    let beside = |seats: usize, most: usize| {
+        let own = executor::backend().with_engine(bound, |engine, device, arena| {
+            engine.heads_behind(device, arena, seats, rows, most)
+        });
+        own.expect("an engine").expect("the heads' rows")
+    };
+    // a draft of one token, of two and of three: the readout is the last one's
+    let answers = (1..=3).map(|most| {
+        let mut own = beside(1, most);
+        let (tokens, readout) = own.pop().expect("a seat");
+        assert_eq!(tokens.len(), most);
+        (tokens[most - 1], readout)
+    });
+    let answers = answers.collect::<Vec<_>>();
+    for most in 1..=3 {
+        let alone = beside(1, most);
+        for seats in [2, 3, 4, 5, 8] {
+            let own = beside(seats, most);
+            let others = (0..seats).filter(|&seat| {
+                own[seat].0 != alone[0].0
+                    || !own[seat]
+                        .1
+                        .iter()
+                        .map(|x| x.to_bits())
+                        .eq(alone[0].1.iter().map(|x| x.to_bits()))
+            });
+            let others = others.collect::<Vec<_>>();
+            report.holds(others.is_empty(), || {
+                format!("{most} tokens of {seats} seats: seats {others:?} answer another than a lone one")
+            });
+        }
+    }
+    answers
+}
+
+/// An independent f64 rollout in evidence/TF-P02-142/nano_release_mtp.py reads
+/// the producer layout. Check all three IDs and the length and direction of
+/// their readouts, including the two steps fed by the head's own predictions.
+fn against_embedded_control(stepping: &mut Stepping, report: &mut Report) {
+    const EXPECTED: [(u32, f64, [f64; 32]); 3] = [
+        (
+            1043,
+            142.21635478,
+            [
+                -26.197655118,
+                4.169965766,
+                -17.664991095,
+                54.909380996,
+                0.915683795,
+                8.261171851,
+                14.907586235,
+                -10.737313559,
+                11.437193762,
+                4.468357442,
+                -5.611982519,
+                7.596112536,
+                -15.973132706,
+                0.510121557,
+                -35.169790652,
+                52.245145557,
+                -9.831154876,
+                7.503674646,
+                -3.079019753,
+                -23.259628373,
+                13.045920736,
+                7.532302693,
+                60.707616145,
+                1.014286117,
+                -24.480699147,
+                17.235896960,
+                28.219739380,
+                69.191807267,
+                -34.698199523,
+                -20.564416539,
+                6.752539980,
+                8.303782136,
+            ],
+        ),
+        (
+            1050,
+            146.99717373,
+            [
+                -36.733452930,
+                -1.177845507,
+                -11.975922212,
+                26.808213137,
+                3.300211139,
+                -0.419561408,
+                -2.138510733,
+                -15.429971794,
+                -16.210094789,
+                34.123071243,
+                -2.366466977,
+                34.051653140,
+                -4.410385226,
+                -8.310726049,
+                -28.851816740,
+                38.005815091,
+                -24.678744384,
+                -1.732014113,
+                4.083553970,
+                -17.619687339,
+                15.316943259,
+                -0.391418680,
+                62.227853974,
+                -5.829936998,
+                -12.239274431,
+                27.141981121,
+                15.237082543,
+                66.504961167,
+                -21.445130402,
+                -0.801743817,
+                1.265488180,
+                -0.618854887,
+            ],
+        ),
+        (
+            1047,
+            136.72502634,
+            [
+                -24.014569643,
+                -4.654336191,
+                -10.190210195,
+                15.958675921,
+                5.577356391,
+                26.124984111,
+                8.594144547,
+                1.521710659,
+                -26.603919771,
+                31.100417332,
+                22.044367648,
+                15.071159221,
+                -37.480668997,
+                17.343858009,
+                -7.518316649,
+                20.731218211,
+                17.414640060,
+                -13.228011761,
+                33.428805253,
+                15.548768184,
+                -3.677502363,
+                -1.686882309,
+                63.946185265,
+                -15.776291569,
+                -47.529002347,
+                11.734346705,
+                19.782079465,
+                60.984740739,
+                2.458234590,
+                -16.190330054,
+                21.450685536,
+                -9.321810769,
+            ],
+        ),
+    ];
+    let rows = [1, 4559, 35909]
+        .into_iter()
+        .enumerate()
+        .map(|(step, id)| {
+            let row = (0..HIDDEN)
+                .map(|k| {
+                    if step == 0 {
+                        return 0.;
+                    }
+                    let n = (k * (step + 1) + 13 * step) % 97;
+                    (n as f32 - 48.) / 64.
+                })
+                .collect::<Vec<_>>();
+            (id, row)
+        })
+        .collect::<Vec<_>>();
+    let answers = behind_rows(stepping, &rows, report);
+    assert_eq!(answers.len(), EXPECTED.len());
+    for (step, ((id, row), (expected, norm, sums))) in answers.into_iter().zip(EXPECTED).enumerate()
+    {
+        assert_eq!(row.len(), HIDDEN);
+        let length = row
+            .iter()
+            .map(|&x| f64::from(x).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        let sum = |part: &[f32]| part.iter().map(|&x| f64::from(x)).sum::<f64>();
+        let mut projection = [0.; 32];
+        let (parts, tail) = row.as_chunks::<{ HIDDEN / 32 }>();
+        assert!(tail.is_empty());
+        assert_eq!(parts.len(), projection.len());
+        for (out, part) in projection.iter_mut().zip(parts) {
+            *out = sum(part);
+        }
+        let dot =
+            |a: [f64; 32], b: [f64; 32]| a.into_iter().zip(b).map(|(x, y)| x * y).sum::<f64>();
+        let cosine = dot(projection, sums) / (dot(projection, projection) * dot(sums, sums)).sqrt();
+        let ratio = length / norm;
+        eprintln!("embedded proposal {step}: {id}, relative length={ratio:.6}, cosine={cosine:.6}");
+        report.holds(id==expected && cosine>=NEAR && (1.-ratio).abs()<=0.01,|| {
+            format!("embedded proposal {step}: {id}, expected {expected}, relative length={ratio}, cosine={cosine}")
+        });
+    }
+    // Independent release controls: full acceptance after the greeting and
+    // partial acceptance when the reasoning block is closed explicitly.
+    let hello = &super::nemochonk_release::HELLO;
+    for (tail, bonus, wanted) in [
+        (&[][..], 34, [1073, 2731, 14852]),
+        (&[34, 35][..], 21424, [1033, 1408, 6466]),
+    ] {
+        let prompt_ids = [hello.as_slice(), tail].concat();
+        let row = prompt(stepping, 0, &prompt_ids, CHUNK);
+        assert_eq!(pick(&row), bonus);
+        let got = drafted(stepping, 0, bonus, wanted.len());
+        eprintln!("embedded behind {bonus}: {got:?}");
+        report.holds(!got.is_empty() && wanted.starts_with(&got), || {
+            format!("behind {bonus}, proposed {got:?}, expected a non-empty prefix of {wanted:?}")
+        });
+        // Exercise the real confidence cut, then independently inspect all
+        // three proposals, including any that the policy would not serve.
+        let seat = stepping.seat(0);
+        ran(
+            "restart the greeting",
+            stepping.adapter.truncate_seat(&seat, 0),
+        );
+        let mut rows = vec![(prompt_ids[0], vec![0.; HIDDEN])];
+        let mut target = prompt(stepping, 0, &prompt_ids[..1], 1);
+        for at in 1..=prompt_ids.len() {
+            let before = with_nano(stepping, |engine| engine.last_readout(0))
+                .expect("target readout before the next token");
+            let id = prompt_ids.get(at).copied().unwrap_or(bonus);
+            rows.push((id, before));
+            if at < prompt_ids.len() {
+                target = step(stepping, 0, id, at);
+            }
+        }
+        assert_eq!(pick(&target), bonus);
+        ran(
+            "release the greeting",
+            stepping.adapter.truncate_seat(&seat, 0),
+        );
+        let bound = stepping.seat(0).model.0.raw;
+        let complete = executor::backend()
+            .with_engine(bound, |engine, device, arena| {
+                engine.heads_behind(device, arena, 1, &rows, wanted.len())
+            })
+            .expect("engine")
+            .expect("all proposals");
+        let [(actual, readout)] = complete.as_slice() else {
+            panic!("expected one seat");
+        };
+        assert_eq!(actual.as_slice(), wanted.as_slice(), "behind {bonus}");
+        assert_eq!(readout.len(), HIDDEN);
+        assert!(readout.iter().all(|v| v.is_finite()));
+    }
+}
+
 pub(super) fn with_its_own_head() {
+    with_head(opened, against_its_control);
+}
+
+pub(super) fn with_embedded_head(directory: &std::path::Path) {
+    let open = || {
+        let image = {
+            let mut body = tenta_serving::model::ModelAdmissionBody::prepare();
+            assert!(AdmittedModel::admit(&mut body, directory));
+            let original = body.model().expect("the original target");
+            let image = NanoMtpImage::from_admitted(original).expect("the embedded head");
+            assert_eq!(image.head.release_source(), Some(original.source_digest()));
+            assert_eq!(image.bytes.len(), 1_872_623_616);
+            let digest: String = Sha256::digest(&image.bytes)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            assert_eq!(
+                digest,
+                "78503737334b47eddbc40ff533cc0b6345ba2a93ba498702c4837adf0eafe5ae"
+            );
+            image
+        };
+        let mut stepping = super::nemochonk_group31::open_on_half_units(directory, WINDOW);
+        attach(&mut stepping, &image).expect("embedded head on the empty target");
+        (stepping, image)
+    };
+    with_head(open, against_embedded_control);
+}
+
+fn with_head(
+    open: impl FnOnce() -> (Stepping, NanoMtpImage),
+    control: fn(&mut Stepping, &mut Report),
+) {
     const SEATED: usize = 8;
     let _plugin = executor::plugin_lock();
     let _device = DEVICE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     executor::reset();
-    let (mut stepping, image) = opened();
+    let (mut stepping, image) = open();
     let mut report = Report::default();
-    against_its_control(&mut stepping, &mut report);
+    control(&mut stepping, &mut report);
 
     // the last text passes from its first extent into the second, and from every position it sees to those its index picks
     let prompts = [

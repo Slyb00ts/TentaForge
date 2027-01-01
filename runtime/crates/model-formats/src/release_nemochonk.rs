@@ -23,7 +23,10 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
 
-use tenta_execution_artifact::{NEMOCHONK_RELEASE_SHARDS, NanoFileRole, release_storage};
+use tenta_execution_artifact::{
+    ChunkDigest, NANO_MTP_TENSORS, NEMOCHONK_RELEASE_SHARDS, NanoFileRole, NanoMtpHead,
+    NanoRelease, nano_mtp_tensor_name, release_storage,
+};
 
 use super::nemochonk_values::Rule;
 use super::{
@@ -160,11 +163,36 @@ struct Source {
     shape: Vec<u64>,
 }
 
+/// One of the head's 27 tensors. Its offsets address only the head's image.
+#[derive(Debug)]
+struct Prediction {
+    segments: Vec<Segment>,
+    length: u64,
+    leaves: Vec<ChunkDigest>,
+}
+
+/// The target's admission and the head derived during the same reads.
+#[derive(Clone, Debug)]
+pub(super) struct AdmittedNano {
+    pub(super) release: NanoRelease,
+    prediction: std::sync::Arc<[Prediction]>,
+}
+
+/// Two disjoint address spaces, with only the target in the document.
+#[derive(Debug)]
+struct Streams {
+    tensors: Vec<TensorDescriptor>,
+    segments: Vec<Segment>,
+    total: u64,
+    prediction: Vec<Prediction>,
+}
+
 /// The release opened and held to its map, before its tensors are read.
 struct Parts {
     metadata: Metadata,
     tensors: Vec<TensorDescriptor>,
     files: ReleaseFiles,
+    prediction: Vec<Prediction>,
     /// Every byte of each shard before its data.
     headers: Vec<Vec<u8>>,
     /// Every tensor of the shards, by shard and offset.
@@ -204,7 +232,12 @@ impl Parts {
             shards.push(Shard { path, file, length });
         }
         sources.sort_by_key(|source| (source.shard, source.offset));
-        let (tensors, segments, total) = target_of(&sources)?;
+        let Streams {
+            tensors,
+            segments,
+            total,
+            prediction,
+        } = target_of(&sources)?;
         let (tokenizer_metadata, tokenizer) = tokenizer(directory)?;
         let mut metadata = target_metadata();
         metadata.entries.extend(tokenizer_metadata.entries);
@@ -212,6 +245,7 @@ impl Parts {
         Ok(Self {
             metadata,
             tensors,
+            prediction,
             files: ReleaseFiles {
                 shards,
                 segments,
@@ -812,10 +846,8 @@ fn by_update((shard, offset, whole): Range, length: u64) -> Vec<Range> {
         .collect()
 }
 
-/// **The target's tensors in name order, the segments of their stream and its length**, from exactly the release's tensors.
-fn target_of(
-    sources: &[Source],
-) -> Result<(Vec<TensorDescriptor>, Vec<Segment>, u64), ReleaseError> {
+/// The two streams, from exactly the release's tensors.
+fn target_of(sources: &[Source]) -> Result<Streams, ReleaseError> {
     let mut left: BTreeMap<&str, &Source> = BTreeMap::new();
     for source in sources {
         if left.insert(&source.name, source).is_some() {
@@ -834,7 +866,7 @@ fn target_of(
         }
         Ok((source.shard, source.offset, source.length))
     };
-    let placed = place_all(&mut find)?;
+    let (placed, prediction) = place_all(&mut find)?;
     if let Some(name) = left.keys().next() {
         return Err(refused(format!(
             "the release holds an unknown tensor {name:?}"
@@ -865,14 +897,69 @@ fn target_of(
             byte_len: end - start,
         });
     }
-    Ok((tensors, segments, end))
+    Ok(Streams {
+        tensors,
+        segments,
+        total: end,
+        prediction,
+    })
 }
 
 /// A target tensor's name, its dimensions and its pieces.
 type Placed = (String, Vec<u64>, Vec<(u64, Backing)>);
 
-/// **Walks the whole map**: asks `find` once for every tensor of the release and answers the target's, in name order.
-fn place_all(find: &mut Find<'_>) -> Result<Vec<Placed>, ReleaseError> {
+/// The head shares the embedding and output with the target. Only its own block occupies its image.
+fn prediction_of(find: &mut Find<'_>) -> Result<Vec<Prediction>, ReleaseError> {
+    let head = NanoMtpHead::from_release().map_err(|e| refused(e.to_string()))?;
+    let image = head.tensors();
+    let mut directory = layout("mtp");
+    if image.len() != NANO_MTP_TENSORS.len() {
+        return Err(refused("the prediction head has an incomplete layout"));
+    }
+    let mut prediction = Vec::with_capacity(image.len());
+    for ((name, start, geometry), (rule, shape)) in image.into_iter().zip(NANO_MTP_TENSORS) {
+        let key = nano_mtp_tensor_name(rule);
+        if name != rule || directory.remove(&key).as_deref() != Some(shape) {
+            return Err(refused(format!("the two layouts disagree on {key}")));
+        }
+        let pieces = place(rule, shape, ("mtp_layers.0.", "mtp_layers.0."), find)?;
+        let mut at = start;
+        let mut segments = Vec::with_capacity(pieces.len());
+        for (length, backing) in pieces {
+            segments.push(Segment {
+                start: at,
+                length,
+                backing,
+            });
+            at = at
+                .checked_add(length)
+                .ok_or_else(|| refused("the prediction head is too long"))?;
+        }
+        if at - start != geometry.bytes() {
+            return Err(refused(format!(
+                "the placed bytes of {key} disagree with its rows"
+            )));
+        }
+        prediction.push(Prediction {
+            segments,
+            length: geometry.bytes(),
+            leaves: Vec::new(),
+        });
+    }
+    if !directory
+        .keys()
+        .map(String::as_str)
+        .eq(["output.weight", "token_embd.weight"])
+    {
+        return Err(refused(
+            "the prediction head must share just the embedding and the output",
+        ));
+    }
+    Ok(prediction)
+}
+
+/// Ask `find` once per source. Only the target's tensors enter the main directory.
+fn place_all(find: &mut Find<'_>) -> Result<(Vec<Placed>, Vec<Prediction>), ReleaseError> {
     let blocks = sublayers();
     let mut placed = Vec::with_capacity(1_048);
     for (name, dimensions) in layout("target") {
@@ -886,12 +973,7 @@ fn place_all(find: &mut Find<'_>) -> Result<Vec<Placed>, ReleaseError> {
         let pieces = place(rule, &dimensions, (&prefixes.0, &prefixes.1), find)?;
         placed.push((name, dimensions, pieces));
     }
-    // the draft head is a block of the same tensors, and shares the target's embedding and output
-    for (name, dimensions) in layout("mtp") {
-        if let Some(rule) = name.strip_prefix("blk.40.") {
-            place(rule, &dimensions, ("mtp_layers.0.", "mtp_layers.0."), find)?;
-        }
-    }
+    let prediction = prediction_of(find)?;
     for (name, dimensions) in layout("vision") {
         let named = |table: &[(&str, &str)], name: &str| {
             let found = table.iter().find(|(target, _)| *target == name)?;
@@ -913,5 +995,5 @@ fn place_all(find: &mut Find<'_>) -> Result<Vec<Placed>, ReleaseError> {
             return Err(refused(format!("no tensor of the release gives {name}")));
         }
     }
-    Ok(placed)
+    Ok((placed, prediction))
 }

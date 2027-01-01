@@ -814,6 +814,20 @@ impl FrozenGguf {
     pub const fn document(&self) -> &GgufDocument {
         self.original.read.document()
     }
+    /// Materialize the original Nano release's prediction block from the already admitted source.
+    ///
+    /// # Errors
+    ///
+    /// A different source or a change to any retained shard length or to the head's derived bytes.
+    pub fn nano_prediction(&self) -> io::Result<Vec<u8>> {
+        match &self.original.read {
+            FrozenRead::Release { files, .. } => files.nano_prediction(),
+            _ => Err(io::Error::other(
+                "the Nano prediction block requires its original release",
+            )),
+        }
+    }
+
     /// The domain of the source's content identity. Only the original two-member owner has a set's, and only NemoChonk
     /// Nano's original release one of its own; every other release is identified as an artifact.
     pub const fn source_domain(&self) -> &'static str {

@@ -180,6 +180,11 @@ impl NanoHead {
         target: &HeadTarget<'_>,
         coded: bool,
     ) -> AppleResult<Self> {
+        if coded && head.release_source().is_some() {
+            return Err(AppleRefusal::NotComputed(
+                "the original Nano prediction head requires native decode".to_owned(),
+            ));
+        }
         let plan = NanoHeadPlan::read(head, arena.resident().metal(), base)?;
         let tiles = NanoTiles::compile(device, &plan.matrices())?;
         let coded = if coded {
@@ -188,7 +193,8 @@ impl NanoHead {
         } else {
             None
         };
-        let picks = NanoPicks::compile(device, target, &plan.gains)?;
+        let embedded = head.release_source().is_some();
+        let picks = NanoPicks::compile(device, target, &plan.gains, embedded)?;
         let NanoAttention::Sparse(sparse) = &plan.block.attention else {
             return Err(AppleRefusal::NotComputed(
                 "a prediction head whose block is no sparse one".to_owned(),
@@ -212,7 +218,7 @@ impl NanoHead {
             told,
             arena: Arc::clone(arena),
             picks,
-            room: NanoPicks::room(device)?,
+            room: NanoPicks::room(device, embedded)?,
         })
     }
 

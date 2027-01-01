@@ -1333,6 +1333,135 @@ fn a_dspine_shape() -> tenta_execution_artifact::DSpineShape {
     }
 }
 
+/// **Preflight of the embedded Nano head**, with a synthetic source and leaf hashes.
+/// Build the wire snapshot independently of the loader. No model or device allocation is
+/// needed to reject a validly formed declaration bound to the wrong head, shape or recipe.
+#[test]
+fn the_embedded_head_checks_its_snapshot_before_reserving_the_image() {
+    use sha2::{Digest, Sha256};
+    use tenta_device::plugin::repr::{
+        KvLayoutRepr, MoeShapeRepr, StreamShapeRepr, SuppressedTokensRepr,
+    };
+    use tenta_execution_artifact::{MtpBinding, NanoMtpHead, chunk_count, nano_mtp_artifact};
+
+    let source = a_hash("tentaforge-model-source", 2, 3);
+    let hash = |domain: &str, body: &[u8]| {
+        ContentHash::new(
+            SchemaId::new(domain, 1).unwrap(),
+            Sha256::digest(body).into(),
+        )
+    };
+    let config = b"safetensors-nemochonk-embedded/1";
+    let head = NanoMtpHead::for_release(*source.digest()).unwrap();
+    let metadata = head.encode();
+    let identity = [
+        source.digest().as_slice(),
+        config.as_slice(),
+        metadata.as_slice(),
+    ]
+    .concat();
+    let snapshot_hash = hash("tentaforge-model-snapshot", &identity);
+    let binding = MtpBinding {
+        id: "draft-v1".to_owned(),
+        version: 1,
+        hash: hash("tentaforge-binding-schema", b"draft-v1"),
+    };
+    let length = 1_872_623_616;
+    assert_eq!(head.image_bytes(), length);
+    assert_eq!(metadata.len(), 152);
+    let leaves = vec![[5; 32]; chunk_count(length).unwrap()];
+    let manifest = nano_mtp_artifact(&head, leaves, snapshot_hash.clone(), &binding)
+        .unwrap()
+        .manifest;
+    let manifest_bytes = manifest.encode().unwrap();
+    let address = repr(&manifest.content_address().unwrap());
+    let profile = &manifest.profile;
+    let snapshot = ModelSnapshotRepr {
+        struct_size: std::mem::size_of::<ModelSnapshotRepr>(),
+        source_artifact_hash: repr(&source),
+        source_artifact_length: length,
+        profile: ProfileRefRepr::new(
+            "nemochonk-mtp-drafter",
+            2,
+            repr(&profile.body_hash),
+            repr(&profile.schema_ref),
+        )
+        .unwrap(),
+        pinned_model_hash: repr(&source),
+        pinned_processors_hash: repr(&source),
+        pinned_configuration_hash: repr(&hash("tentaforge-configuration", config)),
+        snapshot_hash: repr(&snapshot_hash),
+        shape_hash: repr(&hash("tentaforge-model-shape", &metadata)),
+        shape: ModelShapeRepr {
+            struct_size: std::mem::size_of::<ModelShapeRepr>(),
+            layers: 1,
+            hidden: 3072,
+            feed_forward: 4096,
+            query_heads: 16,
+            kv_heads: 1,
+            head_dim: 256,
+            kv_elements: 256,
+            rotary_dim: 0,
+            rope_base_bits: 0,
+            epsilon_bits: 1e-5_f32.to_bits(),
+            context: 8192,
+            vocabulary: 262_144,
+            recurrence_present: 0,
+            recurrence_reserved: 0,
+            recurrence_state: 0,
+            recurrence_key_heads: 0,
+            recurrence_value_heads: 0,
+            recurrence_conv_kernel: 0,
+            recurrence_full_attention_interval: 0,
+            gdp: [0; 4],
+            moe: MoeShapeRepr::NONE,
+            stream: StreamShapeRepr::NONE,
+            kv_layout: KvLayoutRepr::NONE,
+            suppressed: SuppressedTokensRepr::NONE,
+        },
+    };
+    let check = |entry: &ModelSnapshotRepr| {
+        entry.admit().expect("well-formed wire snapshot");
+        model_load::admit_drafter_manifest(&manifest_bytes, address, entry)
+    };
+    for context in [1, 8192, 1_048_576] {
+        let mut valid = snapshot;
+        valid.shape.context = context;
+        let admitted = check(&valid).expect("a bound head");
+        assert!(admitted.profile.is_none());
+        // The constants span follows the image with a full alignment unit.
+        assert_eq!(admitted.arena_bytes, length + 256);
+    }
+    let reject = |edit: fn(&mut ModelSnapshotRepr)| {
+        let mut changed = snapshot;
+        edit(&mut changed);
+        assert!(check(&changed).is_err());
+    };
+    reject(|s| s.shape.context = 1_048_577);
+    reject(|s| s.shape.hidden += 1);
+    reject(|s| s.shape.feed_forward += 1);
+    reject(|s| s.shape.epsilon_bits += 1);
+    reject(|s| s.shape.query_heads += 1);
+    reject(|s| s.shape.vocabulary -= 1);
+    reject(|s| s.source_artifact_length -= 1);
+    reject(|s| s.profile.version = 1);
+    reject(|s| s.shape_hash = repr(&a_hash("tentaforge-model-shape", 1, 14)));
+    reject(|s| s.snapshot_hash = repr(&a_hash("tentaforge-model-snapshot", 1, 15)));
+    reject(|s| s.pinned_configuration_hash = repr(&a_hash("tentaforge-configuration", 1, 16)));
+    reject(|s| s.pinned_processors_hash = repr(&a_hash("tentaforge-model-source", 2, 7)));
+    reject(|s| s.pinned_model_hash = repr(&a_hash("tentaforge-model-source", 2, 7)));
+    for source in [
+        a_hash("gguf-artifact", 2, 3),
+        a_hash("tentaforge-model-source", 2, 11),
+    ] {
+        let mut altered = snapshot;
+        altered.source_artifact_hash = repr(&source);
+        altered.pinned_model_hash = repr(&source);
+        altered.pinned_processors_hash = repr(&source);
+        assert!(check(&altered).is_err());
+    }
+}
+
 /// **A DSpine drafter image loads as a drafter and seals to its shape** (TF-P02-104 Apple port slice
 /// A2): the manifest the shared converter's load writes is admitted under the DSpine profile, every
 /// write of the load verifies, and the seal decodes the metadata into `DrafterShape::DSpine`, the

@@ -1,6 +1,6 @@
 // =============================================================================
 // File: mtp/nemochonk.rs
-// Description: NemoChonk Nano's own prediction head (block 40 of its MTP sidecar) as a drafter's image: its tensors, their
+// Description: NemoChonk Nano's own prediction head (block 40 in the release or a sidecar) as a drafter's image: its tensors, their
 //              places by the types a file stores them in, the metadata that names those types, and its manifest.
 // Example: let head = NanoMtpHead::of(types)?; let experts = head.tensor("ffn_up_exps.weight");
 // =============================================================================
@@ -10,7 +10,7 @@
 //! projection of `[embedding | hidden]`, behind it a norm. It drafts through the target's own embedding and output head,
 //! so the two copies its file carries are not in the image.
 //!
-//! **The image is the block's tensors as the file stores them**, in the order of [`NANO_MTP_TENSORS`], each at the next
+//! **The image is the block's tensors in the target's layout** in the order of [`NANO_MTP_TENSORS`], each at the next
 //! multiple of [`NANO_MTP_ALIGN`] bytes with zeros between. It says nothing of itself: the types are the load's resident
 //! metadata, and every place follows from them ([`NanoMtpHead::tensors`]). The widths are the model's and no file's to
 //! choose, as the target's are.
@@ -23,6 +23,10 @@ use tenta_core_types::ContentHash;
 /// The resident profile a Nano head's manifest and snapshot carry.
 pub const NANO_MTP_PROFILE_NAME: &str = "nemochonk-mtp-drafter";
 pub const NANO_MTP_PROFILE_VERSION: u32 = 1;
+/// The embedded prediction block is bound to the identity of its own release.
+pub const NANO_RELEASE_MTP_PROFILE_VERSION: u32 = 2;
+/// The source and layout rule in the embedded head's snapshot.
+pub const NANO_RELEASE_MTP_TRANSFORMATION: &str = "safetensors-nemochonk-embedded/1";
 /// The one weights tensor of its manifest.
 pub const NANO_MTP_IMAGE_TENSOR: &str = "mtp.nemochonk.image";
 /// Every tensor of the image starts on a multiple of this, as the target's matrices do in its arena.
@@ -34,6 +38,7 @@ pub const NANO_MTP_BLOCK: u32 = 40;
 pub const NANO_MTP_POSITION_BYTES: u64 = 2 * 256 * 2 + 128;
 /// The metadata's magic.
 const HEAD_MAGIC: &[u8; 8] = b"TFMTPNH1";
+const RELEASE_HEAD_MAGIC: &[u8; 8] = b"TFMTPNH2";
 const COUNT: usize = NANO_MTP_TENSORS.len();
 
 /// **The head's tensors**: the name behind `blk.40.` and the dimensions, innermost first, in the order of their names.
@@ -90,6 +95,7 @@ pub fn nano_mtp_tensor_name(name: &str) -> String {
 pub struct NanoMtpHead {
     types: [u32; COUNT],
     encoding: u32,
+    release: Option<[u8; 32]>,
 }
 
 impl NanoMtpHead {
@@ -106,7 +112,64 @@ impl NanoMtpHead {
                 encoding = own.encoding()?;
             }
         }
-        Ok(Self { types, encoding })
+        Ok(Self {
+            types,
+            encoding,
+            release: None,
+        })
+    }
+
+    /// The head of the original safetensors release, under the target's storage rule.
+    ///
+    /// # Errors
+    ///
+    /// A disagreement between the release's types and the model's row geometry.
+    pub fn from_release() -> ExecutionArtifactResult<Self> {
+        let mut types = [0; COUNT];
+        for (code, (name, dimensions)) in types.iter_mut().zip(NANO_MTP_TENSORS) {
+            let &columns = dimensions
+                .first()
+                .ok_or_else(|| refused("a Nano prediction tensor has no columns"))?;
+            *code = crate::release_storage(&nano_mtp_tensor_name(name), dimensions.len(), columns);
+        }
+        Self::of(types)
+    }
+
+    /// Bind the fixed storage layout to an already admitted release.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::from_release`].
+    pub fn for_release(source: [u8; 32]) -> ExecutionArtifactResult<Self> {
+        Ok(Self {
+            release: Some(source),
+            ..Self::from_release()?
+        })
+    }
+
+    /// The release the head belongs to. Sidecars have no such binding.
+    #[must_use]
+    pub const fn release_source(&self) -> Option<[u8; 32]> {
+        self.release
+    }
+
+    /// Verify the target identity before replacing any existing head on the device.
+    ///
+    /// # Errors
+    ///
+    /// A sidecar on a safetensors model, an embedded head on GGUF or a different release.
+    pub fn check_target(&self, target: &crate::NemoChonkMetadata) -> ExecutionArtifactResult<()> {
+        match (self.release, target) {
+            (None, crate::NemoChonkMetadata::Gguf(_)) => Ok(()),
+            (Some(source), crate::NemoChonkMetadata::Release(release))
+                if release.identity()?.identity.digest() == &source =>
+            {
+                Ok(())
+            }
+            _ => Err(refused(
+                "the Nano prediction head belongs to a different source",
+            )),
+        }
     }
 
     /// Every tensor of the image in its order: its name behind `blk.40.`, its first byte in the image, and its rows with
@@ -145,16 +208,32 @@ impl NanoMtpHead {
         self.encoding
     }
 
-    /// **The head as its load's resident metadata**: a magic, the count of its tensors, and their types.
+    /// A magic, then the source digest for an embedded block, then the tensor count and types.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let words = std::iter::once(COUNT as u32).chain(self.types);
-        let mut out = HEAD_MAGIC.to_vec();
+        let mut out = match self.release {
+            Some(source) => [RELEASE_HEAD_MAGIC.as_slice(), &source].concat(),
+            None => HEAD_MAGIC.to_vec(),
+        };
         words.for_each(|word| out.extend_from_slice(&word.to_le_bytes()));
         out
     }
 
-    /// Reads what [`Self::encode`] wrote.
+    /// Require the canonical image of this release, including every type and the source digest.
+    ///
+    /// # Errors
+    ///
+    /// A malformed head, a sidecar or the head of another release.
+    pub fn decode_release(metadata: &[u8], source: [u8; 32]) -> ExecutionArtifactResult<Self> {
+        let expected = Self::for_release(source)?;
+        if expected.encode() != metadata {
+            return Err(refused("the embedded Nano head differs from its release"));
+        }
+        Ok(expected)
+    }
+
+    /// Reads the sidecar form of [`Self::encode`].
     ///
     /// # Errors
     ///
@@ -194,7 +273,84 @@ pub fn nano_mtp_profile_ref() -> ExecutionArtifactResult<ProfileDescriptor> {
     })
 }
 
-/// Whether a profile descriptor names a Nano head, by name and version.
+/// A loader must support the named source before requesting its descriptor.
+///
+/// # Errors
+///
+/// An unassigned profile version.
+pub fn nano_mtp_profile_version(version: u32) -> ExecutionArtifactResult<ProfileDescriptor> {
+    match version {
+        NANO_MTP_PROFILE_VERSION => nano_mtp_profile_ref(),
+        NANO_RELEASE_MTP_PROFILE_VERSION => Ok(ProfileDescriptor {
+            name: NANO_MTP_PROFILE_NAME.to_owned(),
+            version,
+            body_hash: content_hash(
+                "tentaforge-mtp-profile",
+                version,
+                b"nemochonk-mtp-drafter/2: embedded blk.40, 27 tensors in Nano release layout at multiples of 256 bytes. TFMTPNH2, release digest, count and types as little-endian u32 words",
+            )?,
+            schema_ref: content_hash(
+                "tentaforge-profile-schema",
+                version,
+                NANO_MTP_PROFILE_NAME.as_bytes(),
+            )?,
+        }),
+        _ => Err(refused("unassigned Nano prediction profile version")),
+    }
+}
+
+/// Check the identity, layout and metadata of the embedded head before allocating its image.
+/// The image's actual bytes are still checked against the leaves during upload.
+///
+/// # Errors
+///
+/// A different source, transformation, snapshot or tensor layout.
+pub fn admit_nano_release_head(
+    source: &ContentHash,
+    manifest: &crate::ExecutionManifest,
+) -> ExecutionArtifactResult<NanoMtpHead> {
+    let mismatch = || {
+        refused("the embedded Nano head does not match the admitted release and its image layout")
+    };
+    let schema =
+        tenta_core_types::SchemaId::of_source("tentaforge-model-source").map_err(|_| mismatch())?;
+    if source.domain() != &schema {
+        return Err(mismatch());
+    }
+    let head = NanoMtpHead::for_release(*source.digest())?;
+    let [image] = manifest.tensors.as_slice() else {
+        return Err(mismatch());
+    };
+    let expected = embedded_image(&head, image.chunks.clone())?;
+    if &expected.manifest != manifest {
+        return Err(mismatch());
+    }
+    Ok(head)
+}
+
+fn embedded_image(
+    head: &NanoMtpHead,
+    chunks: Vec<ChunkDigest>,
+) -> ExecutionArtifactResult<MtpArtifact> {
+    let Some(source) = head.release_source() else {
+        return Err(refused("a sidecar is not an embedded Nano head"));
+    };
+    let identity = [
+        source.as_slice(),
+        NANO_RELEASE_MTP_TRANSFORMATION.as_bytes(),
+        head.encode().as_slice(),
+    ]
+    .concat();
+    let snapshot = content_hash("tentaforge-model-snapshot", 1, &identity)?;
+    let binding = MtpBinding {
+        id: "draft-v1".to_owned(),
+        version: 1,
+        hash: content_hash("tentaforge-binding-schema", 1, b"draft-v1")?,
+    };
+    nano_mtp_artifact(head, chunks, snapshot, &binding)
+}
+
+/// Whether a profile descriptor names the original sidecar profile.
 #[must_use]
 pub fn is_nano_mtp_profile(name: &str, version: u32) -> bool {
     name == NANO_MTP_PROFILE_NAME && version == NANO_MTP_PROFILE_VERSION
@@ -214,7 +370,11 @@ pub fn nano_mtp_artifact(
 ) -> ExecutionArtifactResult<MtpArtifact> {
     let metadata = head.encode();
     let manifest = image_manifest(&ImageManifest {
-        profile: nano_mtp_profile_ref()?,
+        profile: if head.release_source().is_some() {
+            nano_mtp_profile_version(NANO_RELEASE_MTP_PROFILE_VERSION)?
+        } else {
+            nano_mtp_profile_ref()?
+        },
         metadata: &metadata,
         image_length: head.image_bytes(),
         leaves,
@@ -245,6 +405,110 @@ mod tests {
             _ if name.ends_with("_exps.weight") => MXFP4,
             _ => dense,
         })
+    }
+
+    /// The release's index projection stays BF16. The published BF16 sidecar widens it.
+    #[test]
+    fn release_head_keeps_the_index_projection_as_stored() {
+        let head = NanoMtpHead::from_release().unwrap();
+        assert_eq!(head, NanoMtpHead::of(types(BF16, BF16)).unwrap());
+        assert_eq!(head.image_bytes(), 1_872_623_616);
+        assert_eq!(head.tensors().len(), COUNT);
+        assert!(!published().contains(&head));
+        assert_eq!(NanoMtpHead::decode(&head.encode()).unwrap(), head);
+    }
+
+    #[test]
+    fn embedded_metadata_is_bound_to_the_source_and_the_layout() {
+        let digest = [7; 32];
+        let head = NanoMtpHead::for_release(digest).unwrap();
+        let data = head.encode();
+        assert_eq!(data.len(), 8 + 32 + 4 + 4 * COUNT);
+        assert_eq!(head.release_source(), Some(digest));
+        assert_eq!(NanoMtpHead::decode_release(&data, digest).unwrap(), head);
+        assert!(NanoMtpHead::decode(&data).is_err());
+        assert!(NanoMtpHead::decode_release(&data, [8; 32]).is_err());
+        for at in 0..data.len() {
+            let mut corrupted = data.clone();
+            corrupted[at] ^= 1;
+            assert!(NanoMtpHead::decode_release(&corrupted, digest).is_err());
+            assert!(NanoMtpHead::decode_release(&data[..at], digest).is_err());
+        }
+        let plain = NanoMtpHead::from_release().unwrap();
+        assert!(NanoMtpHead::decode_release(&plain.encode(), digest).is_err());
+        assert_eq!(plain.tensors(), head.tensors());
+        let one = nano_mtp_profile_ref().unwrap();
+        let two = nano_mtp_profile_version(NANO_RELEASE_MTP_PROFILE_VERSION).unwrap();
+        assert_eq!(one.name, two.name);
+        assert_ne!(one.version, two.version);
+        assert_ne!(one.body_hash, two.body_hash);
+        assert_ne!(one.schema_ref, two.schema_ref);
+        assert!(!is_nano_mtp_profile(&two.name, two.version));
+        assert!(nano_mtp_profile_version(3).is_err());
+    }
+
+    #[test]
+    fn only_a_head_of_the_same_release_can_attach() {
+        use crate::{
+            NanoFileRole as File, NanoRelease, NanoReleaseFile, NemoChonkMetadata as Target,
+        };
+        let files = [File::Shard, File::Index, File::Parameters, File::Tokenizer].map(|role| {
+            NanoReleaseFile {
+                role,
+                ordinal: 0,
+                length: 64,
+                digest: [role as u8; 32],
+            }
+        });
+        let release =
+            |directory| Target::Release(NanoRelease::of(64, files.to_vec(), directory).unwrap());
+        let target = release([2; 32]);
+        let source = *target.identity().unwrap().identity.digest();
+        let same_bytes_other_format = Target::Gguf(vec![(64, source)]);
+        let embedded = NanoMtpHead::for_release(source).unwrap();
+        embedded.check_target(&target).unwrap();
+        assert!(embedded.check_target(&release([1; 32])).is_err());
+        assert!(embedded.check_target(&same_bytes_other_format).is_err());
+        for sidecar in published() {
+            assert!(sidecar.check_target(&target).is_err());
+            sidecar.check_target(&same_bytes_other_format).unwrap();
+        }
+    }
+
+    #[test]
+    fn embedded_head_requires_its_own_manifest_before_upload() {
+        let source = ContentHash::new(
+            tenta_core_types::SchemaId::of_source("tentaforge-model-source").unwrap(),
+            [3; 32],
+        );
+        let head = NanoMtpHead::for_release(*source.digest()).unwrap();
+        let count = head.image_bytes().div_ceil(crate::TREE_CHUNK_BYTES) as usize;
+        let manifest = embedded_image(&head, vec![[6; 32]; count])
+            .unwrap()
+            .manifest;
+        assert_eq!(admit_nano_release_head(&source, &manifest).unwrap(), head);
+        let another = ContentHash::new(source.domain().clone(), [7; 32]);
+        let sidecar = ContentHash::new(
+            tenta_core_types::SchemaId::of_source("gguf-artifact").unwrap(),
+            *source.digest(),
+        );
+        for wrong in [another, sidecar] {
+            assert!(admit_nano_release_head(&wrong, &manifest).is_err());
+        }
+        let check = |edit: fn(&mut crate::ExecutionManifest)| {
+            let mut changed = manifest.clone();
+            edit(&mut changed);
+            assert!(admit_nano_release_head(&source, &changed).is_err());
+        };
+        check(|m| m.tensors.clear());
+        check(|m| m.tensors[0].name.push('!'));
+        check(|m| m.tensors[0].length -= 1);
+        check(|m| m.tensors[0].encoding = 0);
+        check(|m| m.tensors[0].chunks[0][0] ^= 1);
+        check(|m| m.profile = nano_mtp_profile_ref().unwrap());
+        check(|m| m.binding_schema_version += 1);
+        check(|m| m.spans[0].length += 256);
+        check(|m| m.spans[1].arena_offset += 256);
     }
 
     /// The three published sidecars: ggml-org's, Unsloth's `Q8_0` and its `BF16`.
@@ -305,6 +569,7 @@ mod tests {
             let metadata = NanoMtpHead {
                 types: own,
                 encoding: 0,
+                release: None,
             }
             .encode();
             assert!(NanoMtpHead::decode(&metadata).is_err());

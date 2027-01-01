@@ -1,15 +1,12 @@
 // =============================================================================
 // File: mtp/nemochonk.rs
-// Description: Cuts NemoChonk Nano's prediction head (block 40) out of its publisher's pinned MTP sidecar into the drafter's
-//              image, byte for byte, in one read of the file, and describes the load that writes it.
+// Description: Load Nano's prediction block from an admitted release or a pinned GGUF sidecar.
 // Example: let image = NanoMtpImage::load_pinned(entry, directory)?; let load = image.load(context)?;
 // =============================================================================
 
-//! **No target file of NemoChonk Nano carries the head**: each publisher ships it as a GGUF of its own, with the
-//! head's 27 tensors and copies of the target's embedding and output head, which the target already holds and this module
-//! leaves in the file. The sidecar is recognised by its own metadata and directory
-//! ([`tenta_model_formats::validate_nemochonk_directory`]), its tensors by name, dimensions and type; its checksum is the
-//! download's, held in the read that converts it.
+//! The original safetensors release carries its own prediction block. Read it under the target's admission.
+//! GGUF targets use a separate pinned file. Its directory supplies the head's 27 tensors by name, dimensions and
+//! type. Leave the extra copies of the embedding and output head in the file and verify the checksum while reading.
 
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
@@ -160,11 +157,46 @@ pub struct NanoMtpImage {
     pub head: NanoMtpHead,
     /// The whole image, every tensor where [`NanoMtpHead::tensors`] places it.
     pub bytes: Vec<u8>,
-    /// SHA-256 of the whole sidecar the head was cut from.
+    /// The admitted release identity or the SHA-256 of the complete sidecar.
     pub source_digest: [u8; 32],
 }
 
 impl NanoMtpImage {
+    /// Use the embedded block of the admitted target. Reuse its authenticated file handles.
+    ///
+    /// # Errors
+    ///
+    /// A target other than the original Nano release or a changed source tensor.
+    pub fn from_admitted(model: &super::AdmittedModel) -> ServingResult<Self> {
+        if model.source().source_domain() != tenta_execution_artifact::NEMOCHONK_RELEASE_SOURCE {
+            return Err(refused(
+                "an embedded Nano head requires the original Nano release",
+            ));
+        }
+        let source_digest = model.source_digest();
+        let head =
+            NanoMtpHead::for_release(source_digest).map_err(|error| refused(error.to_string()))?;
+        let bytes = model
+            .source()
+            .nano_prediction()
+            .map_err(|error| refused(error.to_string()))?;
+        Ok(Self {
+            head,
+            bytes,
+            source_digest,
+        })
+    }
+
+    /// The actual conversion the image and snapshot describe.
+    #[must_use]
+    pub const fn transformation(&self) -> &'static str {
+        if self.head.release_source().is_some() {
+            tenta_execution_artifact::NANO_RELEASE_MTP_TRANSFORMATION
+        } else {
+            NANO_MTP_TRANSFORMATION
+        }
+    }
+
     /// **Cuts the head out of a fetched sidecar in one read**: every byte passes the digest, the head's are kept, and an
     /// image whose file is not the pinned one is dropped.
     ///
@@ -225,6 +257,16 @@ impl NanoMtpImage {
     ///
     /// None for an image [`Self::load_pinned`] made.
     pub fn load(&self, context: u64) -> ServingResult<MtpLoad> {
+        if self
+            .head
+            .release_source()
+            .is_some_and(|digest| digest != self.source_digest)
+        {
+            return Err(refused("the embedded Nano head names a different source"));
+        }
+        if self.bytes.len() as u64 != self.head.image_bytes() {
+            return Err(refused("the Nano head image has the wrong length"));
+        }
         let target = tenta_core_types::ModelShape::nemochonk_nano();
         // the hidden rows of its shared expert, as many as each routed one has
         let expert_rows = self
@@ -235,7 +277,7 @@ impl NanoMtpImage {
             &crate::dflash::ImageLoadParts {
                 shape_bytes: &self.head.encode(),
                 source_digest: self.source_digest,
-                transformation: NANO_MTP_TRANSFORMATION,
+                transformation: self.transformation(),
                 image: &self.bytes,
                 layers: 1,
                 hidden: target.hidden as u64,
@@ -448,13 +490,34 @@ mod tests {
         assert!(copy_cuts(&file, 0, &cuts, &mut [0; 104]).is_none());
     }
 
-    /// **Only a head that pins its one file is cut here**: not the head of a target's own file, not another drafter.
+    const SIDECARS: [&str; 3] = [
+        "ggml-org-nemochonk-nano-mtp",
+        "unsloth-nemochonk-nano-mtp-q8_0",
+        "unsloth-nemochonk-nano-mtp-bf16",
+    ];
+
     #[test]
     fn an_entry_without_a_sidecar_is_refused() {
         for entry in CATALOGUE {
-            let nano = entry.id.contains("nemochonk");
-            assert_eq!(sidecar(entry).is_ok(), nano, "{}", entry.id);
+            assert_eq!(
+                sidecar(entry).is_ok(),
+                SIDECARS.contains(&entry.id),
+                "{}",
+                entry.id
+            );
         }
+        for id in SIDECARS {
+            let entry = drafter_by_id(CATALOGUE, id).expect("a pinned Nano sidecar");
+            assert_eq!(entry.files.len(), 1);
+            assert!(sidecar(entry).is_ok());
+        }
+        let release = drafter_by_id(
+            CATALOGUE,
+            tenta_speculative::drafter::EMBEDDED_NEMOCHONK_MTP,
+        )
+        .expect("the embedded Nano head");
+        assert!(release.files.is_empty());
+        assert!(sidecar(release).is_err());
     }
 
     /// **The published sidecars, whole**: each one's image is its tensors' bytes in the file, and its load is under the
@@ -463,10 +526,8 @@ mod tests {
     #[ignore = "reads the published sidecars of NemoChonk Nano, 12 GB"]
     fn the_published_sidecars_convert() {
         let mut converted = 0;
-        for entry in CATALOGUE
-            .iter()
-            .filter(|entry| entry.id.contains("nemochonk"))
-        {
+        for id in SIDECARS {
+            let entry = drafter_by_id(CATALOGUE, id).expect("a pinned Nano sidecar");
             let directory = Path::new(tenta_test_models::path("drafter-cache")).join(entry.id);
             if !directory.is_dir() {
                 eprintln!("skipped: no {}", entry.id);
@@ -508,7 +569,34 @@ mod tests {
         assert!(converted > 0, "no sidecar under the test models");
     }
 
-    /// **The load says one layer of the target's width with no rotary embedding**, which the ABI admits.
+    #[test]
+    fn embedded_head_requires_the_admitted_source_and_the_whole_image() {
+        let mut image = NanoMtpImage {
+            bytes: Vec::new(),
+            head: NanoMtpHead::for_release([7; 32]).unwrap(),
+            source_digest: [8; 32],
+        };
+        assert_eq!(image.transformation(), "safetensors-nemochonk-embedded/1");
+        assert!(
+            image
+                .load(2048)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("different source")
+        );
+        image.source_digest = [7; 32];
+        assert!(
+            image
+                .load(2048)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("wrong length")
+        );
+    }
+
+    /// A GGUF sidecar describes a layer of the target's width with no rotary embedding.
     #[test]
     fn a_load_describes_the_head_under_its_own_profile() {
         let entry = drafter_by_id(CATALOGUE, SERVING_NEMOCHONK_MTP).expect("the entry");

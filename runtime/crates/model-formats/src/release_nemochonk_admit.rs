@@ -16,7 +16,7 @@ use tenta_execution_artifact::{
     nemochonk_release_directory, nemochonk_release_file_digest,
 };
 
-use super::{NanoFileRole, Parts, Source};
+use super::{AdmittedNano, NanoFileRole, NanoMtpHead, Parts, Prediction, Source};
 use crate::gguf::GgufDocument;
 use crate::nemochonk::LEAF_BYTES;
 use crate::release::{
@@ -47,6 +47,7 @@ impl Parts {
             metadata,
             tensors,
             mut files,
+            mut prediction,
             headers,
             sources,
             beside,
@@ -55,7 +56,10 @@ impl Parts {
             .iter()
             .map(|tensor| (tensor.relative_offset, tensor.byte_len))
             .collect::<Vec<_>>();
-        let (leaves, digests) = hash(&files, &spans, &sources)?;
+        let (mut leaves, digests) = hash(&files, &spans, &prediction, &sources)?;
+        for (tensor, own) in prediction.iter_mut().zip(leaves.drain(spans.len()..)) {
+            tensor.leaves = own;
+        }
 
         let mut admitted = Vec::with_capacity(headers.len() + beside.len());
         for (shard, header) in headers.iter().enumerate() {
@@ -91,7 +95,10 @@ impl Parts {
         let directory = nemochonk_release_directory(&spans);
         let release = NanoRelease::of(files.total, admitted, directory).map_err(why)?;
         let identity = release.identity().map_err(why)?;
-        files.nano = Some(release);
+        files.nano = Some(AdmittedNano {
+            release,
+            prediction: prediction.into(),
+        });
         let document = GgufDocument::of_release(
             identity.length,
             *identity.identity.digest(),
@@ -101,6 +108,65 @@ impl Parts {
             tensors,
         );
         Ok((document, files))
+    }
+}
+
+impl Prediction {
+    /// Read directly into a private image. Check the same leaves that admission derived from the source bytes.
+    pub(super) fn read_into(
+        &self,
+        files: &ReleaseFiles,
+        start: u64,
+        out: &mut [u8],
+    ) -> io::Result<()> {
+        let invalid = || io::Error::other("a Nano prediction tensor has a different extent");
+        if self.length != out.len() as u64 {
+            return Err(invalid());
+        }
+        let mut next = 0_usize;
+        for piece in &self.segments {
+            if Some(piece.start) != start.checked_add(next as u64) {
+                return Err(invalid());
+            }
+            let length = usize::try_from(piece.length).map_err(|_| invalid())?;
+            let end = next.checked_add(length).ok_or_else(invalid)?;
+            let bytes = out.get_mut(next..end).ok_or_else(invalid)?;
+            backing_read(files, &piece.backing, bytes, 0)?;
+            next = end;
+        }
+        if next != out.len() || chunk_leaves(out) != self.leaves {
+            return Err(io::Error::other(
+                "a Nano prediction tensor changed since admission",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl ReleaseFiles {
+    /// A complete image from the retained files. No directory lookup, and no bytes returned until every check passes.
+    pub(crate) fn nano_prediction(&self) -> io::Result<Vec<u8>> {
+        let invalid = || {
+            io::Error::other("an admitted Nano release with a complete prediction head is required")
+        };
+        let prediction = &self.nano.as_ref().ok_or_else(invalid)?.prediction;
+        let head = NanoMtpHead::from_release().map_err(|e| io::Error::other(e.to_string()))?;
+        let rows = head.tensors();
+        if prediction.len() != rows.len() || rows.len() != super::NANO_MTP_TENSORS.len() {
+            return Err(invalid());
+        }
+        self.check_lengths()?;
+        let size = usize::try_from(head.image_bytes()).map_err(|_| invalid())?;
+        let mut image = Vec::new();
+        image.try_reserve_exact(size).map_err(io::Error::other)?;
+        image.resize(size, 0);
+        for (own, (_, start, geometry)) in prediction.iter().zip(rows) {
+            let at = usize::try_from(start).map_err(|_| invalid())?;
+            let end = usize::try_from(start + geometry.bytes()).map_err(|_| invalid())?;
+            own.read_into(self, start, image.get_mut(at..end).ok_or_else(invalid)?)?;
+        }
+        self.check_lengths()?;
+        Ok(image)
     }
 }
 
@@ -125,23 +191,30 @@ fn file(
     })
 }
 
-/// **The leaves of every span of the stream and the digest of every source**, each source read once. `sources` are in the
+/// **The leaves of both streams and the digest of every source**, each source read once. `sources` are in the
 /// order of their shards and offsets.
 pub(super) fn hash(
     files: &ReleaseFiles,
     spans: &[(u64, u64)],
+    prediction: &[Prediction],
     sources: &[Source],
 ) -> Result<Hashed, ReleaseError> {
-    let mut jobs = Vec::with_capacity(spans.len());
+    let tensors = spans.len() + prediction.len();
+    let mut jobs = Vec::with_capacity(tensors);
     let mut aside = vec![true; sources.len()];
-    for &(start, length) in spans {
+    let target_spans = spans.iter().map(|&(start, length)| {
         let first = files
             .segments
             .partition_point(|segment| segment.start < start);
         let last = files
             .segments
             .partition_point(|segment| segment.start < start + length);
-        let segments = files.segments.get(first..last).unwrap_or_default();
+        (length, &files.segments[first..last])
+    });
+    let head_spans = prediction
+        .iter()
+        .map(|own| (own.length, own.segments.as_slice()));
+    for (length, segments) in target_spans.chain(head_spans) {
         for segment in segments {
             for own in read_by(&segment.backing, sources)? {
                 // a second reader would be a second read of a file that may have changed since the first
@@ -194,7 +267,7 @@ pub(super) fn hash(
     })?;
     files.check_lengths().map_err(why)?;
 
-    let mut leaves = vec![Vec::new(); spans.len()];
+    let mut leaves = vec![Vec::new(); tensors];
     let mut digests = vec![[0; 32]; sources.len()];
     for (at, (own, hashed)) in replies.into_iter().flatten() {
         if let Some(slot) = leaves.get_mut(at) {

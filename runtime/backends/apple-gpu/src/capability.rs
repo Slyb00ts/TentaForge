@@ -706,7 +706,31 @@ pub const fn nano_drafting_budget(positions: usize) -> u64 {
     any(target_os = "macos", target_os = "ios"),
     target_arch = "aarch64"
 ))]
-pub const NANO_HEAD_BESIDE_BYTES: u64 = crate::nano_price::head_beside_bytes(16_384);
+pub const NANO_HEAD_BESIDE_BYTES: u64 = crate::nano_price::head_beside_bytes(16_384, false);
+
+/// Additional buffers for the original Nano release's prediction head, in device pages.
+/// The vocabulary uses the target's BF16 matrix directly.
+#[cfg(all(
+    feature = "apple-gpu",
+    any(target_os = "macos", target_os = "ios"),
+    target_arch = "aarch64"
+))]
+pub const NANO_EMBEDDED_HEAD_BESIDE_BYTES: u64 = crate::nano_price::head_beside_bytes(16_384, true);
+
+/// Device pages holding the embedded prediction image and its metadata. The 152 bytes
+/// of version 2 take one alignment unit in the same arena, after the image.
+#[cfg(all(
+    feature = "apple-gpu",
+    any(target_os = "macos", target_os = "ios"),
+    target_arch = "aarch64"
+))]
+#[must_use]
+pub const fn nano_embedded_head_arena_bytes(image_bytes: u64) -> u64 {
+    image_bytes
+        .saturating_add(tenta_execution_artifact::NANO_MTP_ALIGN)
+        .div_ceil(16_384)
+        .saturating_mul(16_384)
+}
 
 /// **The packed prompt calls the Stream program cuts at its layers' ends** (ABI 82, the ADR-0013 amendment of 2026-12-11
 /// on a packed call's cut): `(runs, least)`, at most `runs` chunks, the records its cut pass walks

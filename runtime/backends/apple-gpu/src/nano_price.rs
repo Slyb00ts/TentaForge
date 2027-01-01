@@ -587,6 +587,25 @@ pub(crate) const HEAD_BESIDE: [usize; 12] = [
     PROMPT_TOLD_AT + PROMPT_ROWS * 8,
     2 * MODEL_WIDTH * 4,
 ];
+/// The embedded head reads the BF16 matrix directly. Its first two passes write one
+/// 16-byte winner per 32 and 1,024 tokens respectively, and the last leaves a share.
+const EMBEDDED_BESIDE: [usize; 12] = {
+    let mut bytes = HEAD_BESIDE;
+    bytes[0] = 0;
+    bytes[2] = STEP_ROWS * (VOCABULARY / 32) * 16;
+    bytes[3] = STEP_ROWS * (VOCABULARY / 1024) * 16;
+    bytes[7] = STEP_ROWS * 4;
+    bytes
+};
+
+pub(crate) const fn head_buffers(embedded: bool) -> &'static [usize; 12] {
+    if embedded {
+        &EMBEDDED_BESIDE
+    } else {
+        &HEAD_BESIDE
+    }
+}
+
 /// Where the words of a prompt's rows begin in that buffer, behind a readout the host kept for each seat.
 pub(crate) const PROMPT_TOLD_AT: usize = STEP_ROWS * MODEL_WIDTH * 4;
 /// The most extents of the seats of one draft, and the most launches of one of its passes: an index score an extent, eight others of
@@ -638,10 +657,11 @@ pub(crate) const fn drafting_record_bytes(page: u64) -> u64 {
 }
 
 /// **What a model that drafts is charged once**, beside the image of its prediction head.
-pub(crate) const fn head_beside_bytes(page: u64) -> u64 {
+pub(crate) const fn head_beside_bytes(page: u64, embedded: bool) -> u64 {
+    let buffers = head_buffers(embedded);
     let (mut at, mut sum) = (0, 0);
-    while at < HEAD_BESIDE.len() {
-        sum += paged(HEAD_BESIDE[at] as u64, page);
+    while at < buffers.len() {
+        sum += paged(buffers[at] as u64, page);
         at += 1;
     }
     sum

@@ -5490,11 +5490,22 @@ pub(crate) fn wants_pinned_drafter(arguments: &Arguments, declared: &DeclaredMod
     let Ok(target) = tenta_serving::ModelClass::read_draft_target(&declared.path) else {
         return false;
     };
+    reserves_drafter_for(arguments, &target)
+}
+
+// Placement and the per-file diagnostic must agree even when a model's
+// head requires an explicit ID and another model has its own drafter.
+fn reserves_drafter_for(
+    arguments: &Arguments,
+    target: &tenta_serving::dflash::DraftTarget,
+) -> bool {
     let several = arguments.models.len() > 1;
     tenta_serving::dflash::CATALOGUE.iter().any(|entry| {
         (several || arguments.drafter_id.is_none_or(|id| entry.id == id))
+            && (entry.id != tenta_serving::dflash::EMBEDDED_NEMOCHONK_MTP
+                || (arguments.backend.is_apple_gpu() && arguments.drafter_id == Some(entry.id)))
             && backend::runs_drafter_kind(arguments.backend, entry.kind)
-            && entry.drafts_for(&target)
+            && entry.drafts_for(target)
     })
 }
 
@@ -5540,6 +5551,11 @@ fn drafter_id_mismatch(
             known.join(", ")
         ));
     };
+    if entry.id == tenta_serving::dflash::EMBEDDED_NEMOCHONK_MTP && !backend.is_apple_gpu() {
+        return Some(format!(
+            "--drafter-id {id} needs the Apple GPU and the original Nano safetensors release"
+        ));
+    }
     if !backend::runs_drafter_kind(backend, entry.kind) {
         return Some(format!(
             "--drafter-id {id} is a {} drafter and the {backend:?} backend does not run that kind",
@@ -5548,6 +5564,31 @@ fn drafter_id_mismatch(
     }
     if target.is_some_and(|target| entry.drafts_for(target)) {
         return None;
+    }
+    let matching: Vec<&str> = tenta_serving::dflash::CATALOGUE
+        .iter()
+        .filter(|other| {
+            backend::runs_drafter_kind(backend, other.kind)
+                && (other.id != tenta_serving::dflash::EMBEDDED_NEMOCHONK_MTP
+                    || backend.is_apple_gpu())
+                && target.is_some_and(|target| other.drafts_for(target))
+        })
+        .map(|other| other.id)
+        .collect();
+    let embedded = tenta_serving::dflash::EMBEDDED_NEMOCHONK_MTP;
+    if id == embedded
+        || (entry.target.architecture == "nemochonk" && matching.as_slice() == [embedded])
+    {
+        let need = if id == embedded {
+            "the original Nano safetensors release"
+        } else {
+            "a Nano GGUF file"
+        };
+        let action = matching.first().map_or_else(
+            || "Remove --drafter-id.".to_owned(),
+            |candidate| format!("Use --drafter-id {candidate} for this model."),
+        );
+        return Some(format!("--drafter-id {id} needs {need}. {action}"));
     }
     let class = |class: &tenta_serving::dflash::DraftClass| {
         format!(
@@ -5574,14 +5615,6 @@ fn drafter_id_mismatch(
         },
     );
     let expected: Vec<String> = entry.target.classes.iter().map(class).collect();
-    let matching: Vec<&str> = tenta_serving::dflash::CATALOGUE
-        .iter()
-        .filter(|other| {
-            backend::runs_drafter_kind(backend, other.kind)
-                && target.is_some_and(|target| other.drafts_for(target))
-        })
-        .map(|other| other.id)
-        .collect();
     let would = if matching.is_empty() {
         "no catalogued drafter drafts for this file on this backend".to_owned()
     } else {
@@ -5618,11 +5651,27 @@ fn hold_a_written_drafter_to_the_catalogue(arguments: &Arguments) -> io::Result<
     let Some(first) = readable.first() else {
         return Ok(());
     };
-    if readable
-        .iter()
-        .any(|declared| wants_pinned_drafter(arguments, declared))
-    {
-        return Ok(());
+    use tenta_serving::dflash::{CATALOGUE, EMBEDDED_NEMOCHONK_MTP as EMBEDDED, drafter_by_id};
+    let mut needs_id = None;
+    for declared in &readable {
+        let Ok(target) = tenta_serving::ModelClass::read_draft_target(&declared.path) else {
+            continue;
+        };
+        if reserves_drafter_for(arguments, &target) {
+            return Ok(());
+        }
+        if arguments.drafter_id.is_none()
+            && arguments.backend.is_apple_gpu()
+            && drafter_by_id(CATALOGUE, EMBEDDED).is_some_and(|entry| entry.drafts_for(&target))
+        {
+            needs_id = Some(&declared.name);
+        }
+    }
+    if let Some(name) = needs_id {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("For `{name}`, add --drafter-id {EMBEDDED} or drop --drafter on."),
+        ));
     }
     plugin_session::uncatalogued_drafter(&first.name, true, UNCATALOGUED_WRITTEN_DRAFTER)
 }
@@ -5635,9 +5684,8 @@ const UNCATALOGUED_WRITTEN_DRAFTER: &str =
 /// `--drafter on` a mismatch refuses the start by name; otherwise the command serves without a drafter and the decision line
 /// carries the same named reason, instead of the generic "not a text model" text.
 ///
-/// **A server of several models holds the id to every served file** (AMD's order of 2026-11-17: a drafter a served
-/// model): the id drafts where it names a model's file, and every other model takes its own catalogue entry, each said by
-/// name (`tenta drafter_id=.. model=.. reason=..`); a written `--drafter on` is refused only where the id drafts for none.
+/// A multi-model server uses the requested ID on each matching model. Only a file with
+/// a reserved drafter row can fall back to another entry. A forced ID must fit at least one model.
 /// That is the id's rule alone: a served model, or a replica, whose own catalogue entry no plan places ends a written
 /// start by name (`PluginHost::plan_pinned_drafter`), as one whose drafter does not load or attach does.
 fn hold_drafter_id_to_the_file(arguments: &Arguments) -> io::Result<()> {
@@ -5647,30 +5695,34 @@ fn hold_drafter_id_to_the_file(arguments: &Arguments) -> io::Result<()> {
     if !(arguments.speculation && arguments.drafter) {
         return Ok(());
     }
-    let mismatches: Vec<(&DeclaredModel, Option<String>)> = arguments
+    let mismatches: Vec<_> = arguments
         .models
         .iter()
         .filter_map(|declared| {
             std::fs::metadata(&declared.path).ok()?;
             let target = tenta_serving::ModelClass::read_draft_target(&declared.path).ok();
-            Some((
-                declared,
-                drafter_id_mismatch(id, arguments.backend, target.as_ref()),
-            ))
+            let reason = drafter_id_mismatch(id, arguments.backend, target.as_ref());
+            let fallback = reason.is_some()
+                && arguments.models.len() > 1
+                && arguments.command.answers_requests()
+                && target
+                    .as_ref()
+                    .is_some_and(|target| reserves_drafter_for(arguments, target));
+            Some((declared, reason, fallback))
         })
         .collect();
-    let drafts_for_one = mismatches.iter().any(|(_, reason)| reason.is_none());
+    let drafts_for_one = mismatches.iter().any(|(_, reason, _)| reason.is_none());
     if arguments.drafter_forced
         && !drafts_for_one
-        && let Some((_, Some(reason))) = mismatches.first()
+        && let Some((_, Some(reason), _)) = mismatches.first()
     {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, reason.clone()));
     }
-    for (declared, reason) in &mismatches {
+    for (declared, reason, fallback) in &mismatches {
         let Some(reason) = reason else {
             continue;
         };
-        if arguments.models.len() > 1 {
+        if *fallback {
             println!(
                 "tenta drafter_id={id} model={} reason=\"{reason}\" taken=the-file's-own-entry",
                 declared.name
@@ -22400,6 +22452,18 @@ fn precision_of(
     {
         resolved.prompt = (prompt, precision::Chooser::Model);
     }
+    if native_nano
+        && arguments.backend.is_apple_gpu()
+        && arguments.speculation
+        && arguments.drafter
+        && arguments.command.answers_requests()
+        && arguments.drafter_id == Some(tenta_serving::dflash::EMBEDDED_NEMOCHONK_MTP)
+        && resolved.prompt.0 != precision::Prompt::Fp16
+    {
+        return Err(
+            "The embedded Nano head needs --prompt-precision fp16 on Apple GPU. Remove --drafter-id to use exact prompt products.".into(),
+        );
+    }
     // Coded decode defaults apply only to GGUF.
     if !native_nano
         && precision::a_listed_decode_may_replace(&resolved)
@@ -23326,6 +23390,7 @@ mod tests {
         #[cfg(feature = "amd")]
         {
             let head = super::backend::DrafterSizing::NanoMtp {
+                embedded: false,
                 image_bytes: 1 << 30,
                 window: 32_768,
                 head: None,
@@ -24042,11 +24107,80 @@ mod tests {
         bf16_request("nvidia");
         check_plan("cpu", &[], precision::Prompt::Exact);
         check_plan("amd", &[], precision::Prompt::Exact);
+        let id = tenta_serving::dflash::EMBEDDED_NEMOCHONK_MTP;
+        let wrong_backend =
+            args("amd", &["--drafter", "on", "--drafter-id", id]).expect("the release");
+        let reason = super::hold_drafter_id_to_the_file(&wrong_backend).expect_err("no Apple GPU");
+        assert!(reason.to_string().contains("Apple GPU"));
+        assert!(super::drafted_model_rows(&wrong_backend).is_empty());
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
         check_plan("nvidia", &[], precision::Prompt::Exact);
         #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
         {
             check_plan("apple-gpu", &[], precision::Prompt::Fp16);
+            let apple = |opts: &[&str]| args("apple-gpu", opts).expect("a local Nano model");
+            let automatic = apple(&[]);
+            assert!(super::drafted_model_rows(&automatic).is_empty());
+            let unnamed = apple(&["--drafter", "on"]);
+            let advice = super::hold_a_written_drafter_to_the_catalogue(&unnamed)
+                .expect_err("the release needs an explicit ID");
+            assert!(
+                advice.to_string().contains(&format!("--drafter-id {id}")),
+                "{advice}"
+            );
+            let mut several =
+                apple(&["--drafter-id", tenta_serving::dflash::SERVING_NEMOCHONK_MTP]);
+            let mut second = apple(&[]).models.pop().unwrap();
+            second.name = "nano-other".to_owned();
+            several.models.push(second);
+            super::hold_drafter_id_to_the_file(&several).expect("optional sidecar");
+            assert!(super::drafted_model_rows(&several).is_empty());
+            for model in &several.models {
+                let choice = super::drafter_choice(&model.name, &several);
+                assert!(
+                    choice.starts_with("none ") && choice.contains(id),
+                    "{choice}"
+                );
+            }
+            let named = apple(&["--drafter", "on", "--drafter-id", id]);
+            super::hold_drafter_id_to_the_file(&named)
+                .expect("the embedded head matches its target");
+            assert_eq!(super::drafted_model_rows(&named), [0]);
+            let wrong = apple(&[
+                "--drafter",
+                "on",
+                "--drafter-id",
+                tenta_serving::dflash::SERVING_NEMOCHONK_MTP,
+            ]);
+            assert!(super::hold_drafter_id_to_the_file(&wrong).is_err());
+            assert!(super::drafted_model_rows(&wrong).is_empty());
+            let exact = apple(&[
+                "--drafter",
+                "on",
+                "--drafter-id",
+                id,
+                "--prompt-precision",
+                "exact",
+            ]);
+            let reason = precision_of(&exact, &exact.models)
+                .map(|_| ())
+                .expect_err("the embedded head needs matrix units");
+            assert!(
+                reason.contains("--prompt-precision fp16") && reason.contains("--drafter-id"),
+                "{reason}"
+            );
+            check_plan(
+                "apple-gpu",
+                &[
+                    "--drafter",
+                    "on",
+                    "--drafter-id",
+                    id,
+                    "--prompt-precision",
+                    "fp16",
+                ],
+                precision::Prompt::Fp16,
+            );
             check_plan(
                 "apple-gpu",
                 &["--prompt-precision", "fp16"],
@@ -36113,6 +36247,36 @@ mod ",
         assert!(on.drafter && on.drafter_forced);
         let off = parsed(&["--drafter", "off"]);
         assert!(!off.drafter && !off.drafter_forced);
+    }
+
+    #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn the_two_nano_sources_name_the_matching_head_in_a_refusal() {
+        use tenta_serving::dflash::{
+            CATALOGUE, EMBEDDED_NEMOCHONK_MTP as EMBEDDED, SERVING_NEMOCHONK_MTP as SIDECAR,
+            drafter_by_id,
+        };
+        let apple = backend::Backend::AppleGpu;
+        let release = drafter_by_id(CATALOGUE, EMBEDDED).unwrap().target;
+        let gguf = drafter_by_id(CATALOGUE, SIDECAR).unwrap().target;
+        let mut target = backend::release_classes::mxfp4_target();
+        target.architecture = release.architecture.to_owned();
+        target.class = release.classes[0];
+        target.predicts = false;
+        target.lineage.names = vec![gguf.lineages[0].to_owned()];
+        for (i, byte) in target.vocabulary.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&gguf.vocabularies[0][i * 2..i * 2 + 2], 16).unwrap();
+        }
+        let reason = drafter_id_mismatch(EMBEDDED, apple, Some(&target)).unwrap();
+        assert!(
+            reason.contains("Nano safetensors") && reason.contains(SIDECAR),
+            "{reason}"
+        );
+        assert_eq!(drafter_id_mismatch(SIDECAR, apple, Some(&target)), None);
+        target.predicts = true;
+        assert_eq!(drafter_id_mismatch(EMBEDDED, apple, Some(&target)), None);
+        let reason = drafter_id_mismatch(SIDECAR, apple, Some(&target)).unwrap();
+        assert!(reason.contains(EMBEDDED), "{reason}");
     }
 
     /// **A `--drafter-id` the catalogue does not pair with the served file is named, never silent** (a49 bug report from the GB10:

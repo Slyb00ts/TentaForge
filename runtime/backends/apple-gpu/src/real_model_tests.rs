@@ -16378,6 +16378,12 @@ fn nemochonk_nano_release_fp16_prompt_has_one_rows_bits() {
 }
 
 #[test]
+#[ignore = "opens the Metal device and loads the original Nano safetensors including its embedded head; run alone"]
+fn nemochonk_nano_release_embedded_head_preserves_answers_and_shared_prefixes() {
+    nemochonk_drafts::with_embedded_head(&nemochonk_release::directory());
+}
+
+#[test]
 #[ignore = "opens the Metal device and loads the 63 GB original NemoChonk Nano release through the plugin's words; run it alone"]
 fn nemochonk_nano_release_fp16_prompt_beside_the_exact_plan() {
     nemochonk_release::half_beside_exact();

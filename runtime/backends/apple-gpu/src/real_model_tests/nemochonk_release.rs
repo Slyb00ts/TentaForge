@@ -23,7 +23,7 @@ const FILES: &str = "whole/release";
 const FILES_BYTES: u64 = 63_329_284_335;
 
 /// `Hello` at high effort, as the release's own tokenizer writes it.
-const HELLO: [u32; 16] = [
+pub(super) const HELLO: [u32; 16] = [
     1, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418, 34037, 23665, 37, 3, 21424, 4,
 ];
 /// The greatest logit behind each of them.
@@ -46,7 +46,7 @@ const THOUGHT: [u32; 3] = [34, 1073, 2731];
 const CLOSED: [u32; 2] = [34, 35];
 const ANSWER: [u32; 10] = [21424, 1033, 4989, 2093, 1408, 5485, 2072, 13785, 1063, END];
 
-fn directory() -> PathBuf {
+pub(super) fn directory() -> PathBuf {
     let path = PathBuf::from(tenta_test_models::path(FILES));
     let files = std::fs::read_dir(&path).expect("the release's directory");
     let bytes = files

@@ -425,7 +425,7 @@ pub struct ReleaseFiles {
     segments: Vec<Segment>,
     total: u64,
     /// The files and the directory [`read_release`] admitted, of NemoChonk Nano's original release.
-    nano: Option<NanoRelease>,
+    nano: Option<nemochonk::AdmittedNano>,
 }
 
 /// **A stretch of a stream that lies in a file as it is**: the stream's bytes `start .. start + length` are the bytes of
@@ -480,7 +480,10 @@ impl ReleaseFiles {
     /// **The admitted files of NemoChonk Nano's original release**; none for another release or one that was only opened.
     #[must_use]
     pub const fn nano(&self) -> Option<&NanoRelease> {
-        self.nano.as_ref()
+        match &self.nano {
+            Some(admitted) => Some(&admitted.release),
+            None => None,
+        }
     }
 
     /// Holds every shard to the length it had when it was opened.

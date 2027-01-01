@@ -21,7 +21,7 @@
 //! file it was cut from and [`MTP_TRANSFORMATION`]; the snapshot and manifest follow DFlash's
 //! (`DFlashImage::load`), under the `apple-mtp-drafter` profile.
 //!
-//! NemoChonk Nano's head is no block of the target's file but a file of its own beside it: `mtp/nemochonk.rs` cuts that one.
+//! `mtp/nemochonk.rs` reads Nano's head either from a GGUF sidecar or from the original release.
 
 use tenta_execution_artifact::{
     MTP_RECORDS, MTP_ROLES, MtpFormat, MtpRole, encode_image, encode_mtp_shape,

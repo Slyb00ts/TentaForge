@@ -81,7 +81,25 @@ fn the_map_covers_the_published_directory() {
         276
     );
 
-    let (tensors, segments, total) = target_of(&sources).unwrap();
+    let Streams {
+        tensors,
+        segments,
+        total,
+        prediction,
+    } = target_of(&sources).unwrap();
+    let head = NanoMtpHead::from_release().unwrap();
+    assert_eq!(prediction.len(), 27);
+    for ((name, start, rows), own) in head.tensors().into_iter().zip(&prediction) {
+        assert_eq!(own.segments[0].start, start, "{name}");
+        let mut next = start;
+        for piece in &own.segments {
+            assert_eq!(piece.start, next, "{name}");
+            next += piece.length;
+        }
+        assert_eq!(next - start, rows.bytes(), "{name}");
+        assert_eq!(own.length, rows.bytes(), "{name}");
+        assert!(own.leaves.is_empty());
+    }
     assert_eq!(tensors.len(), 1_048);
     assert!(tensors.is_sorted_by(|a, b| a.name < b.name));
     let mut end = 0;
@@ -772,6 +790,7 @@ impl Small {
         Parts {
             metadata: Metadata::default(),
             tensors,
+            prediction: Vec::new(),
             files: ReleaseFiles {
                 shards,
                 segments,
@@ -996,6 +1015,67 @@ fn a_shard_that_changes_length_is_refused() {
     assert!(files.check_lengths().is_err());
 }
 
+/// A tensor shared between target and prediction would read the shard twice.
+#[test]
+fn the_head_and_target_cannot_read_the_same_source_twice() {
+    let small = Small::new("shared");
+    let mut parts = small.parts();
+    let last = parts.files.segments.last().unwrap().clone();
+    parts.prediction.push(Prediction {
+        length: last.length,
+        segments: vec![last],
+        leaves: Vec::new(),
+    });
+    assert!(refusal(parts.admit()).contains("is placed twice"));
+}
+
+/// The prediction's upload must check its own leaves even when the changed file has the same length.
+#[test]
+fn the_head_obeys_the_same_admission_as_the_target() {
+    use std::io::{Seek, SeekFrom, Write};
+
+    let small = Small::new("prediction");
+    let mut parts = small.parts();
+    assert!(parts.files.nano_prediction().is_err());
+    let source = parts
+        .sources
+        .iter()
+        .find(|own| own.name == "head aside")
+        .unwrap();
+    let (shard, offset, length) = (source.shard, source.offset, source.length);
+    let at = 256;
+    let piece = Segment {
+        start: at,
+        length,
+        backing: Backing::Shard { shard, offset },
+    };
+    parts.prediction.push(Prediction {
+        length,
+        segments: vec![piece],
+        leaves: Vec::new(),
+    });
+    let (document, files) = parts.admit().unwrap();
+    let other = files.try_clone().unwrap();
+    let own = &other.nano.as_ref().unwrap().prediction[0];
+    assert_eq!(own.leaves, chunk_leaves(small.bytes("head aside")));
+    let mut out = vec![0; length as usize];
+    own.read_into(&other, at, &mut out).unwrap();
+    assert_eq!(out.as_slice(), small.bytes("head aside"));
+    assert!(own.read_into(&other, at + 1, &mut out).is_err());
+    assert!(own.read_into(&other, at, &mut out[1..]).is_err());
+    // The test maps just one tensor. An incomplete image may never leave the reader.
+    assert!(other.nano_prediction().is_err());
+
+    let path = small.directory.0.join(format!("{shard}.safetensors"));
+    let mut write = File::options().write(true).open(path).unwrap();
+    write.seek(SeekFrom::Start(offset)).unwrap();
+    write.write_all(&[out[0] ^ 1]).unwrap();
+    files.check_lengths().unwrap();
+    let why = own.read_into(&other, at, &mut out).unwrap_err();
+    assert!(why.to_string().contains("changed since admission"));
+    assert_eq!(document.tensors().len(), 5);
+}
+
 /// **A source two targets read is refused**: it would be read twice, and hashed once.
 #[test]
 fn a_source_belongs_to_one_target() {
@@ -1045,6 +1125,16 @@ fn the_published_release_is_admitted_whole() {
         hex(&document.digest()),
         "3edadc5155e296bd5823bb41b4cdaa3a1965bebfcd586efc78f94c42042c411c"
     );
+    // Independent expansion of each expert's nibbles and widening of the small BF16 tensors.
+    {
+        use sha2::{Digest, Sha256};
+        let image = files.nano_prediction().unwrap();
+        assert_eq!(image.len(), 1_872_623_616);
+        assert_eq!(
+            hex(&Sha256::digest(&image)),
+            "78503737334b47eddbc40ff533cc0b6345ba2a93ba498702c4837adf0eafe5ae"
+        );
+    }
     let model = crate::recognise(&document).unwrap();
     assert_eq!(model.family, tenta_core_types::ModelFamily::NemoChonkNano);
     let merges = document.array("tokenizer.ggml.merges").unwrap();
