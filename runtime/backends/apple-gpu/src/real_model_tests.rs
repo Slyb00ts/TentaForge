@@ -16396,6 +16396,15 @@ fn nemochonk_nano_gguf_mixer_preserves_answers_and_shared_prefixes() {
 }
 
 #[test]
+#[ignore = "opens the Metal device and Nano MXFP4 GGUF with the AF4G64 tlwu draft; run alone"]
+fn nemochonk_nano_gguf_mixer_affine_preserves_answers_and_shared_prefixes() {
+    nemochonk_drafts::with_affine_mixer(
+        &nemochonk_group31::model(&nemochonk_group31::MXFP4),
+        crate::nano_price::NanoSource::Gguf,
+    );
+}
+
+#[test]
 #[ignore = "opens the Metal device and loads the original Nano safetensors including its embedded head; run alone"]
 fn nemochonk_nano_release_embedded_head_preserves_answers_and_shared_prefixes() {
     nemochonk_drafts::with_embedded_head(&nemochonk_release::directory());

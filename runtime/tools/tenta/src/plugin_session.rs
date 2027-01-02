@@ -1085,9 +1085,14 @@ impl DrafterImage {
             .min(16);
         match entry.kind {
             tenta_serving::dflash::DrafterKind::DFlash
-                if entry.id == tenta_serving::dflash::NANO_MIXER_DFLASH =>
+                if matches!(
+                    entry.id,
+                    tenta_serving::dflash::NANO_MIXER_DFLASH
+                        | tenta_serving::dflash::NANO_MIXER_AFFINE
+                ) =>
             {
-                tenta_serving::dflash::NanoMixerImage::read(directory).map(Self::NanoMixer)
+                tenta_serving::dflash::NanoMixerImage::prepare(directory, entry.id)
+                    .map(Self::NanoMixer)
             }
             tenta_serving::dflash::DrafterKind::DFlash => {
                 tenta_serving::dflash::load_pinned(entry, directory, threads).map(Self::DFlash)
@@ -1119,7 +1124,7 @@ impl DrafterImage {
             Self::DSpine(_) => tenta_serving::dflash::DFLASH_IMAGE_ENCODING,
             Self::Mtp(_) => tenta_serving::mtp::MTP_IMAGE_ENCODING,
             Self::NanoMtp(image) => image.head.encoding(),
-            Self::NanoMixer(_) => tenta_serving::dflash::NanoMixerImage::ENCODING,
+            Self::NanoMixer(image) => image.encoding(),
         }
     }
 
@@ -1176,11 +1181,16 @@ impl DrafterImage {
                     .collect::<String>(),
             ),
             Self::NanoMixer(image) => format!(
-                "tenta drafter={} kind=dflash revision={} image_bytes={} transformation={} block=16 selector=true weights=bf16",
+                "tenta drafter={} kind=dflash revision={} image_bytes={} transformation={} block=16 selector=true weights={}",
                 entry.id,
                 entry.revision,
                 image.bytes().len(),
-                tenta_serving::dflash::NanoMixerImage::TRANSFORMATION,
+                image.transformation(),
+                if image.is_affine() {
+                    "af4g64+bf16"
+                } else {
+                    "bf16"
+                },
             ),
             Self::NanoMtp(image) => format!(
                 "tenta drafter={} kind=mtp revision={} image_bytes={} transformation={}",
@@ -3375,7 +3385,11 @@ pub(crate) fn prefetch_pinned_drafter(
     else {
         return;
     };
-    if entry.id == tenta_serving::dflash::NANO_MIXER_DFLASH && !backend.is_apple_gpu() {
+    if matches!(
+        entry.id,
+        tenta_serving::dflash::NANO_MIXER_DFLASH | tenta_serving::dflash::NANO_MIXER_AFFINE
+    ) && !backend.is_apple_gpu()
+    {
         return;
     }
     // a head cut from the target's own file has no download to convert
@@ -6602,7 +6616,11 @@ impl PluginHost {
                     let directory = || crate::drafter_cache::ensure(entry).ok();
                     match entry.kind {
                         DrafterKind::DFlash
-                            if entry.id == tenta_serving::dflash::NANO_MIXER_DFLASH =>
+                            if matches!(
+                                entry.id,
+                                tenta_serving::dflash::NANO_MIXER_DFLASH
+                                    | tenta_serving::dflash::NANO_MIXER_AFFINE
+                            ) =>
                         {
                             None
                         }
@@ -6683,11 +6701,17 @@ impl PluginHost {
         let own_rows = self.drafter_ordinal.get().is_some();
         let bytes = match entry.kind {
             tenta_serving::dflash::DrafterKind::DFlash
-                if entry.id == tenta_serving::dflash::NANO_MIXER_DFLASH =>
+                if matches!(
+                    entry.id,
+                    tenta_serving::dflash::NANO_MIXER_DFLASH
+                        | tenta_serving::dflash::NANO_MIXER_AFFINE
+                ) =>
             {
                 crate::backend::drafter_device_bytes(
                     self.chosen,
-                    &crate::backend::DrafterSizing::NanoMixer,
+                    &crate::backend::DrafterSizing::NanoMixer {
+                        affine: entry.id == tenta_serving::dflash::NANO_MIXER_AFFINE,
+                    },
                     seats,
                     crate::backend::DrafterTarget {
                         window,
@@ -6857,17 +6881,23 @@ impl PluginHost {
         let nano_head;
         let (directory, sizing) = match entry.kind {
             tenta_serving::dflash::DrafterKind::DFlash
-                if entry.id == tenta_serving::dflash::NANO_MIXER_DFLASH =>
+                if matches!(
+                    entry.id,
+                    tenta_serving::dflash::NANO_MIXER_DFLASH
+                        | tenta_serving::dflash::NANO_MIXER_AFFINE
+                ) =>
             {
                 if !self.chosen.is_apple_gpu() || self.drafter_choice.get() != Some(entry.id) {
                     return Err(io::Error::new(
                         io::ErrorKind::Unsupported,
-                        "the Nano BF16 mixer needs its explicit --drafter-id and Apple GPU",
+                        "the Nano mixer needs its explicit --drafter-id and Apple GPU",
                     ));
                 }
                 (
                     Some(crate::drafter_cache::ensure(entry)?),
-                    crate::backend::DrafterSizing::NanoMixer,
+                    crate::backend::DrafterSizing::NanoMixer {
+                        affine: entry.id == tenta_serving::dflash::NANO_MIXER_AFFINE,
+                    },
                 )
             }
             tenta_serving::dflash::DrafterKind::DFlash => {
@@ -7083,7 +7113,7 @@ impl PluginHost {
                     }
                 }
             }
-            crate::backend::DrafterSizing::NanoMixer |
+            crate::backend::DrafterSizing::NanoMixer { .. } |
             crate::backend::DrafterSizing::DSpine(_)
             | crate::backend::DrafterSizing::Mtp { .. } => Vec::new(),
         };
@@ -7525,7 +7555,9 @@ impl PluginHost {
                 ),
                 DrafterImage::DSpine(image) => crate::backend::DrafterSizing::DSpine(&image.shape),
                 DrafterImage::Mtp(_) => return None,
-                DrafterImage::NanoMixer(_) => crate::backend::DrafterSizing::NanoMixer,
+                DrafterImage::NanoMixer(image) => crate::backend::DrafterSizing::NanoMixer {
+                    affine: image.is_affine(),
+                },
                 DrafterImage::NanoMtp(image) => crate::backend::DrafterSizing::NanoMtp {
                     window: context,
                     image_bytes: image.head.image_bytes(),
@@ -14679,6 +14711,23 @@ mod drafter_candidate_tests {
         assert_eq!(ids(entries(Some(MIXER))), [MIXER]);
         target.predicts = false;
         assert!(drafter_candidates(Some(&target), Some(MIXER), None).is_empty());
+        use tenta_serving::dflash::NANO_MIXER_AFFINE as AF;
+        assert!(drafter_candidates(Some(&target), Some(AF), None).is_empty());
+        target
+            .lineage
+            .names
+            .push(entry.target.lineages[0].to_owned());
+        assert_eq!(ids(drafter_candidates(Some(&target), Some(AF), None)), [AF]);
+        let compact = drafter_by_id(CATALOGUE, AF).unwrap();
+        assert_eq!(
+            crate::drafter_cache::directory(compact),
+            crate::drafter_cache::directory(entry)
+        );
+        assert!(
+            drafter_candidates(Some(&target), None, Some(&[AF]))
+                .into_iter()
+                .all(|e| e.id != AF)
+        );
     }
 
     #[test]

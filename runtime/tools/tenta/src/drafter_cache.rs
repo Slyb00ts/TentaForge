@@ -66,7 +66,7 @@ fn root_of(
 
 /// The directory `entry` is (or would be) kept in, for listings.
 pub(crate) fn directory(entry: &DrafterEntry) -> Option<PathBuf> {
-    root().ok().map(|root| root.join(entry.id))
+    root().ok().map(|root| root.join(entry.source_id()))
 }
 
 /// The file a cache directory holds once every pinned file in it was verified.
@@ -76,7 +76,7 @@ const COMPLETE: &str = ".tenta-verified";
 /// found without fetching, verifying or locking anything: `None` for any other state, which
 /// [`ensure`] then settles.
 pub(crate) fn cached(entry: &DrafterEntry) -> Option<PathBuf> {
-    let directory = root().ok()?.join(entry.id);
+    let directory = root().ok()?.join(entry.source_id());
     directory.join(COMPLETE).is_file().then_some(directory)
 }
 
@@ -116,9 +116,9 @@ fn ensure_in(
         .create(true)
         .truncate(false)
         .write(true)
-        .open(root.join(format!("{}.lock", entry.id)))?;
+        .open(root.join(format!("{}.lock", entry.source_id())))?;
     lock.lock()?;
-    let directory = root.join(entry.id);
+    let directory = root.join(entry.source_id());
     if directory.is_dir() {
         if directory.join(COMPLETE).is_file() {
             return Ok(directory);
@@ -136,7 +136,8 @@ fn ensure_in(
                 let nanos = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |elapsed| elapsed.as_nanos());
-                let aside = directory.with_file_name(format!("{}.unverified-{nanos}", entry.id));
+                let aside =
+                    directory.with_file_name(format!("{}.unverified-{nanos}", entry.source_id()));
                 println!(
                     "tenta drafter_cache={} unverified=true reason=\"{reason}\" set_aside={}",
                     directory.display(),

@@ -1,13 +1,13 @@
 // =============================================================================
 // File: nano_mixer.rs
-// Description: A BF16 Nano DFlash2 image bound to its draft files and target.
+// Description: A Nano DFlash2 image bound to its draft files and target.
 // Example: let draft = NanoMixer::new(release_digest);
 // =============================================================================
 
-//! The draft is the payload of the authenticated file, in producer order.
-//! All 81 offsets in that payload are multiples of 256. The payload is
-//! immutable, including the codebooks. Only the metadata varies with the
-//! target that supplies the token embeddings and the vocabulary projection.
+//! The BF16 image keeps the authenticated file's order. An explicit
+//! GGUF binding stores its 47 draft projections in affine steps. Each
+//! profile pins the complete image, including the original codebooks,
+//! and binds the exact target supplying the vocabulary projection.
 
 use crate::dflash::{ImageManifest, content_hash, image_manifest};
 use crate::{
@@ -20,6 +20,11 @@ use tenta_core_types::ContentHash;
 const PROFILE: &str = "nemochonk-mixer-dflash2";
 const MAGIC: &[u8; 8] = b"TFD2NMI1";
 const GGUF_TAG: &[u8; 8] = b"TFD2NMG1";
+const AFFINE_TAG: &[u8; 8] = b"TFD2NMA1";
+const AFFINE_LEAVES: [u8; 32] = [
+    0x63, 0x68, 0x0e, 0x25, 0xf6, 0xfa, 0xd6, 0x73, 0x2b, 0xcb, 0xa7, 0xa8, 0xfb, 0x9d, 0xee, 0x5d,
+    0xa4, 0x41, 0xbe, 0xe1, 0xb9, 0x7e, 0x32, 0xe5, 0x7d, 0xe9, 0xc5, 0x19, 0xac, 0xf5, 0x33, 0x82,
+];
 const TENSOR: &str = "dflash.nemochonk.mixer.bf16";
 /// SHA-256 of the concatenation of the SHA-256 leaves of the payload.
 const LEAVES: [u8; 32] = [
@@ -29,21 +34,20 @@ const LEAVES: [u8; 32] = [
 
 fn refused() -> ExecutionArtifactRefusal {
     ExecutionArtifactRefusal::Invalid {
-        message: "Nano DFlash2 requires the pinned BF16 mixer image and its own Nano target"
-            .to_owned(),
+        message: "Nano DFlash2 requires a pinned mixer image and its own Nano target".to_owned(),
     }
 }
 
-/// The producer's BF16 draft. Its five readouts are specific to the target
+/// The authenticated producer draft. Its five readouts are specific to the target
 /// release, whose content identity travels in the metadata.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct NanoMixer {
     target: [u8; 32],
-    gguf: bool,
+    version: u32,
 }
 
 impl NanoMixer {
-    /// Shared name of the two target bindings.
+    /// Shared name of the target and weight bindings.
     pub const NAME: &'static str = PROFILE;
     /// Bytes in the BF16 payload.
     pub const BYTES: u64 = 1_119_676_928;
@@ -58,24 +62,90 @@ impl NanoMixer {
     /// Registry destination for unmodified BF16 words.
     pub const ENCODING: u32 = tenta_core_types::encoding_code::BF16_RESIDENT;
 
+    /// One target binding for the group's explicit four-bit projection image.
+    pub const AFFINE_VERSION: u32 = 3;
+    /// The two selector codebooks, gains and short convolutions stay BF16.
+    pub const AFFINE_BYTES: u64 = 534_669_824;
+    /// Bytes in the affine image's arena, including its target binding.
+    pub const AFFINE_ARENA_BYTES: u64 =
+        Self::AFFINE_BYTES.next_multiple_of(256) + Self::METADATA_BYTES as u64;
+    /// ADR-0016 affine resident steps, 4 bits, groups of 64.
+    pub const AFFINE_ENCODING: u32 = tenta_core_types::encoding_code::MLX_AFFINE_RESIDENT;
+    /// Original draft, canonical BF16-rounded affine coefficients, resident layout.
+    pub const AFFINE_TRANSFORMATION: &'static str = "safetensors-nemochonk-mixer-af4g64/1";
+
+    /// The exact 47 projections in file order as (BF16 byte offset, width, rows).
+    /// Their 128-column steps use the 80-byte layout of ADR-0016.
+    pub const PROJECTIONS: [(usize, usize, usize); 47] = {
+        let mut out = [(0, 0, 0); 47];
+        out[0] = (0, 3072, 256);
+        out[1] = (270_008_320, 15_360, 3072);
+        let mut at = 364_386_304;
+        let mut layers = out.split_at_mut(2).1;
+        while let Some((layer, rest)) = layers.split_first_chunk_mut::<9>() {
+            *layer = [
+                (at + 24_576, 3072, 768),
+                (at + 4_749_312, 6144, 3072),
+                (at + 42_498_048, 3072, 6144),
+                (at + 80_246_784, 3072, 6144),
+                (at + 118_020_096, 3072, 768),
+                (at + 122_745_088, 3072, 256),
+                (at + 124_317_952, 2048, 3072),
+                (at + 136_901_120, 3072, 2048),
+                (at + 149_484_032, 3072, 256),
+            ];
+            layers = rest;
+            at += 151_056_896;
+        }
+        out
+    };
+
+    /// Bind the independently sealed affine projection image to a single named GGUF.
+    #[must_use]
+    pub const fn for_affine_gguf(target: [u8; 32]) -> Self {
+        Self {
+            target,
+            version: Self::AFFINE_VERSION,
+        }
+    }
+
+    /// Whether this exact sealed profile uses the affine projections.
+    #[must_use]
+    pub const fn affine(self) -> bool {
+        self.version == Self::AFFINE_VERSION
+    }
+
+    /// Size of the selected immutable payload.
+    #[must_use]
+    pub const fn image_bytes(self) -> u64 {
+        if self.affine() {
+            Self::AFFINE_BYTES
+        } else {
+            Self::BYTES
+        }
+    }
+
+    /// The same transformation name must enter the configuration and the snapshot.
+    #[must_use]
+    pub const fn transformation(self) -> &'static str {
+        if self.affine() {
+            Self::AFFINE_TRANSFORMATION
+        } else {
+            Self::TRANSFORMATION
+        }
+    }
+
     /// Bind this image to the content identity of an admitted release.
     #[must_use]
     pub const fn new(target: [u8; 32]) -> Self {
-        Self {
-            target,
-            gguf: false,
-        }
+        Self { target, version: 1 }
     }
 
     /// The one-file GGUF binding has a different tag and profile version,
     /// even if supplied with the same digest as the safetensors binding.
     #[must_use]
     pub const fn for_gguf(target: [u8; 32]) -> Self {
-        Self { target, gguf: true }
-    }
-
-    const fn version(self) -> u32 {
-        if self.gguf { 2 } else { 1 }
+        Self { target, version: 2 }
     }
 
     /// The rule for the stored tensors and the five conditioned features.
@@ -86,6 +156,9 @@ impl NanoMixer {
         let target = match version {
             1 => "TFD2NMI1, release digest, BF16 payload, ",
             2 => "TFD2NMG1, single GGUF digest, Q8_0 vocabulary, BF16 payload, ",
+            Self::AFFINE_VERSION => {
+                "TFD2NMA1, single GGUF digest, Q8_0 vocabulary, 47 AF4G64 projections, BF16 scales, biases, codebooks and gains, "
+            }
             _ => return Err(refused()),
         };
         const RULE: &[u8] = concat!(
@@ -112,7 +185,11 @@ impl NanoMixer {
     pub fn encode(self) -> [u8; Self::METADATA_BYTES] {
         let mut encoded = [0; Self::METADATA_BYTES];
         let (tag, identity) = encoded.split_at_mut(MAGIC.len());
-        tag.copy_from_slice(if self.gguf { GGUF_TAG } else { MAGIC });
+        tag.copy_from_slice(match self.version {
+            1 => MAGIC,
+            2 => GGUF_TAG,
+            _ => AFFINE_TAG,
+        });
         identity.copy_from_slice(&self.target);
         encoded
     }
@@ -123,8 +200,8 @@ impl NanoMixer {
     /// A different source domain, a split GGUF or a mismatched target.
     pub fn check_target(self, target: &NemoChonkMetadata) -> ExecutionArtifactResult<()> {
         let domain = match target {
-            NemoChonkMetadata::Gguf(members) => self.gguf && members.len() == 1,
-            NemoChonkMetadata::Release(_) => !self.gguf,
+            NemoChonkMetadata::Gguf(members) => self.version != 1 && members.len() == 1,
+            NemoChonkMetadata::Release(_) => self.version == 1,
         };
         if !domain || target.identity()?.identity.digest() != &self.target {
             return Err(refused());
@@ -135,7 +212,7 @@ impl NanoMixer {
     fn snapshot(self) -> ExecutionArtifactResult<ContentHash> {
         let identity = [
             Self::SOURCE.as_slice(),
-            Self::TRANSFORMATION.as_bytes(),
+            self.transformation().as_bytes(),
             &self.encode(),
         ]
         .concat();
@@ -150,13 +227,18 @@ impl NanoMixer {
         })
     }
 
-    fn check_leaves(leaves: &[ChunkDigest]) -> ExecutionArtifactResult<()> {
-        if leaves.len() != crate::chunk_count(Self::BYTES)?
-            || <[u8; 32]>::from(Sha256::digest(leaves.as_flattened())) != LEAVES
+    fn check_leaves(version: u32, leaves: &[ChunkDigest]) -> ExecutionArtifactResult<u64> {
+        let (bytes, hash) = match version {
+            1 | 2 => (Self::BYTES, LEAVES),
+            Self::AFFINE_VERSION => (Self::AFFINE_BYTES, AFFINE_LEAVES),
+            _ => return Err(refused()),
+        };
+        if leaves.len() != crate::chunk_count(bytes)?
+            || <[u8; 32]>::from(Sha256::digest(leaves.as_flattened())) != hash
         {
             return Err(refused());
         }
-        Ok(())
+        Ok(bytes)
     }
 
     /// Require one image, pinned leaf digests, one fixed-size metadata
@@ -184,13 +266,13 @@ impl NanoMixer {
         {
             return Err(refused());
         }
-        Self::check_leaves(&tensor.chunks)?;
+        let length = Self::check_leaves(manifest.profile.version, &tensor.chunks)?;
         // Compare every descriptor before allocating an arena. The only two
         // values that depend on the target are supplied as commitments now
         // and recomputed from the actual metadata during seal.
         let mut expected = Self::manifest(
             manifest.profile.version,
-            Self::BYTES,
+            length,
             tensor.chunks.clone(),
             manifest.model_snapshot_hash.clone(),
             &Self::binding()?,
@@ -221,13 +303,21 @@ impl NanoMixer {
             leaves,
             snapshot_hash,
             binding,
-            tensor_name: TENSOR,
-            encoding: Self::ENCODING,
+            tensor_name: if version == Self::AFFINE_VERSION {
+                "dflash.nemochonk.mixer.af4g64"
+            } else {
+                TENSOR
+            },
+            encoding: if version == Self::AFFINE_VERSION {
+                Self::AFFINE_ENCODING
+            } else {
+                Self::ENCODING
+            },
             provenance: "dflash",
         })
     }
 
-    /// The manifest for a single BF16 image and its bound metadata.
+    /// The manifest for a single selected image and its bound metadata.
     ///
     /// # Errors
     /// A mismatched source, image, target snapshot or binding.
@@ -239,7 +329,7 @@ impl NanoMixer {
         binding: &DFlashBinding,
     ) -> ExecutionArtifactResult<DFlashArtifact> {
         let expected = Self::binding()?;
-        if length != Self::BYTES
+        if length != self.image_bytes()
             || snapshot_hash != self.snapshot()?
             || expected.id != binding.id
             || expected.version != binding.version
@@ -247,10 +337,10 @@ impl NanoMixer {
         {
             return Err(refused());
         }
-        Self::check_leaves(&leaves)?;
+        Self::check_leaves(self.version, &leaves)?;
         let metadata = self.encode().to_vec();
         let manifest = Self::manifest(
-            self.version(),
+            self.version,
             length,
             leaves,
             snapshot_hash,
@@ -278,11 +368,13 @@ impl NanoMixer {
             Self::new(target.try_into().map_err(|_| refused())?)
         } else if let Some(target) = metadata.strip_prefix(GGUF_TAG) {
             Self::for_gguf(target.try_into().map_err(|_| refused())?)
+        } else if let Some(target) = metadata.strip_prefix(AFFINE_TAG) {
+            Self::for_affine_gguf(target.try_into().map_err(|_| refused())?)
         } else {
             return Err(refused());
         };
         let expected = shape.artifact(
-            Self::BYTES,
+            shape.image_bytes(),
             tensor.chunks.clone(),
             shape.snapshot()?,
             &Self::binding()?,
@@ -310,9 +402,19 @@ mod tests {
             NanoMixer::profile(1).unwrap().body_hash,
             NanoMixer::profile(2).unwrap().body_hash
         );
-        assert!(NanoMixer::profile(3).is_err());
+        let compact = NanoMixer::for_affine_gguf([1; 32]);
+        assert_ne!(compact.snapshot().unwrap(), gguf.snapshot().unwrap());
+        assert_ne!(
+            NanoMixer::profile(2).unwrap().body_hash,
+            NanoMixer::profile(3).unwrap().body_hash
+        );
+        assert!(NanoMixer::profile(4).is_err());
+        assert_eq!(compact.encode().strip_prefix(AFFINE_TAG).unwrap(), [1; 32]);
+        assert!(compact.affine());
+        assert!(!gguf.affine());
         let single = NemoChonkMetadata::Gguf(vec![(100, [1; 32])]);
         gguf.check_target(&single).unwrap();
+        compact.check_target(&single).unwrap();
         assert!(a.check_target(&single).is_err());
         assert!(NanoMixer::for_gguf([2; 32]).check_target(&single).is_err());
         for members in [
@@ -327,8 +429,25 @@ mod tests {
         }
         assert_eq!(a.encode().strip_prefix(MAGIC).unwrap(), [1; 32]);
         let leaves = vec![[0; 32]; crate::chunk_count(NanoMixer::BYTES).unwrap()];
-        assert!(NanoMixer::check_leaves(&leaves).is_err());
-        assert!(NanoMixer::check_leaves(&[]).is_err());
+        assert!(NanoMixer::check_leaves(1, &leaves).is_err());
+        assert!(NanoMixer::check_leaves(2, &[]).is_err());
+        let other = vec![[0; 32]; crate::chunk_count(compact.image_bytes()).unwrap()];
+        assert!(NanoMixer::check_leaves(3, &other).is_err());
+        let mut next = 0;
+        let mut elements = 0;
+        for (src, width, rows) in NanoMixer::PROJECTIONS {
+            assert!(src >= next && src.is_multiple_of(256));
+            assert!(width.is_multiple_of(128) && rows.is_multiple_of(128));
+            assert!((src - elements * 11 / 8).is_multiple_of(256));
+            elements += width * rows;
+            next = src + width * rows * 2;
+        }
+        assert_eq!(elements, 425_459_712);
+        assert_eq!(next + 6144, NanoMixer::BYTES as usize);
+        assert_eq!(
+            NanoMixer::BYTES as usize - elements * 11 / 8,
+            compact.image_bytes() as usize
+        );
         assert!(
             a.artifact(
                 NanoMixer::BYTES,

@@ -29,11 +29,25 @@ inline float4 mixer_q8_four(device const ushort *table, uint part) {
     return float(as_type<half>(*block)) * float4(char4(codes[part % 8]));
 }
 
+// One 80-byte step per output row and 128 columns. The first 16 bytes
+// hold (scale, bias) for each group of 64, then the even and odd groups
+// of eight codes. A lane owns one half of such a group of eight.
+inline float4 mixer_affine_four(device const ushort *weights, uint dest, uint width, uint p) {
+    const uint step = (dest / 32 * (width / 32) + p / 32) * 32 + dest % 32;
+    device const ushort *tile = weights + step * 40;
+    const uint j = p % 32;
+    float2 pair = float2(reinterpret_cast<device const packed_float2 *>(tile)[j / 16]);
+    const uint position = 8 + ((j / 2) % 2) * 16 + (j / 4) * 2 + j % 2;
+    const ushort bits = tile[position];
+    ushort4 codes = (ushort4(bits) >> ushort4(0, 4, 8, 12)) & ushort4(15);
+    return fma(float4(codes), float4(pair.x), float4(pair.y));
+}
+
 // Three independent dimensions. Consecutive groups own distinct output
 // coordinates. All rows use the same lane assignment and reduction order.
 // params = input words, output words, row count, first input row.
 // The five readouts are held by feature, then by row, to avoid a gather.
-template <bool blocked>
+template <bool blocked, bool affine = false>
 inline void mixer_dot(device const ushort *weights, device const packed_float4 *input,
                       device float *output, uint4 params, uint2 group, uint wave, uint lane) {
     const uint dest = 4 * group.x + wave;
@@ -44,7 +58,8 @@ inline void mixer_dot(device const ushort *weights, device const packed_float4 *
     float4 sums[4] = {};
     for (uint p = lane; p < width; p += 32) {
         const uint at_weight = dest * width + p;
-        float4 w = blocked ? mixer_q8_four(weights, at_weight)
+        float4 w = affine ? mixer_affine_four(weights, dest, width, p)
+                           : blocked ? mixer_q8_four(weights, at_weight)
                            : mixer_wide(reinterpret_cast<device const packed_ushort4 *>(weights)[at_weight]);
         uint step = width;
         uint at = (params.w + start) * width + p;
@@ -74,6 +89,16 @@ kernel void mixer_product(device const ushort *weights [[buffer(0)]],
                           uint wave [[simdgroup_index_in_threadgroup]],
                           uint lane [[thread_index_in_simdgroup]]) {
     mixer_dot<false>(weights, input, output, params, group, wave, lane);
+}
+
+kernel void mixer_affine_product(device const ushort *weights [[buffer(0)]],
+                          device const packed_float4 *input [[buffer(1)]],
+                          device float *output [[buffer(2)]],
+                          constant uint4 &params [[buffer(3)]],
+                          uint2 group [[threadgroup_position_in_grid]],
+                          uint wave [[simdgroup_index_in_threadgroup]],
+                          uint lane [[thread_index_in_simdgroup]]) {
+    mixer_dot<false, true>(weights, input, output, params, group, wave, lane);
 }
 
 kernel void mixer_q8_product(device const ushort *weights [[buffer(0)]],

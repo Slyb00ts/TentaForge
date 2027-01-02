@@ -243,6 +243,7 @@ pub const CATALOGUE: &[DrafterEntry] = &[
     UNSLOTH_NEMOCHONK_NANO_MTP_BF16,
     RELEASE_NEMOCHONK_NANO_MTP,
     TLWU_NEMOCHONK_DFLASH,
+    TLWU_NEMOCHONK_AFFINE,
 ];
 
 /// **The entry `tenta serve` drafts with when the operator names none and it drafts for the
@@ -309,13 +310,16 @@ pub const EMBEDDED_NEMOCHONK_MTP: &str = RELEASE_NEMOCHONK_NANO_MTP.id;
 
 /// The opt-in BF16 variant taking the target's normalized mixer inputs.
 pub const NANO_MIXER_DFLASH: &str = TLWU_NEMOCHONK_DFLASH.id;
+/// Explicitly prepare group-64 affine draft projections for the named GGUF only.
+pub const NANO_MIXER_AFFINE: &str = TLWU_NEMOCHONK_AFFINE.id;
 
 /// **The entries a command takes only where its backend's serving preference lists them, or the operator names them**:
 /// never a file's catalogue default elsewhere (the Bielik drafters run on the Apple GPU alone; the Gemma 4 drafter where a
 /// dense engine hosts it; the Qwen4 drafter on NVIDIA's `Stream` engine), so a start on a backend that does not run one
 /// fetches nothing for it.
-pub const LISTED_BY_BACKEND: [&str; 12] = [
+pub const LISTED_BY_BACKEND: [&str; 13] = [
     TLWU_NEMOCHONK_DFLASH.id,
+    TLWU_NEMOCHONK_AFFINE.id,
     EMBEDDED_NEMOCHONK_MTP,
     SPEAKLEASH_BIELIK_MINITRON_7B.id,
     SPEAKLEASH_BIELIK_11B.id,
@@ -847,6 +851,13 @@ const NEMOCHONK_NANO: TargetMatch = TargetMatch {
     ],
 };
 
+/// A second execution profile of the same authenticated files. Selection
+/// is explicit, and the original files occupy a single cache directory.
+const TLWU_NEMOCHONK_AFFINE: DrafterEntry = DrafterEntry {
+    id: "tlwu-nemochonk-nano-dflash2-af4g64",
+    ..TLWU_NEMOCHONK_DFLASH
+};
+
 /// What the model's publisher and both repositories name its licence.
 const NEMOCHONK_LICENSE: &str = "LicenseRef-mistral-5-ecosystem-open-weight-license";
 
@@ -1143,12 +1154,29 @@ impl DrafterEntry {
         self.requested_for(target, None)
     }
 
+    /// One pinned source per cache key, even with separate draft compute profiles.
+    #[must_use]
+    pub fn source_id(&self) -> &'static str {
+        if self == &TLWU_NEMOCHONK_AFFINE {
+            NANO_MIXER_DFLASH
+        } else {
+            self.id
+        }
+    }
+
     /// Check a possible entry against the target, including an explicit-only
     /// choice. A backend preference is never an operator's request.
     #[must_use]
     pub fn requested_for(&self, target: &DraftTarget, choice: Option<&str>) -> bool {
-        let mixer = self.id == TLWU_NEMOCHONK_DFLASH.id;
-        if mixer && (choice != Some(self.id) || self != &TLWU_NEMOCHONK_DFLASH) {
+        let mixer = match self.id {
+            NANO_MIXER_DFLASH => Some(&TLWU_NEMOCHONK_DFLASH),
+            NANO_MIXER_AFFINE if target.predicts => return false,
+            NANO_MIXER_AFFINE => Some(&TLWU_NEMOCHONK_AFFINE),
+            _ => None,
+        };
+        if let Some(expected) = mixer
+            && (choice != Some(self.id) || self != expected)
+        {
             return false;
         }
         let matched = &self.target;
@@ -1177,7 +1205,7 @@ impl DrafterEntry {
         if !matched.vocabularies.contains(&vocabulary.as_str()) {
             return false;
         }
-        if mixer {
+        if mixer.is_some() {
             // ADR-0070 §4. Only the release with its own prediction block can
             // omit its base name. A GGUF must positively identify the target.
             let lineage = &target.lineage;
@@ -2198,6 +2226,20 @@ mod drafter_tests {
         assert!(!automatic.contains(&entry.id));
         assert!(explicit(&gguf));
         assert!(!entry.requested_for(&gguf, None));
+        let compact = drafter_by_id(CATALOGUE, NANO_MIXER_AFFINE).unwrap();
+        assert_eq!(compact.source_id(), entry.id);
+        assert!(LISTED_BY_BACKEND.contains(&compact.id));
+        assert!(!automatic.contains(&compact.id));
+        let affine = |t: &DraftTarget| compact.requested_for(t, Some(compact.id));
+        assert!(!affine(&target));
+        assert!(!affine(&named));
+        assert!(affine(&gguf));
+        assert!(!compact.requested_for(&gguf, Some(entry.id)));
+        assert!(!compact.requested_for(&gguf, None));
+        let mut fake = *compact;
+        fake.revision = "wrong";
+        assert!(!fake.requested_for(&gguf, Some(compact.id)));
+        assert_eq!(fake.source_id(), fake.id);
         let mut forged = *entry;
         forged.files = &[];
         assert!(!forged.requested_for(&target, Some(entry.id)));
@@ -2213,6 +2255,7 @@ mod drafter_tests {
             for mut other in [named.clone(), gguf.clone()] {
                 edit(&mut other);
                 assert!(!explicit(&other));
+                assert!(!affine(&other));
             }
         }
     }

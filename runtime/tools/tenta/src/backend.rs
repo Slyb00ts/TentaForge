@@ -1470,7 +1470,9 @@ pub(crate) enum DrafterSizing<'a> {
         window: u64,
     },
     /// One pinned Nano DFlash2 image and a fixed-size sliding ring a seat.
-    NanoMixer,
+    NanoMixer {
+        affine: bool,
+    },
     /// One Nano prediction image, from a sidecar or the target itself.
     NanoMtp {
         /// An embedded head uses the full vocabulary and keeps no coarse weights.
@@ -2909,8 +2911,9 @@ use tenta_backend_apple_gpu::dspine as apple_dspine;
 // The arena and workspace charges for both Nano sources share the same device contract.
 #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
 use tenta_backend_apple_gpu::capability::{
-    NANO_EMBEDDED_HEAD_BESIDE_BYTES, NANO_HEAD_BESIDE_BYTES, NANO_MIXER_FIXED_BYTES,
-    NANO_MIXER_SEAT_BYTES, nano_embedded_head_arena_bytes, nano_mixer_budget,
+    NANO_EMBEDDED_HEAD_BESIDE_BYTES, NANO_HEAD_BESIDE_BYTES, NANO_MIXER_AFFINE_BYTES,
+    NANO_MIXER_FIXED_BYTES, NANO_MIXER_SEAT_BYTES, nano_embedded_head_arena_bytes,
+    nano_mixer_budget,
 };
 
 /// **The verify rows a DSpine drafter's run carries, by live requests, on `backend`'s card** over a
@@ -5654,7 +5657,7 @@ pub(crate) fn drafter_device_bytes(
             )?),
         )
     };
-    if matches!(drafter, DrafterSizing::NanoMixer) {
+    if matches!(drafter, DrafterSizing::NanoMixer { .. }) {
         #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
         if backend == Backend::AppleGpu {
             let beside = if crate::precision::names_pool_accounting() {
@@ -5662,13 +5665,18 @@ pub(crate) fn drafter_device_bytes(
             } else {
                 seats as u64
             };
+            let fixed = if matches!(drafter, DrafterSizing::NanoMixer { affine: true }) {
+                NANO_MIXER_AFFINE_BYTES
+            } else {
+                NANO_MIXER_FIXED_BYTES
+            };
             return Some(Ok(
-                NANO_MIXER_FIXED_BYTES.saturating_add(NANO_MIXER_SEAT_BYTES.saturating_mul(beside))
+                fixed.saturating_add(NANO_MIXER_SEAT_BYTES.saturating_mul(beside))
             ));
         }
         return Some(Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
-            "the Nano BF16 mixer draft needs the Apple GPU",
+            "the Nano mixer draft needs the Apple GPU",
         )));
     }
     if let DrafterSizing::NanoMtp {
@@ -6318,7 +6326,7 @@ pub(crate) fn drafter_seat_record_bytes(
             Some(vec![apple_dspine::dspine_ring_bytes(shape)])
         }
         #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
-        (Backend::AppleGpu, DrafterSizing::NanoMixer) => Some(vec![NANO_MIXER_SEAT_BYTES]),
+        (Backend::AppleGpu, DrafterSizing::NanoMixer { .. }) => Some(vec![NANO_MIXER_SEAT_BYTES]),
         #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
         (Backend::AppleGpu, DrafterSizing::NanoMtp { .. }) => Some(vec![
             tenta_backend_apple_gpu::capability::NANO_DRAFTING_BYTES,
@@ -6471,7 +6479,7 @@ pub(crate) fn pool_a_drafter_drafts_in(
         }
         // the pool is cut before the head's rows are in its extents
         #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
-        (Backend::AppleGpu, DrafterSizing::NanoMixer) => Ok(nano_mixer_budget(positions)),
+        (Backend::AppleGpu, DrafterSizing::NanoMixer { .. }) => Ok(nano_mixer_budget(positions)),
         #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
         (Backend::AppleGpu, DrafterSizing::NanoMtp { .. }) => Ok(
             tenta_backend_apple_gpu::capability::nano_drafting_budget(positions),
@@ -6508,7 +6516,7 @@ pub(crate) fn drafter_host_bytes(
         ))]
         (_, DrafterSizing::NanoMtp { .. }) => Some(Ok(0)),
         #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
-        (Backend::AppleGpu, DrafterSizing::NanoMixer) => Some(Ok(0)),
+        (Backend::AppleGpu, DrafterSizing::NanoMixer { .. }) => Some(Ok(0)),
         #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
         (Backend::AppleGpu, DrafterSizing::Mtp { .. }) => Some(Ok(MTP_HOST_BYTES)),
         #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
@@ -6772,11 +6780,8 @@ pub(crate) const fn tower_load_stage_bytes(backend: Backend, span: u64) -> (u64,
 /// is released before sealing, so neither the workspace nor the target is present yet.
 pub(crate) fn drafter_upload_bytes(backend: Backend, drafter: &DrafterSizing<'_>) -> u64 {
     #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
-    if matches!(
-        (backend, drafter),
-        (Backend::AppleGpu, DrafterSizing::NanoMixer)
-    ) {
-        return tenta_serving::dflash::NanoMixerImage::upload_bytes(16_384);
+    if let (Backend::AppleGpu, DrafterSizing::NanoMixer { affine }) = (backend, drafter) {
+        return tenta_serving::dflash::NanoMixerImage::upload_bytes(16_384, *affine);
     }
     #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
     if let (
@@ -10599,7 +10604,7 @@ pub(crate) mod drafter_sizing_tests {
 
     #[test]
     fn nano_mixer_pricing_charges_the_shared_image_and_a_bounded_ring() {
-        let sizing = DrafterSizing::NanoMixer;
+        let sizing = DrafterSizing::NanoMixer { affine: false };
         let shape = tenta_serving::plugin::ModelShapeRepr::nemochonk_nano();
         let target = DrafterTarget {
             window: 32_768,
@@ -10642,6 +10647,20 @@ pub(crate) mod drafter_sizing_tests {
                     .unwrap()
             };
             assert_eq!(device(0), NANO_MIXER_FIXED_BYTES);
+            let affine = DrafterSizing::NanoMixer { affine: true };
+            let saved = (1_119_676_928_u64 + 40).next_multiple_of(16_384)
+                - (534_669_824_u64 + 40).next_multiple_of(16_384);
+            assert_eq!(drafter_upload_bytes(apple, &affine), peak - saved);
+            assert_eq!(
+                drafter_device_bytes(apple, &affine, 8, target)
+                    .unwrap()
+                    .unwrap(),
+                device(8) - saved
+            );
+            assert_eq!(
+                super::drafter_seat_record_bytes(apple, &affine, None),
+                Some(vec![record])
+            );
             assert_eq!(
                 device(8),
                 device(0)

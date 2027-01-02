@@ -219,6 +219,12 @@ Leave prompt precision at its default. For offline use, populate the
 drafter cache first and add `--no-download`. Automatic selection skips
 this draft.
 
+For the same GGUF on one Apple GPU, use
+`--drafter on --drafter-id tlwu-nemochonk-nano-dflash2-af4g64` to run
+the draft with four-bit projections. It uses the same cached BF16 files
+and converts those projections in memory at load time. The target model
+stays unchanged.
+
 ## Prefix cache
 
 ```text

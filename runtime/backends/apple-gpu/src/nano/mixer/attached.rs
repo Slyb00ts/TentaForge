@@ -1,7 +1,7 @@
 // =============================================================================
 // File: nano/mixer/attached.rs
 // Description: Keep the sealed BF16 draft and its two readout buffers beside a Nano pass.
-// Example: engine.attach_mixer((device, target), (shared, span))?;
+// Example: engine.attach_mixer((device, target), (shared, span), false)?;
 // =============================================================================
 
 use super::{FEATURES, HIDDEN, MixerDraft, MixerRows, MixerVocabulary, MixerWords, VOCABULARY};
@@ -93,6 +93,7 @@ impl NanoEngine {
         &mut self,
         (device, target): (&MetalDevice, &MetalBuffer),
         (arena, (base, length)): (&Arc<StreamArena<PlatformBuffer>>, (usize, usize)),
+        affine: bool,
     ) -> AppleResult<()> {
         let busy = self
             .seats
@@ -112,7 +113,7 @@ impl NanoEngine {
         let embedding = self.embedding.place();
         let output = self.parts.plan.output;
         let words = match (embedding.code, output.code) {
-            (30, 30) => MixerWords::Bf16,
+            (30, 30) if !affine => MixerWords::Bf16,
             (8, 8) => MixerWords::Q8,
             _ => {
                 return Err(AppleRefusal::NotComputed(
@@ -132,7 +133,12 @@ impl NanoEngine {
             }
             place.view(target)?;
         }
-        if length as u64 != tenta_execution_artifact::NanoMixer::BYTES
+        let needed = if affine {
+            tenta_execution_artifact::NanoMixer::AFFINE_BYTES
+        } else {
+            tenta_execution_artifact::NanoMixer::BYTES
+        };
+        if length as u64 != needed
             || !base.is_multiple_of(4)
             || arena.bytes(base as u64, length as u64).is_none()
         {
@@ -152,7 +158,7 @@ impl NanoEngine {
             words,
             prompt: taps(RowKind::Prompt)?,
             decode: taps(RowKind::Decode)?,
-            mixer: MixerDraft::new(device, self.seats.len(), base)?,
+            mixer: MixerDraft::new(device, self.seats.len(), base, affine)?,
         };
         self.mixer = Some(Box::new(attached));
         Ok(())

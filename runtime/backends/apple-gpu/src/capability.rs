@@ -687,7 +687,7 @@ pub const NANO_VERIFY_ROWS: usize = crate::nano_price::WAITING_ROWS;
 ))]
 pub const NANO_DRAFTING_BYTES: u64 = crate::nano_price::drafting_record_bytes(16_384);
 
-/// One verification record and one BF16 mixer's ring, paid when a seat drafts.
+/// One verification record and one mixer's ring, paid when a seat drafts.
 #[cfg(all(
     feature = "apple-gpu",
     any(target_os = "macos", target_os = "ios"),
@@ -696,13 +696,21 @@ pub const NANO_DRAFTING_BYTES: u64 = crate::nano_price::drafting_record_bytes(16
 pub const NANO_MIXER_SEAT_BYTES: u64 =
     NANO_DRAFTING_BYTES + crate::nano_price::mixer_record_bytes(16_384);
 
-/// The complete fixed device allocation for a Nano mixer besides its target.
+/// The complete fixed device allocation for a BF16 Nano mixer besides its target.
 #[cfg(all(
     feature = "apple-gpu",
     any(target_os = "macos", target_os = "ios"),
     target_arch = "aarch64"
 ))]
-pub const NANO_MIXER_FIXED_BYTES: u64 = crate::nano::mixer_fixed_bytes(16_384);
+pub const NANO_MIXER_FIXED_BYTES: u64 = crate::nano::mixer_fixed_bytes(16_384, false);
+
+/// The complete fixed device allocation for a four-bit Nano mixer besides its target.
+#[cfg(all(
+    feature = "apple-gpu",
+    any(target_os = "macos", target_os = "ios"),
+    target_arch = "aarch64"
+))]
+pub const NANO_MIXER_AFFINE_BYTES: u64 = crate::nano::mixer_fixed_bytes(16_384, true);
 
 /// The mixer's ring replaces the position-wise embedded head cache.
 #[cfg(all(

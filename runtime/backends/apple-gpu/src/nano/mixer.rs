@@ -88,9 +88,14 @@ const _: () = assert!(RING_BYTES == crate::nano_price::MIXER_RING_BYTES);
 
 /// One sealed image, one set of intermediates and two banks of taps.
 /// Each allocation has its own page tail. Target tables are borrowed.
-pub(crate) const fn mixer_fixed_bytes(page: u64) -> u64 {
+pub(crate) const fn mixer_fixed_bytes(page: u64, affine: bool) -> u64 {
     use tenta_execution_artifact::NanoMixer;
-    let mut total = NanoMixer::ARENA_BYTES.next_multiple_of(page);
+    let arena = if affine {
+        NanoMixer::AFFINE_ARENA_BYTES
+    } else {
+        NanoMixer::ARENA_BYTES
+    };
+    let mut total = arena.next_multiple_of(page);
     let mut index = 0;
     while index < ROOM.len() {
         total += (ROOM[index] as u64).next_multiple_of(page);
@@ -118,8 +123,15 @@ fn refuse(reason: &str) -> MetalError {
     }
 }
 
-// Byte ranges in the single authenticated BF16 image. The admission checks both
-// the ordered tensor manifest and the digest of the complete payload.
+// All offsets refer to the original BF16 file. The optional compact
+// representation changes only the spans listed in the profile.
+#[derive(Clone, Copy)]
+struct Image<'a> {
+    buffer: &'a MetalBuffer,
+    base: usize,
+    affine: bool,
+}
+
 #[derive(Clone, Copy)]
 struct Matrix {
     at: usize,
@@ -132,8 +144,35 @@ impl Matrix {
         Self { at, width, rows }
     }
 
-    fn view(self, image: (&MetalBuffer, usize)) -> Result<MetalView<'_>, MetalError> {
-        MetalView::new(image.0, image.1 + self.at, self.width * self.rows * 2)
+    fn placement(self, affine: bool, projection: bool) -> Result<(usize, usize), MetalError> {
+        let span = self.width * self.rows * 2;
+        if !affine {
+            return Ok((self.at, span));
+        }
+        let mut removed = 0;
+        for (start, width, rows) in tenta_execution_artifact::NanoMixer::PROJECTIONS {
+            if self.at + span <= start {
+                break;
+            }
+            let original = width * rows * 2;
+            let stored = width * rows / 128 * 80;
+            if self.at < start + original {
+                if projection && (self.at, self.width, self.rows) == (start, width, rows) {
+                    return Ok((start - removed, stored));
+                }
+                return Err(refuse("unexpected affine projection range"));
+            }
+            removed += original - stored;
+        }
+        if projection {
+            return Err(refuse("missing affine projection"));
+        }
+        Ok((self.at - removed, span))
+    }
+
+    fn view(self, image: Image<'_>, projection: bool) -> Result<MetalView<'_>, MetalError> {
+        let (offset, length) = self.placement(image.affine, projection)?;
+        MetalView::new(image.buffer, image.base + offset, length)
     }
 }
 
@@ -231,6 +270,7 @@ impl<'a> Launch<'a> {
 struct Kernels {
     product: MetalPipeline,
     q8_product: MetalPipeline,
+    affine_product: MetalPipeline,
     embed: MetalPipeline,
     normalize: MetalPipeline,
     turn: MetalPipeline,
@@ -257,6 +297,7 @@ impl Kernels {
         Ok(Self {
             product: make("mixer_product", 128)?,
             q8_product: make("mixer_q8_product", 128)?,
+            affine_product: make("mixer_affine_product", 128)?,
             embed: make("mixer_embed", 256)?,
             normalize: make("mixer_normalize", 32)?,
             turn: make("mixer_turn", 32)?,
@@ -273,37 +314,43 @@ impl Kernels {
 
 struct Pass<'a> {
     kernels: &'a Kernels,
-    image: (&'a MetalBuffer, usize),
+    image: Image<'a>,
     slots: &'a [Option<usize>],
     batch: MetalBatch<'a>,
     rows: usize,
 }
 
 impl<'a> Pass<'a> {
+    fn projection(&self) -> &'a MetalPipeline {
+        if self.image.affine {
+            &self.kernels.affine_product
+        } else {
+            &self.kernels.product
+        }
+    }
+
     fn product(&mut self, matrix: Matrix, from: usize, to: usize) -> Result<(), MetalError> {
+        let kernel = self.projection();
         Launch::new(&[from], to)
-            .table(matrix.view(self.image)?)
+            .table(matrix.view(self.image, true)?)
             .parameters(&[matrix.width, matrix.rows, self.rows, 0])?
             .send(
                 &mut self.batch,
-                &self.kernels.product,
+                kernel,
                 [matrix.rows / 4, self.rows.div_ceil(4)],
                 128,
             )
     }
 
     fn normalize(&mut self, gain: Matrix, from: usize, to: usize) -> Result<(), MetalError> {
-        Launch::new(&[from], to).table(gain.view(self.image)?).send(
-            &mut self.batch,
-            &self.kernels.normalize,
-            [self.rows, 1],
-            32,
-        )
+        Launch::new(&[from], to)
+            .table(gain.view(self.image, false)?)
+            .send(&mut self.batch, &self.kernels.normalize, [self.rows, 1], 32)
     }
 
     fn rotate(&mut self, gain: Matrix, heads: usize, slot: usize) -> Result<(), MetalError> {
         Launch::new(&[TIME], slot)
-            .table(gain.view(self.image)?)
+            .table(gain.view(self.image, false)?)
             .parameters(&[heads])?
             .send(&mut self.batch, &self.kernels.turn, [heads, self.rows], 32)
     }
@@ -315,13 +362,14 @@ impl<'a> Pass<'a> {
     }
 
     fn capture(&mut self, rows: MetalView<'a>, segments: &[MixerRows]) -> Result<(), MetalError> {
+        let kernel = self.projection();
         Launch::new(&[], PROJECTED)
-            .table(INPUT.view(self.image)?)
+            .table(INPUT.view(self.image, true)?)
             .table(rows)
             .parameters(&[INPUT.width, HIDDEN, self.rows, 0])?
             .send(
                 &mut self.batch,
-                &self.kernels.product,
+                kernel,
                 [HIDDEN / 4, self.rows.div_ceil(4)],
                 128,
             )?;
@@ -353,7 +401,7 @@ impl<'a> Pass<'a> {
             (UPDATE, STATE)
         };
         Launch::new(&[from, TAPS], to)
-            .table(base.view(self.image)?)
+            .table(base.view(self.image, false)?)
             .parameters(&[side])?
             .send(
                 &mut self.batch,
@@ -434,10 +482,10 @@ impl<'a> Pass<'a> {
         };
         for (table, outputs, slot, kernel) in [
             (
-                FACTOR.view(self.image)?,
+                FACTOR.view(self.image, true)?,
                 CODE_WIDTH,
                 FACTORS,
-                &self.kernels.product,
+                self.projection(),
             ),
             (tables.output, VOCABULARY, SCORES, projection),
         ] {
@@ -468,8 +516,8 @@ impl<'a> Pass<'a> {
             std::mem::swap(&mut current, &mut scratch);
         }
         Launch::new(&[FACTORS, current], TOKENS)
-            .table(LEFT.view(self.image)?)
-            .table(RIGHT.view(self.image)?)
+            .table(LEFT.view(self.image, false)?)
+            .table(RIGHT.view(self.image, false)?)
             .parameters(&[anchor as usize, masks])?
             .send(&mut self.batch, &self.kernels.chain, [1, 1], 32)
     }
@@ -517,6 +565,7 @@ pub(super) struct MixerDraft {
     kernels: Kernels,
     room: Vec<MetalBuffer>,
     base: usize,
+    affine: bool,
     history: Vec<DraftWindow>,
     slots: Vec<Option<usize>>,
 }
@@ -539,7 +588,12 @@ fn angles(buffer: &mut MetalBuffer, segments: &[MixerRows]) {
 }
 
 impl MixerDraft {
-    pub(super) fn new(device: &MetalDevice, seats: usize, base: usize) -> Result<Self, MetalError> {
+    pub(super) fn new(
+        device: &MetalDevice,
+        seats: usize,
+        base: usize,
+        affine: bool,
+    ) -> Result<Self, MetalError> {
         if seats == 0 {
             return Err(refuse("no draft seats"));
         }
@@ -552,6 +606,7 @@ impl MixerDraft {
             kernels,
             room,
             base,
+            affine,
             history: vec![DraftWindow::default(); seats],
             slots: vec![None; seats],
         })
@@ -612,12 +667,18 @@ impl MixerDraft {
         image: &'a MetalBuffer,
         segments: &[MixerRows],
     ) -> Result<Pass<'a>, MetalError> {
+        use tenta_execution_artifact::NanoMixer;
+        let size = if self.affine {
+            NanoMixer::AFFINE_BYTES
+        } else {
+            NanoMixer::BYTES
+        };
         if image
             .byte_len()
             .checked_sub(self.base)
-            .is_none_or(|len| (len as u64) < tenta_execution_artifact::NanoMixer::BYTES)
+            .is_none_or(|len| (len as u64) < size)
         {
-            return Err(refuse("wrong BF16 payload length"));
+            return Err(refuse("wrong mixer payload length"));
         }
         let mut rows = 0;
         for (i, s) in segments.iter().enumerate() {
@@ -637,7 +698,11 @@ impl MixerDraft {
         angles(&mut self.room[TIME], segments);
         Ok(Pass {
             kernels: &self.kernels,
-            image: (image, self.base),
+            image: Image {
+                buffer: image,
+                base: self.base,
+                affine: self.affine,
+            },
             slots: &self.slots,
             batch: device.batch(&mut self.room)?,
             rows,

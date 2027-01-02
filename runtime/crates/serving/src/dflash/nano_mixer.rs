@@ -1,6 +1,6 @@
 // =============================================================================
 // File: nano_mixer.rs
-// Description: Load the pinned BF16 Nano draft without changing a weight.
+// Description: Verify the pinned BF16 draft before preparing a selected Nano profile.
 // Example: let image = NanoMixerImage::read(directory)?;
 // =============================================================================
 
@@ -17,12 +17,14 @@ use tenta_model_formats::{
     SafetensorsBudget, SafetensorsDocument, SafetensorsLimits, validate_nemochonk_mixer_config,
     validate_nemochonk_mixer_tensors,
 };
-use tenta_speculative::drafter::TLWU_NEMOCHONK_DFLASH as ENTRY;
+use tenta_speculative::drafter::{NANO_MIXER_AFFINE, TLWU_NEMOCHONK_DFLASH as ENTRY};
+mod affine;
 
 /// A verified payload in file order. Its identity covers both producer files,
 /// including their headers.
 pub struct NanoMixerImage {
     bytes: Vec<u8>,
+    affine: bool,
     shape: Option<NanoMixer>,
 }
 
@@ -32,17 +34,49 @@ impl NanoMixerImage {
     /// Description of the pinned, unmodified matrix layout.
     pub const TRANSFORMATION: &'static str = NanoMixer::TRANSFORMATION;
 
-    /// The retained host buffer still includes capacity for the producer header.
-    /// The receiving arena holds the raw matrix bytes and the binding.
+    /// One resident step per 128 values of a converted matrix.
     #[must_use]
-    pub const fn upload_bytes(page: u64) -> u64 {
+    pub const fn encoding(&self) -> u32 {
+        if self.affine {
+            NanoMixer::AFFINE_ENCODING
+        } else {
+            NanoMixer::ENCODING
+        }
+    }
+
+    /// The draft encoding is independent of the target vocabulary.
+    #[must_use]
+    pub const fn is_affine(&self) -> bool {
+        self.affine
+    }
+
+    /// Configuration identifier reported at load.
+    #[must_use]
+    pub const fn transformation(&self) -> &'static str {
+        if self.affine {
+            NanoMixer::AFFINE_TRANSFORMATION
+        } else {
+            NanoMixer::TRANSFORMATION
+        }
+    }
+
+    /// The retained host buffer still includes capacity for the producer header.
+    /// The receiving arena holds the selected matrix bytes and the binding.
+    /// The 307,200-byte preparation band is gone by the time the arena is allocated.
+    #[must_use]
+    pub const fn upload_bytes(page: u64, affine: bool) -> u64 {
+        let span = if affine {
+            NanoMixer::AFFINE_ARENA_BYTES
+        } else {
+            NanoMixer::ARENA_BYTES
+        };
         let [_, model] = ENTRY.files else {
             return u64::MAX;
         };
         let grain = if page == 0 { 1 } else { page };
         match (
             model.bytes.checked_next_multiple_of(grain),
-            NanoMixer::ARENA_BYTES.checked_next_multiple_of(grain),
+            span.checked_next_multiple_of(grain),
         ) {
             (Some(source), Some(arena)) => source.saturating_add(arena),
             _ => u64::MAX,
@@ -89,7 +123,29 @@ impl NanoMixerImage {
         }
         // The pinned length and offset above give the exact range. Keep a single buffer.
         bytes.drain(..8816);
-        Ok(Self { bytes, shape: None })
+        Ok(Self {
+            bytes,
+            shape: None,
+            affine: false,
+        })
+    }
+
+    /// Select only the requested pinned profile. Compact the verified payload
+    /// in its own allocation and never touch the cached producer files.
+    ///
+    /// # Errors
+    /// Unknown choice, bad source or invalid quantization parameters.
+    pub fn prepare(directory: &Path, id: &str) -> ServingResult<Self> {
+        if id == ENTRY.id {
+            return Self::read(directory);
+        }
+        if id != NANO_MIXER_AFFINE {
+            return Err(refused("unknown Nano mixer draft profile"));
+        }
+        let mut draft = Self::read(directory)?;
+        affine::compact(&mut draft.bytes)?;
+        draft.affine = true;
+        Ok(draft)
     }
 
     /// The exact model payload to upload through the plugin.
@@ -104,14 +160,22 @@ impl NanoMixerImage {
     /// The target is incompatible or this image is already bound.
     pub fn bind(&mut self, model: &AdmittedModel) -> ServingResult<()> {
         let target = model.draft_target();
-        if self.shape.is_some() || !ENTRY.requested_for(&target, Some(ENTRY.id)) {
+        let entry = if self.affine {
+            super::drafter_by_id(super::CATALOGUE, NANO_MIXER_AFFINE)
+                .ok_or_else(|| refused("missing affine draft entry"))?
+        } else {
+            &ENTRY
+        };
+        if self.shape.is_some() || !entry.requested_for(&target, Some(entry.id)) {
             return Err(refused(
                 "Nano mixer DFlash2 needs an unbound draft and a compatible Nano Preview target",
             ));
         }
         let source = model.source();
         self.shape = Some(match source.source_domain() {
-            NEMOCHONK_RELEASE_SOURCE if target.predicts => NanoMixer::new(model.source_digest()),
+            NEMOCHONK_RELEASE_SOURCE if target.predicts && !self.affine => {
+                NanoMixer::new(model.source_digest())
+            }
             "gguf-artifact" if !source.is_release() && !target.predicts => {
                 let tensors = source.document().tensors();
                 for name in ["token_embd.weight", "output.weight"] {
@@ -129,7 +193,11 @@ impl NanoMixerImage {
                         )));
                     }
                 }
-                NanoMixer::for_gguf(model.source_digest())
+                if self.affine {
+                    NanoMixer::for_affine_gguf(model.source_digest())
+                } else {
+                    NanoMixer::for_gguf(model.source_digest())
+                }
             }
             _ => {
                 return Err(refused(
@@ -148,14 +216,17 @@ impl NanoMixerImage {
         let shape = self
             .shape
             .ok_or_else(|| refused("bind the Nano DFlash2 draft to its target first"))?;
-        if !(1..=1_048_576).contains(&context) || self.bytes.len() as u64 != NanoMixer::BYTES {
+        if !(1..=1_048_576).contains(&context)
+            || self.affine != shape.affine()
+            || self.bytes.len() as u64 != shape.image_bytes()
+        {
             return Err(refused("unsupported Nano DFlash2 context or image length"));
         }
         image_load(
             &ImageLoadParts {
                 shape_bytes: &shape.encode(),
                 source_digest: NanoMixer::SOURCE,
-                transformation: NanoMixer::TRANSFORMATION,
+                transformation: self.transformation(),
                 image: &self.bytes,
                 layers: 5,
                 hidden: 3072,
@@ -184,6 +255,7 @@ mod tests {
     fn the_native_draft_cannot_load_before_binding_or_outside_its_context() {
         let mut image = NanoMixerImage {
             bytes: Vec::new(),
+            affine: false,
             shape: None,
         };
         assert!(image.load(2048).is_err());
@@ -261,5 +333,23 @@ mod tests {
         assert_eq!(measured, NanoMixer::BYTES);
         *image.bytes.last_mut().unwrap() ^= 1;
         assert!(image.load(2048).is_err());
+        drop(image);
+        let mut draft = NanoMixerImage::prepare(root, NANO_MIXER_AFFINE).unwrap();
+        assert_eq!(draft.encoding(), NanoMixer::AFFINE_ENCODING);
+        assert!(draft.load(2048).is_err());
+        draft.shape = Some(gguf);
+        assert!(draft.load(2048).is_err());
+        let compact = NanoMixer::for_affine_gguf([5; 32]);
+        draft.shape = Some(compact);
+        let packed = draft.load(2048).unwrap();
+        let stored = ExecutionManifest::decode(&packed.manifest).unwrap();
+        assert_eq!(stored.profile.version, 3);
+        assert_eq!(stored.tensors[0].encoding, draft.encoding());
+        assert_eq!(seal(&packed.metadata, &stored).unwrap(), compact);
+        assert!(seal(&other.metadata, &stored).is_err());
+        assert!(seal(&packed.metadata, &other_manifest).is_err());
+        assert!(seal(&NanoMixer::for_affine_gguf([6; 32]).encode(), &stored).is_err());
+        draft.bytes[0] ^= 1;
+        assert!(draft.load(2048).is_err());
     }
 }

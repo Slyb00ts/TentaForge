@@ -3304,9 +3304,13 @@ mod imp {
                         crate::hybrid::DflashImage::Shared(arena, image),
                         shape,
                     ),
-                (Self::Nano(engine), crate::model_load::DrafterShape::NanoMixer(_)) => {
+                (Self::Nano(engine), crate::model_load::DrafterShape::NanoMixer(shape)) => {
                     let view = view_of(target)?;
-                    engine.attach_mixer((device.metal(), view.resident), (arena, image))
+                    engine.attach_mixer(
+                        (device.metal(), view.resident),
+                        (arena, image),
+                        shape.affine(),
+                    )
                 }
                 (Self::Nano(engine), crate::model_load::DrafterShape::NanoMtp(head)) => {
                     let view = view_of(target)?;

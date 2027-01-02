@@ -901,8 +901,13 @@ fn check_mixer_snapshot(
         let domain = SchemaId::of_source(schema).map_err(|_| AppleRefusal::ArtifactHashMismatch)?;
         hash_repr(&ContentHash::new(domain, hash))
     };
-    let config = Sha256::digest(NanoMixer::TRANSFORMATION.as_bytes()).into();
-    if snapshot.source_artifact_length != NanoMixer::BYTES
+    let (transformation, bytes) = if manifest.profile.version == NanoMixer::AFFINE_VERSION {
+        (NanoMixer::AFFINE_TRANSFORMATION, NanoMixer::AFFINE_BYTES)
+    } else {
+        (NanoMixer::TRANSFORMATION, NanoMixer::BYTES)
+    };
+    let config = Sha256::digest(transformation.as_bytes()).into();
+    if snapshot.source_artifact_length != bytes
         || snapshot.pinned_model_hash != snapshot.source_artifact_hash
         || snapshot.pinned_processors_hash != snapshot.source_artifact_hash
         || snapshot.pinned_configuration_hash != digest("tentaforge-configuration", config)?
@@ -940,7 +945,7 @@ fn check_mixer_snapshot(
     };
     if !(1..=1_048_576).contains(&context) || snapshot.shape != expected {
         return Err(AppleRefusal::ModelManifest(
-            "the declared shape differs from the BF16 Nano mixer draft".to_owned(),
+            "the declared shape differs from the Nano mixer draft".to_owned(),
         ));
     }
     Ok(())
@@ -1029,7 +1034,15 @@ pub(crate) fn admit_drafter_manifest(
     let admitted = |encoding: u32| {
         computes(encoding)
             || (own_blocks && encoding == tenta_core_types::encoding_code::MXFP4_SOURCE)
-            || (mixer && encoding == tenta_execution_artifact::NanoMixer::ENCODING)
+            || (mixer
+                && encoding
+                    == if manifest.profile.version
+                        == tenta_execution_artifact::NanoMixer::AFFINE_VERSION
+                    {
+                        tenta_execution_artifact::NanoMixer::AFFINE_ENCODING
+                    } else {
+                        tenta_execution_artifact::NanoMixer::ENCODING
+                    })
     };
     if let Some(tensor) = manifest
         .tensors

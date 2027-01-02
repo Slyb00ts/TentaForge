@@ -91,7 +91,7 @@ fn check(row: &MetalBuffer, i: usize, reference: [f64; 5]) {
 fn an_original_mixer_proposal_and_every_shorter_verify_prefix() {
     let Some(opened) = open() else { return };
     let device = &opened.device;
-    let mut mixer = MixerDraft::new(device, 2, 0).unwrap();
+    let mut mixer = MixerDraft::new(device, 2, 0, false).unwrap();
     for i in 0..2 {
         mixer.install(i, device.allocate(RING_BYTES).unwrap());
     }
@@ -253,7 +253,7 @@ fn lane(bytes: &[u8], index: usize) -> f32 {
 fn a_window_keeps_only_the_previous_2047_keys_per_query() {
     let Some(opened) = open() else { return };
     let device = &opened.device;
-    let mut mixer = MixerDraft::new(device, 2, 0).unwrap();
+    let mut mixer = MixerDraft::new(device, 2, 0, false).unwrap();
     for i in 0..2 {
         mixer.install(i, device.allocate(RING_BYTES).unwrap());
     }
@@ -347,7 +347,7 @@ fn mixer_reads_the_same_bits_at_each_cut() {
         embedding: MetalView::new(&embedding, 0, TABLE_BYTES).unwrap(),
         output: MetalView::new(&output, 0, TABLE_BYTES).unwrap(),
     };
-    let mut mixer = MixerDraft::new(device, 1, 0).unwrap();
+    let mut mixer = MixerDraft::new(device, 1, 0, false).unwrap();
     mixer.install(0, device.allocate(RING_BYTES).unwrap());
     let mut prefix = Vec::new();
     let seal = |part: &[u8]| {
@@ -572,6 +572,147 @@ fn mixer_reads_each_signed_vocabulary_code_including_the_partial_mask_group() {
         );
         assert!(
             room[2].as_bytes()[4 * count * WORDS..]
+                .iter()
+                .all(|&b| b == 0xff)
+        );
+    }
+}
+
+#[test]
+fn the_compact_image_moves_only_complete_projections_and_keeps_each_gap() {
+    use tenta_execution_artifact::NanoMixer;
+    let mut before = 0;
+    let mut after = 0;
+    for (offset, columns, rows) in NanoMixer::PROJECTIONS {
+        let gap = offset - before;
+        if gap != 0 {
+            let gain = Matrix::new(before, gap / 2, 1);
+            assert_eq!(gain.placement(true, false).unwrap(), (after, gap));
+            assert!(gain.placement(true, true).is_err());
+        }
+        let matrix = Matrix::new(offset, columns, rows);
+        assert!(matrix.placement(true, false).is_err());
+        assert!(
+            Matrix::new(offset + 2, columns, rows)
+                .placement(true, true)
+                .is_err()
+        );
+        assert!(
+            Matrix::new(offset, columns, rows - 1)
+                .placement(true, true)
+                .is_err()
+        );
+        assert_eq!(
+            matrix.placement(false, true).unwrap(),
+            (offset, columns * rows * 2)
+        );
+        let stored = columns * rows * 5 / 8;
+        assert_eq!(matrix.placement(true, true).unwrap(), (after + gap, stored));
+        before = offset + columns * rows * 2;
+        after += gap + stored;
+    }
+    assert_eq!(NORM.placement(true, false).unwrap(), (after, HIDDEN * 2));
+    assert_eq!(after + HIDDEN * 2, NanoMixer::AFFINE_BYTES as usize);
+    assert_eq!(FACTOR.placement(true, true).unwrap(), (0, 491_520));
+    for table in [LEFT, RIGHT] {
+        assert_eq!(table.placement(true, false).unwrap().1, 134_217_728);
+        assert!(table.placement(true, true).is_err());
+    }
+}
+
+#[test]
+#[ignore = "Apple GPU: four-bit Nano draft projections"]
+fn mixer_reads_packed_codes_with_both_scales_across_strips_and_partial_groups() {
+    // All values are small multiples of 1/4. The reduction must be exact.
+    // Avoid a uniform code pattern that would conceal a permuted nibble.
+    const COLUMNS: usize = 384;
+    const OUTPUTS: usize = 96;
+    let Some(opened) = open() else { return };
+    let device = &opened.device;
+    let kernels = Kernels::new(device).unwrap();
+    let size = COLUMNS * OUTPUTS * 5 / 8;
+    let mut weights = device.allocate(size + 256).unwrap();
+    let (guard, bytes) = weights.as_bytes_mut().split_at_mut(256);
+    guard.fill(0xff);
+    let code = |r: usize, k: usize| ((r * 11 + k * (r + 3) + k / 8 + 3 * (k / 64)) % 16) as u8;
+    let coefficients = |r: usize, start: usize| {
+        let index = start / 64;
+        let scale = if (index + r).is_multiple_of(2) {
+            -0.5_f32
+        } else {
+            0.25_f32
+        };
+        (scale, ((r + index * 3) % 17) as f32 - 8.0)
+    };
+    for r in 0..OUTPUTS {
+        for k in 0..COLUMNS {
+            let step = (r / 32 * (COLUMNS / 128) + k / 128) * 32 + r % 32;
+            let block = &mut bytes[step * 80..][..80];
+            if k.is_multiple_of(64) {
+                let (s, b) = coefficients(r, k);
+                let header = (k / 64 % 2) * 8;
+                block[header..header + 4].copy_from_slice(&s.to_le_bytes());
+                block[header + 4..header + 8].copy_from_slice(&b.to_le_bytes());
+            }
+            if k.is_multiple_of(2) {
+                let chunk = k % 128 / 8;
+                let pos = 16 + (chunk % 2 * 8 + chunk / 2) * 4 + k % 8 / 2;
+                block[pos] = code(r, k) | (code(r, k + 1) << 4);
+            }
+        }
+    }
+    let table = MetalView::new(&weights, 256, size).unwrap();
+    let entry = |r: usize, k: usize| ((r * k + k * 5 + r * 2) % 13) as f32 - 6.0;
+    let mut room = vec![
+        device.allocate(ROWS * COLUMNS * 4).unwrap(),
+        device.allocate(ROWS * OUTPUTS * 4).unwrap(),
+    ];
+    for (p, word) in room[0]
+        .as_bytes_mut()
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
+        let v = if p < COLUMNS {
+            f32::NAN
+        } else {
+            entry(p / COLUMNS, p % COLUMNS)
+        };
+        word.copy_from_slice(&v.to_le_bytes());
+    }
+    for count in 1..=MASKS {
+        room[1].as_bytes_mut().fill(0xff);
+        let mut batch = device.batch(&mut room).unwrap();
+        Launch::new(&[0], 1)
+            .table(table)
+            .parameters(&[COLUMNS, OUTPUTS, count, 1])
+            .unwrap()
+            .send(
+                &mut batch,
+                &kernels.affine_product,
+                [OUTPUTS / 4, count.div_ceil(4)],
+                128,
+            )
+            .unwrap();
+        batch.finish().unwrap();
+        for r in 0..count {
+            for j in 0..OUTPUTS {
+                let expected = (0..COLUMNS)
+                    .map(|k| {
+                        let (s, b) = coefficients(j, k);
+                        (f32::from(code(j, k)) * s + b) * entry(r + 1, k)
+                    })
+                    .sum::<f32>();
+                assert_eq!(
+                    lane(room[1].as_bytes(), r * OUTPUTS + j),
+                    expected,
+                    "{count} masks, row {r}, output {j}"
+                );
+            }
+        }
+        assert!(
+            room[1].as_bytes()[4 * count * OUTPUTS..]
                 .iter()
                 .all(|&b| b == 0xff)
         );

@@ -714,13 +714,22 @@ pub(super) fn with_embedded_head(directory: &std::path::Path) {
     with_head(open, against_embedded_control);
 }
 
-fn attach_mixer(stepping: &mut Stepping, directory: &std::path::Path, window: u64) {
+fn attach_mixer(stepping: &mut Stepping, directory: &std::path::Path, window: u64, affine: bool) {
     use std::path::Path;
-    use tenta_serving::dflash::NanoMixerImage;
-    let mut image = NanoMixerImage::read(Path::new(tenta_test_models::path(
-        "drafters/tlwu-NemoChonk-Nano-95B-A7B-DFlash2",
-    )))
-    .expect("the pinned BF16 draft");
+    use tenta_serving::dflash::{NANO_MIXER_AFFINE, NANO_MIXER_DFLASH, NanoMixerImage};
+    let id = if affine {
+        NANO_MIXER_AFFINE
+    } else {
+        NANO_MIXER_DFLASH
+    };
+    let mut image = NanoMixerImage::prepare(
+        Path::new(tenta_test_models::path(
+            "drafters/tlwu-NemoChonk-Nano-95B-A7B-DFlash2",
+        )),
+        id,
+    )
+    .expect("the pinned tlwu draft");
+    assert_eq!(image.is_affine(), affine);
     {
         let mut body = tenta_serving::model::ModelAdmissionBody::prepare();
         assert!(AdmittedModel::admit(&mut body, directory));
@@ -730,13 +739,13 @@ fn attach_mixer(stepping: &mut Stepping, directory: &std::path::Path, window: u6
     }
     let load = image.load(window).expect("a bound draft");
     attach_draft(stepping, &load, image.bytes(), |shape| {
-        assert!(matches!(shape, DrafterShape::NanoMixer(_)));
+        assert!(matches!(shape, DrafterShape::NanoMixer(mixer) if mixer.affine()==affine));
     })
-    .expect("attach the BF16 draft");
+    .expect("attach the requested draft");
     drop(image);
 }
 
-fn joined_mixer(directory: &std::path::Path, source: crate::nano_price::NanoSource) {
+fn joined_mixer(directory: &std::path::Path, source: crate::nano_price::NanoSource, affine: bool) {
     use super::nemochonk_group31::{open_on_half_units_in, records};
     use super::nemochonk_runs::by_runs;
     let window = WINDOW + 2_048;
@@ -747,7 +756,7 @@ fn joined_mixer(directory: &std::path::Path, source: crate::nano_price::NanoSour
             super::nemochonk_group31::open_on_units_in(directory, DecodeRows::Codes, room)
         }
     };
-    attach_mixer(&mut stepping, directory, window);
+    attach_mixer(&mut stepping, directory, window, affine);
     // Include output positions in the reservation even at an extent boundary.
     for slot in 0..=2 {
         let seat = stepping.seat(slot);
@@ -850,6 +859,22 @@ fn check_mixer_inputs(stepping: &mut Stepping, source: crate::nano_price::NanoSo
 /// as the service. In particular, changing the cut must preserve *proposals*,
 /// not just target tokens after verification.
 pub(super) fn with_mixer(directory: &std::path::Path, source: crate::nano_price::NanoSource) {
+    exercise_mixer(directory, source, false);
+}
+
+pub(super) fn with_affine_mixer(
+    directory: &std::path::Path,
+    source: crate::nano_price::NanoSource,
+) {
+    assert!(matches!(source, crate::nano_price::NanoSource::Gguf));
+    exercise_mixer(directory, source, true);
+}
+
+fn exercise_mixer(
+    directory: &std::path::Path,
+    source: crate::nano_price::NanoSource,
+    affine: bool,
+) {
     const COUNT: usize = 32;
     let _plugin = executor::plugin_lock();
     let _device = DEVICE
@@ -862,7 +887,7 @@ pub(super) fn with_mixer(directory: &std::path::Path, source: crate::nano_price:
         }
         crate::nano_price::NanoSource::Gguf => open_on_units(directory, DecodeRows::Codes, WINDOW),
     };
-    attach_mixer(&mut stepping, directory, WINDOW);
+    attach_mixer(&mut stepping, directory, WINDOW, affine);
     let prompts = [GREETING.to_vec(), PROMPT.to_vec(), extended(2_100)];
     let plain = prompts
         .each_ref()
@@ -878,11 +903,8 @@ pub(super) fn with_mixer(directory: &std::path::Path, source: crate::nano_price:
             }
             let ids = drafted(&mut stepping, 0, seed, DEPTH);
             if tokens.as_slice() == GREETING {
-                let expected = match source {
-                    crate::nano_price::NanoSource::Release => [1_073, 2_731, 14_852, 1_376, 3_236],
-                    crate::nano_price::NanoSource::Gguf => [1_073, 2_731, 14_852, 1_376, 3_236],
-                };
-                assert_eq!(ids.as_slice(), expected);
+                // The independent BF16 and four-bit references agree on this prompt.
+                assert_eq!(ids.as_slice(), [1_073, 2_731, 14_852, 1_376, 3_236]);
             }
             eprintln!(
                 "mixer prompt={} cut={cut} token={seed} draft={ids:?} target={:?}",
@@ -971,7 +993,7 @@ pub(super) fn with_mixer(directory: &std::path::Path, source: crate::nano_price:
     forget(&mut stepping, 1);
     drop(stepping);
     executor::reset();
-    joined_mixer(directory, source);
+    joined_mixer(directory, source, affine);
 }
 
 fn with_head(
