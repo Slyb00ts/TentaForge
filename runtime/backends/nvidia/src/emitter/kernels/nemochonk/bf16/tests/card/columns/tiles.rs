@@ -18,27 +18,27 @@ use crate::emitter::kernels::nemochonk::bf16::tiles::*;
 use crate::nano_group::tests::bf16_part;
 use tenta_tensor_parallel::nemochonk::group::part_columns;
 
-const TILE: usize = BYTES as usize;
+pub(super) const TILE: usize = BYTES as usize;
 const COLUMNS: usize = super::super::super::super::tiles::COLUMNS as usize;
 /// Passes on both sides of a block's end, and of 2,048 rows.
 const PASSES: [usize; 6] = [1, 127, 128, 129, 2048, 2049];
 
 /// The program that lays a bank, and those of the tiles for whole sums, activated ones and quarters.
-struct Tiler {
+pub(super) struct Tiler {
     lay: Arc<LoadedKernel>,
-    makes: [Arc<LoadedKernel>; 3],
+    pub(super) makes: [Arc<LoadedKernel>; 3],
 }
 
 /// Which of those programs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Make {
+pub(super) enum Make {
     Sums,
     Activated,
     Quarter,
 }
 
 impl Make {
-    const fn stored(self) -> Stored {
+    pub(super) const fn stored(self) -> Stored {
         match self {
             Self::Activated => Stored::Activated,
             _ => Stored::Sums,
@@ -47,10 +47,10 @@ impl Make {
 }
 
 /// A bank on the card and where its first tile lies.
-type Bank<'a> = (&'a DeviceBuffer, Tiles);
+pub(super) type Bank<'a> = (&'a DeviceBuffer, Tiles);
 
 impl Tiler {
-    fn new(bench: &Bench) -> Self {
+    pub(super) fn new(bench: &Bench) -> Self {
         let load = |kernel: PtxKernel| {
             let loaded = bench
                 .modules
@@ -72,7 +72,7 @@ impl Tiler {
     }
 
     /// Rows of the file as the load lays them, behind a tile of bad values and before another.
-    fn bank(&self, bench: &Bench, weights: &[u16], columns: usize) -> DeviceBuffer {
+    pub(super) fn bank(&self, bench: &Bench, weights: &[u16], columns: usize) -> DeviceBuffer {
         let rows = weights.len() / columns;
         let bytes = 2 * weights.len();
         let bad: Vec<u16> = (0..TILE / 2).map(|i| BAD[i % BAD.len()]).collect();
@@ -138,7 +138,12 @@ impl Tiler {
 }
 
 /// The tiles of some rows and columns of a matrix of `columns` columns whose first tile lies at `at`, where the decode rows find them.
-fn part_of(at: usize, columns: usize, own_rows: Range<usize>, own: Range<usize>) -> Tiles {
+pub(super) fn part_of(
+    at: usize,
+    columns: usize,
+    own_rows: Range<usize>,
+    own: Range<usize>,
+) -> Tiles {
     let (at, unit) = bf16_part(at as u64, columns, own_rows, own);
     Tiles {
         at: at as usize,
@@ -159,7 +164,7 @@ fn alone(weights: &[u16], columns: usize, own: &Range<usize>) -> Vec<u16> {
 }
 
 /// Rows at a stride of 64 values more than they have, bad ones between them.
-fn rows_given(
+pub(super) fn rows_given(
     bench: &Bench,
     input: &[u16],
     columns: usize,
@@ -387,7 +392,7 @@ fn codes_outside_the_domain_have_the_same_bytes() {
 }
 
 /// The sum of a decode product by its definition: four chains of columns by turns of four, each in ascending order.
-fn defined(weights: &[u16], values: &[f32]) -> f32 {
+pub(super) fn defined(weights: &[u16], values: &[f32]) -> f32 {
     let mut chains = [0_f32; 4];
     for (column, (weight, x)) in weights.iter().zip(values).enumerate() {
         let own = &mut chains[column / 4 % 4];
@@ -397,45 +402,35 @@ fn defined(weights: &[u16], values: &[f32]) -> f32 {
     (a + b) + (c + d)
 }
 
-/// The decode product and the prompt's quarter read one bank, in which nothing moves between them: the part of a whole matrix by the step
-/// between its tiles, and a quarter beside its padding. Each has the sums of its own definition.
-#[test]
-#[ignore = "opens card 0"]
-fn decode_rows_and_a_prompt_read_one_bank() {
-    const PASS: usize = 11;
-    const FORM: RowForm = RowForm::Numbers;
-    let bench = Bench::new();
-    let (tiler, group) = (Tiler::new(&bench), Group::new(&bench));
-    let kernel = nano_chain_numbers(bench.target).unwrap();
-    let chain = bench
-        .modules
-        .load(&bench.card, &kernel.descriptor, &kernel.image)
-        .unwrap();
-    let zeros = |bytes: usize| bench.given(&vec![0; bytes]);
-    let shape = DIVIDED[0];
-    let [rows, columns] = shape.map(|n| n as usize);
-    let [weights, input] = made([rows, columns], 129);
-    let mut seed = 99;
-    let values: Vec<f32> = (0..PASS * columns).map(|_| noise(&mut seed)).collect();
-    for (stored, own) in (0..QUARTERS).flat_map(|quarter| held(columns, quarter)) {
-        let case = format!("{own:?} of {stored:?}");
-        let bank = taken(&alone(&weights, columns, &own), columns, stored.clone());
-        let bank = tiler.bank(&bench, &bank, stored.len());
-        let read = || {
-            let mut raw = vec![0; bank.len()];
-            bank.read(&mut raw).unwrap();
-            raw
-        };
-        let before = read();
-        let inside = own.start - stored.start..own.end - stored.start;
-        let tiles = part_of(TILE, stored.len(), 0..rows, inside);
+/// The decode product over the tiles of a matrix part.
+pub(super) struct Decoder(Arc<LoadedKernel>);
 
-        // the rows of the pass in groups of eight, by tiles of the quarter's own columns
-        let across = own.len() / COLUMNS;
+impl Decoder {
+    pub(super) fn new(bench: &Bench) -> Self {
+        let kernel = nano_chain_numbers(bench.target).unwrap();
+        let loaded = bench
+            .modules
+            .load(&bench.card, &kernel.descriptor, &kernel.image);
+        Self(loaded.unwrap())
+    }
+
+    /// The sums of `[rows, columns]` at their tiles for some decode rows of as many columns.
+    pub(super) fn sums(
+        &self,
+        bench: &Bench,
+        (bank, tiles): Bank<'_>,
+        [rows, columns]: [usize; 2],
+        values: &[f32],
+    ) -> Vec<f32> {
+        const FORM: RowForm = RowForm::Numbers;
+        let zeros = |bytes: usize| bench.given(&vec![0; bytes]);
+        let pass = values.len() / columns;
+        // the rows of the pass in groups of eight, by tiles of the part's own columns
+        let across = columns / COLUMNS;
         let step = across * FORM.tile();
-        let mut laid = vec![0_u8; PASS.div_ceil(GROUP) * step];
+        let mut laid = vec![0_u8; pass.div_ceil(GROUP) * step];
         for (row, values) in values.chunks(columns).enumerate() {
-            for (column, x) in values[own.clone()].iter().enumerate() {
+            for (column, x) in values.iter().enumerate() {
                 let at = row / GROUP * step
                     + column / COLUMNS * FORM.tile()
                     + row % GROUP * FORM.cell()
@@ -444,7 +439,7 @@ fn decode_rows_and_a_prompt_read_one_bank() {
             }
         }
         let laid = bench.given(&laid);
-        let out = zeros(4 * PASS * rows);
+        let out = zeros(4 * pass * rows);
         let jobs: Vec<u8> = (0..rows / 32)
             .flat_map(|job| {
                 let product = Product {
@@ -477,21 +472,49 @@ fn decode_rows_and_a_prompt_read_one_bank() {
             .map(Arg::Ptr)
             .into();
         // a group of one that hears nobody, all rows, the stamp of the pass and no jobs left out
-        args.extend([0, 1, PASS as u32, 0, 7, 0].map(Arg::U32));
+        args.extend([0, 1, pass as u32, 0, 7, 0].map(Arg::U32));
         args.extend([0; CUTS].map(Arg::U32));
-        let decode = || {
-            out.fill(0).unwrap();
-            counters.fill(0).unwrap();
-            chain
-                .launch(&nano_chain_grid(count).unwrap(), &args, None)
-                .unwrap();
-            bench.card.synchronize().unwrap();
-            let [mut sums, mut word] = [out.len(), 4].map(|bytes| vec![0; bytes]);
-            out.read(&mut sums).unwrap();
-            lost.read(&mut word).unwrap();
-            assert_eq!(word, [0; 4], "a lost pass");
-            floats(&sums)
+        self.0
+            .launch(&nano_chain_grid(count).unwrap(), &args, None)
+            .unwrap();
+        bench.card.synchronize().unwrap();
+        let [mut sums, mut word] = [out.len(), 4].map(|bytes| vec![0; bytes]);
+        out.read(&mut sums).unwrap();
+        lost.read(&mut word).unwrap();
+        assert_eq!(word, [0; 4], "a lost pass");
+        floats(&sums)
+    }
+}
+
+/// The decode product and the prompt's quarter read one bank, in which nothing moves between them: the part of a whole matrix by the step
+/// between its tiles, and a quarter beside its padding. Each has the sums of its own definition.
+#[test]
+#[ignore = "opens card 0"]
+fn decode_rows_and_a_prompt_read_one_bank() {
+    const PASS: usize = 11;
+    let bench = Bench::new();
+    let (tiler, group) = (Tiler::new(&bench), Group::new(&bench));
+    let decoder = Decoder::new(&bench);
+    let shape = DIVIDED[0];
+    let [rows, columns] = shape.map(|n| n as usize);
+    let [weights, input] = made([rows, columns], 129);
+    let mut seed = 99;
+    let values: Vec<f32> = (0..PASS * columns).map(|_| noise(&mut seed)).collect();
+    for (stored, own) in (0..QUARTERS).flat_map(|quarter| held(columns, quarter)) {
+        let case = format!("{own:?} of {stored:?}");
+        let bank = taken(&alone(&weights, columns, &own), columns, stored.clone());
+        let bank = tiler.bank(&bench, &bank, stored.len());
+        let read = || {
+            let mut raw = vec![0; bank.len()];
+            bank.read(&mut raw).unwrap();
+            raw
         };
+        let before = read();
+        let inside = own.start - stored.start..own.end - stored.start;
+        let tiles = part_of(TILE, stored.len(), 0..rows, inside);
+
+        let held = taken(&values, columns, own.clone());
+        let decode = || decoder.sums(&bench, (&bank, tiles), [rows, own.len()], &held);
         let sums = decode();
         for (row, sums) in sums.chunks(rows).enumerate() {
             let values = &values[row * columns..][own.clone()];
@@ -703,12 +726,105 @@ fn summed(
     words(&want)
 }
 
+/// The sum of a matrix row by a unit that adds so many places of an instruction at once. A step cuts every product, and the sum so far, one place
+/// below the last of the largest magnitude that it meets, adds what is left and keeps the FP32 value next to it towards zero. Parts begin at zero
+/// and are added in order. `products` are the columns with something in them. No program is read for it.
+///
+/// The steps of eight or sixteen places are the hypothesis. The one place more and the way of the last rounding were found on an `sm_86` by
+/// [`a_small_product_of_any_size_tells_the_order_of_an_instruction`]. They lose less than the decision's assumption, which cuts all nine values of a
+/// step at the last place itself.
+fn modelled(at_once: usize, products: &[(usize, f64)], part: usize) -> f32 {
+    let place = |most: f64| 2f64.powi(most.log2().floor() as i32 - 24);
+    let mut total = 0f32;
+    let last = products.iter().map(|own| own.0).max().unwrap_or(0);
+    for from in (0..=last).step_by(part) {
+        let mut sum = 0f64;
+        for step in (from..from + part).step_by(at_once) {
+            let own = products
+                .iter()
+                .filter(|own| (step..step + at_once).contains(&own.0));
+            let met: Vec<f64> = own.map(|own| own.1).chain([sum]).collect();
+            let most = met.iter().fold(0f64, |most, own| most.max(own.abs()));
+            if most > 0. {
+                let last = place(most);
+                let left: f64 = met.iter().map(|own| (own / last).trunc() * last).sum();
+                sum = f64::from(toward_zero(left));
+            }
+        }
+        total += sum as f32;
+    }
+    total
+}
+
+/// The FP32 value next to a number that is no larger than it.
+fn toward_zero(number: f64) -> f32 {
+    let near = number as f32;
+    if f64::from(near).abs() > number.abs() {
+        f32::from_bits(near.to_bits() - 1)
+    } else {
+        near
+    }
+}
+
+/// Places of an instruction that a card adds at once, where one has been asked: eight on an `sm_86`, and on an `sm_121a` no order told otherwise.
+const fn at_once(target: Target) -> Option<usize> {
+    match target {
+        Target::Sm86 => Some(8),
+        Target::Sm121a => Some(16),
+        Target::Sm89 => None,
+    }
+}
+
+/// A one, a minus one and a small value at every three places of an instruction.
+fn triples() -> Vec<[usize; 3]> {
+    let places = (0..4096).map(|i| [i / 256, i / 16 % 16, i % 16]);
+    places
+        .filter(|[one, minus, small]| one != minus && one != small && minus != small)
+        .collect()
+}
+
+/// Where a column of the file comes to lie when its instruction has the order of a tile.
+fn lies_at(column: usize) -> usize {
+    column / 16 * 16
+        + AS_THEY_LIE
+            .iter()
+            .position(|own| *own == column % 16)
+            .unwrap()
+}
+
+/// The model says how many of the 3,360 keep a small value, and how many change with the order of a tile. Eight at once keep it where both ones
+/// are in the first eight and it is in the second: `8 * 7 * 8`. Sixteen at once never keep it.
+#[test]
+fn the_steps_of_an_instruction_say_what_a_small_product_leaves() {
+    let all = triples();
+    assert_eq!(all.len(), 16 * 15 * 14);
+    let small = 2f64.powi(-30);
+    let counts = [8, 16].map(|at_once| {
+        let sum = |places: [usize; 3]| {
+            let own: Vec<_> = places.into_iter().zip([1., -1., small]).collect();
+            f64::from(modelled(at_once, &own, 128))
+        };
+        let (mut kept, mut other) = (0, 0);
+        for &places in &all {
+            let [file, lie] = [sum(places), sum(places.map(lies_at))];
+            assert!([0., small].contains(&file));
+            kept += usize::from(file == small);
+            other += usize::from(file != lie);
+            let first = |place: usize| place < 8;
+            let by_hand = at_once == 8 && first(places[0]) && first(places[1]) && !first(places[2]);
+            assert_eq!(file == small, by_hand, "{places:?}");
+        }
+        [kept, other]
+    });
+    assert_eq!(counts, [[8 * 7 * 8, 800], [0, 0]]);
+}
+
 /// A one, a minus one and `2^-30` at every three places of an instruction, 3,360 rows of weights under rows of ones. The small product is lost
 /// where a one is added with it, and is the sum where the ones are gone before it comes. So a sum tells an order.
 ///
-/// An `sm_86` tells the places of the file from those of a tile. On an `sm_121a` all 3,360 sums are zero, so no order of these three inside an
-/// instruction is told from another. The order of two instructions is told on both: the ones in the first and the small value in the second,
-/// then the other way round.
+/// An `sm_86` tells the places of the file from those of a tile, and every sum is that of a unit that adds eight places at once. On an `sm_121a`
+/// all 3,360 sums are zero, so no order of these three inside an instruction is told from another. The order of two instructions is told on
+/// both: the ones in the first and the small value in the second, then the other way round.
 #[test]
 #[ignore = "opens card 0"]
 fn a_small_product_tells_the_order_of_an_instruction() {
@@ -718,10 +834,7 @@ fn a_small_product_tells_the_order_of_an_instruction() {
     let bench = Bench::new();
     let tiler = Tiler::new(&bench);
     let [rows, columns] = SHAPE.map(|n| n as usize);
-    let places = (0..4096).map(|i| [i / 256, i / 16 % 16, i % 16]);
-    let triples: Vec<[usize; 3]> = places
-        .filter(|[one, minus, small]| one != minus && one != small && minus != small)
-        .collect();
+    let triples = triples();
     assert_eq!(triples.len(), 3360);
     // the ones in both eights of an instruction, and the small value in the next one or in the one before
     let after = (0..8).map(|i| [i, i + 8, i + 16]);
@@ -749,12 +862,104 @@ fn a_small_product_tells_the_order_of_an_instruction() {
     let other = file.iter().zip(lie).filter(|(a, b)| a != b).count();
     let kept = file.iter().filter(|sum| **sum == small).count();
     println!("{kept} of 3360 keep the small value, {other} other as they lie in a tile");
+    // what cards of both targets have shown, whatever the model says
     match bench.target {
         Target::Sm86 => assert!(other > 0),
         Target::Sm121a => assert_eq!([kept, other], [0, 0]),
         // no card of another target has been measured
-        _ => {}
+        Target::Sm89 => {}
     }
+    if let Some(at_once) = at_once(bench.target) {
+        let [part, _] = cut_of(columns);
+        let sum = |places: [usize; 3]| {
+            let values = [1., -1., f64::from(SMALL)];
+            let own: Vec<_> = places.into_iter().zip(values).collect();
+            modelled(at_once, &own, part).to_bits()
+        };
+        let want: Vec<u32> = triples.iter().map(|own| sum(*own)).collect();
+        let want_lie: Vec<u32> = triples.iter().map(|own| sum(own.map(lies_at))).collect();
+        assert!(
+            file == want && lie == want_lie,
+            "a step of {at_once} places"
+        );
+        let of = want.iter().zip(&want_lie).filter(|(a, b)| a != b).count();
+        assert_eq!(
+            [kept, other],
+            [want.iter().filter(|sum| **sum == small).count(), of]
+        );
+    }
+}
+
+/// The same three with small values of other sizes and both signs, in other instructions: the first and the last of a part, the first of the next
+/// part and the last of the row. Every sum is that of the model, in the order of the file and in that of a tile. Sizes that the last place
+/// of a one still holds are kept in every order, and the model says where that ends.
+///
+/// **Measured on an `sm_86` alone, still to be checked on an `sm_121a`.** What is asked there is the model with sixteen places, which no such card
+/// has confirmed: sums that are not the model's would first say that the model is wrong for that unit.
+#[test]
+#[ignore = "opens card 0; what it asks of an sm_121a is the model's claim, still to be checked on that card"]
+fn a_small_product_of_any_size_tells_the_order_of_an_instruction() {
+    const SHAPE: [u32; 2] = [3392, 3072];
+    let bench = Bench::new();
+    let tiler = Tiler::new(&bench);
+    let [rows, columns] = SHAPE.map(|n| n as usize);
+    let [part, _] = cut_of(columns);
+    let triples = triples();
+    // powers of two, then values of more bits around the last place of a one
+    let powers = [1, 8, 16, 21, 22, 23, 24, 25, 26, 27, 30, 36, 40, 60].map(|size| (1., size));
+    let more = [1.5, 1.75, 1.25, 255. / 128.];
+    let more = more.map(|bits| [22, 23, 24, 25].map(|size| (bits, size)));
+    let sizes: Vec<(f64, i32)> = powers
+        .into_iter()
+        .chain(more.into_iter().flatten())
+        .collect();
+    let input = vec![f32_to_bf16_bits(1.); columns];
+    let mut wrong = Vec::new();
+    for from in [0, part - 16, part, columns - 16] {
+        let mut said = format!("columns {from} to {}, kept and told apart:", from + 15);
+        for (bits, size) in sizes
+            .iter()
+            .flat_map(|&(bits, size)| [(bits, size), (-bits, size)])
+        {
+            let values = [1., -1., bits * 2f64.powi(-size)];
+            let mut weights = vec![0_u16; rows * columns];
+            for (row, places) in triples.iter().enumerate() {
+                for (place, value) in places.iter().zip(values) {
+                    weights[row * columns + from + place] = f32_to_bf16_bits(value as f32);
+                }
+            }
+            let [file, lie] = [weights.clone(), moved(&weights)].map(|weights| {
+                let mut sums = summed(&bench, &tiler, SHAPE, [&weights, &input], 1);
+                sums.truncate(triples.len());
+                sums
+            });
+            let small = (values[2] as f32).to_bits();
+            let kept = file.iter().filter(|sum| **sum == small).count();
+            let other = file.iter().zip(&lie).filter(|(a, b)| a != b).count();
+            said += &format!(" {bits} * 2^-{size}: {kept} {other},");
+            let Some(at_once) = at_once(bench.target) else {
+                continue;
+            };
+            for (row, places) in triples.iter().enumerate() {
+                for (found, places) in [(file[row], *places), (lie[row], places.map(lies_at))] {
+                    let own = places.map(|place| from + place);
+                    let own: Vec<_> = own.into_iter().zip(values).collect();
+                    let want = modelled(at_once, &own, part);
+                    if f32::from_bits(found) != want {
+                        let found = f32::from_bits(found);
+                        wrong.push(format!("{own:?}: {found:e} for {want:e}"));
+                    }
+                }
+            }
+        }
+        println!("{said}");
+    }
+    let some = &wrong[..wrong.len().min(8)];
+    assert!(
+        wrong.is_empty(),
+        "{} sums are not of the model: {some:#?}",
+        wrong.len()
+    );
 }
 
 /// Every BF16 matrix of the original release that a prompt multiplies, laid as a load lays it: its sums, its activated rows and its quarters have

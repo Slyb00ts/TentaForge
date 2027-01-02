@@ -17,6 +17,7 @@ use std::ops::Range;
 
 mod exchange;
 mod tiles;
+mod whole;
 
 const QUARTERS: usize = super::super::super::columns::QUARTERS as usize;
 /// Columns that a turn of the program reads.
