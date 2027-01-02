@@ -16,6 +16,7 @@ use crate::emitter::kernels::nano_chain::{
 };
 use crate::emitter::kernels::nemochonk::bf16::tiles::*;
 use crate::nano_group::tests::bf16_part;
+use std::collections::BTreeMap;
 use tenta_tensor_parallel::nemochonk::group::part_columns;
 
 pub(super) const TILE: usize = BYTES as usize;
@@ -726,53 +727,151 @@ fn summed(
     words(&want)
 }
 
-/// The sum of a matrix row by a unit that adds so many places of an instruction at once. A step cuts every product, and the sum so far, one place
-/// below the last of the largest magnitude that it meets, adds what is left and keeps the FP32 value next to it towards zero. Parts begin at zero
-/// and are added in order. `products` are the columns with something in them. No program is read for it.
-///
-/// The steps of eight or sixteen places are the hypothesis. The one place more and the way of the last rounding were found on an `sm_86` by
-/// [`a_small_product_of_any_size_tells_the_order_of_an_instruction`]. They lose less than the decision's assumption, which cuts all nine values of a
-/// step at the last place itself.
-fn modelled(at_once: usize, products: &[(usize, f64)], part: usize) -> f32 {
-    let place = |most: f64| 2f64.powi(most.log2().floor() as i32 - 24);
-    let mut total = 0f32;
-    let last = products.iter().map(|own| own.0).max().unwrap_or(0);
-    for from in (0..=last).step_by(part) {
-        let mut sum = 0f64;
-        for step in (from..from + part).step_by(at_once) {
-            let own = products
-                .iter()
-                .filter(|own| (step..step + at_once).contains(&own.0));
-            let met: Vec<f64> = own.map(|own| own.1).chain([sum]).collect();
-            let most = met.iter().fold(0f64, |most, own| most.max(own.abs()));
-            if most > 0. {
-                let last = place(most);
-                let left: f64 = met.iter().map(|own| (own / last).trunc() * last).sum();
-                sum = f64::from(toward_zero(left));
+/// How a unit makes a number shorter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Cut {
+    ToZero,
+    /// To the nearest, ties to even.
+    ToEven,
+    Down,
+}
+
+impl Cut {
+    fn whole(self, number: f64) -> f64 {
+        match self {
+            Self::ToZero => number.trunc(),
+            Self::ToEven => number.round_ties_even(),
+            Self::Down => number.floor(),
+        }
+    }
+
+    fn single(self, number: f64) -> f32 {
+        let near = number as f32;
+        match self {
+            Self::ToZero if f64::from(near).abs() > number.abs() => {
+                f32::from_bits(near.to_bits() - 1)
             }
+            Self::Down if f64::from(near) > number => near.next_down(),
+            _ => near,
+        }
+    }
+}
+
+/// How a unit adds the products of an instruction to its running sum. A step meets some products and the sum so far, cuts each of them at one place,
+/// adds what is left and keeps an FP32 value. PTX promises none of it, and no program is read for it.
+#[derive(Clone, Copy, Debug)]
+struct Adds {
+    /// Places of an instruction that a step takes at once.
+    at_once: usize,
+    /// Binary places that a step keeps below the first one of the largest magnitude that it meets.
+    below: i32,
+    /// Whether the exponents of the two factors alone say where a product begins. With two long mantissas it begins one place higher.
+    by_factors: bool,
+    /// How a product and the sum so far are cut.
+    term: Cut,
+    /// How the sum of a step becomes an FP32 value.
+    sum: Cut,
+    /// Whether a step adds its products alone, and the sum so far to their FP32 sum.
+    apart: bool,
+}
+
+/// Found on an `sm_86` with factors of one alone, so what it makes of two long mantissas is open. It loses less than the decision's assumption, which
+/// cuts all nine values of a step at the last FP32 place.
+const ON_SM86: Adds = Adds {
+    at_once: 8,
+    below: 24,
+    by_factors: false,
+    term: Cut::ToZero,
+    sum: Cut::ToZero,
+    apart: false,
+};
+
+/// The one of 540 forms that had every sum of an `sm_121a`. [`an_sm_121a_adds_sixteen_products_in_one_step`] asks it again and keeps those next to it
+/// as controls. It loses less than the decision's assumption too.
+const ON_SM121A: Adds = Adds {
+    at_once: 16,
+    below: 25,
+    by_factors: true,
+    ..ON_SM86
+};
+
+/// The form of a card's unit, where one has been measured.
+const fn adds(target: Target) -> Option<Adds> {
+    match target {
+        Target::Sm86 => Some(ON_SM86),
+        Target::Sm121a => Some(ON_SM121A),
+        Target::Sm89 => None,
+    }
+}
+
+/// A product at its column.
+#[derive(Clone, Copy, Debug)]
+struct Term {
+    at: usize,
+    value: f64,
+    /// The exponents of its factors together.
+    lead: i32,
+}
+
+impl Term {
+    fn new(at: usize, [weight, x]: [f32; 2]) -> Self {
+        let [weight, x] = [weight, x].map(f64::from);
+        Self {
+            at,
+            value: weight * x,
+            lead: lead(weight) + lead(x),
+        }
+    }
+}
+
+/// The exponent of a number that is not zero. A zero lies below every number.
+fn lead(number: f64) -> i32 {
+    if number == 0. {
+        return -1023;
+    }
+    (number.to_bits() >> 52 & 0x7ff) as i32 - 1023
+}
+
+/// Weights at some columns under rows of ones, in the order of the columns.
+fn under_ones<const N: usize>(columns: [usize; N], weights: [f64; N]) -> [Term; N] {
+    let mut own: [Term; N] =
+        std::array::from_fn(|i| Term::new(columns[i], [weights[i] as f32, 1.]));
+    own.sort_by_key(|term| term.at);
+    own
+}
+
+/// The sum of a matrix row by a unit that adds like this. Parts begin at zero and are added in order. `terms` are the products that are not zero, in the
+/// order of their columns.
+fn modelled(adds: Adds, terms: &[Term], part: usize) -> f32 {
+    let mut total = 0f32;
+    for own in terms.chunk_by(|a, b| a.at / part == b.at / part) {
+        let mut sum = 0f64;
+        for step in own.chunk_by(|a, b| a.at / adds.at_once == b.at / adds.at_once) {
+            let begins = |term: &Term| {
+                if adds.by_factors {
+                    term.lead
+                } else {
+                    lead(term.value)
+                }
+            };
+            let most = step.iter().map(begins).max().unwrap();
+            let most = if adds.apart {
+                most
+            } else {
+                most.max(lead(sum))
+            };
+            let last = 2f64.powi(most - adds.below);
+            let cut = |number: f64| adds.term.whole(number / last) * last;
+            let left: f64 = step.iter().map(|term| cut(term.value)).sum();
+            sum = f64::from(if adds.apart {
+                (sum + f64::from(adds.sum.single(left))) as f32
+            } else {
+                adds.sum.single(left + cut(sum))
+            });
         }
         total += sum as f32;
     }
     total
-}
-
-/// The FP32 value next to a number that is no larger than it.
-fn toward_zero(number: f64) -> f32 {
-    let near = number as f32;
-    if f64::from(near).abs() > number.abs() {
-        f32::from_bits(near.to_bits() - 1)
-    } else {
-        near
-    }
-}
-
-/// Places of an instruction that a card adds at once, where one has been asked: eight on an `sm_86`, and on an `sm_121a` no order told otherwise.
-const fn at_once(target: Target) -> Option<usize> {
-    match target {
-        Target::Sm86 => Some(8),
-        Target::Sm121a => Some(16),
-        Target::Sm89 => None,
-    }
 }
 
 /// A one, a minus one and a small value at every three places of an instruction.
@@ -799,10 +898,9 @@ fn the_steps_of_an_instruction_say_what_a_small_product_leaves() {
     let all = triples();
     assert_eq!(all.len(), 16 * 15 * 14);
     let small = 2f64.powi(-30);
-    let counts = [8, 16].map(|at_once| {
+    let counts = [ON_SM86, ON_SM121A].map(|adds| {
         let sum = |places: [usize; 3]| {
-            let own: Vec<_> = places.into_iter().zip([1., -1., small]).collect();
-            f64::from(modelled(at_once, &own, 128))
+            f64::from(modelled(adds, &under_ones(places, [1., -1., small]), 128))
         };
         let (mut kept, mut other) = (0, 0);
         for &places in &all {
@@ -811,12 +909,43 @@ fn the_steps_of_an_instruction_say_what_a_small_product_leaves() {
             kept += usize::from(file == small);
             other += usize::from(file != lie);
             let first = |place: usize| place < 8;
-            let by_hand = at_once == 8 && first(places[0]) && first(places[1]) && !first(places[2]);
+            let by_hand =
+                adds.at_once == 8 && first(places[0]) && first(places[1]) && !first(places[2]);
             assert_eq!(file == small, by_hand, "{places:?}");
         }
         [kept, other]
     });
     assert_eq!(counts, [[8 * 7 * 8, 800], [0, 0]]);
+}
+
+/// Small values beside a one and a minus one, and what an `sm_121a` leaves of them, in units of `2^-25`. The third number is what a unit would leave
+/// that cuts to the nearest. Both forms leave another value than the small one equally often in the sizes of
+/// [`a_small_product_of_any_size_tells_the_order_of_an_instruction`], so a count of those cannot tell them apart.
+const LEFT: [(f64, [f64; 2]); 7] = [
+    (255. / 16., [15., 16.]),
+    (255. / 32., [7., 8.]),
+    (1.75, [1., 2.]),
+    (1.5, [1., 2.]),
+    (1.25, [1., 1.]),
+    (0.75, [0., 1.]),
+    (0.5, [0., 0.]),
+];
+
+/// The two ways to cut differ where [`LEFT`] says, by hand, for both signs.
+#[test]
+fn a_cut_to_zero_and_one_to_the_nearest_leave_other_values() {
+    let unit = 2f64.powi(-25);
+    let near = Adds {
+        term: Cut::ToEven,
+        ..ON_SM121A
+    };
+    for (small, left) in LEFT {
+        for sign in [1., -1.] {
+            let own = under_ones([3, 12, 6], [1., -1., sign * small * unit]);
+            let found = [ON_SM121A, near].map(|adds| f64::from(modelled(adds, &own, 128)) / unit);
+            assert_eq!(found, left.map(|left| sign * left), "{small}");
+        }
+    }
 }
 
 /// A one, a minus one and `2^-30` at every three places of an instruction, 3,360 rows of weights under rows of ones. The small product is lost
@@ -869,19 +998,15 @@ fn a_small_product_tells_the_order_of_an_instruction() {
         // no card of another target has been measured
         Target::Sm89 => {}
     }
-    if let Some(at_once) = at_once(bench.target) {
+    if let Some(adds) = adds(bench.target) {
         let [part, _] = cut_of(columns);
         let sum = |places: [usize; 3]| {
-            let values = [1., -1., f64::from(SMALL)];
-            let own: Vec<_> = places.into_iter().zip(values).collect();
-            modelled(at_once, &own, part).to_bits()
+            let own = under_ones(places, [1., -1., f64::from(SMALL)]);
+            modelled(adds, &own, part).to_bits()
         };
         let want: Vec<u32> = triples.iter().map(|own| sum(*own)).collect();
         let want_lie: Vec<u32> = triples.iter().map(|own| sum(own.map(lies_at))).collect();
-        assert!(
-            file == want && lie == want_lie,
-            "a step of {at_once} places"
-        );
+        assert!(file == want && lie == want_lie, "{adds:?}");
         let of = want.iter().zip(&want_lie).filter(|(a, b)| a != b).count();
         assert_eq!(
             [kept, other],
@@ -892,12 +1017,11 @@ fn a_small_product_tells_the_order_of_an_instruction() {
 
 /// The same three with small values of other sizes and both signs, in other instructions: the first and the last of a part, the first of the next
 /// part and the last of the row. Every sum is that of the model, in the order of the file and in that of a tile. Sizes that the last place
-/// of a one still holds are kept in every order, and the model says where that ends.
+/// of a one still holds are kept in every order, and the model says where that ends. The bits of all sums are printed with their counts.
 ///
-/// **Measured on an `sm_86` alone, still to be checked on an `sm_121a`.** What is asked there is the model with sixteen places, which no such card
-/// has confirmed: sums that are not the model's would first say that the model is wrong for that unit.
+/// An `sm_121a` was first asked for steps of sixteen places that end where those of an `sm_86` do. 645,120 of its sums are others, and stay so.
 #[test]
-#[ignore = "opens card 0; what it asks of an sm_121a is the model's claim, still to be checked on that card"]
+#[ignore = "opens card 0"]
 fn a_small_product_of_any_size_tells_the_order_of_an_instruction() {
     const SHAPE: [u32; 2] = [3392, 3072];
     let bench = Bench::new();
@@ -915,8 +1039,13 @@ fn a_small_product_of_any_size_tells_the_order_of_an_instruction() {
         .collect();
     let input = vec![f32_to_bf16_bits(1.); columns];
     let mut wrong = Vec::new();
+    let first = Adds {
+        below: ON_SM86.below,
+        ..ON_SM121A
+    };
+    let mut not_first = 0;
     for from in [0, part - 16, part, columns - 16] {
-        let mut said = format!("columns {from} to {}, kept and told apart:", from + 15);
+        println!("columns {from} to {}, kept and told apart:", from + 15);
         for (bits, size) in sizes
             .iter()
             .flat_map(|&(bits, size)| [(bits, size), (-bits, size)])
@@ -936,15 +1065,16 @@ fn a_small_product_of_any_size_tells_the_order_of_an_instruction() {
             let small = (values[2] as f32).to_bits();
             let kept = file.iter().filter(|sum| **sum == small).count();
             let other = file.iter().zip(&lie).filter(|(a, b)| a != b).count();
-            said += &format!(" {bits} * 2^-{size}: {kept} {other},");
-            let Some(at_once) = at_once(bench.target) else {
+            let [by_file, by_tile] = [&file, &lie].map(|sums| counted(sums));
+            println!("{bits} * 2^-{size}: {kept} {other}, file [{by_file}], tile [{by_tile}]");
+            let Some(adds) = adds(bench.target) else {
                 continue;
             };
             for (row, places) in triples.iter().enumerate() {
                 for (found, places) in [(file[row], *places), (lie[row], places.map(lies_at))] {
-                    let own = places.map(|place| from + place);
-                    let own: Vec<_> = own.into_iter().zip(values).collect();
-                    let want = modelled(at_once, &own, part);
+                    let own = under_ones(places.map(|place| from + place), values);
+                    let want = modelled(adds, &own, part);
+                    not_first += usize::from(modelled(first, &own, part).to_bits() != found);
                     if f32::from_bits(found) != want {
                         let found = f32::from_bits(found);
                         wrong.push(format!("{own:?}: {found:e} for {want:e}"));
@@ -952,7 +1082,10 @@ fn a_small_product_of_any_size_tells_the_order_of_an_instruction() {
                 }
             }
         }
-        println!("{said}");
+    }
+    println!("{not_first} sums are not of {first:?}");
+    if bench.target == Target::Sm121a {
+        assert_eq!(not_first, 645_120);
     }
     let some = &wrong[..wrong.len().min(8)];
     assert!(
@@ -960,6 +1093,346 @@ fn a_small_product_of_any_size_tells_the_order_of_an_instruction() {
         "{} sums are not of the model: {some:#?}",
         wrong.len()
     );
+}
+
+/// The words among some sums, each with its number.
+fn counted(sums: &[u32]) -> String {
+    let mut counts = BTreeMap::<u32, usize>::new();
+    for sum in sums {
+        *counts.entry(*sum).or_default() += 1;
+    }
+    let said = counts
+        .iter()
+        .map(|(word, count)| format!("{count} x {word:08x}"));
+    said.collect::<Vec<_>>().join(", ")
+}
+
+/// A number below `below`, from the high bits of the seed: the low ones repeat after few draws.
+fn drawn(seed: &mut u32, below: usize) -> usize {
+    *seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+    ((u64::from(*seed) * below as u64) >> 32) as usize
+}
+
+/// The sixteen places of an instruction that begins at a column, in some order.
+fn mixed(seed: &mut u32, from: usize) -> [usize; 16] {
+    let mut places: [usize; 16] = std::array::from_fn(|i| from + i);
+    for i in (1..16).rev() {
+        places.swap(i, drawn(seed, i + 1));
+    }
+    places
+}
+
+/// A BF16 value of either sign with an exponent from `least` to `most`.
+fn of_exponents(seed: &mut u32, [least, most]: [i32; 2]) -> f32 {
+    let size = 1. + drawn(seed, 128) as f32 / 128.;
+    let by = least + drawn(seed, (most - least + 1) as usize) as i32;
+    [size, -size][drawn(seed, 2)] * 2f32.powi(by)
+}
+
+/// Weights at their columns, the others zero.
+type Sparse = Vec<(usize, f32)>;
+
+/// How many sums of some rows of weights under rows of values are not those of each form, in the order of the file and in that of a tile together.
+fn others<const N: usize>(
+    (bench, tiler): (&Bench, &Tiler),
+    columns: usize,
+    (rows, inputs): (&[Sparse], &[Vec<f32>]),
+    forms: &[Adds; N],
+) -> [usize; N] {
+    const ROWS: usize = 3392;
+    let [.., part] = nano_bf16_words(matrix([64, columns as u32]), 1).unwrap();
+    let input: Vec<u16> = inputs
+        .iter()
+        .flatten()
+        .map(|x| f32_to_bf16_bits(*x))
+        .collect();
+    assert!(
+        inputs
+            .iter()
+            .flatten()
+            .zip(&input)
+            .all(|(x, half)| value(*half) == *x)
+    );
+    let mut wrong = [0; N];
+    for rows in rows.chunks(ROWS) {
+        let count = rows.len().next_multiple_of(64);
+        let mut weights = vec![0_u16; count * columns];
+        for (row, own) in rows.iter().enumerate() {
+            for &(at, weight) in own {
+                let half = f32_to_bf16_bits(weight);
+                assert!(value(half) == weight);
+                weights[row * columns + at] = half;
+            }
+        }
+        let shape = [count as u32, columns as u32];
+        for lie in [false, true] {
+            let given = [&weights, &input].map(|own| if lie { moved(own) } else { own.clone() });
+            let found = summed(bench, tiler, shape, [&given[0], &given[1]], inputs.len());
+            let told = |row: usize| {
+                let mut wrong = [0; N];
+                for (x, found) in inputs.iter().zip(found.chunks(count)) {
+                    let own = rows[row]
+                        .iter()
+                        .filter(|(at, weight)| weight * x[*at] != 0.);
+                    let mut own: Vec<Term> = own
+                        .map(|&(at, weight)| {
+                            Term::new(if lie { lies_at(at) } else { at }, [weight, x[at]])
+                        })
+                        .collect();
+                    own.sort_by_key(|term| term.at);
+                    for (wrong, adds) in wrong.iter_mut().zip(forms) {
+                        let want = modelled(*adds, &own, part as usize);
+                        *wrong += usize::from(want.to_bits() != found[row]);
+                    }
+                }
+                wrong
+            };
+            let workers = std::thread::available_parallelism().unwrap().get();
+            std::thread::scope(|scope| {
+                let told = &told;
+                let own = |worker| (worker..rows.len()).step_by(workers);
+                let all: Vec<_> = (0..workers)
+                    .map(|worker| scope.spawn(move || own(worker).map(told).collect::<Vec<_>>()))
+                    .collect();
+                for more in all.into_iter().flat_map(|own| own.join().unwrap()) {
+                    wrong = std::array::from_fn(|i| wrong[i] + more[i]);
+                }
+            });
+        }
+    }
+    wrong
+}
+
+/// Every sum of an `sm_121a` follows from its products by [`ON_SM121A`]: a step takes the sixteen products and the running sum, cuts each to zero at
+/// `2^-25` of the largest and keeps the FP32 value next to their sum towards zero. Where a product begins is read from the exponents of its
+/// factors. Each of nine forms that differ in one of these is wrong for some of the same sums.
+///
+/// The sums: ones of `2^-8` and `2^7` that cancel and a small value beside them; one instruction whose sum does not cancel; two
+/// instructions, in one part and around a part's end; and rows without a zero, five widths by narrow and by wide exponents.
+///
+/// A card of another target prints the same counts about its own form, and nothing is asked of it.
+#[test]
+#[ignore = "opens card 0"]
+fn an_sm_121a_adds_sixteen_products_in_one_step() {
+    const SUMS: usize = 3072;
+    let bench = Bench::new();
+    let tiler = Tiler::new(&bench);
+    let on = (&bench, &tiler);
+    let it = adds(bench.target).unwrap_or(ON_SM121A);
+    let forms = [
+        ("the form", it),
+        (
+            "half the step",
+            Adds {
+                at_once: it.at_once / 2,
+                ..it
+            },
+        ),
+        (
+            "twice the step",
+            Adds {
+                at_once: it.at_once * 2,
+                ..it
+            },
+        ),
+        (
+            "one place less",
+            Adds {
+                below: it.below - 1,
+                ..it
+            },
+        ),
+        (
+            "one place more",
+            Adds {
+                below: it.below + 1,
+                ..it
+            },
+        ),
+        (
+            "the other begin of a product",
+            Adds {
+                by_factors: !it.by_factors,
+                ..it
+            },
+        ),
+        (
+            "cut to the nearest",
+            Adds {
+                term: Cut::ToEven,
+                ..it
+            },
+        ),
+        (
+            "cut down",
+            Adds {
+                term: Cut::Down,
+                ..it
+            },
+        ),
+        (
+            "a sum to the nearest",
+            Adds {
+                sum: Cut::ToEven,
+                ..it
+            },
+        ),
+        ("the sum so far apart", Adds { apart: true, ..it }),
+    ];
+    for (name, adds) in &forms {
+        println!("{name}: {adds:?}");
+    }
+    let names = forms.map(|own| own.0);
+    let forms = forms.map(|own| own.1);
+    let mut counts = Vec::new();
+    let mut count = |case: String, sums: usize, wrong: [usize; 10]| {
+        println!("{case}: of {sums} sums others {wrong:?}");
+        counts.push((case, wrong));
+    };
+    let ones = [vec![1.; SUMS]];
+    let two = |by: i32| 2f32.powi(by);
+
+    // what the two ways to cut leave of a small value, by its bits
+    let cases: Vec<(f64, [f64; 2])> = LEFT
+        .into_iter()
+        .flat_map(|(small, left)| [(small, left), (-small, left.map(|left| -left))])
+        .collect();
+    let mut weights = vec![0_u16; 64 * SUMS];
+    for (own, (small, _)) in weights.chunks_mut(SUMS).zip(&cases) {
+        for (at, weight) in [(19, 1.), (28, -1.), (22, *small as f32 * two(-25))] {
+            own[at] = f32_to_bf16_bits(weight);
+        }
+    }
+    let input = vec![f32_to_bf16_bits(1.); SUMS];
+    let found = summed(&bench, &tiler, [64, SUMS as u32], [&weights, &input], 1);
+    for ((small, [zero, near]), found) in cases.iter().zip(found) {
+        let found = f64::from(f32::from_bits(found)) * 2f64.powi(25);
+        println!("{small} units beside two ones: {found}, to zero {zero}, to the nearest {near}");
+        if bench.target == Target::Sm121a {
+            assert_eq!(found, *zero, "{small}");
+        }
+    }
+
+    // ones that cancel, at every three places
+    let triples = triples();
+    for (by, x) in [(-8, 1.), (7, 16.)] {
+        for one in [1., 255. / 128.] {
+            let mut wrong = [0; 10];
+            let mut sums = 0;
+            for size in [1., 1.25, 1.5, 1.75, 255. / 128.] {
+                for small in (22..=27).flat_map(|e| [size * two(-e), -size * two(-e)]) {
+                    let values = [one, -one, small].map(|own| own * two(by) / x);
+                    let rows: Vec<Sparse> = triples
+                        .iter()
+                        .map(|own| own.map(|at| 16 + at).into_iter().zip(values).collect())
+                        .collect();
+                    let more = others(on, SUMS, (&rows, &[vec![x; SUMS]]), &forms);
+                    wrong = std::array::from_fn(|i| wrong[i] + more[i]);
+                    sums += 2 * rows.len();
+                }
+            }
+            count(format!("ones of {one} * 2^{by} that cancel"), sums, wrong);
+        }
+    }
+
+    // one instruction whose sum stays
+    let mut seed = 77_003;
+    let seed = &mut seed;
+    let mut rows: Vec<Sparse> = Vec::new();
+    for large in [&[1.][..], &[-1.], &[2., -1.], &[-2., 1.], &[255. / 128.]] {
+        for number in 1..=14 {
+            for _ in 0..600 {
+                let from = 16 * drawn(seed, SUMS / 16);
+                let equal = drawn(seed, 2) == 0;
+                let first = of_exponents(seed, [-27, -8]);
+                let small: Vec<f32> = (0..number)
+                    .map(|_| {
+                        if equal {
+                            first
+                        } else {
+                            of_exponents(seed, [-30, -8])
+                        }
+                    })
+                    .collect();
+                let values = large.iter().copied().chain(small);
+                rows.push(mixed(seed, from).into_iter().zip(values).collect());
+            }
+        }
+    }
+    let wrong = others(on, SUMS, (&rows, &ones), &forms);
+    count("a sum that stays".into(), 2 * rows.len(), wrong);
+
+    // what one instruction leaves and the next one cuts of it
+    for (case, from) in [("in a part", 32), ("around a part's end", 112)] {
+        let mut rows: Vec<Sparse> = Vec::new();
+        for _ in 0..40_000 {
+            let large = [0., 1., -1., 1.5, 32., -255. / 128.][drawn(seed, 6)];
+            let next = match drawn(seed, 6) {
+                0 => vec![-large],
+                1 => vec![large],
+                2 => vec![1., -1.],
+                3 => vec![32., -32.],
+                4 => vec![-2. * large],
+                _ => vec![],
+            };
+            let mut row = Sparse::new();
+            for (from, large) in [(from, vec![large]), (from + 16, next)] {
+                let small: Vec<f32> = (0..drawn(seed, 6))
+                    .map(|_| of_exponents(seed, [-30, -6]))
+                    .collect();
+                row.extend(
+                    mixed(seed, from)
+                        .into_iter()
+                        .zip(large.into_iter().chain(small)),
+                );
+            }
+            rows.push(row);
+        }
+        let wrong = others(on, SUMS, (&rows, &ones), &forms);
+        count(format!("two instructions {case}"), 2 * rows.len(), wrong);
+    }
+
+    // rows without a zero
+    for columns in [768, 1536, 3072, 4096, 12_288] {
+        for (case, weights, values) in [
+            ("narrow", [-2, 2], [-2, 2]),
+            ("middle", [-12, 5], [-6, 6]),
+            ("wide", [-30, 5], [-20, 20]),
+        ] {
+            let rows: Vec<Sparse> = (0..64)
+                .map(|_| {
+                    let own = (0..columns).map(|at| (at, of_exponents(seed, weights)));
+                    own.collect()
+                })
+                .collect();
+            let inputs: Vec<Vec<f32>> = (0..32)
+                .map(|_| (0..columns).map(|_| of_exponents(seed, values)).collect())
+                .collect();
+            // products of both signs in every sum
+            for (own, x) in rows
+                .iter()
+                .flat_map(|own| inputs.iter().map(move |x| (own, x)))
+            {
+                let below = own.iter().filter(|(at, weight)| weight * x[*at] < 0.);
+                let below = below.count();
+                assert!(
+                    (columns / 3..columns * 2 / 3).contains(&below),
+                    "{below} of {columns}"
+                );
+            }
+            let wrong = others(on, columns, (&rows, &inputs), &forms);
+            count(format!("{columns} {case}"), 2 * 64 * 32, wrong);
+        }
+    }
+
+    if bench.target == Target::Sm121a {
+        for (case, wrong) in &counts {
+            assert_eq!(wrong[0], 0, "{case}");
+        }
+        for (i, name) in names.iter().enumerate().skip(1) {
+            assert!(counts.iter().any(|own| own.1[i] > 0), "{name} is not told");
+        }
+    }
 }
 
 /// Every BF16 matrix of the original release that a prompt multiplies, laid as a load lays it: its sums, its activated rows and its quarters have
