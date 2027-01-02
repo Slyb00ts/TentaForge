@@ -15,6 +15,7 @@ use super::*;
 use crate::emitter::kernels::nemochonk::bf16::columns::*;
 use std::ops::Range;
 
+mod chain;
 mod exchange;
 mod tiles;
 mod whole;

@@ -29,7 +29,7 @@ const LIMIT: Duration = Duration::from_secs(20);
 /// Rows of a pass: fewer than cards, around a block, and a number that no count of cards divides.
 const TOKENS: [usize; 8] = [1, 3, 127, 128, 129, 257, 2048, 2049];
 
-type Said<T> = Result<T, String>;
+pub(super) type Said<T> = Result<T, String>;
 
 fn say(error: impl std::fmt::Debug) -> String {
     format!("{error:?}")
@@ -850,17 +850,17 @@ fn a_copy_past_its_place_is_seen() {
 ///
 /// **The word stays until the stream is known to be behind its wait**, for the driver reads it until then. Only an event that was recorded there
 /// says so. Where the first mark failed another one is tried, and where no mark tells it in time the process ends.
-struct Gate<'a> {
+pub(super) struct Gate<'a> {
     stream: &'a Stream,
     word: Arc<Mutex<PinnedBuffer>>,
-    passed: Event,
+    pub(super) passed: Event,
     /// Whether `passed` was recorded behind the wait. An event that never was answers at once that it is done.
     marked: bool,
     watch: Option<(mpsc::Sender<()>, JoinHandle<bool>)>,
 }
 
 impl<'a> Gate<'a> {
-    fn close(card: &Arc<Card>, stream: &'a Stream, limit: Duration) -> Said<Self> {
+    pub(super) fn close(card: &Arc<Card>, stream: &'a Stream, limit: Duration) -> Said<Self> {
         Self::close_by(card, stream, limit, |passed| {
             passed.record(Some(stream)).map_err(say)
         })
@@ -908,7 +908,7 @@ impl<'a> Gate<'a> {
     }
 
     /// Let the stream go. Whether the watch had done it before.
-    fn open(&mut self) -> bool {
+    pub(super) fn open(&mut self) -> bool {
         Self::write(&self.word);
         self.watch.take().is_some_and(|(opened, watch)| {
             let _ = opened.send(());

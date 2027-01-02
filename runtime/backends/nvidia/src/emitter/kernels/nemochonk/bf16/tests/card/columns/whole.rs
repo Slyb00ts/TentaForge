@@ -29,15 +29,15 @@ use tenta_tensor_parallel::nemochonk::group::part_columns;
 
 /// Columns of a hidden row, which are also the sums of a divided matrix, and the bytes of a row of sums.
 const HIDDEN: usize = 3072;
-const LINE: usize = 4 * HIDDEN;
+pub(super) const LINE: usize = 4 * HIDDEN;
 /// Columns of the answers that the heads of a card give, which are also its columns of `wo`, and all of them.
-const ANSWERS: usize = 1536;
-const SHARE: usize = ANSWERS / QUARTERS;
-const LIMIT: Duration = Duration::from_secs(20);
-const FILL: u8 = 0x5a;
+pub(super) const ANSWERS: usize = 1536;
+pub(super) const SHARE: usize = ANSWERS / QUARTERS;
+pub(super) const LIMIT: Duration = Duration::from_secs(20);
+pub(super) const FILL: u8 = 0x5a;
 
 /// A launch with everything that it binds.
-struct Launch {
+pub(super) struct Launch {
     kernel: Arc<LoadedKernel>,
     grid: LaunchConfig,
     views: Vec<DeviceBuffer>,
@@ -45,7 +45,7 @@ struct Launch {
 }
 
 impl Launch {
-    fn run(&self, stream: &Stream) {
+    pub(super) fn run(&self, stream: &Stream) {
         let views = self.views.iter().map(Arg::Ptr);
         let args: Vec<Arg<'_>> = views
             .chain(self.words.iter().copied().map(Arg::U32))
@@ -57,16 +57,16 @@ impl Launch {
 /// Rows in a buffer.
 type Rows<'a> = (&'a DeviceBuffer, Lines);
 
-fn part(buffer: &DeviceBuffer, at: usize, bytes: usize) -> DeviceBuffer {
+pub(super) fn part(buffer: &DeviceBuffer, at: usize, bytes: usize) -> DeviceBuffer {
     buffer.alias(at, bytes).unwrap()
 }
 
 /// A card with its programs, the stream of its launches and the mark that others wait for.
-struct Seat {
-    bench: Bench,
+pub(super) struct Seat {
+    pub(super) bench: Bench,
     tiler: Tiler,
     group: Group,
-    work: Stream,
+    pub(super) work: Stream,
     mark: Event,
 }
 
@@ -83,7 +83,7 @@ impl Seat {
     }
 
     /// Four cards that read each other's memory.
-    fn four() -> Vec<Self> {
+    pub(super) fn four() -> Vec<Self> {
         let driver = Driver::load().unwrap();
         let cards = QUARTERS as u32;
         assert!(driver.device_count().unwrap() >= cards, "four cards");
@@ -101,12 +101,12 @@ impl Seat {
         all
     }
 
-    fn alloc(&self, bytes: usize) -> DeviceBuffer {
+    pub(super) fn alloc(&self, bytes: usize) -> DeviceBuffer {
         self.bench.card.alloc(bytes).unwrap()
     }
 
     /// Round tight rows of `columns` FP32 values.
-    fn round(&self, views: [DeviceBuffer; 3], tokens: usize, columns: usize) -> Launch {
+    pub(super) fn round(&self, views: [DeviceBuffer; 3], tokens: usize, columns: usize) -> Launch {
         let sizes = views.each_ref().map(DeviceBuffer::len);
         Launch {
             kernel: Arc::clone(&self.bench.round),
@@ -116,7 +116,7 @@ impl Seat {
         }
     }
 
-    fn product(
+    pub(super) fn product(
         &self,
         (make, shape): (Make, [usize; 2]),
         bank: Bank<'_>,
@@ -144,7 +144,7 @@ impl Seat {
         }
     }
 
-    fn sum(&self, quarters: [DeviceBuffer; QUARTERS], out: DeviceBuffer) -> Launch {
+    pub(super) fn sum(&self, quarters: [DeviceBuffer; QUARTERS], out: DeviceBuffer) -> Launch {
         let count = out.len() / 4;
         let places = quarters.each_ref().map(|own| [0, own.len()]);
         Launch {
@@ -219,7 +219,11 @@ fn given_rows(shape: [usize; 2], tokens: usize) -> [Vec<u16>; 2] {
 
 /// The decision's sums by the definition of the other tests: operands that the host lifted, a launch for each quarter over its columns alone, and
 /// three additions and a product of the host.
-fn by_definition(bench: &Bench, [weights, input]: [&[u16]; 2], columns: usize) -> Vec<f32> {
+pub(super) fn by_definition(
+    bench: &Bench,
+    [weights, input]: [&[u16]; 2],
+    columns: usize,
+) -> Vec<f32> {
     unscaled(&in_order(
         &Lifted::of(weights, input, columns).quarters(bench),
     ))
@@ -468,9 +472,9 @@ enum Way {
 const WAYS: [Way; 3] = [Way::Divided, Way::Whole, Way::OwnQuarters];
 
 /// A divided matrix and the one before it on a card, and where their first tiles lie.
-struct Pair {
-    up: (DeviceBuffer, Tiles),
-    down: (DeviceBuffer, Tiles),
+pub(super) struct Pair {
+    pub(super) up: (DeviceBuffer, Tiles),
+    pub(super) down: (DeviceBuffer, Tiles),
 }
 
 impl Pair {
@@ -484,13 +488,13 @@ impl Pair {
 }
 
 /// A divided matrix of the release with the one before it: `wo_gate` and `wo`, or `w1` and `w2`.
-struct Item {
+pub(super) struct Item {
     name: String,
     /// Rows of the first and columns of the second.
     up: usize,
     /// By the card, and by the place of a card in the group and the card.
     whole: Vec<Pair>,
-    held: Vec<Vec<Pair>>,
+    pub(super) held: Vec<Vec<Pair>>,
 }
 
 impl Item {
@@ -499,7 +503,7 @@ impl Item {
     }
 
     /// Lay both matrices on every card, whole, and as the card holds them at each of its places in the first `turns` orders of the cards.
-    fn new(
+    pub(super) fn new(
         seats: &[Seat],
         turns: usize,
         name: String,
