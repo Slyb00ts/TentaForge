@@ -634,6 +634,14 @@ impl Drop for NanoOperators {
     }
 }
 
+/// The picks of the rows of a wide pass whose slices wait for their experts, and where a plan rounds its rows, whose word was
+/// raised by then. No expert may read such a row.
+#[derive(Default)]
+struct SlicePicks {
+    routes: Vec<GateRoute>,
+    raised: Vec<bool>,
+}
+
 #[path = "nano_context.rs"]
 mod context;
 #[path = "nano_owned.rs"]
@@ -649,6 +657,8 @@ pub use session::{HEAD_ROWS, NanoSession, SeatRows, nano_head_bytes, nano_head_e
 #[path = "nano_span.rs"]
 mod span;
 pub(crate) use span::PageCopy;
+#[cfg(test)]
+pub(super) use span::tests as span_tests;
 pub(crate) use span::{Drafts, READOUT};
 pub use span::{GROUP_ROWS, HeadInput, NanoSpan, ROUND_ROWS, Readout, SpanRow, SpanRun, SpanToken};
 pub(super) use span::{GROUP_SLOTS, beside, pinned};
@@ -708,19 +718,22 @@ impl NanoOperators {
         self.experts.joins(id)
     }
 
-    /// Queue what of a routed layer's feed-forward a slice of `rows` rows runs before the experts, and answer the picks of
-    /// its rows. Its router is queued, and [`Self::join_experts`] takes the picks of every slice of the pass.
+    /// Queue what of a routed layer's feed-forward a slice of `rows` rows runs before the experts, and bring the picks of its rows
+    /// behind those of the slices before. Its router is queued, and [`Self::join_experts`] takes the picks of every slice of the pass.
     fn begin_feed_forward(
         &mut self,
         id: usize,
         rows: usize,
-    ) -> Result<Vec<GateRoute>, EngineError> {
+        picks: &mut SlicePicks,
+    ) -> Result<(), EngineError> {
         let bias = self.gains[id].get("exp_probs_b.bias");
         let bias = bias.ok_or("invalid Nano branch slice")?;
         let pass = NanoTurn::Block(rows);
         let routed = self.products.route_rows(id, pass, bias)?;
         self.products.wait_for_experts(id, pass)?;
-        Ok(routed.routes)
+        picks.routes.extend(routed.routes);
+        picks.raised.extend(routed.raised);
+        Ok(())
     }
 
     /// Queue the experts of every row of a pass, whose slices of so many rows [`Self::begin_feed_forward`] began, and the sums
@@ -729,19 +742,19 @@ impl NanoOperators {
         &mut self,
         id: usize,
         slices: &[usize],
-        routes: &[GateRoute],
+        picks: &SlicePicks,
     ) -> Result<(), EngineError> {
-        let all = routes.len();
+        let all = picks.routes.len();
         let own = |(slice, &rows): (usize, &usize)| {
             let first = slices[..slice].iter().sum::<usize>();
             (slice, first, rows)
         };
         for (slice, first, rows) in slices.iter().enumerate().map(own) {
-            let codes = self.products.waiting_latents(slice, rows)?;
-            self.experts.place_latents([first, all], &codes)?;
+            let latents = self.products.waiting_latents(slice, rows)?;
+            self.experts.place_latents([first, all], &latents)?;
         }
-        let (picks, weights): (Vec<_>, Vec<_>) = routes.iter().copied().unzip();
-        self.experts.join(id, &picks, &weights)?;
+        let (routes, weights): (Vec<_>, Vec<_>) = picks.routes.iter().copied().unzip();
+        self.experts.join(id, &routes, &weights, &picks.raised)?;
         for (slice, first, rows) in slices.iter().enumerate().map(own) {
             let sums = self.products.waiting_sums(slice, rows)?;
             let [packet, lines] = self.experts.joined([first, all], rows)?;

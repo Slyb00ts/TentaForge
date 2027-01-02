@@ -14,10 +14,11 @@
 //! steps all that the pass still needs lies in places of the slices' own, so it may stand there while decode rounds run, and
 //! while the prompt of another seat runs as a block of its own.
 
+use super::super::SlicePicks;
 use super::super::residual::AsideRows;
 use super::{NanoSession, NanoTurn, PromptRead, SeatRows, SeatRun, StateKept, branches, invalid};
 use crate::engine::EngineError;
-use crate::nano_arena::products::{GateRoute, MOST_SLICES};
+use crate::nano_arena::products::MOST_SLICES;
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::time::{Duration, Instant};
@@ -46,7 +47,7 @@ struct Walk {
     slices: usize,
     /// The slices that wait, and the picks of their rows.
     aside: Vec<Option<AsideRows>>,
-    routes: Vec<GateRoute>,
+    picks: SlicePicks,
 }
 
 /// A pass that stands between two of its steps.
@@ -273,7 +274,7 @@ impl NanoSession {
                 reads: 0,
                 slices: 0,
                 aside: rows.cuts.iter().map(|_| None).collect(),
-                routes: Vec::with_capacity(all),
+                picks: SlicePicks::default(),
             },
         };
         let mut clock = until.map(|until| Clock {
@@ -315,8 +316,8 @@ impl NanoSession {
                 (Some(_), _) => self.walk_slice(rows, &mut walk, &rest[..own], next)?,
                 (None, Some(id)) => {
                     let widths: Vec<_> = rows.cuts.iter().map(Range::len).collect();
-                    self.ops.join_experts(id, &widths, &walk.routes)?;
-                    walk.routes.clear();
+                    self.ops.join_experts(id, &widths, &walk.picks)?;
+                    walk.picks = SlicePicks::default();
                     walk.ran += own + 1;
                     (walk.joined, walk.slices) = (Some(id), 0);
                     walk.reads += 1;
@@ -382,8 +383,8 @@ impl NanoSession {
         }
         walk.slices += 1;
         if let Some(id) = next {
-            walk.routes
-                .extend(self.ops.begin_feed_forward(id, cut.len())?);
+            self.ops
+                .begin_feed_forward(id, cut.len(), &mut walk.picks)?;
             walk.aside[slice] = Some(self.ops.put_aside()?);
             return Ok(());
         }

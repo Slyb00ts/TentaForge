@@ -1270,6 +1270,12 @@ impl NanoSpan {
             .unwrap_or(0)
     }
 
+    /// The prompt passes so far.
+    #[cfg(test)]
+    pub(in crate::nano_arena) const fn prompt_passes(&self) -> usize {
+        self.passes
+    }
+
     /// The most rows of a prompt that run as one block.
     #[must_use]
     pub fn block_rows(&self) -> usize {
@@ -2274,7 +2280,7 @@ impl NanoSpan {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::nano_arena) mod tests {
     use super::*;
     use crate::nano_attention::PICKS;
     use crate::nano_seats::record_layout;
@@ -2328,9 +2334,9 @@ mod tests {
         }
     }
 
-    const SEATS: usize = 4;
+    pub(in crate::nano_arena) const SEATS: usize = 4;
     /// The blocks of a seat, for the longest of [`LONG`] and the rows behind it.
-    const WINDOW: usize = 1128;
+    pub(in crate::nano_arena) const WINDOW: usize = 1128;
     /// The prompts of the seats, chunk by chunk, and the decode rows behind them.
     const PROMPTS: [&[usize]; SEATS] = [&[39], &[700], &[1], &[1700, 900]];
     const ROWS: usize = 6;
@@ -2690,7 +2696,10 @@ mod tests {
     const LONG: [&[usize]; SEATS] = [&[8300, 2100], &[2047, 3], &[6145], &[1000, 16_900, 40]];
 
     /// The seats one after the other, each with decode rows between its chunks. With `counts` the passes that each chunk took.
-    fn long(span: &mut NanoSpan, mut counts: Option<&mut Vec<usize>>) -> Vec<Vec<u8>> {
+    pub(in crate::nano_arena) fn long(
+        span: &mut NanoSpan,
+        mut counts: Option<&mut Vec<usize>>,
+    ) -> Vec<Vec<u8>> {
         start(span);
         for (seat, chunks) in LONG.iter().enumerate() {
             for &rows in *chunks {
@@ -2749,7 +2758,10 @@ mod tests {
 
     /// A prompt of 9,000 rows in calls of `budget`, and between them a row of the first seat and the calls of [`BESIDE`], each
     /// under the budget too. Without one everything runs one after the other.
-    fn beside(span: &mut NanoSpan, budget: Option<Duration>) -> Vec<Vec<u8>> {
+    pub(in crate::nano_arena) fn beside(
+        span: &mut NanoSpan,
+        budget: Option<Duration>,
+    ) -> Vec<Vec<u8>> {
         start(span);
         let first = &tokens(span, 0, 39);
         let first = SeatRows {
@@ -2856,83 +2868,104 @@ mod tests {
 
     /// A wide pass that fails with steps of it on their way ends the span: whoever asks then is answered and refused, a pass that
     /// stood before it failed as one that never did, and no seat has moved.
+    pub(in crate::nano_arena) fn fails(span: &mut NanoSpan, budget: Option<Duration>) {
+        start(span);
+        span.step(&[row(span, 1)]).unwrap();
+        let own = &tokens(span, 0, 9000);
+        let chunk = [SeatRows {
+            seat: 0,
+            tokens: own,
+        }];
+        if budget.is_some() {
+            assert!(span.prompt(&chunk, &[0], budget).unwrap());
+        }
+        // under a budget of nothing each walk has one step, so only the first of them can fail
+        let steps = if budget.is_some() { 0 } else { 7 };
+        let fails = move |stage: &mut Stage| {
+            stage.card.session.fail_slices(steps);
+            Ok(())
+        };
+        let job = span.queues.push(0, fails).unwrap();
+        span.queues.wait(&[job]).unwrap();
+        let failed = (0..3).any(|_| span.prompt(&chunk, &[0], budget).is_err());
+        assert!(failed, "{budget:?}");
+        assert_eq!(span.position(0), 0);
+        assert!(span.prompt(&chunk, &[0], budget).is_err());
+        assert!(span.step(&[row(span, 1)]).is_err());
+        assert!(span.settle().is_err());
+    }
+
+    /// [`fails`] over the first layers.
     #[test]
     #[ignore = "opens card 0 and reads the retained Nano MXFP4 target"]
     fn a_wide_pass_that_fails_ends_the_span() {
         for budget in [None, Some(Duration::ZERO)] {
-            let mut targets = sliced_targets(&[(&[8], 4)]);
-            let span = &mut targets[0];
-            start(span);
-            span.step(&[row(span, 1)]).unwrap();
-            let own = &tokens(span, 0, 9000);
-            let chunk = [SeatRows {
-                seat: 0,
-                tokens: own,
-            }];
-            if budget.is_some() {
-                assert!(span.prompt(&chunk, &[0], budget).unwrap());
-            }
-            // under a budget of nothing each walk has one step, so only the first of them can fail
-            let steps = if budget.is_some() { 0 } else { 7 };
-            let fails = move |stage: &mut Stage| {
-                stage.card.session.fail_slices(steps);
-                Ok(())
-            };
-            let job = span.queues.push(0, fails).unwrap();
-            span.queues.wait(&[job]).unwrap();
-            let failed = (0..3).any(|_| span.prompt(&chunk, &[0], budget).is_err());
-            assert!(failed, "{budget:?}");
-            assert_eq!(span.position(0), 0);
-            assert!(span.prompt(&chunk, &[0], budget).is_err());
-            assert!(span.step(&[row(span, 1)]).is_err());
-            assert!(span.settle().is_err());
+            fails(&mut sliced_targets(&[(&[8], 4)])[0], budget);
         }
     }
 
-    /// **The state that a wide pass keeps on its way is that of a prompt which ends there**: inside a slice, at a slice's end
-    /// and behind its first rows, in one walk and stopped behind every step beside another seat's rows. The prompt leaves what
-    /// it does where nothing is kept.
+    /// A prompt of so many rows, and the places inside it whose states are kept in turn.
+    const KEPT_ROWS: usize = 7000;
+    const KEPT_AT: [usize; 7] = [96, 2016, 2048, 2080, 4096, 6144, 6976];
+
+    /// A prompt of the first seat alone, or under `budget` beside another seat's rows.
+    fn keeps(span: &mut NanoSpan, rows: usize, kept: Option<usize>, budget: Option<Duration>) {
+        start(span);
+        span.keeps_at(0, kept);
+        let own = &tokens(span, 0, rows);
+        let chunk = [SeatRows {
+            seat: 0,
+            tokens: own,
+        }];
+        let mut stood = 0;
+        while span.prompt(&chunk, &[0], budget).unwrap() {
+            stood += 1;
+            span.step(&[row(span, 1)]).unwrap();
+        }
+        assert_eq!(stood > 0, budget.is_some() && rows == KEPT_ROWS);
+    }
+
+    /// The states of prompts that end at [`KEPT_AT`], and what one of [`KEPT_ROWS`] leaves.
+    pub(in crate::nano_arena) fn ended(span: &mut NanoSpan) -> [Vec<Vec<u8>>; 2] {
+        let states = KEPT_AT.map(|at| {
+            keeps(span, at, None, None);
+            state(span, &span.page(0).unwrap())
+        });
+        keeps(span, KEPT_ROWS, None, None);
+        let whole = leaves(span, &[0], vec![Vec::new()]);
+        [states.into(), whole.concat()]
+    }
+
+    /// **The state that a wide pass keeps on its way is that of a prompt which ends there** ([`ended`]): inside a slice, at a
+    /// slice's end and behind its first rows, in one walk and stopped behind every step beside another seat's rows. The prompt
+    /// leaves what it does where nothing is kept.
+    pub(in crate::nano_arena) fn holds_kept(
+        span: &mut NanoSpan,
+        [states, whole]: &[Vec<Vec<u8>>; 2],
+    ) {
+        for (&at, ended) in KEPT_AT.iter().zip(states) {
+            for budget in [None, Some(Duration::ZERO)] {
+                keeps(span, KEPT_ROWS, Some(at), budget);
+                let case = format!("{at} rows, {budget:?}, {} slices", span.slices);
+                assert!(span.has_kept(0, at), "{case}");
+                assert!(
+                    state(span, &span.kept_page(0, at).unwrap()) == *ended,
+                    "{case}"
+                );
+                let left = leaves(span, &[0], vec![Vec::new()]).concat();
+                assert!(left == *whole, "{case}");
+            }
+        }
+    }
+
+    /// [`holds_kept`] over the first layers.
     #[test]
     #[ignore = "opens card 0 and reads the retained Nano MXFP4 target"]
     fn a_wide_pass_keeps_the_state_of_a_row_that_it_passes() {
-        const ROWS: usize = 7000;
-        let run = |span: &mut NanoSpan, rows: usize, kept: Option<usize>, budget| {
-            start(span);
-            span.keeps_at(0, kept);
-            let own = &tokens(span, 0, rows);
-            let chunk = [SeatRows {
-                seat: 0,
-                tokens: own,
-            }];
-            let mut stood = 0;
-            while span.prompt(&chunk, &[0], budget).unwrap() {
-                stood += 1;
-                span.step(&[row(span, 1)]).unwrap();
-            }
-            assert_eq!(stood > 0, budget.is_some() && rows == ROWS);
-        };
         let mut targets = sliced_targets(&[(&[8], 1), (&[8], 2), (&[8], 4), (&[8], 8)]);
-        let places = [96, 2016, 2048, 2080, 4096, 6144, 6976];
-        let span = &mut targets[0];
-        let ended = places.map(|at| {
-            run(span, at, None, None);
-            state(span, &span.page(0).unwrap())
-        });
-        run(span, ROWS, None, None);
-        let whole = leaves(span, &[0], vec![Vec::new()]);
+        let ended = ended(&mut targets[0]);
         for span in &mut targets[1..] {
-            for (&at, ended) in places.iter().zip(&ended) {
-                for budget in [None, Some(Duration::ZERO)] {
-                    run(span, ROWS, Some(at), budget);
-                    let case = format!("{at} rows, {budget:?}, {} slices", span.slices);
-                    assert!(span.has_kept(0, at), "{case}");
-                    assert!(
-                        state(span, &span.kept_page(0, at).unwrap()) == *ended,
-                        "{case}"
-                    );
-                    assert!(leaves(span, &[0], vec![Vec::new()]) == whole, "{case}");
-                }
-            }
+            holds_kept(span, &ended);
         }
     }
 

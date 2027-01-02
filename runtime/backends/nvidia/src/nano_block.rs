@@ -148,10 +148,10 @@ impl PromptShape {
         }
     }
 
-    /// The same blocks, up to `slices` of them in a pass. Only a whole target whose prompt reads codes has more than one: its
-    /// experts' room is that of FP32 activations, and codes take a third of it.
+    /// The same blocks, up to `slices` of them in a pass. Only a whole target whose prompt reads codes or rounded rows has more
+    /// than one: the exact products wait for arithmetic and not for the experts' bytes.
     pub(in crate::nano_arena) const fn sliced(self, slices: usize) -> Self {
-        let whole = self.rows == MOST_TOKENS && self.codes.is_some();
+        let whole = self.rows == MOST_TOKENS && self.has_own_products();
         let slices = if !whole || slices == 0 {
             1
         } else if slices > MOST_SLICES {
@@ -418,19 +418,23 @@ const fn rounded_latents_at(tokens: usize) -> usize {
     rounded_at(tokens) + tokens * ROUNDED_ROW
 }
 
-/// What a row of a slice has in a place of its own while the other slices of its pass run: the update of the shared branch,
-/// the coded latent row that the experts read, and what the reduction leaves of their lines.
-const WAITS: [usize; 3] = [
-    ROW_BYTES,
-    Int8Codes::Eight.row_bytes(LATENT_ROW as usize),
-    4 * LATENT_ROW as usize,
-];
+/// What a row of a slice of `shape` has in a place of its own while the other slices of its pass run: the update of the shared
+/// branch, the latent row as the experts read it, and what the reduction leaves of their lines.
+const fn waits(shape: PromptShape) -> [usize; 3] {
+    let latent = if shape.rounds {
+        ROUNDED_LATENT
+    } else {
+        Int8Codes::Eight.row_bytes(LATENT_ROW as usize)
+    };
+    [ROW_BYTES, latent, 4 * LATENT_ROW as usize]
+}
 
 /// Scratch bytes of a pass of `shape`: the block's, the streams of each place, and where a pass has several slices, what waits
 /// of each.
 pub(in crate::nano_arena) const fn work(shape: PromptShape) -> usize {
     let waits = if shape.slices > 1 {
-        shape.most() * (WAITS[0] + WAITS[1] + WAITS[2])
+        let [update, latent, sums] = waits(shape);
+        shape.most() * (update + latent + sums)
     } else {
         0
     };
@@ -460,6 +464,8 @@ const _: () = assert!(
         && (work(PromptShape::CODED.sliced(4)) as u64).div_ceil(CLASS_GRANULE) == 314
         && (work(PromptShape::EXACT) as u64).div_ceil(CLASS_GRANULE) == 24
         && (work(PromptShape::BF16) as u64).div_ceil(CLASS_GRANULE) == 200
+        && (work(PromptShape::BF16.sliced(4)) as u64).div_ceil(CLASS_GRANULE) == 410
+        && (work(PromptShape::BF16.sliced(8)) as u64).div_ceil(CLASS_GRANULE) == 620
 );
 
 /// Scratch offset of the router's rows of a block. In FP16 the codes of them lie behind.
@@ -955,7 +961,7 @@ impl Block {
         let from = self.scratch.view(from, tokens * 4 * latent)?;
         let to = self
             .scratch
-            .view(rounded_latents_at(tokens), tokens * ROUNDED_LATENT)?;
+            .view(self.latents_at(tokens), tokens * ROUNDED_LATENT)?;
         coding.queue(latent, &from, &to, None)?;
         let own = raised.view(0, 4 * tokens)?;
         self.scratch.view(at, 4 * tokens)?.copy_from(&own)?;
@@ -967,19 +973,20 @@ impl Block {
         shared_work(self.shape) + self.slice * self.shape.rows * self.shape.streams().bytes()
     }
 
-    /// Where the `part`-th of [`WAITS`] lies for the slice `slice` of a pass. A pass of one block has none.
+    /// Where the `part`-th of [`waits`] lies for the slice `slice` of a pass. A pass of one block has none.
     const fn waits_at(&self, slice: usize, part: usize) -> Option<usize> {
         let shape = self.shape;
         if shape.slices < 2 || slice >= shape.slices {
             return None;
         }
         let mut at = shared_work(shape) + (shape.lone() + 1) * shape.rows * shape.streams().bytes();
+        let waits = waits(shape);
         let mut before = 0;
         while before < part {
-            at += shape.most() * WAITS[before];
+            at += shape.most() * waits[before];
             before += 1;
         }
-        Some(at + slice * shape.rows * WAITS[part])
+        Some(at + slice * shape.rows * waits[part])
     }
 
     /// Where the shared branch of a routed layer leaves its update: behind its activation, or in the slice's own place.
@@ -988,6 +995,14 @@ impl Block {
             Some(own) => own,
             // the second of [`routed_places`]
             None => tokens * (ROW_BYTES + 4 * SHARED_ROWS as usize),
+        }
+    }
+
+    /// Where the rounded latent rows of a routed layer wait for the experts: in the slice's own place, or in the block's.
+    const fn latents_at(&self, tokens: usize) -> usize {
+        match self.waits_at(self.slice, 1) {
+            Some(own) => own,
+            None => rounded_latents_at(tokens),
         }
     }
 
@@ -1572,7 +1587,8 @@ impl NanoFeedForward {
     }
 
     /// Let the other slices of a pass run between [`Self::route_rows`] of this one and its [`Self::expand_rows`], for which its
-    /// stage, the shared branch's update and the codes of its latent rows wait in places of the slice's own.
+    /// stage, the shared branch's update and its latent rows wait in places of the slice's own. Rounded ones have lain there since
+    /// [`Self::score_rows`].
     pub(in crate::nano_arena) fn wait_for_experts(
         &mut self,
         layer: usize,
@@ -1583,7 +1599,9 @@ impl NanoFeedForward {
         if block.staged[block.slice] != routed {
             return Err("no Nano slice that waits for its experts".into());
         }
-        self.code_latents(pass)?;
+        if !block.shape.rounds {
+            self.code_latents(pass)?;
+        }
         self.failed = false;
         Ok(())
     }
@@ -1597,11 +1615,11 @@ impl NanoFeedForward {
         let (plane, coding) = self
             .latents(tokens)?
             .ok_or("Nano latent rows without codes")?;
-        let codes = block.scratch.view(own, tokens * WAITS[1])?;
+        let codes = block.scratch.view(own, tokens * waits(block.shape)[1])?;
         coding.queue(LATENT_ROW as usize, &plane, &codes, None)
     }
 
-    /// The codes of the latent rows of a slice that waits, `rows` of them.
+    /// The latent rows of a slice that waits as the experts read them, `rows` of them.
     pub(in crate::nano_arena) fn waiting_latents(
         &self,
         slice: usize,
@@ -1609,7 +1627,7 @@ impl NanoFeedForward {
     ) -> Result<DeviceBuffer, EngineError> {
         let block = &self.several[BLOCK];
         let own = block.waits_at(slice, 1).ok_or("invalid Nano slice")?;
-        Ok(block.scratch.alias(own, rows * WAITS[1])?)
+        Ok((block.scratch).alias(own, rows * waits(block.shape)[1])?)
     }
 
     /// Where the reduction leaves the latent rows of a slice that waits, `rows` of them.
@@ -1620,7 +1638,7 @@ impl NanoFeedForward {
     ) -> Result<DeviceView<'_>, EngineError> {
         let block = &self.several[BLOCK];
         let own = block.waits_at(slice, 2).ok_or("invalid Nano slice")?;
-        Ok(block.scratch.view(own, rows * WAITS[2])?)
+        Ok((block.scratch).view(own, rows * waits(block.shape)[2])?)
     }
 
     /// Whether a pass of these rows may be queued. One decode row may be a pass too.
@@ -1856,7 +1874,7 @@ impl NanoFeedForward {
         if !block.shape.rounds {
             return Ok(None);
         }
-        let own = (block.scratch).view(rounded_latents_at(tokens), tokens * ROUNDED_LATENT)?;
+        let own = (block.scratch).view(block.latents_at(tokens), tokens * ROUNDED_LATENT)?;
         Ok(Some(own))
     }
 
@@ -2518,13 +2536,20 @@ mod tests {
             [12_288, 141_696, 142_080, 154_368, 159_488]
         );
         // the streams of a slice and of a block of its own lie behind the block, and what waits of the slices behind them
-        for slices in 1..=MOST_SLICES {
-            let shape = PromptShape::CODED.sliced(slices);
+        let widths = [PromptShape::CODED, PromptShape::BF16];
+        for (own, slices) in widths
+            .iter()
+            .flat_map(|own| (1..=MOST_SLICES).map(move |n| (own, n)))
+        {
+            let shape = own.sliced(slices);
             assert_eq!((shape.slices, shape.most()), (slices, slices * shape.rows));
-            let codes = code_bytes(shape.codes.unwrap());
-            assert!(Block::coded_at(shape.rows) + shape.rows * codes <= shared_work(shape));
+            let read = match shape.codes {
+                Some(codes) => Block::coded_at(shape.rows) + shape.rows * code_bytes(codes),
+                None => rounded_latents_at(shape.rows) + shape.rows * ROUNDED_LATENT,
+            };
+            assert!(read <= shared_work(shape));
             let (places, waits) = if slices > 1 {
-                (slices + 1, slices * WAITS.iter().sum::<usize>())
+                (slices + 1, slices * waits(shape).iter().sum::<usize>())
             } else {
                 (1, 0)
             };

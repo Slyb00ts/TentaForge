@@ -475,8 +475,44 @@ fn the_rounded_plan_is_priced_to_the_byte() {
     );
 }
 
+/// **A pass of several blocks is priced to the byte too**: the experts' and the slices' rooms, the wider room of the attention's
+/// answers, and the uploads and fault words of every slice in the host's memory. The exact plan has one block whatever is asked.
+#[test]
+fn the_rounded_plan_prices_several_blocks_a_pass() {
+    let manifest = release_manifest();
+    let seat = |slices| NanoSeatPlan {
+        slices,
+        ..tests::seat(4096)
+    };
+    let price = |slices, (limit, host)| {
+        let own = seat(slices).required_bytes_rounded(&manifest, GB10, limit, host);
+        own.map(|(device, host)| {
+            let pinned = seat(slices).registered_pieces_rounded().iter().sum::<u64>();
+            (device, host, pinned)
+        })
+    };
+    let open = (u64::MAX, u64::MAX);
+    let (one, one_host, one_pinned) = price(1, open).unwrap();
+    let granule = crate::driver::CLASS_GRANULE;
+    for (slices, rooms) in [(4, 410 - 200 + 234 - 113), (8, 620 - 200 + 361 - 113)] {
+        let (device, host, pinned) = price(slices, open).unwrap();
+        price(slices, (device, host)).unwrap();
+        assert!(price(slices, (device - 1, host)).is_err());
+        assert!(price(slices, (device, host - 1)).is_err());
+        // 128 rows share the room of the answers and not 16
+        let answers = device - one - rooms * granule;
+        assert!(answers.is_multiple_of(granule));
+        assert!((50..64).contains(&(answers / granule)), "{answers}");
+        assert!(pinned > one_pinned);
+        assert_eq!(host - pinned, one_host - one_pinned);
+        println!("{slices} blocks a pass: {device} and {host} bytes");
+    }
+    let exact = |slices| seat(slices).required_bytes(&manifest, &[u64::MAX], u64::MAX);
+    assert_eq!(exact(1).unwrap(), exact(4).unwrap());
+}
+
 /// **A request that the BF16 plan does not cover is refused by name while it is priced**, which comes before the first allocation:
-/// other weights, another card, a span, a run of several blocks and codes beside it.
+/// other weights, another card, a span, a pass of no block or too many and codes beside it.
 #[test]
 fn the_rounded_plan_refuses_what_it_does_not_cover() {
     let manifest = release_manifest();
@@ -512,10 +548,17 @@ fn the_rounded_plan_refuses_what_it_does_not_cover() {
         ),
         (
             NanoSeatPlan {
-                slices: 2,
+                slices: 0,
                 ..seat()
             },
-            "block by block",
+            "one to eight blocks",
+        ),
+        (
+            NanoSeatPlan {
+                slices: 9,
+                ..seat()
+            },
+            "one to eight blocks",
         ),
         (
             NanoSeatPlan {
@@ -631,6 +674,10 @@ fn the_domain_is_asked_of_every_chunk() {
             .contains(&next.name)
     );
 }
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[path = "nano_raw_wide_tests.rs"]
+mod wide;
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub(crate) mod on_a_card {
@@ -761,14 +808,14 @@ pub(crate) mod on_a_card {
     }
 
     /// The made file with a trunk of that type under the digests of its own bytes.
-    fn sealed(trunk: u32) -> (Vec<Made>, Sealed) {
+    pub(super) fn sealed(trunk: u32) -> (Vec<Made>, Sealed) {
         let made = directory(trunk);
         let sealed = Sealed::of(&made, leaves(&made));
         (made, sealed)
     }
 
     /// The made file under the identity of the original release, as the plan that rounds a prompt's rows asks for it.
-    fn sealed_release() -> (Vec<Made>, Sealed) {
+    pub(super) fn sealed_release() -> (Vec<Made>, Sealed) {
         let made = directory(BF16);
         let sealed = Sealed::of_release(&made, leaves(&made));
         (made, sealed)
@@ -776,7 +823,7 @@ pub(crate) mod on_a_card {
 
     /// What the rows of a prompt are multiplied in.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum Prompts {
+    pub(super) enum Prompts {
         Exact,
         Coded,
         Rounded,
@@ -859,7 +906,16 @@ pub(crate) mod on_a_card {
     }
 
     /// The made target on card 0, and the bytes of the host that its load registers. Nothing where the card lacks the room.
-    fn open((made, sealed): &(Vec<Made>, Sealed), prompts: Prompts) -> Option<(NanoSpan, u64)> {
+    fn open(file: &(Vec<Made>, Sealed), prompts: Prompts) -> Option<(NanoSpan, u64)> {
+        open_for(file, prompts, ([SEATS, WINDOW, 4], 1))
+    }
+
+    /// The same with so many seats, positions of each and copies of their records, and up to so many blocks a pass.
+    pub(super) fn open_for(
+        (made, sealed): &(Vec<Made>, Sealed),
+        prompts: Prompts,
+        ([seats, positions, copies], slices): ([usize; 3], usize),
+    ) -> Option<(NanoSpan, u64)> {
         let card = Driver::load().unwrap().open(0).unwrap();
         let limit = card.free_memory().unwrap();
         const LEAST: u64 = 72;
@@ -870,22 +926,23 @@ pub(crate) mod on_a_card {
             );
             return None;
         }
-        let window = WINDOW.div_ceil(POSITIONS);
+        let window = positions.div_ceil(POSITIONS);
         let plan = NanoSeatPlan {
             places: NanoSeatPlaces {
-                seats: SEATS,
+                seats,
                 window,
-                blocks: SEATS * window,
-                copies: 4,
+                blocks: seats * window,
+                copies,
                 grows: false,
             },
+            slices,
             coded_prompt: prompts == Prompts::Coded,
             copies: NanoCopies {
                 turned: true,
                 spans: prompts != Prompts::Rounded,
             },
             tries: true,
-            ..tests::seat(WINDOW)
+            ..tests::seat(positions)
         };
         let plan = Asked::of(plan, prompts);
         let [priced, registers] = plan.priced(&sealed.manifest, limit);
@@ -909,9 +966,9 @@ pub(crate) mod on_a_card {
         println!("registers {pinned} bytes of the host, priced {registers}");
         assert_eq!(pinned, registers, "registered bytes against their price");
         println!("{prompts:?}: priced {priced}, the card gave {taken}");
-        for seat in 0..SEATS {
+        for seat in 0..seats {
             span.take(seat).unwrap();
-            let blocks: Vec<_> = (0..window).map(|n| (n * SEATS + seat) as u32).collect();
+            let blocks: Vec<_> = (0..window).map(|n| (n * seats + seat) as u32).collect();
             span.place_seat(seat, &blocks).unwrap();
         }
         Some((span, pinned))
@@ -1062,14 +1119,14 @@ pub(crate) mod on_a_card {
 
     /// The published release on card 0 through the server's own reader, with four seats.
     fn release(original: &OriginalModelProduction, prompts: Prompts) -> NanoSpan {
-        release_for(original, prompts, (4, WINDOW))
+        release_for(original, prompts, ([4, WINDOW], 1))
     }
 
-    /// The same with so many seats of so many positions.
-    fn release_for(
+    /// The same with so many seats of so many positions, and up to so many blocks a pass.
+    pub(super) fn release_for(
         original: &OriginalModelProduction,
         prompts: Prompts,
-        (seats, positions): (usize, usize),
+        ([seats, positions], slices): ([usize; 2], usize),
     ) -> NanoSpan {
         let (model, produced) = (original.model().unwrap(), original.produced().unwrap());
         let manifest = produced.manifest();
@@ -1101,6 +1158,7 @@ pub(crate) mod on_a_card {
                 copies: 4,
                 grows: false,
             },
+            slices,
             copies: NanoCopies {
                 turned: true,
                 spans: false,
@@ -1219,26 +1277,26 @@ pub(crate) mod on_a_card {
     }
 
     /// Some seats of a target on one card, which lie as [`open`] and [`release`] place them.
-    struct Seats {
-        span: NanoSpan,
-        count: usize,
+    pub(super) struct Seats {
+        pub(super) span: NanoSpan,
+        pub(super) count: usize,
         /// The positions of each.
-        window: usize,
+        pub(super) window: usize,
     }
 
     /// What a prompt leaves of its seat: the pick and the scores behind its last row, the state, and the keys, the values and the
     /// index rows of its positions.
     #[derive(PartialEq)]
-    struct Left {
-        pick: [u32; 4],
+    pub(super) struct SeatLeft {
+        pub(super) pick: [u32; 4],
         scores: Vec<u32>,
-        page: Vec<u8>,
+        pub(super) page: Vec<u8>,
         rows: Vec<u8>,
     }
 
-    impl Left {
+    impl SeatLeft {
         /// Which parts are not those of `other`.
-        fn apart(&self, other: &Self) -> Vec<&'static str> {
+        pub(super) fn apart(&self, other: &Self) -> Vec<&'static str> {
             let parts = [
                 ("pick", self.pick == other.pick),
                 ("scores", self.scores == other.scores),
@@ -1251,14 +1309,14 @@ pub(crate) mod on_a_card {
     }
 
     impl Seats {
-        fn blocks(&self, seat: usize) -> Vec<u32> {
+        pub(super) fn blocks(&self, seat: usize) -> Vec<u32> {
             let window = self.window.div_ceil(POSITIONS);
             let own = (0..window).map(|n| n * self.count + seat);
             own.map(|block| block as u32).collect()
         }
 
         /// Let a seat begin over blocks with nothing of an earlier life in them.
-        fn fresh(&mut self, seat: usize) {
+        pub(super) fn fresh(&mut self, seat: usize) {
             let blocks = self.blocks(seat);
             self.span.place_seat(seat, &blocks).unwrap();
             self.span.reset(seat).unwrap();
@@ -1283,10 +1341,10 @@ pub(crate) mod on_a_card {
         }
 
         /// What the seat is behind a call whose kept row `row` is its last one.
-        fn left(&self, seat: usize, (row, pick): (usize, [u32; 4])) -> Left {
+        pub(super) fn left(&self, seat: usize, (row, pick): (usize, [u32; 4])) -> SeatLeft {
             let scores = self.span.scores(row).unwrap();
             let blocks = self.span.position(seat).div_ceil(POSITIONS);
-            Left {
+            SeatLeft {
                 pick,
                 scores: scores.iter().map(|score| score.to_bits()).collect(),
                 page: self.span.page(seat).unwrap(),
@@ -1305,14 +1363,48 @@ pub(crate) mod on_a_card {
             self.span.prompt_picks().unwrap()
         }
 
+        /// A sick seat of so many rows is refused by name on every road, for its last state and for the one kept at `kept`.
+        pub(super) fn gives_nothing(
+            &self,
+            (sick, rows): (usize, usize),
+            kept: usize,
+            [page, store]: [&Arc<PinnedBuffer>; 2],
+            what: &str,
+        ) {
+            let span = &self.span;
+            let blocks = self.blocks(sick);
+            let blocks = &blocks[..rows.div_ceil(POSITIONS)];
+            let out = tenta_pool_runtime::transfer::CopyDirection::Out;
+            assert!(!span.stands_whole(sick).unwrap() && !span.has_kept(sick, kept));
+            let refused = [
+                span.read_page(sick, page).err(),
+                span.read_kept_page((sick, kept), page).err(),
+                span.page(sick).err(),
+                span.kept_page(sick, kept).err(),
+                (span.move_seat(sick, blocks, (store, 0), out).err()).map(CopyRefused::into_error),
+            ];
+            for (road, why) in refused.into_iter().enumerate() {
+                let why = why.unwrap_or_else(|| panic!("road {road}, {what}")).0;
+                assert!(
+                    why.starts_with(crate::nano_cards::NANO_ROAD_REFUSED),
+                    "{why}"
+                );
+            }
+        }
+
         /// A seat that reads its rows alone in calls of so many, from a fresh start.
-        fn reads(&mut self, seat: usize, tokens: &[RowToken], cuts: &[usize]) -> Left {
+        pub(super) fn reads(
+            &mut self,
+            seat: usize,
+            tokens: &[RowToken],
+            cuts: &[usize],
+        ) -> SeatLeft {
             self.fresh(seat);
             self.goes_on(seat, tokens, cuts)
         }
 
         /// The same from where the seat stands.
-        fn goes_on(&mut self, seat: usize, tokens: &[RowToken], cuts: &[usize]) -> Left {
+        fn goes_on(&mut self, seat: usize, tokens: &[RowToken], cuts: &[usize]) -> SeatLeft {
             assert_eq!(cuts.iter().sum::<usize>(), tokens.len());
             let (mut at, mut pick) = (0, [0; 4]);
             for cut in cuts {
@@ -1323,7 +1415,7 @@ pub(crate) mod on_a_card {
         }
     }
 
-    fn ids(seat: usize, rows: usize) -> Vec<RowToken> {
+    pub(super) fn ids(seat: usize, rows: usize) -> Vec<RowToken> {
         let token = |at: usize| (1000 + (at + 977 * seat) * 7919 % 90_000) as u32;
         (0..rows).map(|at| RowToken::Id(token(at))).collect()
     }
@@ -1513,26 +1605,7 @@ pub(crate) mod on_a_card {
                 if turns % 2 == 0 {
                     picks(seats);
                 }
-                let span = &seats.span;
-                let blocks = seats.blocks(sick);
-                let blocks = &blocks[..LONG.div_ceil(POSITIONS)];
-                let out = tenta_pool_runtime::transfer::CopyDirection::Out;
-                assert!(!span.stands_whole(sick).unwrap() && !span.has_kept(sick, KEPT));
-                let refused = [
-                    span.read_page(sick, &page).err(),
-                    span.read_kept_page((sick, KEPT), &page).err(),
-                    span.page(sick).err(),
-                    span.kept_page(sick, KEPT).err(),
-                    (span.move_seat(sick, blocks, (&store, 0), out).err())
-                        .map(CopyRefused::into_error),
-                ];
-                for (road, why) in refused.into_iter().enumerate() {
-                    let why = why.unwrap_or_else(|| panic!("road {road}, {what}")).0;
-                    assert!(
-                        why.starts_with(crate::nano_cards::NANO_ROAD_REFUSED),
-                        "{why}"
-                    );
-                }
+                seats.gives_nothing((sick, LONG), KEPT, [&page, &store], &what);
                 seats.span.settle().unwrap();
                 assert!(untouched(&page) && untouched(&store), "{what}");
                 picks(seats);
@@ -1608,7 +1681,7 @@ pub(crate) mod on_a_card {
     }
 
     /// Nothing of a target stays on the card once it is dropped.
-    fn given_back(seats: Seats, before: u64) {
+    pub(super) fn given_back(seats: Seats, before: u64) {
         let card = Arc::clone(seats.span.card(0).unwrap());
         drop(seats);
         let after = card.free_memory().unwrap();
@@ -1616,7 +1689,7 @@ pub(crate) mod on_a_card {
         assert!(after + (2 << 30) > before);
     }
 
-    fn free() -> u64 {
+    pub(super) fn free() -> u64 {
         Driver::load()
             .unwrap()
             .open(0)
@@ -1710,7 +1783,7 @@ pub(crate) mod on_a_card {
 
     /// The forced texts of `evidence/TF-P02-142/apple-release-fp16-20270101.md`, eight ordinary ones and nine of code: the name, the tokens of
     /// the prompt, those scored behind it, and the digest of all of them as decimal numbers between commas.
-    const TEXTS: [(&str, usize, usize, &str); 17] = [
+    pub(super) const TEXTS: [(&str, usize, usize, &str); 17] = [
         (
             "readme",
             512,
@@ -1817,7 +1890,9 @@ pub(crate) mod on_a_card {
     const ORDINARY: usize = 8;
 
     /// The tokens of a forced text, held to their digest. Nothing where this tree has no such file.
-    fn text((name, prompt, scored, digest): (&str, usize, usize, &str)) -> Option<Vec<u32>> {
+    pub(super) fn text(
+        (name, prompt, scored, digest): (&str, usize, usize, &str),
+    ) -> Option<Vec<u32>> {
         use sha2::{Digest, Sha256};
         let raw = concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -1903,8 +1978,10 @@ pub(crate) mod on_a_card {
         let original = tests::read_target("whole/release");
         let window = texts.iter().map(Vec::len).max().unwrap();
         let window = window.next_multiple_of(POSITIONS);
-        let read = |prompts: Prompts, arms: &[(&str, bool)]| -> Vec<Vec<Vec<Weighed>>> {
-            let span = release_for(&original, prompts, (1, window));
+        let read = |(prompts, slices): (Prompts, usize),
+                    arms: &[(&str, bool)]|
+         -> Vec<Vec<Vec<Weighed>>> {
+            let span = release_for(&original, prompts, ([1, window], slices));
             let mut seats = Seats {
                 span,
                 count: 1,
@@ -1934,8 +2011,12 @@ pub(crate) mod on_a_card {
             arms.collect()
         };
         // one target at a time has room on the card
-        let rounded = read(Prompts::Rounded, &[("prompt", false), ("behind", true)]);
-        let exact = read(Prompts::Exact, &[("exact", true)]);
+        // the long prompts run four blocks a pass
+        let rounded = read(
+            (Prompts::Rounded, 4),
+            &[("prompt", false), ("behind", true)],
+        );
+        let exact = read((Prompts::Exact, 1), &[("exact", true)]);
         let sum = |rows: &[Weighed]| rows.iter().map(|row| row.loss).sum::<f64>();
         let mut over = Vec::new();
         for (arm, rows) in ["prompt", "behind"].into_iter().zip(&rounded) {

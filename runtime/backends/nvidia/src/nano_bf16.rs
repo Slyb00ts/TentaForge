@@ -242,6 +242,11 @@ fn refused(why: &str) -> EngineError {
 /// The explicit requests for a target whose prompt reads rounded rows, with these seats. The seats' own word on the prompt's codes
 /// has to be the exact plan's. No serving road asks for it yet, and a refusal never becomes another plan.
 impl NanoSeatPlan {
+    /// The prompt passes of the plan: blocks of rounded rows, as many of them in a pass as the seats ask for.
+    fn rounded_prompt(&self) -> PromptShape {
+        PromptShape::BF16.sliced(self.slices)
+    }
+
     /// What the plan covers of a manifest on a card of that target. It reads the manifest alone.
     ///
     /// # Errors
@@ -259,11 +264,15 @@ impl NanoSeatPlan {
             slices,
             ..
         } = self;
+        let most = self.rounded_prompt().slices;
         if target != Target::Sm121a {
             return Err(refused("its products are qualified on one GB10 alone"));
         }
-        if ends.is_some() || *slices != 1 {
-            return Err(refused("a prompt runs block by block on one card"));
+        if ends.is_some() {
+            return Err(refused("a prompt runs on one card"));
+        }
+        if *slices != most {
+            return Err(refused("a pass has one to eight blocks"));
         }
         if *coded_prompt || *coded_turns || copies.spans {
             return Err(refused("the plan asks for codes of the same target too"));
@@ -281,7 +290,7 @@ impl NanoSeatPlan {
         host: u64,
     ) -> Result<(u64, u64), EngineError> {
         self.admit_rounded(manifest, target_of_capability(compute_capability)?)?;
-        let shape = PromptShape::BF16;
+        let shape = self.rounded_prompt();
         let (cards, host) = self.priced(manifest, &[limit], host, shape)?;
         let card = cards.first().ok_or("a Nano target of no card")?;
         Ok((*card, host))
@@ -289,7 +298,7 @@ impl NanoSeatPlan {
 
     /// [`Self::registered_pieces`] under the BF16 plan.
     pub fn registered_pieces_rounded(&self) -> Vec<u64> {
-        pinned(PromptShape::BF16, true).collect()
+        pinned(self.rounded_prompt(), true).collect()
     }
 
     /// [`NanoTargetUpload::open`] under the BF16 plan. The load holds every chunk to the products' domain.
@@ -308,7 +317,8 @@ impl NanoSeatPlan {
         }
         let domain = self.admit_rounded(manifest, target_of(card)?)?;
         let cards = std::slice::from_ref(card);
-        let form = (self, PromptShape::BF16, Some(domain));
+        let shape = self.rounded_prompt();
+        let form = (self, shape, Some(domain));
         NanoTargetUpload::open_as(context, address, metadata, cards, (&[limit], host), form)
     }
 }

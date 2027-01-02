@@ -1,7 +1,7 @@
 // =============================================================================
 // File: nano_joined.rs
 // Description: The experts of a layer over the rows of several slices of one prompt pass, which read each bank together.
-// Example: experts.place_latents([first, rows], &codes)?; experts.join(layer, &routes, &weights)?;
+// Example: experts.place_latents([first, rows], &codes)?; experts.join(layer, &routes, &weights, &[])?;
 // =============================================================================
 
 //! The banks are most of what a prompt pass reads, and a pass of 2,048 rows reads nearly all of them. Rows that wait for
@@ -10,11 +10,12 @@
 //! so the room here is anybody's between two layers.
 
 use super::{
-    Bank, CODED_ROW, INNER, NANO_PACKET_BYTES, NANO_PACKET_HEAD, NanoExperts, ROUTES, ROW_RESULT,
-    gates,
+    Bank, CODED_ROW, INNER, NANO_PACKET_BYTES, NANO_PACKET_HEAD, NanoExperts, ROUNDED_LATENT,
+    ROUTES, ROW_RESULT, gates, rounded_jobs,
 };
 use crate::driver::{Arg, DeviceBuffer, DeviceView, LoadedKernel};
 use crate::emitter::kernels::nano_prefill::experts::side_by_side;
+use crate::emitter::kernels::nemochonk::bf16::experts::{ExpertMatrix, TILE_BYTES, TOKENS};
 use crate::emitter::kernels::nemochonk::int8::{
     INT8_RING_BYTES, INT8_RING_TILES, int8_ring_descriptors, int8_ring_header, int8_ring_room,
     int8_row_bytes, int8_tile,
@@ -31,7 +32,7 @@ fn invalid() -> EngineError {
 }
 
 /// Where a joined pass has its parts in the work of its rank, from the front to the back: the heads of its reduction, the
-/// packets of its goes with the activations of one behind them, its coded latent rows, and the experts' lines.
+/// packets of its goes with the activations of one behind them, its latent rows as the experts read them, and the experts' lines.
 #[derive(Debug, PartialEq, Eq)]
 struct Places {
     heads: Range<usize>,
@@ -41,9 +42,10 @@ struct Places {
 }
 
 impl Places {
-    fn of(work: usize, rows: usize) -> Option<Self> {
+    /// The parts for `rows` rows whose latent rows have `latent` bytes each.
+    fn of(work: usize, rows: usize, latent: usize) -> Option<Self> {
         let lines = work.checked_sub(rows * ROW_RESULT)?;
-        let latents = lines.checked_sub(rows * CODED_ROW)?;
+        let latents = lines.checked_sub(rows * latent)?;
         let heads = rows * NANO_PACKET_HEAD;
         (rows > 0 && heads < latents).then_some(Self {
             heads: 0..heads,
@@ -86,6 +88,18 @@ pub(super) const fn work(shape: PromptShape, ring: bool) -> usize {
     }
 }
 
+/// [`work`] under the plan that rounds its rows, whose activations are in BF16 and whose tiles are all of one width.
+pub(super) const fn rounded_work(shape: PromptShape) -> usize {
+    if shape.slices < 2 {
+        return 0;
+    }
+    let rows = shape.most();
+    let tiles = 2 * (rows * ROUTES / TOKENS + 512) * TILE_BYTES;
+    rows * (ROW_RESULT + ROUNDED_LATENT + NANO_PACKET_HEAD)
+        + tiles
+        + ACTIVATED * ROUTES * ExpertMatrix::Up.line()
+}
+
 /// Jobs whose activations stand together: an up launch and the down launch behind it, each with the place of its
 /// descriptors.
 struct Go {
@@ -96,7 +110,7 @@ struct Go {
 
 /// Cut jobs that stand side by side by expert into goes of at most `most`. A go ends where a tile does, so all of them
 /// have the tiles of one, `tokens` each.
-fn goes(list: &[ExpertJob], tokens: usize, most: usize) -> Option<Vec<Range<usize>>> {
+pub(super) fn goes(list: &[ExpertJob], tokens: usize, most: usize) -> Option<Vec<Range<usize>>> {
     let mut goes = Vec::new();
     let mut own = 0..0;
     for run in list.chunk_by(|a, b| a.local_expert == b.local_expert) {
@@ -117,45 +131,52 @@ fn goes(list: &[ExpertJob], tokens: usize, most: usize) -> Option<Vec<Range<usiz
 
 impl NanoExperts {
     /// Whether the slices of a pass may read the banks of the layer together: one card holds them whole and they read
-    /// coded rows.
+    /// coded or rounded rows.
     pub(in super::super) fn joins(&self, layer: usize) -> bool {
-        self.cache.is_none() && self.ranks.len() == 1 && self.coded(layer)
+        self.cache.is_none() && self.ranks.len() == 1 && (self.coded(layer) || self.rounds(layer))
     }
 
     fn places(&self, rows: usize) -> Result<Places, EngineError> {
         let [rank] = self.ranks.as_slice() else {
             return Err(invalid());
         };
-        Places::of(rank.work.len(), rows).ok_or_else(invalid)
+        Places::of(rank.work.len(), rows, self.latent).ok_or_else(invalid)
     }
 
-    /// Bring the codes of a slice's latent rows, which are those of a pass of `rows` from its row `first` on.
+    /// Bring a slice's latent rows as the experts read them, which are those of a pass of `rows` from its row `first` on.
     pub(in super::super) fn place_latents(
         &self,
         [first, rows]: [usize; 2],
-        codes: &DeviceBuffer,
+        latents: &DeviceBuffer,
     ) -> Result<(), EngineError> {
         let at = self.places(rows)?.latents;
-        let place = at.start + first * CODED_ROW;
-        if self.failed || place + codes.len() > at.end {
+        let place = at.start + first * self.latent;
+        if self.failed || place + latents.len() > at.end {
             return Err(invalid());
         }
-        let place = self.ranks[0].work.view(place, codes.len())?;
-        Ok(place.write_peer(0, codes)?)
+        let place = self.ranks[0].work.view(place, latents.len())?;
+        Ok(place.write_peer(0, latents)?)
     }
 
     /// Queue every expert pair of a pass, whose latent rows [`Self::place_latents`] placed. [`Self::joined`] has their lines
-    /// until somebody else's pass needs the room.
+    /// until somebody else's pass needs the room. Where the plan rounds the rows, no expert reads one that is `raised`.
     pub(in super::super) fn join(
         &mut self,
         layer: usize,
         routes: &[[usize; ROUTES]],
         weights: &[[f32; ROUTES]],
+        raised: &[bool],
     ) -> Result<(), EngineError> {
         if self.failed || !self.joins(layer) || weights.len() != routes.len() || !gates(weights) {
             return Err(invalid());
         }
         let at = self.places(routes.len())?;
+        if self.rounds(layer) {
+            let (jobs, heads) = rounded_jobs(routes, weights, raised)?;
+            self.failed = true;
+            let queued = self.join_rounded(layer, &jobs[0], &at, &heads);
+            return self.settle(queued);
+        }
         let mut jobs = expert_dispatch(routes, 1).map_err(super::super::error)?;
         let [list] = jobs.as_mut_slice() else {
             return Err(invalid());
@@ -214,6 +235,22 @@ impl NanoExperts {
             Ok(())
         })();
         self.settle(result)
+    }
+
+    /// Queue the heads of the reduction and both products of the jobs over rounded latent rows.
+    fn join_rounded(
+        &self,
+        layer: usize,
+        list: &[ExpertJob],
+        at: &Places,
+        heads: &[u8],
+    ) -> Result<(), EngineError> {
+        let work = &self.ranks[0].work;
+        work.view(0, heads.len())?.write(heads)?;
+        let latents = work.view(at.latents.start, at.latents.len())?;
+        let rows = at.lines.len() / ROW_RESULT;
+        let places = [at.room.start, at.room.end, at.lines.start];
+        self.queue_rounded(layer, (list, rows), &latents, places)
     }
 
     /// Queue both products of the jobs `named` as one launch, whose packet follows the heads in `sent`.
@@ -318,7 +355,7 @@ mod tests {
         for (slices, ring) in (1..=MOST_SLICES).flat_map(|n| [(n, false), (n, true)]) {
             let bytes = super::super::work(PromptShape::CODED.sliced(slices), ring);
             for rows in [1, 1000, 2048].map(|last| (slices - 1) * 2048 + last) {
-                let at = Places::of(bytes, rows).unwrap();
+                let at = Places::of(bytes, rows, CODED_ROW).unwrap();
                 let parts = [&at.heads, &at.room, &at.latents, &at.lines];
                 assert!(parts.iter().all(|part| part.start.is_multiple_of(16)));
                 assert!(parts.windows(2).all(|two| two[0].end == two[1].start));
@@ -329,11 +366,33 @@ mod tests {
                 let narrow = rows.min(RING_FROM - 1);
                 let packet = tiles(narrow, 64).max(tiles(narrow, 128));
                 let some = narrow * ROUTES / 3 * int8_row_bytes(INNER);
-                let room = Places::of(bytes, narrow).unwrap().room.len();
+                let room = Places::of(bytes, narrow, CODED_ROW).unwrap().room.len();
                 assert!(!ring || slices < 3 || room >= packet + some);
             }
         }
         let bytes = super::super::work(PromptShape::CODED.sliced(4), false);
-        assert!(Places::of(bytes, 0).is_none() && Places::of(bytes, 1 << 14).is_none());
+        let of = |rows| Places::of(bytes, rows, CODED_ROW);
+        assert!(of(0).is_none() && of(1 << 14).is_none());
+    }
+
+    /// The same for rounded rows: the widest pass has the room of its descriptors, whatever its rows pick, and of the activations
+    /// of a third of four blocks, and every narrower one more.
+    #[test]
+    fn the_parts_of_a_rounded_pass_fill_the_work() {
+        for slices in 2..=MOST_SLICES {
+            let shape = PromptShape::BF16.sliced(slices);
+            let bytes = super::super::work(shape, false);
+            for rows in [shape.rows + 1, shape.most() - shape.rows + 1, shape.most()] {
+                let at = Places::of(bytes, rows, ROUNDED_LATENT).unwrap();
+                let parts = [&at.heads, &at.room, &at.latents, &at.lines];
+                assert!(parts.iter().all(|part| part.start.is_multiple_of(16)));
+                assert!(parts.windows(2).all(|two| two[0].end == two[1].start));
+                assert_eq!([at.heads.start, at.lines.end], [0, bytes]);
+                // one job in the last tile of every expert
+                let tiles = (rows * ROUTES - 512).div_ceil(TOKENS) + 512;
+                let activated = ACTIVATED * ROUTES * ExpertMatrix::Up.line();
+                assert!(at.room.len() >= 2 * tiles * TILE_BYTES + activated - 2 * TILE_BYTES);
+            }
+        }
     }
 }
