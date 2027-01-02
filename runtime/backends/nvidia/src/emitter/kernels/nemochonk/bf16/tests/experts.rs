@@ -13,7 +13,7 @@ fn a_tile_names_its_matrix_its_rows_and_its_lines() {
         .into_iter()
         .flat_map(|(matrix, rows)| (0..rows).map(move |row| (matrix, 3 * row + matrix)))
         .collect();
-    for expert in [Expert::Up, Expert::Down] {
+    for expert in [ExpertMatrix::Up, ExpertMatrix::Down] {
         let [rows, columns] = expert.shape().map(|n| n as usize);
         assert_eq!(expert.bytes(), rows * columns / 32 * 17);
         let sizes = [
@@ -60,7 +60,7 @@ fn a_tile_names_its_matrix_its_rows_and_its_lines() {
 fn a_job_past_32_bits_is_refused_before_a_tile_is_written() {
     let last = u32::MAX as usize;
     let views = [usize::MAX; 3];
-    for expert in [Expert::Up, Expert::Down] {
+    for expert in [ExpertMatrix::Up, ExpertMatrix::Down] {
         for jobs in [
             vec![(last + 1, 0)],
             vec![(0, last + 1)],
@@ -85,7 +85,10 @@ fn a_job_past_32_bits_is_refused_before_a_tile_is_written() {
 /// least FP32 values, which `the_sums_of_a_block_keep_the_bound` takes from the bound.
 #[test]
 fn the_largest_scale_is_the_last_without_an_overflow() {
-    for (expert, largest, share) in [(Expert::Up, 64, 0.5625), (Expert::Down, 8, 0.75)] {
+    for (expert, largest, share) in [
+        (ExpertMatrix::Up, 64, 0.5625),
+        (ExpertMatrix::Down, 8, 0.75),
+    ] {
         let [_, columns] = expert.shape();
         let most = |code: u8| f64::from(6 * columns) * 2f64.powi(largest + i32::from(code) - 127);
         let (limit, end) = (expert.most_scale(), 2f64.powi(128));
@@ -104,7 +107,7 @@ fn the_largest_scale_is_the_last_without_an_overflow() {
 #[test]
 fn the_sums_of_a_block_keep_the_bound() {
     for target in Target::ALL {
-        for expert in [Expert::Up, Expert::Down] {
+        for expert in [ExpertMatrix::Up, ExpertMatrix::Down] {
             let [rows, columns] = expert.shape();
             let units = f64::from(2 * 34 + columns / 32);
             let units = units / (1. - units * 2f64.powi(-24));
@@ -145,6 +148,6 @@ fn a_block_is_decoded_once_for_the_rows_of_its_tile() {
             let asks = text.contains("prefetch.global.L2");
             assert_eq!(asks, matches!(target, Target::Sm121a));
         }
-        assert!(nano_bf16_experts(target, Expert::Up, Lay::Columns).is_err());
+        assert!(nano_bf16_experts(target, ExpertMatrix::Up, Lay::Columns).is_err());
     }
 }

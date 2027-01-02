@@ -771,14 +771,15 @@ impl NanoSession {
 
     /// How the rows of one cut run. A row alone takes the decode road, unless the prompt has arithmetic of its own.
     pub(super) fn prompt_turn(&self, tokens: usize) -> NanoTurn {
-        if tokens == 1 && self.ops.weights.prompt().codes.is_none() {
+        if tokens == 1 && !self.ops.weights.prompt().has_own_products() {
             NanoTurn::Row
         } else {
             NanoTurn::Block(tokens)
         }
     }
 
-    /// How the rows of such a cut attend: a block whose products read codes has an order of its own.
+    /// How the rows of such a cut attend: a block whose products read codes has an order of its own. One that rounds its rows keeps
+    /// the exact plan's.
     pub(super) fn prompt_order(&self, pass: NanoTurn) -> RowOrder {
         match (pass, self.ops.weights.prompt().codes) {
             (NanoTurn::Block(_), Some(_)) => RowOrder::Units,

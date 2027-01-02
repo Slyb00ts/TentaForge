@@ -22,6 +22,9 @@ use crate::emitter::kernels::nano_prefill::experts::{
 use crate::emitter::kernels::nano_product::{
     block_descriptors, down_descriptors, experts, nano_up, pack_experts,
 };
+use crate::emitter::kernels::nemochonk::bf16::experts::{
+    ExpertMatrix, Lay, TILE_BYTES, nano_bf16_experts, tile_count,
+};
 use crate::emitter::kernels::nemochonk::int8::{
     Int8Codes, Int8Form, Int8Matrix, Int8Out, Int8Weights, int8_descriptors, int8_header,
     int8_product, int8_ring, int8_row_bytes, int8_tile, int8_views,
@@ -68,13 +71,32 @@ const _: () = assert!(ROW_RESULT == NANO_PACKET_BYTES - NANO_PACKET_HEAD);
 const fn block(rows: usize) -> usize {
     rows * (ROW_INPUT + ROW_RESULT)
 }
+/// The same inputs of a row under the BF16 plan, each pick in a tile of its own: two descriptors and a rounded activation. The
+/// latent rows stay in the block's scratch.
+const ROUNDED_INPUT: usize = ROUTES * (2 * TILE_BYTES + ExpertMatrix::Up.line());
+/// Bytes of a row's inputs in the room of `shape`.
+const fn inputs(shape: PromptShape) -> usize {
+    if shape.rounds {
+        ROUNDED_INPUT
+    } else {
+        ROW_INPUT
+    }
+}
 /// Bytes on each rank for the passes of `shape`: a block's, or what the slices of the widest pass need together where that is
 /// more, which is less where they go through a `ring` ([`rings`]).
 pub(super) const fn work(shape: PromptShape, ring: bool) -> usize {
+    if shape.rounds {
+        return shape.rows * (ROUNDED_INPUT + ROW_RESULT);
+    }
     let [block, joined] = [block(shape.rows), joined::work(shape, ring)];
     if joined > block { joined } else { block }
 }
 const _: () = assert!(TILE >= HEADER);
+// A decode pass has its packets and activations in front of the results too.
+const _: () = assert!(
+    PromptShape::BF16.rows * ROUNDED_INPUT >= PromptShape::ROWS.rows * ROW_INPUT
+        && ExpertMatrix::Down.line() * ROUTES == ROW_RESULT
+);
 /// Bytes of one latent row in codes. A pass over codes takes less than an exact one: its activations have a third of the
 /// bytes, and one copy of the latent rows, behind the packets, serves every turn.
 const CODED_ROW: usize = int8_row_bytes(EXPERT_WIDTH);
@@ -85,12 +107,13 @@ const _: () = assert!(
     (work(PromptShape::CODED, false) as u64).div_ceil(CLASS_GRANULE) == 221
         && (work(PromptShape::CODED.sliced(4), false) as u64).div_ceil(CLASS_GRANULE) == 221
         && (work(PromptShape::EXACT, false) as u64).div_ceil(CLASS_GRANULE) == 28
+        && (work(PromptShape::BF16, false) as u64).div_ceil(CLASS_GRANULE) == 113
 );
 
 /// Whether the experts of the passes of [`joined::RING_FROM`] rows and more go through a ring of activations ([`int8_ring`]): the
 /// card that turns down matrices by columns has the experts' so too, and the file has every expert in MXFP4.
 pub(super) fn rings(scope: NanoScope<'_>, prompt: PromptShape) -> Result<bool, EngineError> {
-    if !scope.copies.turned || prompt.most() < joined::RING_FROM {
+    if prompt.rounds || !scope.copies.turned || prompt.most() < joined::RING_FROM {
         return Ok(false);
     }
     let mut experts = scope.tensors.iter().filter(|t| t.name.contains("_exps."));
@@ -129,6 +152,8 @@ struct Bank {
     coded: Option<Coded>,
     /// The decode pass's over codes of sixteen bits, for a lone row as for several, in both banks or in none.
     turns: Option<Coded>,
+    /// The prompt block's program over rows rounded to BF16, where the plan rounds them.
+    rounded: Option<Arc<LoadedKernel>>,
     table: Option<LaneTable>,
 }
 
@@ -603,8 +628,9 @@ pub struct NanoExperts {
     beside: Option<Beside>,
     arenas: Arc<NanoArenas>,
     ranks: Vec<Rank>,
-    /// Most rows of one block, which every rank's work was allocated for.
+    /// Most rows of one block, which every rank's work was allocated for, and the bytes of the inputs of each.
     rows: usize,
+    input: usize,
     /// The program of both products of a wide pass and the first fault word of the passes, where [`rings`] says so.
     ring: Option<Arc<LoadedKernel>>,
     fault: Option<DeviceBuffer>,
@@ -636,6 +662,7 @@ impl NanoExperts {
             arenas,
             ranks: Vec::new(),
             rows: 0,
+            input: ROW_INPUT,
             ring: None,
             fault: None,
             failed: false,
@@ -781,6 +808,19 @@ impl NanoExperts {
                             loaded.map_err(super::error)
                         })
                         .transpose()?;
+                    let rounded = (prompt.rounds)
+                        .then(|| {
+                            let (expert, lay) = match (up, turned) {
+                                (true, _) => (ExpertMatrix::Up, Lay::Rows),
+                                (false, false) => (ExpertMatrix::Down, Lay::Rows),
+                                (false, true) => (ExpertMatrix::Down, Lay::Columns),
+                            };
+                            let image = nano_bf16_experts(target, expert, lay)
+                                .map_err(|e| EngineError(format!("{e:?}")))?;
+                            let loaded = modules.load(card, &image.descriptor, &image.image);
+                            loaded.map_err(super::error)
+                        })
+                        .transpose()?;
                     Ok(Bank {
                         target,
                         code,
@@ -794,6 +834,7 @@ impl NanoExperts {
                         tiles,
                         coded,
                         turns,
+                        rounded,
                         table: tables[rank].of(code)?,
                     })
                 };
@@ -834,6 +875,7 @@ impl NanoExperts {
                 arenas,
                 ranks,
                 rows: most,
+                input: inputs(prompt),
                 ring,
                 fault: None,
                 failed: false,
@@ -1071,6 +1113,103 @@ impl NanoExperts {
         self.settle(result)
     }
 
+    /// [`Self::gather_block`] for latent rows `[rows, 768]` that are rounded on the card, where one card has every expert. Every pick
+    /// is a product over its own row, so a line has the same bits in any tile. No expert reads a row whose word is `raised`: its
+    /// weights are zeros, and its places name a line of zeros behind those of the others.
+    pub(super) fn gather_rounded(
+        &mut self,
+        layer: usize,
+        routes: &[[usize; ROUTES]],
+        latents: &DeviceView<'_>,
+        weights: &[[f32; ROUTES]],
+        raised: &[bool],
+    ) -> Result<Vec<u8>, EngineError> {
+        let invalid = || EngineError::from("invalid rounded Nano expert pass");
+        let rows = routes.len();
+        let fits = (1..=self.rows).contains(&rows)
+            && [weights.len(), raised.len()] == [rows; 2]
+            && latents.len() == rows * 2 * EXPERT_WIDTH;
+        let results = self.results();
+        let ([rank], [arena], None, true) = (
+            self.ranks.as_slice(),
+            self.arenas.buffers.as_slice(),
+            &self.cache,
+            fits && gates(weights) && !self.failed,
+        ) else {
+            return Err(invalid());
+        };
+        let [up, down] = rank.layers.get(&layer).ok_or_else(invalid)?;
+        let (Some(first), Some(second)) = (&up.rounded, &down.rounded) else {
+            return Err(invalid());
+        };
+        let mut jobs = expert_dispatch(routes, 1).map_err(super::error)?;
+        let list = jobs.first_mut().ok_or_else(invalid)?;
+        list.retain(|job| !raised[job.destination / ROUTES]);
+        side_by_side(list, |job| job.local_expert);
+        let count = list.len();
+
+        let mut header = vec![0; rows * NANO_PACKET_HEAD];
+        let own = weights.iter().zip(raised);
+        let own = own.map(|(own, &lost)| if lost { [0.; ROUTES] } else { *own });
+        let own: Vec<_> = own.collect();
+        let spare = (NANO_LOCAL_ROW + count as u32).to_le_bytes();
+        let heads = header.as_chunks_mut::<NANO_PACKET_HEAD>().0.iter_mut();
+        for (head, _) in heads.zip(raised).filter(|(_, lost)| **lost) {
+            head.as_chunks_mut::<4>().0[ROUTES..].fill(spare);
+        }
+        Self::scatter(&jobs, &own, &mut header, |_, _| Ok(()))?;
+
+        // An up job reads the latent row of its token, a down job the line that its own position wrote.
+        let list = &jobs[0];
+        let of = |job: &ExpertJob| (job.local_expert, job.destination / ROUTES);
+        let latent: Vec<_> = list.iter().map(of).collect();
+        let lines = list.iter().enumerate();
+        let lines: Vec<_> = lines.map(|(line, job)| (job.local_expert, line)).collect();
+        let tiles = tile_count(&latent) * TILE_BYTES;
+        let [activated, out] = [ExpertMatrix::Up, ExpertMatrix::Down].map(|own| count * own.line());
+        self.failed = true;
+        let queued = (|| -> Result<(), EngineError> {
+            if count < rows * ROUTES {
+                let spare = rank.work.view(results + out, ExpertMatrix::Down.line())?;
+                spare.fill(0)?;
+            }
+            if count == 0 {
+                return Ok(());
+            }
+            if 2 * tiles + activated > results {
+                return Err(invalid());
+            }
+            let mut packet = vec![0; 2 * tiles];
+            let (above, below) = packet.split_at_mut(tiles);
+            let views = [up.bytes, latents.len(), activated];
+            let first_grid = ExpertMatrix::Up.address(&latent, views, above);
+            let views = [down.bytes, activated, out];
+            let second_grid = ExpertMatrix::Down.address(&lines, views, below);
+            let grids = first_grid.zip(second_grid).ok_or_else(invalid)?;
+            let work = |at: usize, bytes: usize| rank.work.view(at, bytes);
+            work(0, packet.len())?.write(&packet)?;
+            let activations = work(packet.len(), activated)?;
+            let launch = |(program, grid): (&LoadedKernel, &LaunchConfig),
+                          bank: &Bank,
+                          views: [&DeviceView<'_>; 3]|
+             -> Result<(), EngineError> {
+                let weights = arena.view(bank.offset, bank.bytes)?;
+                let views = [&weights, views[0], views[1], views[2]];
+                if !views.iter().all(|v| v.address().is_multiple_of(16)) {
+                    return Err(invalid());
+                }
+                program
+                    .launch(grid, &views.map(Arg::View), None)
+                    .map_err(super::error)
+            };
+            let above = work(0, tiles)?;
+            launch((first, &grids.0), up, [&above, latents, &activations])?;
+            let (below, results) = (work(tiles, tiles)?, work(results, out)?);
+            launch((second, &grids.1), down, [&below, &activations, &results])
+        })();
+        self.settle(queued.map(|()| header))
+    }
+
     /// The packet that nano_latent reduces for the queued jobs of a pass: the
     /// gate weights of each row and the place of every gate slot's expert row,
     /// then the peers' expert rows, which this waits for. The coordinator's own
@@ -1140,7 +1279,7 @@ impl NanoExperts {
 
     /// Where a rank's results start in its work, behind the widest inputs.
     fn results(&self) -> usize {
-        self.rows * ROW_INPUT
+        self.rows * self.input
     }
 
     /// The coordinator's expert rows of the last queued pass of `tokens` rows, in

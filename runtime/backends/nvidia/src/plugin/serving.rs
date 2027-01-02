@@ -7553,6 +7553,9 @@ mod tests {
         own_store: Option<Vec<u8>>,
         /// Its next copy fails.
         own_copy_fails: bool,
+        /// The seat whose state is refused by name before a byte of it is read, as NemoChonk Nano refuses a seat that lost its
+        /// numbers.
+        without_numbers: Option<usize>,
         /// The seats whose last row ended a prompt as a decode row ([`StepEngine::stands_in_a_prompt`]).
         ended_decoded: std::collections::BTreeSet<usize>,
         /// The grid its prompt may be cut on (`StepEngine::prompt_cut_grid`; zero: none).
@@ -8926,6 +8929,10 @@ mod tests {
         }
 
         fn snapshot_slot(&self, slot: usize) -> Result<Vec<u8>, EngineError> {
+            if self.without_numbers == Some(slot) {
+                let road = crate::nano_cards::NANO_ROAD_REFUSED;
+                return Err(EngineError(format!("{road} state of seat {slot}")));
+            }
             if self.rewinds {
                 return Ok(Vec::new());
             }
@@ -17031,6 +17038,78 @@ mod tests {
         assert_eq!(export_seat_in(&mut served, 0, (0, 256), 0, 100), whole);
     }
 
+    /// **An image whose state is refused behind its blocks never stands anywhere.** The windows before the state are the seat's,
+    /// the one that reaches it is refused by name with no byte of a state in it, however often it is asked for, and the pieces that
+    /// left make no seat: the import that got them holds its blocks until it is dropped, and then gives all of them back. The seat
+    /// that was asked stands as it stood, and the seats beside it write and leave whole in between.
+    ///
+    /// **Mutation.** Answer the image's length for a refused state, or keep what a dropped import took: this fails.
+    #[test]
+    fn an_image_whose_state_is_refused_behind_its_blocks_stands_nowhere() {
+        use tenta_device::plugin::repr::SeatImageAnswerRepr;
+        const KV_END: usize = SEAT_IMAGE_HEADER_BYTES + 3 * 4;
+        let mut served = served_with_prompt(40);
+        let row = served.row_bytes();
+        served
+            .execute_payload(true, &payload(1, 0, &tokens(40)), row)
+            .expect("the prompt of the seat beside it");
+        let beside = export_seat_in(&mut served, 1, (0, 40), 0, 100);
+        let whole = export_seat_in(&mut served, 0, (0, 40), 0, 100);
+        served.engine.without_numbers = Some(0);
+        let length = served
+            .export_seat(&seat_image_of(0, (0, 40), 0, 0, 0), &mut [])
+            .expect("the query reads nothing");
+        assert_eq!(length, whole.len() as u64);
+        let of = |served: &ServedModel<FakeEngine>, seat: usize| {
+            let seats = served.seats();
+            let blocks = seats.blocks_of(seat, seats.held_blocks(seat));
+            (seats.held(seat), blocks.expect("blocks"))
+        };
+        let (stood, free) = (of(&served, 0), served.seats().free_blocks());
+
+        // every window in front of the state, then one over its edge and one inside it, twice
+        let mut left = vec![0xa5_u8; whole.len()];
+        for at in (0..KV_END).step_by(51) {
+            let end = (at + 51).min(KV_END);
+            let read = seat_image_of(0, (0, 40), at as u64, length, 0);
+            assert_eq!(served.export_seat(&read, &mut left[at..end]), Ok(length));
+        }
+        for at in [KV_END - 4, KV_END + 8, KV_END - 4, KV_END + 8] {
+            let read = seat_image_of(0, (0, 40), at as u64, length, 0);
+            let refused = served.export_seat(&read, &mut left[at..at + 20]);
+            assert!(
+                matches!(&refused, Err(NvidiaRefusal::NotComputed(_))),
+                "{refused:?}"
+            );
+            let step =
+                served.decode_batched(&[step(1, 3, served.seats().held(1) as u64)], &mut [0], row);
+            step.expect("the seat beside it writes");
+        }
+        assert_eq!(left[..KV_END], whole[..KV_END]);
+        assert!(left[KV_END..].iter().all(|&byte| byte == 0xa5));
+        assert_eq!(of(&served, 0), stood);
+        assert_eq!(served.seats().free_blocks(), free);
+
+        // whoever got the pieces has no seat of them, and gives back what it took
+        let to = served.acquire_seat().expect("a seat").seat;
+        let write = seat_image_of(to, (0, 40), 0, length, 0);
+        let answer = served.import_seat(&write, &left[..KV_END]);
+        assert_eq!(answer, Ok(SeatImageAnswerRepr::nothing()));
+        assert_eq!(served.seats().held(to as usize), 0, "no seat stands there");
+        assert!(served.seats().free_blocks() < free);
+        served.release_seat(to).expect("release");
+        assert_eq!(served.seats().free_blocks(), free);
+
+        // the seat's own end gives its blocks back, and the other seat leaves whole
+        served.release_seat(0).expect("release");
+        assert_eq!(served.seats().free_blocks(), free + stood.1.len());
+        served.engine.without_numbers = None;
+        assert_eq!(
+            import_seat_in(&mut served, to, (0, 40), &beside, 77).map(|a| a.positions),
+            Ok(40)
+        );
+    }
+
     /// **A synchronous import being received holds its seat and its blocks** (AMD's `importing`): between two windows of a
     /// seat image's import its drains may still be in flight, so the room, spill and relocation roads pass the seat by and
     /// leave its blocks where they stand; the hold ends with the image, and a seat no import names is never held.
@@ -17904,6 +17983,55 @@ mod tests {
         assert_eq!(served.drop_parked_prefix(2, 11), Ok(true));
         assert_eq!(served.park_prefix(2, 251, 14), Ok(true));
         assert!(!served.parked.is_full(), "the next time is told again");
+    }
+
+    /// **A seat whose state is refused before its copy begins is parked nowhere.** The refusal crosses by name, no byte of the store
+    /// is written, no handle has a copy, the seat and its blocks stay as they stood, and the seat beside it is parked and comes back.
+    ///
+    /// **Not as it should be yet:** the range that was taken for the copy is held for the store's life, as behind a copy that failed
+    /// on its way, though nothing may write it here. The last figure is today's.
+    ///
+    /// **Mutation.** Count a refused seat as parked, or write its blocks before its state is asked for: this fails.
+    #[test]
+    fn a_seat_whose_state_is_refused_is_parked_nowhere() {
+        let mut served = served_with_prompt(250);
+        let row = served.row_bytes();
+        served
+            .execute_payload(true, &payload(1, 0, &tokens(250)), row)
+            .expect("the prompt of the seat beside it");
+        served.engine.own_store = Some(Vec::new());
+        let one = (FAKE_PAGE + 4 * 16) as u64;
+        served.set_prefix_store_budget(0, 3 * one).expect("budget");
+        served
+            .engine
+            .own_store
+            .as_mut()
+            .expect("a store")
+            .fill(0xa5);
+        served.engine.without_numbers = Some(0);
+        let free = served.seats().free_blocks();
+        let refused = served.park_prefix(0, 250, 11);
+        assert!(
+            matches!(&refused, Err(NvidiaRefusal::NotComputed(_))),
+            "{refused:?}"
+        );
+        let store = served.engine.own_store.as_ref().expect("a store");
+        assert!(store.iter().all(|&byte| byte == 0xa5), "nothing is written");
+        assert_eq!((served.parked.len(), served.parked.bytes()), (0, 0));
+        assert_eq!(
+            (served.seats().held(0), served.seats().free_blocks()),
+            (250, free)
+        );
+        assert_eq!(served.unpark_prefix(2, 11), Ok(0), "no copy to come back");
+        assert_eq!(served.drop_parked_prefix(0, 11), Ok(false));
+
+        let stood = served.engine.snapshot_slot(1).expect("the page");
+        assert_eq!(served.park_prefix(1, 250, 12), Ok(true));
+        served.release_seat(1).expect("release");
+        assert_eq!(served.unpark_prefix(2, 12), Ok(250));
+        assert_eq!(served.engine.snapshot_slot(2).expect("the page"), stood);
+        assert_eq!(served.drop_parked_prefix(2, 12), Ok(true));
+        assert_eq!(served.parked.free_store_bytes(), 2 * one, "3 * one is due");
     }
 
     /// **A state that nobody could publish is not published after a return from host memory, and one inside a prompt still

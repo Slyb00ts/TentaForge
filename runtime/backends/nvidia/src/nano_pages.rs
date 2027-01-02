@@ -18,11 +18,17 @@
 //! **A state inside a prompt.** A recurrence cannot go back to a row, and the snapshot that the next question of a chat goes
 //! on from ends before the last rows of this one's prompt. So the pass that has the row leaves the state behind it in a copy
 //! of the record, layer by layer, and runs on ([`NanoSpan::keeps_at`]). It is asked for once the prompt has its first token.
+//!
+//! **A seat that lost its numbers.** The word of a row that its products do not take comes to the host behind the pass, and where a
+//! prompt rounds its rows the state behind such a row may still be made of numbers. So the seats of such a target prove
+//! themselves before their state leaves ([`NanoSpan::stands_whole`]): the passes that the seat waits for end, their words are read, and
+//! a seat with a raised one has no state for anybody, neither behind its last row nor inside its prompt. Nothing of it is queued.
 
 use super::{Chunk, NanoSession, NanoSpan, Seat, Stage, StageCard, invalid};
 use crate::driver::{DeviceView, Event, PinnedBuffer};
 use crate::engine::EngineError;
 use crate::engine::pages::PageTake;
+use crate::nano_cards::NANO_ROAD_REFUSED;
 use crate::nano_seats::record_bytes;
 use crate::span_queue::StageQueues;
 use std::cell::RefCell;
@@ -124,6 +130,8 @@ pub(super) struct Copies {
     states: Vec<Option<StateAt>>,
     /// The positions before the state that the prompt of each seat keeps.
     asked: Vec<Option<usize>>,
+    /// Whether a seat proves itself before a state of it leaves.
+    proves: bool,
 }
 
 /// What a chunk of a call has of them.
@@ -168,6 +176,7 @@ impl Copies {
         Self {
             states: vec![None; copies],
             asked: vec![None; seats],
+            proves: false,
         }
     }
 
@@ -306,8 +315,51 @@ impl NanoSpan {
         self.memory().records().page_bytes() as usize
     }
 
-    /// The seat, which has to hold a record, and the page of so many `bytes`.
+    /// Let every seat prove itself before a state of it leaves, because the words of its rows alone say that it lost its numbers.
+    pub(in crate::nano_arena) fn prove_states(&mut self) {
+        self.copies.proves = true;
+    }
+
+    /// Whether the state of the seat may leave the cards. A target whose states carry a value that is no number to whoever goes on
+    /// from them asks nothing. Any other waits here for the passes of the seat and for their words.
+    ///
+    /// # Errors
+    /// A seat that the span does not have, or the failure of a stage.
+    pub(crate) fn stands_whole(&self, seat: usize) -> Result<bool, EngineError> {
+        if !self.copies.proves {
+            return Ok(true);
+        }
+        let life = self.life(seat)?;
+        let behind = self.seats()?.get(seat).ok_or_else(invalid)?.behind;
+        self.queues.ask(move |stage: &mut Stage| {
+            if stage.waits_for(behind).is_some() {
+                stage.walk(None)?;
+            }
+            Ok(stage.card.link.synchronize()?)
+        })?;
+        let shared = self.shared()?;
+        for faults in &shared.faults {
+            faults.settle(&shared.known)?;
+        }
+        Ok(!self.is_sick(life)?)
+    }
+
+    /// [`Self::place_of_page`] of a seat whose state may leave.
+    ///
+    /// # Errors
+    /// As it, or a seat that lost its numbers, before any copy is queued.
     pub(super) fn admit_page(&self, seat: usize, bytes: usize) -> Result<Seat, EngineError> {
+        let known = self.place_of_page(seat, bytes)?;
+        if self.stands_whole(seat)? {
+            return Ok(known);
+        }
+        Err(EngineError(format!(
+            "{NANO_ROAD_REFUSED} state of seat {seat}: a value of one of its rows left the domain of the prompt's products"
+        )))
+    }
+
+    /// The seat, which has to hold a record, and the page of so many `bytes`.
+    fn place_of_page(&self, seat: usize, bytes: usize) -> Result<Seat, EngineError> {
         let known = *self.seats()?.get(seat).ok_or_else(invalid)?;
         let holds = self.memory().records().page(seat).is_some();
         if !holds || bytes != self.page_bytes() {
@@ -402,7 +454,7 @@ impl NanoSpan {
         seat: usize,
         page: &Arc<PinnedBuffer>,
     ) -> Result<PageCopy, EngineError> {
-        let position = self.admit_page(seat, page.len())?.position;
+        let position = self.place_of_page(seat, page.len())?.position;
         let page = Arc::clone(page);
         self.queue_page(move |stage, at, tell| {
             // the page may still wait for the state that it brings here
@@ -440,10 +492,11 @@ impl NanoSpan {
         self.copies.ask(seat, at);
     }
 
-    /// Whether the state behind the first `at` positions of the seat is kept.
+    /// Whether the state behind the first `at` positions of the seat is kept, and may leave ([`Self::stands_whole`]).
     #[must_use]
     pub fn has_kept(&self, seat: usize, at: usize) -> bool {
-        self.copies.kept(seat, at).is_some()
+        // the failure of a stage is the next call's to tell
+        self.copies.kept(seat, at).is_some() && self.stands_whole(seat).unwrap_or(false)
     }
 
     fn kept(&self, seat: usize, at: usize) -> Result<(Source, usize), EngineError> {
@@ -469,6 +522,7 @@ impl NanoSpan {
     /// # Errors
     /// As [`Self::read_kept_page`].
     pub fn kept_page(&self, seat: usize, at: usize) -> Result<Vec<u8>, EngineError> {
+        self.admit_page(seat, self.page_bytes())?;
         self.read_out(self.kept(seat, at)?)
     }
 
@@ -477,7 +531,7 @@ impl NanoSpan {
     /// # Errors
     /// As [`Self::read_page`].
     pub fn put_page(&self, seat: usize, page: &[u8]) -> Result<(), EngineError> {
-        let position = self.admit_page(seat, page.len())?.position;
+        let position = self.place_of_page(seat, page.len())?.position;
         let page: Arc<[u8]> = page.into();
         self.queues.ask(move |stage: &mut Stage| {
             let part = part(&stage.card.session.layers())?;

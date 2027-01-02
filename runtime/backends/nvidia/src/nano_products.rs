@@ -5,6 +5,7 @@
 // =============================================================================
 
 use super::NanoArenas;
+use super::bf16::{self, RoundedReader};
 use super::side::{SideRoad, forks_early};
 use super::tables::{LaneTable, LaneTables};
 use super::{HEAD_LAYER, branches, turned_down};
@@ -14,6 +15,7 @@ use crate::emitter::kernels::nano_product::q8_columns::{
     q8_columns, q8_columns_grid, q8_columns_pay, turn_q8, turn_q8_grid,
 };
 use crate::emitter::kernels::nano_product::{MOST_PARTS, coordinator_group, coordinator_product};
+use crate::emitter::kernels::nemochonk::bf16::{Lift, Stored, nano_bf16_product};
 use crate::emitter::kernels::nemochonk::int8::{
     self, Int8Codes, Int8Out, Int8Weights, MOST_WALKED, int8_few_form, int8_lone_form, int8_spans,
     int8_spans_grid,
@@ -72,6 +74,9 @@ struct Product {
     /// The router's program over rows in FP16, where the plan lets a prompt's products read codes and the file's router is
     /// BF16.
     halves: Option<Arc<LoadedKernel>>,
+    /// The prompt-block program over rows rounded to BF16 and what it stores, where the plan rounds them and the matrix is one of
+    /// those that [`bf16::reader`] names.
+    rounded: Option<(Stored, Arc<LoadedKernel>)>,
     /// The program of a small matrix whose rows a prompt under the coded plan reads in more bits than a code has.
     small: Option<(Target, SmallRows, Arc<LoadedKernel>)>,
 }
@@ -728,6 +733,15 @@ impl NanoFeedForward {
         let mut projections = BTreeMap::new();
         let mut largest = BRANCH_END;
         let router = nano_router_rows(target).map_err(|e| EngineError(format!("{e:?}")))?;
+        let round = |stored: Stored| -> Result<_, EngineError> {
+            let kernel = nano_bf16_product(target, stored, Lift::Exponents)
+                .map_err(|e| EngineError(format!("{e:?}")))?;
+            let program = modules.load(card, &kernel.descriptor, &kernel.image);
+            Ok((stored, program.map_err(|e| EngineError(e.to_string()))?))
+        };
+        let rounding = (prompt.rounds)
+            .then(|| Ok::<_, EngineError>([round(Stored::Sums)?, round(Stored::Activated)?]))
+            .transpose()?;
         let mut smalls = BTreeMap::new();
         let small_program = |of: SmallRows, known: &mut BTreeMap<_, Arc<LoadedKernel>>| {
             if let Some(program) = known.get(&of) {
@@ -828,6 +842,16 @@ impl NanoFeedForward {
                 .then(|| modules.load(card, &router.descriptor, &router.image))
                 .transpose()
                 .map_err(|e| EngineError(e.to_string()))?;
+            let rounded = match (&rounding, bf16::reader(&name)) {
+                (Some(programs), Some(RoundedReader::Matrix(stored))) => {
+                    if code != BF16 || up != (stored == Stored::Activated) {
+                        return Err("a Nano matrix that no rounded product reads".into());
+                    }
+                    let mut programs = programs.iter();
+                    programs.find(|(own, _)| *own == stored).cloned()
+                }
+                _ => None,
+            };
             // A small matrix that a prompt never reads in codes: the rates of a GDP layer, and the index of a sparse one.
             let small = (arenas.prompt().codes.is_some() && !codes[0] && !up)
                 .then(|| SmallRows::of([code, cols as u32, rows as u32]))
@@ -838,6 +862,7 @@ impl NanoFeedForward {
             };
             Ok(Product {
                 halves,
+                rounded,
                 small,
                 function,
                 grid,
@@ -1498,7 +1523,7 @@ impl NanoFeedForward {
     }
 
     /// Name the words of a pass's rows, each raised by an activation of its row with no finite magnitude, where a prompt
-    /// reads its rows in codes.
+    /// reads its rows in codes, or by a value that is not rounded, where it rounds them.
     pub(super) fn raise_into(&mut self, words: DeviceBuffer) {
         if let Some(coding) = &mut self.several[BLOCK].coding {
             coding.raised = Some(words);

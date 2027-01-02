@@ -36,7 +36,7 @@ struct Cards {
 
 /// Experts in the order of the file, as digits and scale codes.
 struct Made {
-    expert: Expert,
+    expert: ExpertMatrix,
     digits: Vec<u8>,
     scales: Vec<u8>,
 }
@@ -66,7 +66,7 @@ fn whole(seed: u32) -> impl FnMut() -> usize {
 }
 
 impl Made {
-    fn blank(expert: Expert, count: usize, scale: u8) -> Self {
+    fn blank(expert: ExpertMatrix, count: usize, scale: u8) -> Self {
         let [rows, columns] = expert.shape().map(|n| n as usize);
         let values = count * rows * columns;
         Self {
@@ -76,7 +76,7 @@ impl Made {
         }
     }
 
-    fn noise(expert: Expert, count: usize, [low, high]: [usize; 2]) -> Self {
+    fn noise(expert: ExpertMatrix, count: usize, [low, high]: [usize; 2]) -> Self {
         let mut made = Self::blank(expert, count, 0);
         let mut next = whole(high as u32);
         made.digits.fill_with(|| (next() & 15) as u8);
@@ -260,12 +260,12 @@ impl Cards {
 }
 
 /// Rows of every kind that the domain of a product has: in front of the down one all lie within 256.
-fn rows_of(expert: Expert, tokens: usize, seed: &mut u32) -> Vec<u16> {
+fn rows_of(expert: ExpertMatrix, tokens: usize, seed: &mut u32) -> Vec<u16> {
     let columns = expert.shape()[1] as usize;
     let all = (0..tokens).flat_map(|token| row_of(token, columns, seed));
     all.map(|x| match expert {
-        Expert::Up => f32_to_bf16_bits(x),
-        Expert::Down => f32_to_bf16_bits(x.clamp(-256., 256.)),
+        ExpertMatrix::Up => f32_to_bf16_bits(x),
+        ExpertMatrix::Down => f32_to_bf16_bits(x.clamp(-256., 256.)),
     })
     .collect()
 }
@@ -321,7 +321,7 @@ fn experts_hold_their_definition() {
             );
             assert_eq!(other[0], 0);
             let stored = cards.lines((form, false), &bank, &given, &jobs);
-            if expert == Expert::Down {
+            if expert == ExpertMatrix::Down {
                 let bits: Vec<u32> = sums.iter().map(|sum| sum.to_bits()).collect();
                 assert!(words(&stored) == bits);
                 down.push(bits);
@@ -361,7 +361,7 @@ fn the_places_of_an_instruction_are_told_apart() {
     const EXAMPLES: [([usize; 3], [f32; 2]); 2] =
         [([0, 2, 8], [0., SMALL]), ([0, 1, 2], [SMALL, 0.])];
     let cards = Cards::new();
-    for expert in [Expert::Up, Expert::Down] {
+    for expert in [ExpertMatrix::Up, ExpertMatrix::Down] {
         let columns = expert.shape()[1] as usize;
         for (places, sums) in EXAMPLES {
             let mut made = Made::blank(expert, 1, 127);
@@ -393,7 +393,7 @@ fn the_places_of_an_instruction_are_told_apart() {
 #[ignore = "opens card 0"]
 fn every_digit_is_taken_under_every_scale() {
     let cards = Cards::new();
-    for expert in [Expert::Up, Expert::Down] {
+    for expert in [ExpertMatrix::Up, ExpertMatrix::Down] {
         let [rows, columns] = expert.shape().map(|n| n as usize);
         let cases: Vec<(u8, u8)> = (0..=252)
             .flat_map(|code| (0..16).map(move |digit| (code, digit)))
@@ -448,7 +448,10 @@ fn every_digit_is_taken_under_every_scale() {
 #[ignore = "opens card 0"]
 fn the_smallest_products_are_kept() {
     let cards = Cards::new();
-    for (expert, quarter) in [(Expert::Up, 6_291_456_f64), (Expert::Down, 33_554_432.)] {
+    for (expert, quarter) in [
+        (ExpertMatrix::Up, 6_291_456_f64),
+        (ExpertMatrix::Down, 33_554_432.),
+    ] {
         let [rows, columns] = expert.shape().map(|n| n as usize);
         let mut made = Made::blank(expert, 1, 125);
         for row in 0..rows {
@@ -502,7 +505,7 @@ fn the_smallest_products_are_kept() {
 #[ignore = "opens card 0"]
 fn mixed_blocks_keep_the_bound() {
     let cards = Cards::new();
-    for expert in [Expert::Up, Expert::Down] {
+    for expert in [ExpertMatrix::Up, ExpertMatrix::Down] {
         let shape = expert.shape();
         let [rows, columns] = shape.map(|n| n as usize);
         let limit = limit(cards.bench.target, shape);
@@ -592,7 +595,7 @@ fn mixed_blocks_keep_the_bound() {
 #[ignore = "opens card 0"]
 fn a_block_loses_half_of_the_least_value() {
     let cards = Cards::new();
-    for expert in [Expert::Up, Expert::Down] {
+    for expert in [ExpertMatrix::Up, ExpertMatrix::Down] {
         let [rows, columns] = expert.shape().map(|n| n as usize);
         let blocks = (columns / BLOCK) as f64;
         let mut made = Made::blank(expert, 1, 0);
@@ -638,7 +641,7 @@ fn a_block_loses_half_of_the_least_value() {
 #[ignore = "opens card 0"]
 fn the_largest_scale_holds_the_largest_sums() {
     let cards = Cards::new();
-    for (expert, largest) in [(Expert::Up, ROW_LIMIT), (Expert::Down, 256.)] {
+    for (expert, largest) in [(ExpertMatrix::Up, ROW_LIMIT), (ExpertMatrix::Down, 256.)] {
         let [rows, columns] = expert.shape().map(|n| n as usize);
         let limit = expert.most_scale();
         let made_of = |code: u8| {
@@ -685,7 +688,7 @@ fn the_largest_scale_holds_the_largest_sums() {
 #[ignore = "opens card 0"]
 fn an_experts_row_has_its_own_bits() {
     let cards = Cards::new();
-    let mut before: Option<(Expert, Vec<u8>)> = None;
+    let mut before: Option<(ExpertMatrix, Vec<u8>)> = None;
     for (form, &(expert, lay)) in FORMS.iter().enumerate() {
         let columns = expert.shape()[1] as usize;
         let made = Made::noise(expert, 3, [60, 130]);
@@ -777,7 +780,7 @@ fn an_experts_row_has_its_own_bits() {
 fn a_refused_row_is_told_first_and_leaves_no_trace() {
     let cards = Cards::new();
     let bench = &cards.bench;
-    let (up, down) = (Expert::Up, Expert::Down);
+    let (up, down) = (ExpertMatrix::Up, ExpertMatrix::Down);
     let columns = up.shape()[1] as usize;
     let below = f32::from_bits(ROW_LIMIT.to_bits() - 1);
     let kinds: [(f32, bool); 10] = [
@@ -952,10 +955,10 @@ fn the_experts_of_the_release_are_multiplied_as_they_are() {
     let (mut experts, mut weights_back) = ([0; 2], 0_usize);
     for (name, places) in &found {
         let (side, expert) = if name.ends_with(".w1") {
-            (0, Expert::Up)
+            (0, ExpertMatrix::Up)
         } else {
             assert!(name.ends_with(".w2"), "{name}");
-            (1, Expert::Down)
+            (1, ExpertMatrix::Down)
         };
         let scales = read(places[1].unwrap());
         assert!(expert.takes(&scales), "{name}");
@@ -1077,7 +1080,7 @@ fn the_time_of_the_experts() {
         let kernel = if lay == Lay::Columns {
             column_tiles(bench.target, columns as u32)
         } else {
-            expert_tiles(bench.target, 39, columns as u32, expert == Expert::Up)
+            expert_tiles(bench.target, 39, columns as u32, expert == ExpertMatrix::Up)
         }
         .unwrap();
         let from = Matrices {
@@ -1096,9 +1099,9 @@ fn the_time_of_the_experts() {
             // the down rows have a fifth of their values other than zero, as behind the model's function
             let some: Vec<f32> = (0..1_048_573)
                 .map(|i| match expert {
-                    Expert::Up => noise(&mut seed),
-                    Expert::Down if i % 5 == 0 => noise(&mut seed).abs(),
-                    Expert::Down => 0.,
+                    ExpertMatrix::Up => noise(&mut seed),
+                    ExpertMatrix::Down if i % 5 == 0 => noise(&mut seed).abs(),
+                    ExpertMatrix::Down => 0.,
                 })
                 .collect();
             let plain = some.iter().cycle().take(jobs.len() * columns);

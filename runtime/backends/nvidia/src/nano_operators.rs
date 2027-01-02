@@ -676,18 +676,22 @@ impl NanoOperators {
         }
         let bias = self.gains[id].get("exp_probs_b.bias").ok_or_else(invalid)?;
         let coded = self.experts.coded(id);
-        let (routes, host) = self.products.route_rows(id, pass, bias)?;
-        let (routes, weights): (Vec<_>, Vec<_>) = routes.into_iter().unzip();
+        let routed = self.products.route_rows(id, pass, bias)?;
+        let (routes, weights): (Vec<_>, Vec<_>) = routed.routes.into_iter().unzip();
         let [target, latents] = self.products.reduction(pass)?;
-        let latent = if coded {
-            let (plane, coding) = self.products.latents(tokens)?.ok_or_else(invalid)?;
-            Latents::Card(plane, coding)
+        let packet = if let Some(rows) = self.products.rounded_latents(tokens)? {
+            self.experts
+                .gather_rounded(id, &routes, &rows, &weights, &routed.raised)?
         } else {
-            Latents::Host(host.ok_or_else(invalid)?)
+            let latent = if coded {
+                let (plane, coding) = self.products.latents(tokens)?.ok_or_else(invalid)?;
+                Latents::Card(plane, coding)
+            } else {
+                Latents::Host(routed.latents.ok_or_else(invalid)?)
+            };
+            self.experts
+                .gather_block(&target, id, &routes, &latent, &weights)?
         };
-        let packet = self
-            .experts
-            .gather_block(&target, id, &routes, &latent, &weights)?;
         let local = self.experts.local(tokens)?;
         target.write(&packet)?;
         self.residual
@@ -714,9 +718,9 @@ impl NanoOperators {
         let bias = self.gains[id].get("exp_probs_b.bias");
         let bias = bias.ok_or("invalid Nano branch slice")?;
         let pass = NanoTurn::Block(rows);
-        let (routes, _) = self.products.route_rows(id, pass, bias)?;
+        let routed = self.products.route_rows(id, pass, bias)?;
         self.products.wait_for_experts(id, pass)?;
-        Ok(routes)
+        Ok(routed.routes)
     }
 
     /// Queue the experts of every row of a pass, whose slices of so many rows [`Self::begin_feed_forward`] began, and the sums

@@ -481,6 +481,46 @@ fn a_road_reads_codes_only_where_the_plan_asks_for_them() {
     assert_eq!([seat.coded_prompt, seat.coded_turns], [false; 2]);
 }
 
+/// **No load rounds a prompt yet, and each request is told so**: a required one by name, and a preferred one by the exact plan that it
+/// gets, before any weight is known. Both answers are those of every card and every file, the release among them.
+#[test]
+fn a_rounded_prompt_is_refused_by_name_or_answered_exact() {
+    let rounded =
+        |need, parameters| Role::request(role::PROMPT_ACTIVATION, need, PLAN_BF16, parameters);
+    let one = [1, 0, 0, 0];
+    let file = crate::nano_arena::raw_tests::made_manifest(30);
+    for target in [Some((12, 1)), RTX_3090, Some((8, 9)), None] {
+        let required = plan_with(&[rounded(Role::REQUIRED, one)]);
+        let preferred = plan_with(&[rounded(Role::PREFERRED, one)]);
+        for integrated in [false, true] {
+            let why = resolve_working_set(&required, target, integrated).unwrap_err();
+            assert_eq!(why, NO_ROUNDED_PROMPT);
+            let own = resolve_working_set(&preferred, target, integrated).unwrap()[2];
+            assert_eq!((own.encoding, own.parameters), (Role::NATIVE, [0; 4]));
+            assert_eq!(own.reason, Role::REASON_NOT_COMPUTED);
+        }
+        let load = CudaNanoLoad::default();
+        assert_eq!(
+            load.resolve(&file, &required, target).unwrap_err(),
+            NO_ROUNDED_PROMPT
+        );
+        let answers = load.resolve(&file, &preferred, target).unwrap();
+        assert_eq!(answers[2].reason, Role::REASON_NOT_COMPUTED);
+        let seat = seat_plan(NanoSeatPlaces::alone(BLOCK), (&answers, target), None);
+        assert_eq!([seat.coded_prompt, seat.coded_turns], [false; 2]);
+        // the same encoding with other words is another request
+        for parameters in [[0; 4], [2, 0, 0, 0], [1, 1, 0, 0]] {
+            let other = plan_with(&[rounded(Role::REQUIRED, parameters)]);
+            let why = resolve_plan(&other, target).unwrap_err();
+            assert!(why.contains("with parameters"), "{why}");
+        }
+    }
+    let group = resolve_group_plan(&file, &plan_with(&[rounded(Role::REQUIRED, one)]));
+    assert_eq!(group.unwrap_err(), NO_ROUNDED_PROMPT);
+    let group = resolve_group_plan(&file, &plan_with(&[rounded(Role::PREFERRED, one)])).unwrap();
+    assert_eq!(group[2].reason, Role::REASON_NOT_COMPUTED);
+}
+
 /// **A lone prompt's run has the blocks of the word its plan offers**, and one block where the plan offers none or spans cards.
 ///
 /// **Mutation caught:** a run as wide as the widest word whatever the plan offers, whose scratch no price has room for; or a
@@ -714,4 +754,317 @@ fn a_span_that_failed_is_told_to_the_host() {
     let engine = NvidiaResidentEngine::Nano(Box::new(engine));
     let lost = StepEngine::lost(&engine);
     assert_eq!(lost.as_deref(), Some("a stage that a test failed"));
+}
+
+/// **A seat that lost its numbers is published on no road.** To the prefix cache it is a miss that takes neither a page nor a block,
+/// whether the store has page-locked pages or none, and whoever asks the engine for the state itself is refused by name on the queued
+/// road and on the one that waits. The page that was offered stays as it was and takes the next seat's state, from which another seat
+/// goes on.
+///
+/// **Mutation caught:** a state that leaves before the words of its rows are read, or a refusal behind which the waiting road is tried.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[test]
+#[ignore = "opens card 0 and makes a whole target in its memory (59 GB)"]
+fn a_seat_without_numbers_is_published_on_no_road() {
+    use crate::nano_cards::NANO_ROAD_REFUSED;
+    use crate::plugin::seats::NvidiaSeatPool;
+    use crate::plugin::serving::{engine_failed, take_interior_page, take_page};
+    use crate::plugin::sharing::PrefixShares;
+    use tenta_device::plugin::repr::{
+        ModelHandle, PrefixShareRepr, SecurityEnvelope, WorkspaceHandle,
+    };
+    const AT: usize = 1056;
+    const LONG: usize = 2100;
+    let Some((mut span, count)) = crate::nano_arena::raw_tests::on_a_card::rounded_target() else {
+        return;
+    };
+    let card = Arc::clone(span.card(0).unwrap());
+    let halves = [tenta_quant::f32_to_fp16(f32::INFINITY).to_le_bytes(); 3072];
+    let row = card.alloc(2 * 3072).unwrap();
+    row.write(halves.as_flattened()).unwrap();
+    let mut seats = NvidiaSeatPool::new(count, 4096, count * 256, 1).unwrap();
+    // two seats that end at the boundary and two that pass it, the second of each with a row of no numbers
+    let ends = [AT, AT, LONG, LONG];
+    for (seat, end) in ends.into_iter().enumerate() {
+        assert_eq!(seats.reserve(seat, end).unwrap(), None);
+        seats.map_and_row(seat, end).unwrap();
+        let blocks = seats.blocks_of(seat, end.div_ceil(BLOCK)).unwrap();
+        span.place_seat(seat, &blocks).unwrap();
+        span.reset(seat).unwrap();
+        span.keeps_at(seat, (end > AT).then_some(AT));
+        let token = |at: usize| (1000 + (at + 977 * seat) * 7919 % 90_000) as u32;
+        let mut tokens: Vec<_> = (0..end).map(|at| RowToken::Id(token(at))).collect();
+        if seat % 2 == 1 {
+            tokens[AT - 1] = RowToken::Placed(row.address());
+        }
+        let chunk = crate::nano_arena::SeatRows {
+            seat,
+            tokens: &tokens,
+        };
+        assert!(!span.prompt(&[chunk], &[], None).unwrap());
+        seats.set_held(seat, end);
+    }
+    let mut engine = CudaNanoEngine::of_span(span, count);
+    engine.limits.pool_blocks = count * 256;
+    let bytes = engine.snapshot_page_bytes();
+    let share = |slot: usize, handle: u64| PrefixShareRepr {
+        struct_size: std::mem::size_of::<PrefixShareRepr>(),
+        security: SecurityEnvelope {
+            security_context: 1,
+            tenant: 1,
+        },
+        device_incarnation: 1,
+        model: ModelHandle::new(1, 1),
+        workspace: WorkspaceHandle::new(1, 1),
+        slot: slot as u32,
+        scope: PrefixShareRepr::SCOPE_TENANT,
+        handle,
+        positions: AT as u64,
+        owner_tenant: 1,
+        owner_context: 1,
+    };
+    for pinned in [true, false] {
+        let mut shares = PrefixShares::default();
+        shares.set_budget(2 * bytes).unwrap();
+        if pinned {
+            shares.prepare_pool(&engine);
+            assert_eq!(shares.filled().unwrap().registered, 2);
+        }
+        let free = seats.free_blocks();
+        for turn in 0..3 {
+            for sick in [1, 3] {
+                let own = share(sick, 10 * turn + sick as u64);
+                assert_eq!(shares.publish(&mut seats, &engine, &own).unwrap(), 0);
+                assert!(shares.page_spot(own.handle).is_err());
+            }
+        }
+        assert_eq!((shares.store(&engine).held, seats.free_blocks()), (0, free));
+        // the budget still has both of its pages
+        for (seat, to) in [(0, 4), (2, 5)] {
+            let own = share(seat, 100 + seat as u64);
+            assert_eq!(shares.publish(&mut seats, &engine, &own).unwrap(), 1);
+            let locked = shares.page_spot(own.handle).is_ok();
+            assert_eq!(locked, pinned, "the road of seat {seat}");
+            let state = match seat {
+                0 => take_page(&engine, seat).unwrap(),
+                _ => take_interior_page(&engine, seat, AT as u32, AT as u64).unwrap(),
+            };
+            let other = PrefixShareRepr {
+                slot: to as u32,
+                ..own
+            };
+            let attached = shares.attach(&mut seats, &mut engine, &other, |_, _| Ok(()));
+            assert_eq!(attached.unwrap(), AT as u64);
+            assert!(take_page(&engine, to).unwrap() == state, "seat {to}");
+            assert_eq!(shares.drop_handle(&mut seats, &own).unwrap(), 1);
+            seats.release(to).unwrap();
+        }
+    }
+    let mut page = card.alloc_pinned(bytes as usize).unwrap();
+    page.as_mut_slice().fill(0xa5);
+    let page = Arc::new(page);
+    let refused = [
+        engine.snapshot_slot_async(1, &page).err(),
+        engine.snapshot_slot_async(3, &page).err(),
+        engine.snapshot_interior_async(3, AT as u32, &page).err(),
+        take_page(&engine, 1).err(),
+        take_page(&engine, 3).err(),
+        take_interior_page(&engine, 3, AT as u32, AT as u64).err(),
+    ];
+    for (road, why) in refused.into_iter().enumerate() {
+        let why = why.unwrap_or_else(|| panic!("road {road} copied a state"));
+        assert!(why.0.starts_with(NANO_ROAD_REFUSED), "{}", why.0);
+        let crossed = engine_failed("engine-snapshot-slot")(why);
+        assert!(matches!(crossed, NvidiaRefusal::NotComputed(_)));
+    }
+    card.synchronize().unwrap();
+    assert!(page.as_slice().iter().all(|&byte| byte == 0xa5));
+    let copy = engine.snapshot_slot_async(0, &page).unwrap();
+    let Some(SnapshotCopy::Nano(copy)) = copy else {
+        unreachable!()
+    };
+    copy.wait().unwrap();
+    assert!(page.as_slice() == take_page(&engine, 0).unwrap());
+    assert_eq!(engine.lost(), None);
+}
+
+/// **A seat that lost its numbers leaves by no word of the adapter**, asked right behind its prompt, before the words of its rows
+/// are read. The served model is the one that the host's words reach.
+///
+/// - **An image of a seat** is a miss for every seat of this model, at the query: no window is read, and a window that is asked for
+///   all the same stays as it was. So no piece of one can be seen.
+/// - **A parked copy** is refused by name. No byte of the store is written, no handle has a copy, and the seat stays as it stood
+///   with its blocks, which its release gives back.
+/// - **The seats beside it** write, are parked and come back: one that waited in host memory goes on with the scores of one that
+///   never left. The seat id of the sick one serves the next prompt.
+///
+/// **Not as it should be yet:** each refusal holds the range that it was given for the store's life, as a copy does that failed on
+/// its way. The room that is left is today's, and `RANGES` of it is due.
+///
+/// **Mutation caught:** a state that leaves before the words of its rows are read, or an image that is answered with a length.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[test]
+#[ignore = "opens card 0 and makes a whole target in its memory (59 GB)"]
+fn a_seat_without_numbers_leaves_by_no_word_of_the_adapter() {
+    use crate::plugin::serving::ServedModel;
+    use crate::plugin::span::NvidiaResidentEngine;
+    use crate::plugin::stream_chunk_run_card_tests::chunks_of;
+    use tenta_device::plugin::repr::{
+        BatchedStepRepr, ModelHandle, SeatContextRepr, SeatImageRepr, SecurityEnvelope,
+        WorkspaceHandle,
+    };
+    type Served = ServedModel<NvidiaResidentEngine>;
+    /// The positions of a seat, which end inside a block.
+    const LONG: usize = 1050;
+    const SEAT_BLOCKS: usize = LONG.div_ceil(BLOCK);
+    /// The copies that the store has room for, and the refusals.
+    const RANGES: usize = 4;
+    const REFUSALS: usize = 2;
+    const SICK: u32 = 1;
+    let Some((span, count)) = crate::nano_arena::raw_tests::on_a_card::rounded_target() else {
+        return;
+    };
+    let card = Arc::clone(span.card(0).unwrap());
+    let halves = [tenta_quant::f32_to_fp16(f32::INFINITY).to_le_bytes(); 3072];
+    let row = card.alloc(2 * 3072).unwrap();
+    row.write(halves.as_flattened()).unwrap();
+    let mut engine = CudaNanoEngine::of_span(span, count);
+    let limits = EngineLimits {
+        pool_blocks: count * 256,
+        max_blocks: 256,
+        ..engine.limits
+    };
+    engine.limits = limits;
+    let shape = engine_shape(&ModelShapeRepr::nemochonk_nano()).unwrap();
+    let engine = NvidiaResidentEngine::Nano(Box::new(engine));
+    let mut served = ServedModel::new(engine, &shape, &limits).unwrap();
+    fn nano(served: &mut Served) -> &mut CudaNanoEngine {
+        let NvidiaResidentEngine::Nano(engine) = served.engine_mut() else {
+            unreachable!()
+        };
+        engine
+    }
+    let token = |at: usize| (1000 + at * 7919 % 90_000) as u32;
+    let text: Vec<u32> = (0..LONG).map(token).collect();
+    let prompt = |served: &mut Served, slot: u32| {
+        let promise = served.reserve_seat(slot, 4096).unwrap();
+        assert_eq!(promise.granted, 1);
+        let word = chunks_of(slot, &text, 0, &[LONG], false, 4096);
+        served.prefill_rows(&word, &mut []).unwrap();
+    };
+    let step = |served: &mut Served, slot: u32, at: usize| -> Vec<u32> {
+        let step = BatchedStepRepr {
+            struct_size: std::mem::size_of::<BatchedStepRepr>(),
+            slot,
+            token: token(at),
+            position: at as u64,
+        };
+        let bytes = served.row_bytes();
+        let row = served.decode_batched(&[step], &mut [0], bytes).unwrap();
+        assert!(row.iter().all(|score| score.is_finite()), "seat {slot}");
+        row.iter().map(|score| score.to_bits()).collect()
+    };
+
+    for slot in 0..5 {
+        assert_eq!(served.acquire_seat().unwrap().seat, slot);
+    }
+    let one = nano(&mut served).seat_bytes(SEAT_BLOCKS);
+    let budget = RANGES as u64 * one;
+    served.set_prefix_store_budget(0, budget).unwrap();
+    let store = nano(&mut served).store.as_mut().unwrap();
+    Arc::get_mut(store).unwrap().as_mut_slice().fill(0xa5);
+    for slot in [0, 2] {
+        prompt(&mut served, slot);
+    }
+    nano(&mut served).placed = vec![PlacedRow {
+        slot: SICK,
+        position: LONG as u32 - 3,
+        at: row.address(),
+    }];
+    let free = served.seats().free_blocks();
+    prompt(&mut served, SICK);
+    nano(&mut served).placed.clear();
+    let taken = free - served.seats().free_blocks();
+    let blocks = served.seats().blocks_of(1, SEAT_BLOCKS).unwrap();
+
+    // the words of a parked copy, the first of them before anybody has read what the rows raised
+    for refusal in 0..REFUSALS {
+        let refused = served.park_prefix(SICK, LONG as u64, 10 + refusal as u64);
+        let Err(NvidiaRefusal::NotComputed(why)) = refused else {
+            panic!("{refused:?}")
+        };
+        assert!(why.starts_with(crate::nano_cards::NANO_ROAD_REFUSED));
+        let handle = 10 + refusal as u64;
+        assert_eq!(served.unpark_prefix(4, handle).unwrap(), 0);
+        assert!(!served.drop_parked_prefix(SICK, handle).unwrap());
+        assert_eq!(served.seats().held(1), LONG);
+        assert_eq!(served.seats().blocks_of(1, SEAT_BLOCKS).unwrap(), blocks);
+    }
+    card.synchronize().unwrap();
+    let store = Arc::clone(nano(&mut served).store.as_ref().unwrap());
+    assert!(store.as_slice().iter().all(|&byte| byte == 0xa5));
+
+    // the words of an image, for the sick seat and for one that is well
+    let limits = served.seat_image_limits(0).unwrap();
+    assert_eq!(limits.max_image_bytes, 0, "the host asks for none");
+    let bare = one + 192;
+    let mut window = vec![0xa5_u8; 4096];
+    for slot in [SICK, 0] {
+        let mut image = SeatImageRepr {
+            struct_size: std::mem::size_of::<SeatImageRepr>(),
+            seat: SeatContextRepr {
+                struct_size: std::mem::size_of::<SeatContextRepr>(),
+                security: SecurityEnvelope {
+                    security_context: 1,
+                    tenant: 1,
+                },
+                device_incarnation: 1,
+                model: ModelHandle::new(1, 1),
+                workspace: WorkspaceHandle::new(1, 1),
+                slot,
+                waiting: 0,
+            },
+            start: 0,
+            len: LONG as u64,
+            offset: 0,
+            image_bytes: 0,
+            flags: 0,
+            reserved: 0,
+        };
+        assert_eq!(served.export_seat(&image, &mut []).unwrap(), 0);
+        image.image_bytes = bare;
+        for offset in [0, 192, bare - 4096] {
+            image.offset = offset;
+            assert_eq!(served.export_seat(&image, &mut window).unwrap(), 0);
+        }
+        image.offset = 0;
+        assert!(served.enqueue_export_seat(&image, &[], 77).is_err());
+        assert!(served.poll_transfer(77).is_err(), "no move was begun");
+    }
+    assert!(window.iter().all(|&byte| byte == 0xa5));
+
+    // the seats beside it: seat 0 waits in host memory and comes back as seat 4, seat 2 stays
+    let state = nano(&mut served).snapshot_slot(0).unwrap();
+    assert!(served.park_prefix(0, LONG as u64, 20).unwrap());
+    let beside = step(&mut served, 2, LONG);
+    served.release_seat(0).unwrap();
+    assert_eq!(served.reserve_seat(4, 4096).unwrap().granted, 1);
+    assert_eq!(served.unpark_prefix(4, 20).unwrap(), LONG as u64);
+    assert!(nano(&mut served).snapshot_slot(4).unwrap() == state);
+    assert!(step(&mut served, 4, LONG) == beside);
+    assert!(step(&mut served, 4, LONG + 1) == step(&mut served, 2, LONG + 1));
+    assert!(served.drop_parked_prefix(4, 20).unwrap());
+
+    // the end of the sick seat gives its blocks back, and its id serves the next prompt
+    let free = served.seats().free_blocks();
+    served.release_seat(SICK).unwrap();
+    assert_eq!(served.seats().free_blocks(), free + taken);
+    prompt(&mut served, SICK);
+    assert!(nano(&mut served).snapshot_slot(1).unwrap() == state);
+    let parked = (0..=RANGES as u64).map(|n| served.park_prefix(SICK, LONG as u64, 30 + n));
+    let room = parked.filter(|landed| *landed.as_ref().unwrap()).count();
+    println!("{room} of {RANGES} ranges are left behind {REFUSALS} refusals");
+    assert_eq!(room, RANGES - REFUSALS, "{RANGES} are due");
+    assert!(step(&mut served, SICK, LONG) == beside);
+    assert_eq!(nano(&mut served).lost(), None);
 }

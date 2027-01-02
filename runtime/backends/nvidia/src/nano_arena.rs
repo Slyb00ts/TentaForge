@@ -383,13 +383,13 @@ impl NanoArenaUpload {
             .map_err(error)
     }
 
-    /// Seal the weights, each part with its own. `coded` are the plan's choices of the prompt's and the decode's arithmetic, and
-    /// `slices` the most of a prompt pass.
+    /// Seal the weights, each part with its own. `prompt` are the plan's prompt passes, and `coded_turns` its choice of the
+    /// decode's arithmetic.
     fn finish(
         self,
-        coded: [bool; 2],
+        prompt: PromptShape,
+        coded_turns: bool,
         copies: NanoCopies,
-        slices: usize,
         parts: impl IntoIterator<Item = NanoPart>,
     ) -> Result<Vec<NanoArenas>, EngineError> {
         let (layout, Arenas { buffers, experts }) = self.receiver.finish().map_err(error)?;
@@ -397,7 +397,6 @@ impl NanoArenaUpload {
             buffer.card().synchronize()?;
         }
         let layout = Arc::new(layout);
-        let prompt = PromptShape::of(experts.is_some(), coded[0]).sliced(slices);
         // A cached target is one part, which takes the only store.
         let (mut buffers, mut experts) = (buffers.into_iter(), experts);
         parts
@@ -409,7 +408,7 @@ impl NanoArenaUpload {
                 }
                 Ok(NanoArenas {
                     prompt,
-                    turns: coded[1].then_some(Int8Codes::Sixteen),
+                    turns: coded_turns.then_some(Int8Codes::Sixteen),
                     turned: self.turns,
                     copies,
                     layout: Arc::clone(&layout),
@@ -872,6 +871,10 @@ pub(crate) use products::NanoHeadPlanes;
 pub use products::{NanoFeedForward, Projection};
 use products::{PromptShape, handoff_bytes};
 
+#[path = "nano_bf16.rs"]
+mod bf16;
+use bf16::Bf16Domain;
+
 #[path = "nano_experts.rs"]
 mod routed;
 pub use routed::NanoExperts;
@@ -1050,9 +1053,19 @@ impl NanoSeatPlan {
         limits: &[u64],
         host: u64,
     ) -> Result<(Vec<u64>, u64), EngineError> {
+        self.priced(manifest, limits, host, self.prompt())
+    }
+
+    /// [`Self::required_bytes`] for prompt passes of that shape.
+    fn priced(
+        &self,
+        manifest: &ExecutionManifest,
+        limits: &[u64],
+        host: u64,
+        prompt: PromptShape,
+    ) -> Result<(Vec<u64>, u64), EngineError> {
         let layout = self.layout(manifest, limits).map_err(error)?;
         let after_weights = debit(layout.arena_bytes(), limits)?;
-        let prompt = self.prompt();
         let parts = self.reserve(manifest, &layout, &after_weights, host, prompt)?;
         let free = parts.last().ok_or("a Nano target of no part")?.after.1;
         let after = parts.into_iter().flat_map(|part| part.after.0);
@@ -1210,7 +1223,13 @@ fn physical_room(card: &Card, (device, host): (u64, u64)) -> Result<(), EngineEr
 pub struct NanoTargetUpload {
     upload: NanoArenaUpload,
     plan: NanoSeatPlan,
+    /// The prompt passes that the parts are priced for.
+    prompt: PromptShape,
     parts: Vec<Reserve>,
+    /// The bounds of the weights that the prompt's products ask for.
+    domain: Option<Bf16Domain>,
+    /// A chunk was refused, so the load is over.
+    refused: bool,
 }
 
 impl NanoTargetUpload {
@@ -1222,6 +1241,20 @@ impl NanoTargetUpload {
         limits: &[u64],
         host: u64,
         plan: NanoSeatPlan,
+    ) -> Result<Self, EngineError> {
+        let prompt = plan.prompt();
+        let form = (plan, prompt, None);
+        Self::open_as(context, address, metadata, cards, (limits, host), form)
+    }
+
+    /// [`Self::open`] for prompt passes of that shape, whose products may bound the weights.
+    fn open_as(
+        context: &ResidentMetadataContext<'_>,
+        address: &ContentHash,
+        metadata: &[u8],
+        cards: &[Arc<Card>],
+        (limits, host): (&[u64], u64),
+        (plan, prompt, domain): (NanoSeatPlan, PromptShape, Option<Bf16Domain>),
     ) -> Result<Self, EngineError> {
         let manifest = context.manifest.ok_or("missing Nano target manifest")?;
         if cards.len() != limits.len()
@@ -1242,7 +1275,6 @@ impl NanoTargetUpload {
             NanoArenaUpload::open_checked(context, address, metadata, cut, turns, |layout| {
                 let sizes = layout.arena_bytes();
                 let left = debit(sizes, limits)?;
-                let prompt = plan.prompt();
                 let parts = plan.reserve(manifest, layout, &left, host, prompt)?;
                 let mut buffers = Vec::with_capacity(cards.len());
                 for (card, &length) in cards.iter().zip(sizes) {
@@ -1257,7 +1289,10 @@ impl NanoTargetUpload {
         Ok(Self {
             upload,
             plan,
+            prompt,
             parts,
+            domain,
+            refused: false,
         })
     }
 
@@ -1289,8 +1324,11 @@ impl NanoTargetUpload {
             })?;
         Ok(Self {
             upload,
+            prompt: PromptShape::of(true, plan.seat.coded_prompt),
             plan: plan.seat,
             parts,
+            domain: None,
+            refused: false,
         })
     }
 
@@ -1301,18 +1339,30 @@ impl NanoTargetUpload {
         bytes: &[u8],
         hash: &ContentHash,
     ) -> Result<(), EngineError> {
-        self.upload.put(component, offset, bytes, hash)
+        if self.refused {
+            return Err("a Nano load after a refused chunk".into());
+        }
+        self.refused = true;
+        self.upload.put(component, offset, bytes, hash)?;
+        // the bytes are the file's from here on, and no program has read one
+        if let Some(domain) = &self.domain {
+            domain.check(component, offset, bytes)?;
+        }
+        self.refused = false;
+        Ok(())
     }
 
     /// Bind the seats over their parts, in the order of their layers: one, or one a stage of a span.
     pub fn finish(self, manifest: &ExecutionManifest) -> Result<NanoSpan, EngineError> {
+        if self.refused {
+            return Err("a Nano load after a refused chunk".into());
+        }
         if manifest.content_address().map_err(error)? != self.upload.address {
             return Err("wrong Nano target seal address".into());
         }
         let cuts: Vec<_> = self.parts.iter().map(|part| part.part.clone()).collect();
-        let coded = [self.plan.coded_prompt, self.plan.coded_turns];
-        let slices = self.plan.prompt().slices;
-        let weights = (self.upload).finish(coded, self.plan.copies, slices, cuts)?;
+        let (coded, copies) = (self.plan.coded_turns, self.plan.copies);
+        let weights = (self.upload).finish(self.prompt, coded, copies, cuts)?;
         let mut sessions = Vec::with_capacity(weights.len());
         for (weights, part) in weights.into_iter().zip(&self.parts) {
             let (device, host) = &part.before;
@@ -1327,6 +1377,10 @@ impl NanoTargetUpload {
             }
             sessions.push(session);
         }
-        NanoSpan::new(sessions)
+        let mut span = NanoSpan::new(sessions)?;
+        if self.prompt.rounds {
+            span.prove_states();
+        }
+        Ok(span)
     }
 }

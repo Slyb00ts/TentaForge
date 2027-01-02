@@ -9,8 +9,8 @@ use super::graph_program::{emit_tenta_exp, emit_tenta_softplus};
 use crate::emitter::{EmitError, KernelBuilder, PtxKernel, Reg, RegClass};
 use crate::kernel::{ArgKind, LaunchConfig, Target};
 
-// No load launches these before the plan of ADR-0050's amendment of 2027-01-01 names them.
-#[cfg(test)]
+// Only a load under the BF16 prompt plan of ADR-0050's amendment of 2027-01-01 launches these, and the server asks for none yet.
+#[cfg(any(test, target_os = "linux", target_os = "windows"))]
 pub(crate) mod bf16;
 pub mod block;
 pub mod int8;

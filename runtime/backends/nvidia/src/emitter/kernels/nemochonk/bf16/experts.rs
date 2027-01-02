@@ -1,7 +1,7 @@
 // =============================================================================
 // File: experts.rs
 // Description: The products of the release's MXFP4 experts over the rounded rows of a Nano prompt pass, on the BF16 matrix units.
-// Example: let kernel = nano_bf16_experts(target, Expert::Up, Lay::Rows)?; let grid = Expert::Up.address(&jobs, sizes, &mut tiles)?;
+// Example: let kernel = nano_bf16_experts(target, matrix, Lay::Rows)?; let grid = matrix.address(&jobs, sizes, &mut tiles)?;
 // =============================================================================
 
 //! An expert's weight is a digit of the release, `0, 1/2, 1, 3/2, 2, 3, 4` or `6` with a sign, times the power of two of its block of
@@ -17,10 +17,10 @@
 //! The factor is exact for every code of the format, the subnormal `2^-135` of code zero among them. So a row's bits depend on the
 //! row and the matrix: not on the tile, the row's place in it, the rows beside it or the layout of the bank.
 //!
-//! **Domain.** The codes of a bank are at most [`Expert::most_scale`], which a load checks by [`Expert::takes`]. The rows of the up
-//! products are those of [`nano_bf16_rows`], which raises the word of a row with an FP32 value of `2^64` or more. A value below it can
-//! round to `2^64`, so `|x'| <= 2^64`. The rows of the down products are what the up products store, at most 256. Inside the
-//! domain no sum overflows.
+//! **Domain.** The codes of a bank are at most [`ExpertMatrix::most_scale`], which a load checks by [`ExpertMatrix::takes`]. The rows
+//! of the up products are those of [`nano_bf16_rows`], which raises the word of a row with an FP32 value of `2^64` or more. A value
+//! below it can round to `2^64`, so `|x'| <= 2^64`. The rows of the down products are what the up products store, at most 256.
+//! Inside the domain no sum overflows.
 //!
 //! **Layouts.** [`Lay::Rows`] is the file's order, a block its scale and then 32 digits. [`Lay::Columns`] is that of
 //! [`turn_mxfp4_tiles`](tenta_execution_artifact::turn_mxfp4_tiles), which a load of the GB10 gives the down banks. Both fill the same registers.
@@ -42,10 +42,10 @@ pub const TOKENS: usize = 32;
 /// Warps of a block.
 const WARPS: u32 = 4;
 /// Columns that one scale has, and its bytes with the digits.
-const BLOCK: u32 = 32;
+const EXPERT_BLOCK_COLUMNS: u32 = 32;
 const BLOCK_BYTES: u32 = 17;
 /// Blocks of a turn of the loop: in the file's order their bytes are whole words.
-const TURN: u32 = 4;
+const WORD_BLOCKS: u32 = 4;
 /// Rows that one product of the unit takes.
 const EIGHT: u32 = 8;
 /// Descriptor bytes before the rows of a tile.
@@ -57,7 +57,7 @@ const MOST_TILES: usize = 65_535;
 
 /// The two matrices of an expert.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Expert {
+pub(crate) enum ExpertMatrix {
     /// 4,096 rows by 768 columns. Stores the model's function of each sum, rounded to BF16: the row of the down product.
     Up,
     /// 768 rows by 4,096 columns. Stores the sums in FP32.
@@ -71,7 +71,7 @@ pub enum Lay {
     Columns,
 }
 
-impl Expert {
+impl ExpertMatrix {
     /// Rows and columns.
     #[must_use]
     pub const fn shape(self) -> [u32; 2] {
@@ -85,7 +85,7 @@ impl Expert {
     #[must_use]
     pub const fn bytes(self) -> usize {
         let [rows, columns] = self.shape();
-        (rows * (columns / BLOCK) * BLOCK_BYTES) as usize
+        (rows * (columns / EXPERT_BLOCK_COLUMNS) * BLOCK_BYTES) as usize
     }
 
     const fn stored(self) -> Stored {
@@ -173,10 +173,10 @@ impl Expert {
 }
 
 /// The matrices in the layouts that have one.
-pub const FORMS: [(Expert, Lay); 3] = [
-    (Expert::Up, Lay::Rows),
-    (Expert::Down, Lay::Rows),
-    (Expert::Down, Lay::Columns),
+pub const FORMS: [(ExpertMatrix, Lay); 3] = [
+    (ExpertMatrix::Up, Lay::Rows),
+    (ExpertMatrix::Down, Lay::Rows),
+    (ExpertMatrix::Down, Lay::Columns),
 ];
 
 /// Descriptor bytes of a tile: its matrix, its rows, its first output line and a zero, then the places of its rows, all u32. A tile
@@ -212,18 +212,18 @@ struct Marks(Vec<Reg>);
 impl Marks {
     /// Look through the rows of a tile of no more than eight. `at` is where a lane finds its columns of one of them.
     fn new(k: &mut KernelBuilder, columns: u32, at: Reg) -> Self {
-        let turns = columns / BLOCK / TURN;
+        let turns = columns / EXPERT_BLOCK_COLUMNS / WORD_BLOCKS;
         let marks: Vec<Reg> = (0..turns).map(|_| k.reg(RegClass::B32)).collect();
         let found = k.reg(RegClass::B32);
         for (turn, &mark) in (0..).zip(&marks) {
             k.line(format!("mov.b32 {mark}, 0;"));
-            for half in 0..2 * TURN {
+            for half in 0..2 * WORD_BLOCKS {
                 let two: [Reg; 2] = regs(k, RegClass::B32);
                 k.line(format!(
                     "ld.global.v2.u32 {{{}, {}}}, [{at}+{}];",
                     two[0],
                     two[1],
-                    BLOCK * (2 * TURN * turn + half)
+                    EXPERT_BLOCK_COLUMNS * (2 * WORD_BLOCKS * turn + half)
                 ));
                 for (word, first) in two.into_iter().zip([0, 2]) {
                     // the top bit of each half where its value is neither zero, and then both in their places
@@ -249,7 +249,7 @@ impl Marks {
 
     /// The marks of a block, counted from the first of this turn on, and its byte of them.
     fn of(&self, b: u32) -> (Reg, u32) {
-        (self.0[(b / TURN) as usize], 8 * (b % TURN))
+        (self.0[(b / WORD_BLOCKS) as usize], 8 * (b % WORD_BLOCKS))
     }
 
     /// Go on to the next turn. Behind the last one nothing is marked.
@@ -290,7 +290,10 @@ impl Fetch {
         let near = k.reg(RegClass::B32);
         let parts = match lay {
             Lay::Rows => {
-                let (stride, bytes) = (columns / BLOCK * BLOCK_BYTES, TURN * BLOCK_BYTES);
+                let (stride, bytes) = (
+                    columns / EXPERT_BLOCK_COLUMNS * BLOCK_BYTES,
+                    WORD_BLOCKS * BLOCK_BYTES,
+                );
                 let at = k.reg(RegClass::B64);
                 // three sectors and the last byte touch every sector, wherever the first one starts
                 k.line(format!("mul.lo.u32 {near}, {own}, {SECTOR};"));
@@ -310,7 +313,7 @@ impl Fetch {
                 k.line(format!("shr.u32 {half}, {four}, 2;"));
                 k.line(format!("mad.lo.u32 {near}, {half}, 16, {near};"));
                 k.line(format!("mad.wide.u32 {codes}, {near}, {line}, {bank};"));
-                k.line(format!("and.b32 {near}, {four}, {};", TURN - 1));
+                k.line(format!("and.b32 {near}, {four}, {};", WORD_BLOCKS - 1));
                 k.line(format!("mad.wide.u32 {scales}, {near}, {lane}, {bank};"));
                 k.line(format!("and.b32 {near}, {own}, 1;"));
                 k.line(format!("mad.lo.u32 {near}, {near}, {SECTOR}, {first};"));
@@ -318,10 +321,12 @@ impl Fetch {
                 k.line(format!("mad.wide.u32 {scales}, {near}, 1, {scales};"));
                 k.line(format!("shr.u32 {near}, {first}, 1;"));
                 k.line(format!("mad.wide.u32 {codes}, {near}, 1, {codes};"));
-                let blocks = (0..TURN).map(|b| b * BLOCK * line).collect();
+                let blocks = (0..WORD_BLOCKS)
+                    .map(|b| b * EXPERT_BLOCK_COLUMNS * line)
+                    .collect();
                 vec![
-                    (codes, blocks, TURN * BLOCK * line),
-                    (scales, vec![0], TURN * lane),
+                    (codes, blocks, WORD_BLOCKS * EXPERT_BLOCK_COLUMNS * line),
+                    (scales, vec![0], WORD_BLOCKS * lane),
                 ]
             }
         };
@@ -387,7 +392,7 @@ impl Rows {
             }
             Lay::Columns => {
                 for (word, i) in self.words.iter().zip(0..) {
-                    let column = BLOCK * b + i / 4 * 16 + i % 4;
+                    let column = EXPERT_BLOCK_COLUMNS * b + i / 4 * 16 + i % 4;
                     let at = column * TURNED_LINE as u32;
                     let mut guard = guard.to_string();
                     if let Some((marks, byte)) = marks.map(|marks| marks.of(b)) {
@@ -512,18 +517,22 @@ fn doubled(k: &mut KernelBuilder, word: Reg, picks: [u32; 2]) -> [[Reg; 2]; 2] {
     })
 }
 
-/// Multiply the picked experts of a pass by rounded rows. Bind the bank, the tiles of [`Expert::address`], the BF16 rows and the
+/// Multiply the picked experts of a pass by rounded rows. Bind the bank, the tiles of [`ExpertMatrix::address`], the BF16 rows and the
 /// outputs. The bank starts at a multiple of 8 bytes, the tiles, rows and outputs at one of 16.
 /// # Errors
 /// A layout without a program, or invalid PTX.
-pub fn nano_bf16_experts(target: Target, expert: Expert, lay: Lay) -> Result<PtxKernel, EmitError> {
+pub fn nano_bf16_experts(
+    target: Target,
+    expert: ExpertMatrix,
+    lay: Lay,
+) -> Result<PtxKernel, EmitError> {
     program(target, (expert, lay), expert.stored())
 }
 
 /// [`nano_bf16_experts`] with another thing stored: the tests read the sums of the up products too.
 pub(super) fn program(
     target: Target,
-    (expert, lay): (Expert, Lay),
+    (expert, lay): (ExpertMatrix, Lay),
     stored: Stored,
 ) -> Result<PtxKernel, EmitError> {
     if !FORMS.contains(&(expert, lay)) {
@@ -533,7 +542,11 @@ pub(super) fn program(
     let most = TOKENS as u32 / EIGHT;
     let name = format!(
         "nano_bf16_expert_{}{}{}",
-        if expert == Expert::Up { "up" } else { "down" },
+        if expert == ExpertMatrix::Up {
+            "up"
+        } else {
+            "down"
+        },
         if lay == Lay::Columns { "_turned" } else { "" },
         if stored == expert.stored() {
             ""
@@ -577,7 +590,7 @@ pub(super) fn program(
     let fetch = matches!(target, Target::Sm121a)
         .then(|| Fetch::new(&mut k, (lay, columns), weights, [first, row, own, four]));
     let [codes, scales] = [(); 2].map(|()| k.reg(RegClass::B64));
-    let stride = columns / BLOCK * BLOCK_BYTES;
+    let stride = columns / EXPERT_BLOCK_COLUMNS * BLOCK_BYTES;
     // bytes of a turn in either pointer
     let steps = match lay {
         Lay::Rows => {
@@ -585,7 +598,7 @@ pub(super) fn program(
                 "mad.wide.u32 {scales}, {row}, {stride}, {weights};"
             ));
             k.line(format!("mad.wide.u32 {codes}, {own}, 4, {scales};"));
-            [TURN * BLOCK_BYTES; 2]
+            [WORD_BLOCKS * BLOCK_BYTES; 2]
         }
         Lay::Columns => {
             let first = columns * TURNED_LINE as u32;
@@ -597,7 +610,10 @@ pub(super) fn program(
                 "mad.wide.u32 {codes}, {own}, {}, {codes};",
                 4 * TURNED_LINE
             ));
-            [TURN * BLOCK * TURNED_LINE as u32, TURN * TURNED_ROWS as u32]
+            [
+                WORD_BLOCKS * EXPERT_BLOCK_COLUMNS * TURNED_LINE as u32,
+                WORD_BLOCKS * TURNED_ROWS as u32,
+            ]
         }
     };
     let held = Rows::new(&mut k, lay, stride, [codes, scales]);
@@ -622,7 +638,7 @@ pub(super) fn program(
                 "{guard}ld.global.v2.u32 {{{}, {}}}, [{at}+{}];",
                 two[0],
                 two[1],
-                2 * BLOCK * b + BLOCK * half as u32
+                2 * EXPERT_BLOCK_COLUMNS * b + EXPERT_BLOCK_COLUMNS * half as u32
             ));
         }
     };
@@ -639,7 +655,10 @@ pub(super) fn program(
         word
     });
     let turns = k.reg(RegClass::B32);
-    k.line(format!("mov.u32 {turns}, {};", columns / BLOCK / TURN));
+    k.line(format!(
+        "mov.u32 {turns}, {};",
+        columns / EXPERT_BLOCK_COLUMNS / WORD_BLOCKS
+    ));
     for eights in 1..=most {
         if eights < most {
             k.line(format!("setp.gt.u32 {more}, {count}, {};", EIGHT * eights));
@@ -649,7 +668,7 @@ pub(super) fn program(
         // with more rows few columns have none
         let marks =
             (lay == Lay::Columns && eights == 1).then(|| Marks::new(&mut k, columns, xs[0].0));
-        let of_turn = |turn: u32| marks.as_ref().map(|marks| marks.of(TURN * turn).0);
+        let of_turn = |turn: u32| marks.as_ref().map(|marks| marks.of(WORD_BLOCKS * turn).0);
         if let Some(fetch) = &fetch {
             fetch.ask(&mut k, "", of_turn(0));
         }
@@ -665,9 +684,13 @@ pub(super) fn program(
         if let Some(fetch) = &fetch {
             fetch.ask(&mut k, &again, of_turn(1));
         }
-        for b in 0..TURN {
+        for b in 0..WORD_BLOCKS {
             // what lies behind the last block belongs to the next turn
-            let guard = if b + 1 == TURN { again.as_str() } else { "" };
+            let guard = if b + 1 == WORD_BLOCKS {
+                again.as_str()
+            } else {
+                ""
+            };
             let digits = held.digits(&mut k, b);
             let factors = held.factors(&mut k);
             held.read(&mut k, guard, b + 1, marks.as_ref());
@@ -698,7 +721,10 @@ pub(super) fn program(
             k.line(format!("add.u64 {pointer}, {pointer}, {step};"));
         }
         for (x, _) in xs {
-            k.line(format!("add.u64 {x}, {x}, {};", TURN * 2 * BLOCK));
+            k.line(format!(
+                "add.u64 {x}, {x}, {};",
+                WORD_BLOCKS * 2 * EXPERT_BLOCK_COLUMNS
+            ));
         }
         if let Some(marks) = &marks {
             marks.turn(&mut k);

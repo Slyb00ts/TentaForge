@@ -62,7 +62,7 @@ use tenta_cache::capacity::UNMAPPED;
 use tenta_cache::device_ledger::Account;
 use tenta_cache::one_budget::PoolMode;
 use tenta_core_types::ContentHash;
-use tenta_core_types::encoding_code::{PLAN_FP8_E4M3, PLAN_INT16, PLAN_Q8_BLOCKS};
+use tenta_core_types::encoding_code::{PLAN_BF16, PLAN_FP8_E4M3, PLAN_INT16, PLAN_Q8_BLOCKS};
 use tenta_device::plugin::repr::{
     KvBlockBytesRepr, ModelShapeRepr, PlacementLedgerRepr, PrecisionRoleRepr as Role,
     SamplingParamsRepr, WorkspacePolicyRepr as Policy, precision_role as role,
@@ -386,6 +386,9 @@ fn resolve_entries(
                 ));
             }
             if entry.requirement == Role::REQUIRED {
+                if rounds_a_prompt(entry) {
+                    return Err(NO_ROUNDED_PROMPT.to_owned());
+                }
                 return Err(format!(
                     "the plan requires {} in encoding {} with parameters {:?}, which NemoChonk Nano does not compute on \
                      this backend",
@@ -482,6 +485,16 @@ fn codes_a_prompt(entry: &Role) -> bool {
     entry.role == role::PROMPT_ACTIVATION
         && (entry.encoding, entry.parameters) == (PLAN_Q8_BLOCKS, [0; 4])
 }
+
+/// Whether an entry is the prompt's activations rounded once to BF16, one term a value (ADR-0050 amendment of 2027-01-01).
+fn rounds_a_prompt(entry: &Role) -> bool {
+    entry.role == role::PROMPT_ACTIVATION
+        && (entry.encoding, entry.parameters) == (PLAN_BF16, [1, 0, 0, 0])
+}
+
+/// Why no load rounds a prompt yet. [`crate::nano_arena::NanoSeatPlan::open_rounded`] has the plan; a preferred request keeps the
+/// exact plan, and is answered so before any weight is known.
+const NO_ROUNDED_PROMPT: &str = "the plan requires BF16 prompt activations, which NemoChonk Nano does not serve on this backend yet";
 
 /// Whether an entry is the copy of a prompt's `Q8_0` projections with one scale for 128 columns.
 fn copies_spans(entry: &Role) -> bool {
@@ -2096,8 +2109,13 @@ impl StepEngine for CudaNanoEngine {
         self.span.has_kept(slot, at as usize).then_some(at)
     }
 
+    /// A seat that lost its numbers stands in no prompt that another could go on from, so nothing of it is published.
     fn stands_in_a_prompt(&self, slot: usize) -> bool {
-        self.span.stands_in_a_prompt(slot)
+        let whole = match &self.span {
+            NanoCards::Layers(cards) => cards.stands_whole(slot).unwrap_or(false),
+            NanoCards::Tensors(_) => true,
+        };
+        whole && self.span.stands_in_a_prompt(slot)
     }
 
     fn ends_decoded(&mut self, slot: usize) -> Result<(), EngineError> {

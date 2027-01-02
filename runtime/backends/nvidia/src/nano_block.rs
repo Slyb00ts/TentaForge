@@ -14,6 +14,11 @@
 //! row. The input is coded on the card once for all the matrices that read it. A block of values with no finite
 //! magnitude raises the word of its row, which the end of the pass reads, so none of them is taken for a finite result.
 //!
+//! Under the plan's BF16 prompt activations the matrices that `bf16::reader` names read the rows rounded to BF16 instead, and
+//! everything else here is the exact plan's: the streams, the rows in FP32 and the other matrices. A prompt row again has the same
+//! bits alone and in any block. A value that the rounding does not take raises the word of its row, and the words that a block has
+//! raised by then go to the host in front of the router's scores, so no expert reads such a row.
+//!
 //! Under the plan's 16-bit decode activations every matrix that [`Int8Weights`] has the encoding of reads a decode row in
 //! codes of sixteen bits on the same units (`tenta_quant::block_int16`). A pass of several rows codes each input once,
 //! and a row alone has launches that code it themselves, for the same bits.
@@ -37,6 +42,9 @@ use crate::driver::{
 };
 use crate::emitter::kernels::nano_prefill::{
     BLOCKS, prefill_grid, prefill_parts, prefill_parts_grid, prefill_product, prefill_views,
+};
+use crate::emitter::kernels::nemochonk::bf16::{
+    MatrixShare, Stored, nano_bf16_grid, nano_bf16_rows, nano_bf16_rows_grid, nano_bf16_words,
 };
 use crate::emitter::kernels::nemochonk::block::{MOST_RUNS, MOST_TOKENS};
 use crate::emitter::kernels::nemochonk::int8::{
@@ -81,6 +89,9 @@ pub(in crate::nano_arena) struct PromptShape {
     pub(in crate::nano_arena) lanes: usize,
     /// The codes that its products read, where the plan asked for any.
     pub(in crate::nano_arena) codes: Option<Int8Codes>,
+    /// Whether the products that [`super::super::bf16::reader`] names round its rows to BF16. Their streams, and all that the
+    /// other operators read, are those of the exact plan.
+    pub(in crate::nano_arena) rounds: bool,
 }
 
 impl PromptShape {
@@ -91,11 +102,18 @@ impl PromptShape {
         slices: 1,
         lanes: SPARSE_QUERY_LANES,
         codes: None,
+        rounds: false,
     };
     /// The experts of a block are read from memory once, and 2,048 rows pick hardly more of the 512 than 1,024 do.
     pub(in crate::nano_arena) const CODED: Self = Self {
         rows: MOST_TOKENS,
         codes: Some(Int8Codes::Eight),
+        ..Self::EXACT
+    };
+    /// Rows rounded to BF16, in as wide a block for the same reason.
+    pub(in crate::nano_arena) const BF16: Self = Self {
+        rows: MOST_TOKENS,
+        rounds: true,
         ..Self::EXACT
     };
 
@@ -106,6 +124,7 @@ impl PromptShape {
         slices: 1,
         lanes: SPARSE_QUERY_LANES,
         codes: Some(Int8Codes::Sixteen),
+        rounds: false,
     };
 
     /// The blocks in which the prediction head reads a prompt. It takes the keys and values of a row alone, so a wider block
@@ -191,7 +210,12 @@ impl PromptShape {
 
     /// Fewest rows of a block: one prompt row has a road of its own only where its arithmetic is a decode row's.
     const fn least(self) -> usize {
-        if self.codes.is_some() { 1 } else { 2 }
+        if self.has_own_products() { 1 } else { 2 }
+    }
+
+    /// Whether a prompt row has other bits than a decode row.
+    pub(in crate::nano_arena) const fn has_own_products(self) -> bool {
+        self.codes.is_some() || self.rounds
     }
 }
 
@@ -367,7 +391,31 @@ const fn shared_work(shape: PromptShape) -> usize {
         Some(codes) => code_rows(codes, shape.rows) * code_bytes(codes),
         None => 0,
     };
-    shape.rows * CODES_AT + codes
+    let rounded = if shape.rounds {
+        words_room(shape.rows) + shape.rows * (ROUNDED_ROW + ROUNDED_LATENT)
+    } else {
+        0
+    };
+    shape.rows * CODES_AT + codes + rounded
+}
+
+/// Bytes of one token's widest rounded row, and of its latent row. The activation between two matrices lies in the place of its
+/// FP32 form, and the latent rows wait for the experts beside the rows of other products.
+const ROUNDED_ROW: usize = 2 * WIDTH;
+const ROUNDED_LATENT: usize = 2 * LATENT_ROW as usize;
+const _: () = assert!(ROUNDED_ROW >= 2 * GDP_ROWS[5] as usize && ROUNDED_ROW >= ROUNDED_LATENT);
+
+/// Bytes of the fault words that cross to the host in front of the router's scores.
+const fn words_room(rows: usize) -> usize {
+    (4 * rows).next_multiple_of(16)
+}
+
+/// Where the rounded input of a block's products lies, behind what the router answers, and behind it the rounded latent rows.
+const fn rounded_at(tokens: usize) -> usize {
+    tokens * CODES_AT + words_room(tokens)
+}
+const fn rounded_latents_at(tokens: usize) -> usize {
+    rounded_at(tokens) + tokens * ROUNDED_ROW
 }
 
 /// What a row of a slice has in a place of its own while the other slices of its pass run: the update of the shared branch,
@@ -411,6 +459,7 @@ const _: () = assert!(
         && (work(PromptShape::CODED.sliced(2)) as u64).div_ceil(CLASS_GRANULE) == 247
         && (work(PromptShape::CODED.sliced(4)) as u64).div_ceil(CLASS_GRANULE) == 314
         && (work(PromptShape::EXACT) as u64).div_ceil(CLASS_GRANULE) == 24
+        && (work(PromptShape::BF16) as u64).div_ceil(CLASS_GRANULE) == 200
 );
 
 /// Scratch offset of the router's rows of a block. In FP16 the codes of them lie behind.
@@ -648,16 +697,34 @@ pub(super) const fn coded_out(out: Int8Out, codes: Int8Codes) -> Int8Out {
     }
 }
 
-/// The program that turns rows into codes, and the words of the rows of a pass, each raised by a block of its row with no
-/// finite magnitude.
+/// What the products of a block read in place of FP32 rows.
+#[derive(Clone, Copy)]
+enum RowForm {
+    Codes(Int8Codes),
+    /// BF16, to nearest.
+    Rounded,
+}
+
+impl RowForm {
+    const fn row_bytes(self, columns: usize) -> usize {
+        match self {
+            Self::Codes(codes) => codes.row_bytes(columns),
+            Self::Rounded => 2 * columns,
+        }
+    }
+}
+
+/// The program that turns rows into codes or rounds them, and the words of the rows of a pass, each raised by a block of its row
+/// with no finite magnitude, or by a value that is not rounded.
 pub(in crate::nano_arena) struct RowCoding {
     program: Arc<LoadedKernel>,
-    codes: Int8Codes,
+    form: RowForm,
     pub(super) raised: Option<DeviceBuffer>,
 }
 
 impl RowCoding {
-    /// Queue the coding of contiguous FP32 rows of `columns`, whose codes take the lanes' order (`int8_place`).
+    /// Queue the coding of contiguous FP32 rows of `columns`, whose codes take the lanes' order (`int8_place`) and whose rounded
+    /// values keep the rows'.
     pub(in crate::nano_arena) fn queue(
         &self,
         columns: usize,
@@ -666,23 +733,28 @@ impl RowCoding {
         stream: Option<&Stream>,
     ) -> Result<(), EngineError> {
         let tokens = from.len() / (4 * columns).max(1);
-        let grid = [columns, tokens].map(u32::try_from);
-        let grid = match grid {
-            [Ok(columns), Ok(tokens)] => int8_rows_grid([columns, tokens]).map(|g| (columns, g)),
+        let raised = self
+            .raised
+            .as_ref()
+            .filter(|words| words.len() >= 4 * tokens)
+            .ok_or("Nano rows to code without their fault words")?;
+        let grid = match ([columns, tokens].map(u32::try_from), self.form) {
+            ([Ok(columns), Ok(tokens)], RowForm::Codes(_)) => {
+                int8_rows_grid([columns, tokens]).map(|g| (columns, g))
+            }
+            ([Ok(width), Ok(_)], RowForm::Rounded) => {
+                let bytes = [from.len(), to.len(), raised.len()];
+                nano_bf16_rows_grid(tokens, columns, bytes).map(|g| (width, g))
+            }
             _ => None,
         };
         let (columns, grid) = grid
             .filter(|_| {
                 let aligned = [from, to].iter().all(|v| v.address().is_multiple_of(16));
                 let whole = from.len() == 4 * columns * tokens;
-                aligned && whole && to.len() == self.codes.row_bytes(columns) * tokens
+                aligned && whole && to.len() == self.form.row_bytes(columns) * tokens
             })
             .ok_or("invalid Nano rows to code")?;
-        let raised = self
-            .raised
-            .as_ref()
-            .filter(|words| words.len() >= 4 * tokens)
-            .ok_or("Nano rows to code without their fault words")?;
         let args = [
             Arg::View(from),
             Arg::View(to),
@@ -731,19 +803,25 @@ impl Block {
         scratch: DeviceBuffer,
         raised: Option<DeviceBuffer>,
     ) -> Result<Self, EngineError> {
-        let code = |codes| -> Result<RowCoding, EngineError> {
-            let kernel = int8_rows(super::target_of(card)?, codes)
-                .map_err(|e| EngineError(format!("{e:?}")))?;
+        let code = |form| -> Result<RowCoding, EngineError> {
+            let target = super::target_of(card)?;
+            let kernel = match form {
+                RowForm::Codes(codes) => int8_rows(target, codes),
+                RowForm::Rounded => nano_bf16_rows(target),
+            };
+            let kernel = kernel.map_err(|e| EngineError(format!("{e:?}")))?;
             let program = ModuleMap::new()
                 .load(card, &kernel.descriptor, &kernel.image)
                 .map_err(|e| EngineError(e.to_string()))?;
             Ok(RowCoding {
                 program,
-                codes,
+                form,
                 raised,
             })
         };
-        let coding = shape.codes.map(code).transpose()?;
+        let rounded = shape.rounds.then_some(RowForm::Rounded);
+        let form = shape.codes.map(RowForm::Codes).or(rounded);
+        let coding = form.map(code).transpose()?;
         Ok(Self {
             scratch,
             shape,
@@ -826,6 +904,11 @@ impl Block {
         }
     }
 
+    /// The program that reads a matrix's rows rounded, where these blocks do, and what it stores.
+    fn rounded<'a>(&self, matrix: &'a Product) -> Option<&'a (Stored, Arc<LoadedKernel>)> {
+        matrix.rounded.as_ref().filter(|_| self.shape.rounds)
+    }
+
     /// Whether the planes of a GDP layer's queries, keys and values are in FP16.
     fn halved(&self, matrices: &Matrices) -> bool {
         let halved = |matrix: &Product| {
@@ -839,6 +922,44 @@ impl Block {
     /// block, so a tile that reads past the last token still reads scratch.
     const fn coded_at(tokens: usize) -> usize {
         tokens * CODES_AT
+    }
+
+    /// Where the input of the products lies in the form that they read ([`Self::coded_at`], or the rounded rows).
+    const fn read_at(&self, tokens: usize) -> usize {
+        if self.shape.rounds {
+            rounded_at(tokens)
+        } else {
+            Self::coded_at(tokens)
+        }
+    }
+
+    /// Where the router leaves its scores and the latent rows behind them. The words of a block that rounds its rows lie in front.
+    const fn routed_at(&self, tokens: usize) -> usize {
+        tokens * ROUTED_AT
+            + if self.shape.rounds {
+                words_room(tokens)
+            } else {
+                0
+            }
+    }
+
+    /// Round the latent rows that the router leaves, and bring the words that the block's rows have raised so far in front of the
+    /// scores. Answer where the words start and how many bytes lie from there to the end of the scores.
+    fn queue_words(&self, tokens: usize) -> Result<[usize; 2], EngineError> {
+        let coding = self.coding.as_ref();
+        let words = coding.and_then(|c| Some((c, c.raised.as_ref()?)));
+        let (coding, raised) = words.ok_or("rounded Nano rows without their fault words")?;
+        let latent = ROUTER_ROWS[1] as usize;
+        let (at, scores) = (tokens * ROUTED_AT, tokens * 4 * ROUTER_ROWS[0] as usize);
+        let from = self.routed_at(tokens) + scores;
+        let from = self.scratch.view(from, tokens * 4 * latent)?;
+        let to = self
+            .scratch
+            .view(rounded_latents_at(tokens), tokens * ROUNDED_LATENT)?;
+        coding.queue(latent, &from, &to, None)?;
+        let own = raised.view(0, 4 * tokens)?;
+        self.scratch.view(at, 4 * tokens)?.copy_from(&own)?;
+        Ok([at, words_room(tokens) + scores])
     }
 
     /// Where the streams of the slice lie.
@@ -997,7 +1118,7 @@ enum Input {
     Coded(usize),
     /// Rows in FP16 with their codes behind them.
     Halved(usize),
-    /// The codes of an activation.
+    /// The codes of an activation, or its rounded values.
     Activated(usize),
 }
 
@@ -1035,7 +1156,7 @@ pub(super) struct Planes<'a> {
     input: Option<DeviceView<'a>>,
     /// The rows in FP16, with what a tile reads behind them.
     halves: Option<DeviceView<'a>>,
-    /// The rows of codes, where a matrix reads them, with what a tile reads behind them.
+    /// The rows of codes, where a matrix reads them, with what a tile reads behind them, or the rounded rows.
     codes: Option<DeviceView<'a>>,
     /// What codes them first, the columns of a row, and their own place.
     coding: Option<(&'a RowCoding, usize, DeviceView<'a>)>,
@@ -1066,7 +1187,7 @@ impl<'a> Planes<'a> {
         let form = block.shape.codes.unwrap_or(Int8Codes::Eight);
         let tile = wide(form, tokens);
         let (rows, codes, coding) = match input {
-            Input::Rows(at) => (Some(at), Block::coded_at(tokens), block.coding.as_ref()),
+            Input::Rows(at) => (Some(at), block.read_at(tokens), block.coding.as_ref()),
             Input::Some(at, pass) => (Some(at), Block::coded_at(pass), block.coding.as_ref()),
             Input::Beside(at) => (Some(at), BESIDE_CODES_AT, block.coding.as_ref()),
             Input::Joined(at) => {
@@ -1095,21 +1216,35 @@ impl<'a> Planes<'a> {
             });
             places.filter(|_| rows.is_some())
         };
-        let any = matrices
-            .iter()
-            .enumerate()
-            .any(|(i, m)| launch_of(i).is_none() && block.coded(m).is_some());
-        let line = form.row_bytes(row);
+        let any = matrices.iter().enumerate().any(|(i, m)| {
+            let own = block.coded(m).is_some() || block.rounded(m).is_some();
+            launch_of(i).is_none() && own
+        });
+        let rounds = block.shape.rounds;
+        let line = if rounds {
+            RowForm::Rounded.row_bytes(row)
+        } else {
+            form.row_bytes(row)
+        };
         let coding = coding
             .filter(|_| any)
             .map(|coding| Ok((coding, row, scratch.view(codes, line * tokens)?)))
             .transpose()
             .map_err(|e: crate::driver::DriverError| EngineError::from(e))?;
-        let reads = tokens.next_multiple_of(tile_tokens(form, tile));
+        // a product over rounded rows reads none behind the last
+        let reads = if rounds {
+            tokens
+        } else {
+            tokens.next_multiple_of(tile_tokens(form, tile))
+        };
         let codes = any.then(|| scratch.view(codes, line * reads)).transpose()?;
         let together: Vec<_> = tiled
             .iter()
             .filter(|_| floats.is_some() && block.shape.codes.is_none())
+            .filter(|tiled| {
+                let mut members = tiled.members.iter();
+                members.all(|&of| matrices.get(of).is_some_and(|m| block.rounded(m).is_none()))
+            })
             .filter_map(|tiled| Some((tiled, tiled.over(count)?)))
             .collect();
         let mut end = start;
@@ -1122,9 +1257,11 @@ impl<'a> Planes<'a> {
             let out = coded_out(matrix.out, form);
             let launch = launch_of(member);
             let programs = block.coded(matrix).filter(|_| launch.is_none());
-            let len = match programs {
-                Some(_) => out.line(form, matrix.rows as usize) * tokens,
-                None => 4 * matrix.rows as usize * tokens,
+            let rounded = block.rounded(matrix);
+            let len = match (programs, rounded) {
+                (Some(_), _) => out.line(form, matrix.rows as usize) * tokens,
+                (None, Some((Stored::Activated, _))) => 2 * matrix.rows as usize * tokens,
+                _ => 4 * matrix.rows as usize * tokens,
             };
             let output = scratch.view(end, len)?;
             end += len;
@@ -1232,6 +1369,21 @@ impl<'a> Planes<'a> {
                         job.maps.push(box_map(scratch.card(), view, map, rows)?);
                     }
                 }
+            } else if let Some((stored, program)) = rounded {
+                let from = codes.as_ref().ok_or_else(invalid)?;
+                let share = MatrixShare {
+                    rows: matrix.rows,
+                    columns,
+                };
+                let views = [&job.weights, from, &job.output];
+                let aligned = views.iter().all(|v| v.address().is_multiple_of(16));
+                let bytes = views.map(DeviceView::len);
+                job.launch = nano_bf16_grid(share, tokens, bytes, *stored)
+                    .filter(|_| aligned)
+                    .ok_or_else(invalid)?;
+                job.words = nano_bf16_words(share, count).ok_or_else(invalid)?.to_vec();
+                job.program = program;
+                job.reads = Reads::Codes;
             } else if let (Some(from), Some(program)) = (&halves, &matrix.halves) {
                 let views = [&job.weights, from, &job.output].map(DeviceView::len);
                 job.launch = nano_router_rows_grid(tokens, views).ok_or_else(invalid)?;
@@ -1377,6 +1529,15 @@ impl<'a> Planes<'a> {
         }
         Ok(())
     }
+}
+
+/// What the host has of a routed block.
+pub(in crate::nano_arena) struct RoutedRows {
+    pub(in crate::nano_arena) routes: Vec<GateRoute>,
+    /// The latent rows, where it packs them.
+    pub(in crate::nano_arena) latents: Option<Vec<f32>>,
+    /// The rows whose words were raised by then, where the block rounds its rows. No expert may read one.
+    pub(in crate::nano_arena) raised: Vec<bool>,
 }
 
 impl Block {
@@ -1556,7 +1717,7 @@ impl NanoFeedForward {
 
     /// Queue the router over the rows that wait for it, and the copy of its scores to the host, with the latent rows where
     /// the host packs the `latents`. The operators up to `route_rows` for the same layer and row count run beside the
-    /// copy.
+    /// copy. A block that rounds its rows rounds the latent rows here too, and its words go in front of the scores.
     pub(in crate::nano_arena) fn score_rows(
         &mut self,
         layer: usize,
@@ -1565,12 +1726,13 @@ impl NanoFeedForward {
     ) -> Result<(), EngineError> {
         let tokens = pass.tokens();
         let at = self.queue_routes(layer, pass)?;
-        let read = match latents {
-            true => handoff_bytes(tokens),
-            false => tokens * 4 * ROUTER_ROWS[0] as usize,
-        };
         self.failed = true;
         let block = &self.several[pass.place()];
+        let [at, read] = match latents {
+            _ if block.shape.rounds => block.queue_words(tokens)?,
+            true => [at, handoff_bytes(tokens)],
+            false => [at, tokens * 4 * ROUTER_ROWS[0] as usize],
+        };
         self.handoff.send(&block.scratch.view(at, read)?)?;
         self.several[pass.place()].scored = Some((layer, tokens, read));
         self.failed = false;
@@ -1592,7 +1754,7 @@ impl NanoFeedForward {
             Some(_) => Input::Halved(kept_at(tokens)),
             None => Input::Rows(kept_at(tokens)),
         };
-        let at = tokens * ROUTED_AT;
+        let at = block.routed_at(tokens);
         let router = Planes::resolve(router, arena, block, kept, at, tokens)?;
         self.failed = true;
         router.submit()?;
@@ -1642,13 +1804,13 @@ impl NanoFeedForward {
     }
 
     /// `route` for the block that `score_rows` scored: the route of every row, and the latent rows where the host packs
-    /// them. Only `expand_rows` for the same layer and row count may follow.
+    /// them. Only `expand_rows` for the same layer and row count may follow. A row whose word was raised takes the route of zeros.
     pub(in crate::nano_arena) fn route_rows(
         &mut self,
         layer: usize,
         pass: NanoTurn,
         bias: &[f32],
-    ) -> Result<(Vec<GateRoute>, Option<Vec<f32>>), EngineError> {
+    ) -> Result<RoutedRows, EngineError> {
         let tokens = pass.tokens();
         let read = match self.several[pass.place()].scored.take() {
             Some((scored, rows, read)) if (scored, rows) == (layer, tokens) => read,
@@ -1656,7 +1818,15 @@ impl NanoFeedForward {
         };
         self.queue_pair(layer, pass)?;
         let row = 4 * ROUTER_ROWS[0] as usize;
-        let (rows, latent) = self.handoff.take(read)?.split_at(tokens * row);
+        let words = if self.several[pass.place()].shape.rounds {
+            words_room(tokens)
+        } else {
+            0
+        };
+        let (words, rest) = self.handoff.take(read)?.split_at(words);
+        let words = words.as_chunks::<4>().0.iter().take(tokens);
+        let raised: Vec<_> = words.map(|word| *word != [0; 4]).collect();
+        let (rows, latent) = rest.split_at(tokens * row);
         let threads = match std::thread::available_parallelism() {
             Ok(n) if tokens >= SPREAD => n.get().min(THREADS),
             _ => 1,
@@ -1664,13 +1834,30 @@ impl NanoFeedForward {
         let routes = spread(tokens, threads, |token| {
             let mut scores = values_of(&rows[token * row..][..row]);
             // A row that met no number takes the route of zeros. Its streams carry it to its own scores, and to no other row.
-            if !is_finite(&scores) {
+            if !is_finite(&scores) || raised.get(token) == Some(&true) {
                 scores.fill(0.);
             }
             expert_route(&scores, bias).ok_or_else(|| "invalid Nano route".into())
         })?;
-        let latent = (!latent.is_empty()).then(|| values_of(latent));
-        Ok((routes, latent))
+        let latents = (!latent.is_empty()).then(|| values_of(latent));
+        Ok(RoutedRows {
+            routes,
+            latents,
+            raised,
+        })
+    }
+
+    /// The latent rows of a routed block that rounds them, `[tokens, 768]` in BF16. They stay until the block scores another layer.
+    pub(in crate::nano_arena) fn rounded_latents(
+        &self,
+        tokens: usize,
+    ) -> Result<Option<DeviceView<'_>>, EngineError> {
+        let block = &self.several[BLOCK];
+        if !block.shape.rounds {
+            return Ok(None);
+        }
+        let own = (block.scratch).view(rounded_latents_at(tokens), tokens * ROUNDED_LATENT)?;
+        Ok(Some(own))
     }
 
     /// `queue_router` for the decode rows of a pass. Return the router's planes and the packet of the reduction.
@@ -1810,7 +1997,7 @@ impl NanoFeedForward {
         tokens: usize,
     ) -> Result<Option<(DeviceView<'_>, &RowCoding)>, EngineError> {
         let [scored, latent] = ROUTER_ROWS.map(|rows| 4 * rows as usize);
-        let at = tokens * (ROUTED_AT + scored);
+        let at = self.several[BLOCK].routed_at(tokens) + tokens * scored;
         let plane = self.several[BLOCK].scratch.view(at, tokens * latent)?;
         Ok(self.several[BLOCK]
             .coding
@@ -2126,7 +2313,10 @@ fn pair<'a>(
 ) -> Result<[Planes<'a>; 2], EngineError> {
     // Where launches over whole matrices run, both do (`NanoFeedForward::bind`).
     let few = [up, down].map(|m| !block.few(m, tokens).is_empty());
-    let coded = [up, down].map(|m| block.coded(&m.list[0]).is_some());
+    let coded = [up, down].map(|m| {
+        let own = &m.list[0];
+        block.coded(own).is_some() || block.rounded(own).is_some()
+    });
     let between = match (few, coded) {
         ([true, true], _) | (_, [false, false]) => Input::Rows(mid),
         ([false, false], [true, true]) => Input::Activated(mid),

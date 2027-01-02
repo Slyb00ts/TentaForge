@@ -541,7 +541,11 @@ fn decode_rows_and_a_prompt_read_one_bank() {
 const AS_THEY_LIE: [usize; 16] = [0, 1, 4, 5, 8, 9, 12, 13, 2, 3, 6, 7, 10, 11, 14, 15];
 
 /// Each fault moves sums: a wrong step between units, a neighbour's tile on either side, a start inside a tile, the two rows of a piece changed, and
-/// rows that were never laid. Columns that change their eights on both sides move sums as well, though every product is there.
+/// rows that were never laid. Columns that change their eights on one side, the weights or the rows, are multiplied by others, which moves
+/// most sums on every unit.
+///
+/// Columns that change them on both sides leave every product in its instruction. An `sm_86` adds eight at a time, and sums move. On an `sm_121a`
+/// none of the sums here does. That is what this input shows, not a promise about others.
 #[test]
 #[ignore = "opens card 0"]
 fn a_wrong_place_of_the_tiles_is_seen() {
@@ -643,26 +647,114 @@ fn a_wrong_place_of_the_tiles_is_seen() {
         println!("{fault}: {other} of {} sums other", want.len());
         assert!(other > want.len() / 2, "{fault} is not seen");
     }
-    let moved = |values: &[u16]| -> Vec<u16> {
-        let sixteen = values.as_chunks::<16>().0;
-        sixteen
-            .iter()
-            .flat_map(|own| AS_THEY_LIE.map(|i| own[i]))
-            .collect()
-    };
-    let sums = [false, true].map(|lie| {
-        let [bank, rows] = [&weights, &input].map(|values| {
-            let values = if lie { moved(values) } else { values.clone() };
-            bench.given(&halves(&values))
-        });
-        words(&bench.product(1, matrix(shape), (&bank, 0), &rows, 130))
-    });
-    let other = sums[0].iter().zip(&sums[1]).filter(|(a, b)| a != b).count();
-    println!(
-        "columns as they lie in a tile: {other} of {} sums other",
-        sums[0].len()
+    let right = summed(&bench, &tiler, shape, [&weights, &input], 130);
+    let lie = [&weights, &input].map(|values| moved(values));
+    for (side, weights, input) in [
+        ("weights", &lie[0], &input),
+        ("rows", &weights, &lie[1]),
+        ("weights and rows", &lie[0], &lie[1]),
+    ] {
+        let found = summed(&bench, &tiler, shape, [weights, input], 130);
+        let other = found.iter().zip(&right).filter(|(a, b)| a != b).count();
+        let all = right.len();
+        println!("{side} as they lie in a tile: {other} of {all} sums other");
+        match (side, bench.target) {
+            ("weights and rows", Target::Sm86) => assert!(other > 0),
+            ("weights and rows", Target::Sm121a) => assert_eq!(other, 0),
+            // no card of another target has been measured
+            ("weights and rows", _) => {}
+            _ => assert!(other > all / 2, "{side} as they lie are not seen"),
+        }
+    }
+}
+
+/// Values with the columns of every instruction as they lie in a tile.
+fn moved(values: &[u16]) -> Vec<u16> {
+    let (sixteens, rest) = values.as_chunks::<16>();
+    assert!(rest.is_empty());
+    let places = |own: &[u16; 16]| AS_THEY_LIE.map(|i| own[i]);
+    sixteens.iter().flat_map(places).collect()
+}
+
+/// The sums of a matrix from its tiles, which are those from the order of the file.
+fn summed(
+    bench: &Bench,
+    tiler: &Tiler,
+    shape: [u32; 2],
+    [weights, input]: [&[u16]; 2],
+    tokens: usize,
+) -> Vec<u32> {
+    let [rows, columns] = shape.map(|n| n as usize);
+    let whole = matrix(shape);
+    let [file, tight] = [weights, input].map(|values| bench.given(&halves(values)));
+    let want = bench.product(1, whole, (&file, 0), &tight, tokens);
+    let bank = tiler.bank(bench, weights, columns);
+    let tiles = part_of(TILE, columns, 0..rows, 0..columns);
+    let (given, lines) = rows_given(bench, input, columns, 0..columns);
+    let found = tiler.made(
+        bench,
+        Make::Sums,
+        whole,
+        (&bank, tiles),
+        (&given, lines),
+        tokens,
     );
-    assert!(other > 0);
+    assert!(found.unwrap() == want);
+    words(&want)
+}
+
+/// A one, a minus one and `2^-30` at every three places of an instruction, 3,360 rows of weights under rows of ones. The small product is lost
+/// where a one is added with it, and is the sum where the ones are gone before it comes. So a sum tells an order.
+///
+/// An `sm_86` tells the places of the file from those of a tile. On an `sm_121a` all 3,360 sums are zero, so no order of these three inside an
+/// instruction is told from another. The order of two instructions is told on both: the ones in the first and the small value in the second,
+/// then the other way round.
+#[test]
+#[ignore = "opens card 0"]
+fn a_small_product_tells_the_order_of_an_instruction() {
+    const SMALL: f32 = f32::from_bits(0x3080_0000);
+    const SHAPE: [u32; 2] = [4096, 3072];
+    const TOKENS: usize = 130;
+    let bench = Bench::new();
+    let tiler = Tiler::new(&bench);
+    let [rows, columns] = SHAPE.map(|n| n as usize);
+    let places = (0..4096).map(|i| [i / 256, i / 16 % 16, i % 16]);
+    let triples: Vec<[usize; 3]> = places
+        .filter(|[one, minus, small]| one != minus && one != small && minus != small)
+        .collect();
+    assert_eq!(triples.len(), 3360);
+    // the ones in both eights of an instruction, and the small value in the next one or in the one before
+    let after = (0..8).map(|i| [i, i + 8, i + 16]);
+    let before = (0..8).map(|i| [i + 16, i + 24, i]);
+    let mut weights = vec![0_u16; rows * columns];
+    let all = triples.iter().copied().chain(after).chain(before);
+    for (row, places) in all.enumerate() {
+        for (place, value) in places.into_iter().zip([1., -1., SMALL]) {
+            weights[row * columns + place] = f32_to_bf16_bits(value);
+        }
+    }
+    let input = vec![f32_to_bf16_bits(1.); TOKENS * columns];
+    // rows of ones are the same in every order, so the weights alone change theirs
+    let [file, lie] = [weights.clone(), moved(&weights)].map(|weights| {
+        let mut sums = summed(&bench, &tiler, SHAPE, [&weights, &input], TOKENS);
+        assert!(sums.chunks(rows).all(|own| *own == sums[..rows]));
+        sums.truncate(3376);
+        sums
+    });
+    let small = SMALL.to_bits();
+    assert!(file.iter().chain(&lie).all(|sum| [0, small].contains(sum)));
+    assert_eq!(file[3360..3368], [small; 8]);
+    assert_eq!(file[3368..], [0; 8]);
+    let [file, lie] = [&file[..3360], &lie[..3360]];
+    let other = file.iter().zip(lie).filter(|(a, b)| a != b).count();
+    let kept = file.iter().filter(|sum| **sum == small).count();
+    println!("{kept} of 3360 keep the small value, {other} other as they lie in a tile");
+    match bench.target {
+        Target::Sm86 => assert!(other > 0),
+        Target::Sm121a => assert_eq!([kept, other], [0, 0]),
+        // no card of another target has been measured
+        _ => {}
+    }
 }
 
 /// Every BF16 matrix of the original release that a prompt multiplies, laid as a load lays it: its sums, its activated rows and its quarters have

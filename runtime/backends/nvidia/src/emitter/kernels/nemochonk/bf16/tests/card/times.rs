@@ -367,7 +367,7 @@ fn the_time_of_the_quarters_in_turn() {
 }
 
 /// Experts in a layout, with digits and scales from nowhere in particular.
-fn experts_of(expert: Expert, lay: Lay, seed: &mut u32) -> Vec<u8> {
+fn experts_of(expert: ExpertMatrix, lay: Lay, seed: &mut u32) -> Vec<u8> {
     let mut next = || {
         noise(seed);
         *seed >> 16
@@ -393,8 +393,8 @@ fn the_time_of_the_experts_in_turn() {
     let bench = Bench::new();
     let recorder = Recorder::new();
     for (expert, lays) in [
-        (Expert::Up, &[Lay::Rows][..]),
-        (Expert::Down, &[Lay::Rows, Lay::Columns]),
+        (ExpertMatrix::Up, &[Lay::Rows][..]),
+        (ExpertMatrix::Down, &[Lay::Rows, Lay::Columns]),
     ] {
         let [rows, columns] = expert.shape().map(|n| n as usize);
         let banks: Vec<_> = lays
@@ -409,7 +409,7 @@ fn the_time_of_the_experts_in_turn() {
                 let exact = if lay == Lay::Columns {
                     column_tiles(bench.target, columns as u32)
                 } else {
-                    expert_tiles(bench.target, 39, columns as u32, expert == Expert::Up)
+                    expert_tiles(bench.target, 39, columns as u32, expert == ExpertMatrix::Up)
                 };
                 let bank = bench.given(&experts_of(expert, lay, &mut 5).repeat(COUNT));
                 let own = nano_bf16_experts(bench.target, expert, lay).unwrap();
@@ -422,9 +422,9 @@ fn the_time_of_the_experts_in_turn() {
             // the down rows have a fifth of their values other than zero, as behind the model's function
             let plain: Vec<f32> = (0..jobs.len() * columns)
                 .map(|i| match expert {
-                    Expert::Up => noise(&mut seed),
-                    Expert::Down if i % 5 == 0 => noise(&mut seed).abs(),
-                    Expert::Down => 0.,
+                    ExpertMatrix::Up => noise(&mut seed),
+                    ExpertMatrix::Down if i % 5 == 0 => noise(&mut seed).abs(),
+                    ExpertMatrix::Down => 0.,
                 })
                 .collect();
             let coded: Vec<u16> = plain.iter().map(|x| f32_to_bf16_bits(*x)).collect();
