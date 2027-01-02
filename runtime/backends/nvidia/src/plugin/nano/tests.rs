@@ -898,10 +898,10 @@ fn a_seat_without_numbers_is_published_on_no_road() {
 /// - **The seats beside it** write, are parked and come back: one that waited in host memory goes on with the scores of one that
 ///   never left. The seat id of the sick one serves the next prompt.
 ///
-/// **Not as it should be yet:** each refusal holds the range that it was given for the store's life, as a copy does that failed on
-/// its way. The room that is left is today's, and `RANGES` of it is due.
+/// Each refusal gives back the range that it was given: there are more of them than the store has ranges.
 ///
-/// **Mutation caught:** a state that leaves before the words of its rows are read, or an image that is answered with a length.
+/// **Mutation caught:** a state that leaves before the words of its rows are read, an image that is answered with a length, or a
+/// refusal that keeps its range.
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 #[test]
 #[ignore = "opens card 0 and makes a whole target in its memory (59 GB)"]
@@ -919,7 +919,7 @@ fn a_seat_without_numbers_leaves_by_no_word_of_the_adapter() {
     const SEAT_BLOCKS: usize = LONG.div_ceil(BLOCK);
     /// The copies that the store has room for, and the refusals.
     const RANGES: usize = 4;
-    const REFUSALS: usize = 2;
+    const REFUSALS: usize = 6;
     const SICK: u32 = 1;
     let Some((span, count)) = crate::nano_arena::raw_tests::on_a_card::rounded_target() else {
         return;
@@ -1064,7 +1064,7 @@ fn a_seat_without_numbers_leaves_by_no_word_of_the_adapter() {
     let parked = (0..=RANGES as u64).map(|n| served.park_prefix(SICK, LONG as u64, 30 + n));
     let room = parked.filter(|landed| *landed.as_ref().unwrap()).count();
     println!("{room} of {RANGES} ranges are left behind {REFUSALS} refusals");
-    assert_eq!(room, RANGES - REFUSALS, "{RANGES} are due");
+    assert_eq!(room, RANGES, "a refusal kept its range");
     assert!(step(&mut served, SICK, LONG) == beside);
     assert_eq!(nano(&mut served).lost(), None);
 }

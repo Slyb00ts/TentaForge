@@ -864,6 +864,7 @@ impl<E: StepEngine> MoveHolds for ServedModel<E> {
 
     fn chain_blocks(&self) -> BTreeSet<u32> {
         let mut blocks = self.transfers.chain_blocks();
+        blocks.extend(self.parked.lost_targets());
         for (_, taken) in self.synchronous_imports() {
             blocks.extend(taken.iter().copied());
         }

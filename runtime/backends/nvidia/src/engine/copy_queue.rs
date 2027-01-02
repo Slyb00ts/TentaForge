@@ -38,6 +38,7 @@
 //!   are read from the card's slot by its event ([`CopyQueue::batches_held_on_card`]), so a table held back by another
 //!   model's batch waits and is not stalled (the shared stall rule).
 
+use super::EngineError;
 use super::deep_store::NvidiaDeepQueue;
 use super::pool_device::{Located, NvidiaResolve, ordinary_busy, pool_refusal, torn};
 use crate::driver::PinnedBuffer;
@@ -159,6 +160,38 @@ pub(crate) const fn words_end_fed_at(target: Option<Target>) -> BatchAt {
 /// driver cannot read is its error.
 fn event_done(event: &Weak<Event>) -> Result<bool, crate::driver::DriverError> {
     event.upgrade().map_or(Ok(true), |event| event.is_done())
+}
+
+/// **Why a copy between a seat and a range of host memory did not land, by who may still have the range.** An engine that
+/// copies its seats by itself says it where it knows it, at the step that failed; nobody reads it out of an error's words, so
+/// there is no conversion from an [`EngineError`].
+#[derive(Debug)]
+pub(crate) enum CopyRefused {
+    /// No card was told of a copy: the range and the blocks are as they were, and whoever gave them may use them again.
+    Before(EngineError),
+    /// A card may have a copy, and may still run it: neither the range nor the blocks may go to anybody else.
+    Begun(EngineError),
+}
+
+impl CopyRefused {
+    /// The words alone, for a caller that gives nothing back behind them.
+    pub(crate) fn into_error(self) -> EngineError {
+        match self {
+            Self::Before(error) | Self::Begun(error) => error,
+        }
+    }
+}
+
+/// **Copy behind an admission**: what `admitted` refuses is refused before any copy, and from the first word of `copy` on every
+/// error may have left one on its way, also where another card or another thread is the one that runs it.
+///
+/// # Errors
+/// The admission's refusal as [`CopyRefused::Before`], the failure of `copy` as [`CopyRefused::Begun`].
+pub(crate) fn copy_admitted<A>(
+    admitted: Result<A, EngineError>,
+    copy: impl FnOnce(A) -> Result<(), EngineError>,
+) -> Result<(), CopyRefused> {
+    copy(admitted.map_err(CopyRefused::Before)?).map_err(CopyRefused::Begun)
 }
 
 /// The side's lost-queue refusal: the device's lost class (a driver call), so the refusal layer fences.
@@ -1019,6 +1052,30 @@ mod tests {
     use super::super::pool_device::{PageSpot, SNAPSHOT_PAGES};
     use super::*;
     use tenta_pool_runtime::{JobKey, JobState, Jobs};
+
+    /// **Whether a copy began is told by the step that failed, never by its words**, and it is there to be read until the refusal
+    /// is turned into an error: the same words come back from both sides of the admission, and only the kind tells them apart. A
+    /// refused admission runs no copy.
+    #[test]
+    fn a_refused_copy_tells_whether_it_began_until_it_is_an_error() {
+        for words in ["a card failed", crate::engine::NO_STATE_PAGE_ROOM, ""] {
+            let mut ran = 0;
+            let mut go = |admitted: Result<(), EngineError>| {
+                let copy = |()| {
+                    ran += 1;
+                    Err(words.into())
+                };
+                copy_admitted(admitted, copy).unwrap_err()
+            };
+            let (before, begun) = (go(Err(words.into())), go(Ok(())));
+            assert_eq!(ran, 1);
+            assert!(matches!(&before, CopyRefused::Before(own) if own.0 == words));
+            assert!(matches!(&begun, CopyRefused::Begun(own) if own.0 == words));
+            assert_eq!(before.into_error().0, words);
+            assert_eq!(begun.into_error().0, words);
+        }
+        assert!(copy_admitted(Ok(7), |_| Ok(())).is_ok());
+    }
 
     /// **A way's window admits a batch while it holds nothing or the batch fits, each way on its own**: a batch past the
     /// window enters an empty way, the other way's bytes never count, and a settled batch frees its bytes.

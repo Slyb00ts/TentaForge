@@ -28,6 +28,7 @@ use crate::driver::{
     StreamKind,
 };
 use crate::emitter::kernels::elementwise::CHAIN_SOURCE_NONE;
+use crate::engine::copy_queue::CopyRefused;
 use crate::engine::pages::PageTake;
 use crate::engine::pool_device::{
     FollowingCard, NvidiaPoolDevice, NvidiaResolve, PoolEngine, StoreSpots, pool_extents_for,
@@ -1293,9 +1294,11 @@ impl SeatCopies for CudaNanoEngine {
         blocks: &[u32],
         at: u64,
         way: CopyDirection,
-    ) -> Result<(), EngineError> {
-        let store = self.store.as_ref().ok_or("no store of parked Nano seats")?;
-        let at = usize::try_from(at).map_err(|_| "a place past the store")?;
+    ) -> Result<(), CopyRefused> {
+        let before = |why: &str| CopyRefused::Before(why.into());
+        let store = self.store.as_ref();
+        let store = store.ok_or_else(|| before("no store of parked Nano seats"))?;
+        let at = usize::try_from(at).map_err(|_| before("a place past the store"))?;
         self.span.move_seat(seat, blocks, (store, at), way)
     }
 }

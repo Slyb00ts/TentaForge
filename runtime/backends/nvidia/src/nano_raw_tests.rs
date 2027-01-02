@@ -636,6 +636,7 @@ fn the_domain_is_asked_of_every_chunk() {
 pub(crate) mod on_a_card {
     use super::*;
     use crate::driver::{Driver, pinned_live_bytes};
+    use crate::engine::copy_queue::CopyRefused;
     use crate::nano_attention::POSITIONS;
     use std::hash::{DefaultHasher, Hash, Hasher};
     use tenta_execution_artifact::{
@@ -1522,7 +1523,8 @@ pub(crate) mod on_a_card {
                     span.read_kept_page((sick, KEPT), &page).err(),
                     span.page(sick).err(),
                     span.kept_page(sick, KEPT).err(),
-                    span.move_seat(sick, blocks, (&store, 0), out).err(),
+                    (span.move_seat(sick, blocks, (&store, 0), out).err())
+                        .map(CopyRefused::into_error),
                 ];
                 for (road, why) in refused.into_iter().enumerate() {
                     let why = why.unwrap_or_else(|| panic!("road {road}, {what}")).0;

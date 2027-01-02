@@ -7341,6 +7341,7 @@ mod tests {
     use crate::engine::{CUDA_POOL_BLOCK_POSITIONS, VERIFY_PASS_ROWS};
     use crate::plugin::seats::tests::small_shape;
     use std::cell::RefCell;
+    use tenta_cache::kv_table::KvTable;
     use tenta_device::plugin::status::Status;
 
     const VOCABULARY: usize = 8;
@@ -7551,8 +7552,10 @@ mod tests {
         image_banks: FakeBanks,
         /// The store of an engine that copies its seats by itself ([`park::SeatCopies`]).
         own_store: Option<Vec<u8>>,
-        /// Its next copy fails.
-        own_copy_fails: bool,
+        /// Its next copy fails so, and one that began is still under way then ([`FakeEngine::run_late_copies`]).
+        own_copy_fails: Option<crate::engine::copy_queue::CopyRefused>,
+        /// The copies that began and failed: the blocks, the place in the store and the way.
+        late_copies: Vec<(Vec<u32>, usize, tenta_pool_runtime::transfer::CopyDirection)>,
         /// The seat whose state is refused by name before a byte of it is read, as NemoChonk Nano refuses a seat that lost its
         /// numbers.
         without_numbers: Option<usize>,
@@ -7889,10 +7892,14 @@ mod tests {
             blocks: &[u32],
             at: u64,
             way: tenta_pool_runtime::transfer::CopyDirection,
-        ) -> Result<(), EngineError> {
+        ) -> Result<(), crate::engine::copy_queue::CopyRefused> {
+            use crate::engine::copy_queue::CopyRefused::{Before, Begun};
             use tenta_pool_runtime::transfer::CopyDirection;
-            if std::mem::take(&mut self.own_copy_fails) {
-                return Err("a copy that the card refused".into());
+            if let Some(refused) = self.own_copy_fails.take() {
+                if matches!(refused, Begun(_)) {
+                    self.late_copies.push((blocks.to_vec(), at as usize, way));
+                }
+                return Err(refused);
             }
             let mut kv = self.kv.borrow_mut();
             let own = blocks.iter().map(|block| {
@@ -7901,13 +7908,15 @@ mod tests {
             });
             let own: Vec<u8> = own.flatten().collect();
             let page = match way {
-                CopyDirection::Out => self.snapshot_slot(seat)?,
+                CopyDirection::Out => self.snapshot_slot(seat).map_err(Before)?,
                 CopyDirection::In => Vec::new(),
             };
             let bytes = FAKE_PAGE + own.len();
-            let store = self.own_store.as_mut().ok_or("no store")?;
+            let store = self.own_store.as_mut();
+            let store = store.ok_or_else(|| Before("no store".into()))?;
             let part = store.get_mut(at as usize..at as usize + bytes);
-            let (state, rows) = part.ok_or("past the store")?.split_at_mut(FAKE_PAGE);
+            let part = part.ok_or_else(|| Before("past the store".into()))?;
+            let (state, rows) = part.split_at_mut(FAKE_PAGE);
             if way == CopyDirection::Out {
                 state.copy_from_slice(&page);
                 rows.copy_from_slice(&own);
@@ -7917,11 +7926,27 @@ mod tests {
                 kv.insert(*block, row.to_vec());
             }
             let state = state.to_vec();
-            self.restore_slot(seat, &state)
+            self.restore_slot(seat, &state).map_err(Begun)
         }
     }
 
     impl FakeEngine {
+        /// **The copies that were under way when another card failed write now**, every byte of theirs `0xee`: a range or a
+        /// block that somebody else got meanwhile is spoiled.
+        fn run_late_copies(&mut self) {
+            use tenta_pool_runtime::transfer::CopyDirection;
+            for (blocks, at, way) in std::mem::take(&mut self.late_copies) {
+                if way == CopyDirection::Out {
+                    let store = self.own_store.as_mut().expect("the store stands");
+                    store[at..at + FAKE_PAGE + 4 * blocks.len()].fill(0xee);
+                    continue;
+                }
+                for block in blocks {
+                    self.kv.borrow_mut().insert(block, vec![0xee; 4]);
+                }
+            }
+        }
+
         /// The spare rings standing now: the ones the releases left less the ones a take reused or a give-back unmapped
         /// (the give-back road takes `&self`, as the engine's, so its count is a cell).
         fn drafter_spare_rings_now(&self) -> usize {
@@ -17959,7 +17984,8 @@ mod tests {
         assert_eq!(served.park_prefix(0, 250, 13), Ok(false));
         assert!(served.parked.is_full());
         assert_eq!(served.drop_parked_prefix(0, 12), Ok(true));
-        served.engine.own_copy_fails = true;
+        let lost = crate::engine::copy_queue::CopyRefused::Begun("a card failed".into());
+        served.engine.own_copy_fails = Some(lost);
         assert!(served.park_prefix(0, 250, 13).is_err());
         assert_eq!(served.parked.free_store_bytes(), 0);
         let held = served.seats().blocks_of(0, 16).expect("blocks");
@@ -17987,11 +18013,9 @@ mod tests {
 
     /// **A seat whose state is refused before its copy begins is parked nowhere.** The refusal crosses by name, no byte of the store
     /// is written, no handle has a copy, the seat and its blocks stay as they stood, and the seat beside it is parked and comes back.
+    /// The range goes back with every refusal, of which there are more than the store has ranges.
     ///
-    /// **Not as it should be yet:** the range that was taken for the copy is held for the store's life, as behind a copy that failed
-    /// on its way, though nothing may write it here. The last figure is today's.
-    ///
-    /// **Mutation.** Count a refused seat as parked, or write its blocks before its state is asked for: this fails.
+    /// **Mutation.** Count a refused seat as parked, write its blocks before its state is asked for, or hold its range: this fails.
     #[test]
     fn a_seat_whose_state_is_refused_is_parked_nowhere() {
         let mut served = served_with_prompt(250);
@@ -18010,11 +18034,14 @@ mod tests {
             .fill(0xa5);
         served.engine.without_numbers = Some(0);
         let free = served.seats().free_blocks();
-        let refused = served.park_prefix(0, 250, 11);
-        assert!(
-            matches!(&refused, Err(NvidiaRefusal::NotComputed(_))),
-            "{refused:?}"
-        );
+        for _ in 0..8 {
+            let refused = served.park_prefix(0, 250, 11);
+            assert!(
+                matches!(&refused, Err(NvidiaRefusal::NotComputed(_))),
+                "{refused:?}"
+            );
+            assert_eq!(served.parked.free_store_bytes(), 3 * one);
+        }
         let store = served.engine.own_store.as_ref().expect("a store");
         assert!(store.iter().all(|&byte| byte == 0xa5), "nothing is written");
         assert_eq!((served.parked.len(), served.parked.bytes()), (0, 0));
@@ -18031,7 +18058,529 @@ mod tests {
         assert_eq!(served.unpark_prefix(2, 12), Ok(250));
         assert_eq!(served.engine.snapshot_slot(2).expect("the page"), stood);
         assert_eq!(served.drop_parked_prefix(2, 12), Ok(true));
-        assert_eq!(served.parked.free_store_bytes(), 2 * one, "3 * one is due");
+        assert_eq!(served.parked.free_store_bytes(), 3 * one);
+    }
+
+    /// **A range goes back behind every copy that cannot run any more, and behind no other.** An engine that copies its seats by
+    /// itself and one that lands them over the card's queue, alike: refusals in any number take nothing from the store, before a
+    /// loss and behind it, where the engine refuses everything. The one lost copy keeps its range, and what it writes late spoils
+    /// no seat that was parked after it. The store it writes to is then neither freed nor given another budget.
+    ///
+    /// **Mutation.** Swap `Before` and `Begun`, give a lost copy's range back, or take a new budget behind it: this fails.
+    #[test]
+    fn a_range_goes_back_unless_a_copy_may_still_run() {
+        use crate::engine::copy_queue::CopyRefused;
+        for own in [true, false] {
+            let mut served = served_with_prompt(256);
+            served.engine.own_store = own.then(Vec::new);
+            let one = if own { FAKE_PAGE + 4 * 16 } else { 4 * 16 } as u64;
+            let budget = 4 * (one + FAKE_PAGE as u64);
+            served.set_prefix_store_budget(0, budget).expect("budget");
+            let free = served.parked.free_store_bytes();
+            let refusals = |served: &mut ServedModel<FakeEngine>, free: u64| {
+                for _ in 0..12 {
+                    let before = CopyRefused::Before("a span that failed before".into());
+                    served.engine.own_copy_fails = own.then_some(before);
+                    assert_ne!(served.park_prefix(0, 256, 9), Ok(true), "own {own}");
+                    assert_eq!(served.parked.free_store_bytes(), free, "own {own}");
+                }
+                served.engine.own_copy_fails = None;
+                assert_eq!((served.parked.len(), served.parked.bytes()), (0, 0));
+            };
+            served.engine.image_banks.land_fails = Some(false);
+            refusals(&mut served, free);
+
+            // words that read as a shortage or as a refusal of the seat alone say nothing about the copy
+            let words = crate::engine::NO_STATE_PAGE_ROOM;
+            served.engine.own_copy_fails = own.then(|| CopyRefused::Begun(words.into()));
+            served.engine.image_banks.land_fails = Some(true);
+            let lost = served.park_prefix(0, 256, 10);
+            assert!(
+                matches!(
+                    lost,
+                    Err(NvidiaRefusal::Driver {
+                        call: "engine-park-blocks",
+                        ..
+                    })
+                ),
+                "own {own}: {lost:?}"
+            );
+            assert_eq!(served.parked.free_store_bytes(), free - one, "own {own}");
+            refusals(&mut served, free - one);
+
+            // another card of the engine writes its part only now
+            served.engine.image_banks.land_fails = None;
+            served.engine.image_banks.uncertain = false;
+            let stood = served.engine.snapshot_slot(0).expect("the page");
+            let held = served.seats().blocks_of(0, 16).expect("blocks");
+            let held = kv_bytes_of(&served, &held);
+            assert_eq!(served.park_prefix(0, 256, 11), Ok(true), "own {own}");
+            served.engine.run_late_copies();
+            assert_eq!(served.unpark_prefix(2, 11), Ok(256), "own {own}");
+            assert_eq!(served.engine.snapshot_slot(2).expect("the page"), stood);
+            let back = served.seats().blocks_of(2, 16).expect("blocks");
+            if own {
+                let named: Vec<u8> = (served.seats().blocks_of(0, 16).expect("blocks"))
+                    .iter()
+                    .flat_map(|block| block.to_le_bytes())
+                    .collect();
+                assert_eq!(kv_bytes_of(&served, &back), named);
+            } else {
+                assert_eq!(kv_bytes_of(&served, &back), held);
+            }
+            assert_eq!(served.drop_parked_prefix(2, 11), Ok(true));
+            assert_eq!(served.parked.free_store_bytes(), free - one, "own {own}");
+            let asked = served.set_prefix_store_budget(0, 2 * budget);
+            assert!(
+                matches!(asked, Err(NvidiaRefusal::PoolShort { .. })),
+                "own {own}: {asked:?}"
+            );
+            assert_eq!(served.parked.free_store_bytes(), free - one, "own {own}");
+            let store = served.engine.own_store.as_ref();
+            let store = store.unwrap_or(&served.engine.image_banks.park);
+            assert_eq!(store.len() as u64, budget, "the store stands");
+        }
+    }
+
+    /// **A copy that was lost on its way back keeps the blocks it writes and the range it reads.** The seat is empty again, but its
+    /// blocks go to nobody: no seat that fills the pool gets one, and none is free after every seat's release. The handle stands,
+    /// is refused as the device's loss when it is asked for again, and its drop frees nothing of the store. A copy that was
+    /// refused or retired gives the blocks back and keeps the range, so the same handle comes back later. In both kinds of engine.
+    ///
+    /// **Mutation.** Release the seat without the holder, keep the range in the handle, or read the loss out of its words (they name
+    /// a shortage here): this fails.
+    #[test]
+    fn a_copy_lost_on_its_way_back_keeps_its_blocks_and_its_range() {
+        use crate::engine::copy_queue::CopyRefused;
+        for own in [true, false] {
+            let mut served = served_with_prompt(256);
+            let row = served.row_bytes();
+            served.engine.own_store = own.then(Vec::new);
+            served.set_prefix_store_budget(0, 1 << 12).expect("budget");
+            assert_eq!(served.park_prefix(0, 256, 11), Ok(true));
+            served.release_seat(0).expect("release");
+            let (free, room) = (served.seats().free_blocks(), 1 << 12);
+            let left = served.parked.free_store_bytes();
+
+            let before = CopyRefused::Before("a span that failed before".into());
+            served.engine.own_copy_fails = own.then_some(before);
+            served.engine.image_banks.land_fails = Some(false);
+            for _ in 0..3 {
+                assert!(served.unpark_prefix(2, 11).is_err(), "own {own}");
+                let before = CopyRefused::Before("a span that failed before".into());
+                served.engine.own_copy_fails = own.then_some(before);
+                assert_eq!(served.seats().free_blocks(), free, "own {own}");
+                assert_eq!(served.seats().held_blocks(2), 0);
+            }
+            served.engine.own_copy_fails = None;
+            served.engine.image_banks.land_fails = None;
+            assert_eq!(served.unpark_prefix(2, 11), Ok(256), "own {own}");
+            served.release_seat(2).expect("release");
+            assert_eq!(served.seats().free_blocks(), free);
+
+            let words = crate::engine::NO_STATE_PAGE_ROOM;
+            served.engine.own_copy_fails = own.then(|| CopyRefused::Begun(words.into()));
+            served.engine.image_banks.land_fails = Some(true);
+            let is_lost = |answer: &NvidiaResult<u64>| {
+                let call = "engine-unpark";
+                matches!(answer, Err(NvidiaRefusal::Driver { call: own, .. }) if *own == call)
+            };
+            let answer = served.unpark_prefix(2, 11);
+            assert!(is_lost(&answer), "own {own}: {answer:?}");
+            assert_eq!(served.seats().held_blocks(2), 0);
+            assert_eq!(served.seats().free_blocks(), free - 16, "own {own}");
+            let targets = served.parked.lost_targets().to_vec();
+            assert_eq!(targets.len(), 16);
+
+            // the handle is asked for again, also with a queue that would carry it
+            served.engine.image_banks.land_fails = None;
+            served.engine.image_banks.uncertain = false;
+            let answer = served.unpark_prefix(1, 11);
+            assert!(is_lost(&answer), "own {own}: {answer:?}");
+            assert_eq!(served.seats().free_blocks(), free - 16, "nothing mapped");
+
+            // everybody else fills the pool, and the copy writes only then
+            for slot in 0..3 {
+                served
+                    .execute_payload(true, &payload(slot, 0, &tokens(256)), row)
+                    .expect("a prompt");
+                let blocks = served.seats().blocks_of(slot as usize, 16).expect("blocks");
+                assert!(blocks.iter().all(|block| !targets.contains(block)));
+            }
+            served.engine.run_late_copies();
+            for slot in 0..3 {
+                let blocks = served.seats().blocks_of(slot, 16).expect("blocks");
+                let bytes = kv_bytes_of(&served, &blocks);
+                assert!(!bytes.contains(&0xee), "own {own}, seat {slot}");
+                served.release_seat(slot as u32).expect("release");
+            }
+            assert_eq!(served.seats().free_blocks(), free - 16, "own {own}");
+            assert_eq!(served.drop_parked_prefix(2, 11), Ok(true));
+            assert_eq!(served.drop_parked_prefix(2, 11), Ok(false));
+            assert_eq!(served.parked.bytes(), 0);
+            assert_eq!(served.parked.free_store_bytes(), left, "own {own}");
+            assert!(left < room);
+            assert!(served.set_prefix_store_budget(0, 1 << 13).is_err());
+        }
+    }
+
+    /// **No compaction moves a block that a lost copy may write, and every other one moves as before.** Seat 0 is lost on its way
+    /// back into blocks 8 to 15 and prompts again in 16 to 23. Seat 1 leaves 0 to 7, beside another workspace of the card: seat 0
+    /// moves there, past the lost blocks, whose extents stay on the card. A seat that waited in host memory all the while comes
+    /// back into blocks that are neither.
+    ///
+    /// **Mutation.** Leave the lost blocks out of `chain_blocks`: they move down, and the addresses go to the next seat.
+    #[test]
+    fn a_compaction_leaves_the_blocks_of_a_lost_copy_and_moves_the_others() {
+        use crate::engine::copy_queue::CopyRefused;
+        use tenta_pool_runtime::MoveHolds;
+        let ledger = tenta_cache::device_ledger::DeviceLedger::new();
+        let block = served_with_blocks(2, 32, 16, 16).seats().block_bytes();
+        let p = 64 * block;
+        let mut served = served_on_one_budget(&ledger, (32, 16), p, 0);
+        let _other = ledger.account(p, 1).expect("another workspace of the card");
+        served.engine.own_store = Some(Vec::new());
+        served.set_prefix_store_budget(0, 1 << 12).expect("budget");
+        let row = served.row_bytes();
+        let prompt = |served: &mut ServedModel<FakeEngine>, seat: u32| {
+            served
+                .execute_payload(true, &payload(seat, 0, &tokens(128)), row)
+                .expect("a prompt");
+        };
+        let blocks_of = |served: &ServedModel<FakeEngine>, seat: usize| {
+            served.seats().blocks_of(seat, 8).expect("blocks")
+        };
+        for seat in 0..2 {
+            prompt(&mut served, seat);
+            assert_eq!(
+                served.park_prefix(seat, 128, 11 + u64::from(seat)),
+                Ok(true)
+            );
+        }
+        served.release_seat(0).expect("release");
+        assert_eq!(blocks_of(&served, 1), (0..8).collect::<Vec<_>>());
+        assert!(served.chain_blocks().is_empty());
+
+        served.engine.own_copy_fails = Some(CopyRefused::Begun("a card failed".into()));
+        assert!(served.unpark_prefix(0, 11).is_err());
+        let targets: Vec<u32> = (8..16).collect();
+        assert_eq!(served.parked.lost_targets(), targets);
+        assert!(served.chain_blocks().iter().eq(&targets), "these alone");
+        prompt(&mut served, 0);
+        assert_eq!(blocks_of(&served, 0), (16..24).collect::<Vec<_>>());
+
+        served.release_seat(1).expect("release");
+        assert_eq!(
+            blocks_of(&served, 0),
+            (0..8).collect::<Vec<_>>(),
+            "it moved"
+        );
+        let mapped = arenas_of(&served).mapped_in_every_arena();
+        assert!(mapped.contains(&2) && mapped.contains(&3), "{mapped:?}");
+        let holders = |served: &ServedModel<FakeEngine>| -> Vec<u32> {
+            let KvTable::Whole(table) = &served.seats().shared().table else {
+                unreachable!()
+            };
+            targets.iter().map(|&block| table.holders(block)).collect()
+        };
+        assert_eq!(holders(&served), [1; 8]);
+
+        // the session that waited goes on
+        assert_eq!(served.unpark_prefix(1, 12), Ok(128));
+        let back = blocks_of(&served, 1);
+        assert!(
+            back.iter().all(|block| !targets.contains(block)),
+            "{back:?}"
+        );
+        let bytes = kv_bytes_of(&served, &back);
+        served.engine.run_late_copies();
+        assert_eq!(kv_bytes_of(&served, &back), bytes, "nothing is spoiled");
+        let mut presence = [0];
+        served
+            .decode_batched(&[step(1, 3, 128)], &mut presence, row)
+            .expect("it steps");
+        let next = served.seats().blocks_of(1, 9).expect("blocks");
+        assert!(
+            next.iter().all(|block| !targets.contains(block)),
+            "{next:?}"
+        );
+        for seat in 0..2 {
+            served.release_seat(seat).expect("release");
+        }
+        assert_eq!(holders(&served), [1; 8], "behind every seat's end too");
+    }
+
+    /// **The blocks of a lost copy stay held on a pool of ring lanes and where some of them are store slots**: every block that the
+    /// claim gave the copy, each lane's from its head on, and none of them free after the seat's release. The holder names them in
+    /// the order of the claim, or the seat would keep them.
+    ///
+    /// **Mutation.** Hold the seat's first blocks on a ring pool, or ask for a prefix handle, which names no store slot on every
+    /// pool: this fails.
+    #[test]
+    fn a_lost_copy_holds_the_blocks_of_ring_lanes_and_store_slots() {
+        let block = served_with_blocks(3, 12, 16, 16).seats().block_bytes();
+        let rule = crate::plugin::seats::SpillRule {
+            keep: 2,
+            quantum: 1,
+        };
+        let spills = || {
+            // a card of its own for each model
+            let ledger = tenta_cache::device_ledger::DeviceLedger::new();
+            let p = 12 * block;
+            let mut served = served_with_store_on_one_budget(&ledger, (3, 12, 16), p, (32, rule));
+            served.engine.ring_bytes = 0;
+            served.engine.ring_slot_bytes = block / 2;
+            let row = served.row_bytes();
+            served.set_prefix_store_budget(0, 1 << 20).expect("budget");
+            assert_eq!(served.reserve_seat(0, 128).expect("asked").granted, 1);
+            served
+                .execute_payload(true, &payload(0, 0, &tokens(128)), row)
+                .expect("seat 0's prompt");
+            assert_eq!(served.park_prefix(0, 128, 11), Ok(true));
+            served.release_seat(0).expect("released");
+            assert_eq!(served.reserve_seat(1, 128).expect("asked").granted, 1);
+            served
+                .execute_payload(true, &payload(1, 0, &tokens(128)), row)
+                .expect("seat 1's prompt");
+            assert_eq!(served.reserve_seat(2, 128).expect("asked").granted, 1);
+            served
+        };
+        let rings = || {
+            let (mut served, _, window) = ring_served(3);
+            let end = 2 * window;
+            ring_prompted(&mut served, 0, end, 5);
+            served.set_prefix_store_budget(0, 1 << 20).expect("budget");
+            assert_eq!(served.park_prefix(0, end as u64 + 5, 11), Ok(true));
+            served.release_seat(0).expect("released");
+            served
+        };
+        let makes: [(&str, &dyn Fn() -> ServedModel<FakeEngine>); 2] =
+            [("store slots", &spills), ("ring lanes", &rings)];
+        for (case, make) in makes {
+            // the blocks that the same copy gets where it lands
+            let mut whole = make();
+            assert!(whole.unpark_prefix(2, 11).expect("it lands") > 0);
+            let at = whole.seats().held(2);
+            let due = whole.seats.image_blocks(2, at).expect("the image");
+            let mut served = make();
+            served.engine.image_banks.land_fails = Some(true);
+            let answer = served.unpark_prefix(2, 11);
+            assert!(
+                matches!(answer, Err(NvidiaRefusal::Driver { .. })),
+                "{case}: {answer:?}"
+            );
+            let targets = served.parked.lost_targets().to_vec();
+            assert_eq!(targets, due, "{case}: in the order of the claim");
+            let stored = |block: &&u32| (served.seats().store_base()).is_some_and(|b| **block >= b);
+            assert_eq!(targets.iter().any(|b| stored(&b)), case == "store slots");
+            assert_eq!(served.seats().held_blocks(2), 0, "{case}: released");
+            let KvTable::Whole(table) = &served.seats().shared().table else {
+                unreachable!()
+            };
+            for &block in &targets {
+                assert_eq!(table.holders(block), 1, "{case}: block {block}");
+            }
+        }
+    }
+
+    /// What a word could take from a model: the blocks of every seat with their holders and the free ones, the seats' state records
+    /// and how often one was begun anew, and the store with the copies in it.
+    fn what_words_take(
+        served: &ServedModel<FakeEngine>,
+    ) -> impl PartialEq + std::fmt::Debug + use<> {
+        let KvTable::Whole(table) = &served.seats().shared().table else {
+            unreachable!()
+        };
+        let seats = (0..3).map(|seat| {
+            let count = served.seats().held_blocks(seat);
+            let blocks = served.seats().blocks_of(seat, count).expect("blocks");
+            (served.seats().held(seat), blocks)
+        });
+        let store = served.engine.own_store.as_ref();
+        let store = store.unwrap_or(&served.engine.image_banks.park);
+        (
+            seats.collect::<Vec<_>>(),
+            (0..64)
+                .map(|block| table.holders(block))
+                .collect::<Vec<_>>(),
+            served.seats().free_blocks(),
+            served.engine.page_of.borrow().clone(),
+            served.engine.resets.borrow().len(),
+            (served.parked.len(), served.parked.free_store_bytes()),
+            store.len(),
+        )
+    }
+
+    /// **No word reaches a model behind a parked copy that may still run**, on its way out or back, also where its blocks got no
+    /// holder, in both kinds of engine. The words come as the host's do, through the model's cell, and no host stands before it
+    /// here. Each is refused as the device's loss before it settles anything, and leaves as it was:
+    ///
+    /// - **the source** of a copy on its way out: its seat keeps the blocks, and their bytes stand;
+    /// - **the target** of one on its way back: no other seat gets a block that the copy writes late;
+    /// - **the state**: the seat keeps its record, and no other seat takes it;
+    /// - **the store** and every copy in it.
+    ///
+    /// A refusal before the copy and one that was retired end nothing: the same words go on behind both. The release of the whole
+    /// model still takes it.
+    ///
+    /// **Mutation.** Leave the check out of the cell, put it behind the settle, or let it see one of the ways or the held target
+    /// alone: this fails.
+    #[test]
+    fn no_word_reaches_a_model_behind_a_parked_copy_that_may_still_run() {
+        use crate::engine::copy_queue::CopyRefused;
+        use crate::plugin::models::{ServedCell, WordSettle};
+        use crate::plugin::serving::flight::SETTLED_AHEAD;
+        type Word = fn(&mut ServedModel<FakeEngine>) -> NvidiaResult<()>;
+        let words: [(&str, Word); 14] = [
+            ("release the sick seat", |s| s.release_seat(0)),
+            ("release the empty seat", |s| s.release_seat(2)),
+            ("retire the empty seat", |s| s.retire_seat(2)),
+            ("truncate", |s| s.truncate_seat(0, 0).map(|_| ())),
+            ("acquire", |s| s.acquire_seat().map(|_| ())),
+            ("reserve", |s| s.reserve_seat(2, 256).map(|_| ())),
+            ("prompt", |s| {
+                let row = s.row_bytes();
+                s.execute_payload(true, &payload(2, 0, &tokens(64)), row)
+                    .map(|_| ())
+            }),
+            ("step", |s| {
+                let row = s.row_bytes();
+                s.decode_batched(&[step(1, 3, 128)], &mut [0], row)
+                    .map(|_| ())
+            }),
+            ("park", |s| s.park_prefix(1, 128, 30).map(|_| ())),
+            ("unpark", |s| s.unpark_prefix(2, 12).map(|_| ())),
+            ("drop", |s| s.drop_parked_prefix(0, 11).map(|_| ())),
+            ("budget", |s| s.set_prefix_store_budget(0, 1 << 13)),
+            ("no budget", |s| s.set_prefix_store_budget(0, 0)),
+            ("read", |_| Ok(())),
+        ];
+        // the way out, the way back, and the way back without a holder
+        for (own, back, refuses_holder) in [
+            (true, false, false),
+            (false, false, false),
+            (true, true, false),
+            (false, true, false),
+            (true, true, true),
+            (false, true, true),
+        ] {
+            let case = format!("own {own}, back {back}, no holder {refuses_holder}");
+            let mut served = served_with_prompt(256);
+            served.engine.own_store = own.then(Vec::new);
+            served.set_prefix_store_budget(0, 1 << 12).expect("budget");
+            // ids that are free until now: seats 1 and 2
+            for seat in [1, 2] {
+                assert_eq!(served.acquire_seat().expect("a seat").seat, seat);
+            }
+            let row = served.row_bytes();
+            served
+                .execute_payload(true, &payload(1, 0, &tokens(128)), row)
+                .expect("a prompt");
+            assert_eq!(served.park_prefix(1, 128, 12), Ok(true));
+            assert_eq!(served.park_prefix(0, 256, 11), Ok(true));
+            let cell = ServedCell::new(served);
+            let set = |fails: Option<CopyRefused>, lands: Option<bool>| {
+                cell.beside_its_words(|served| {
+                    served.engine.own_copy_fails = fails.filter(|_| own);
+                    served.engine.image_banks.land_fails = lands.filter(|_| !own);
+                    served.parked.refuses_holder = refuses_holder;
+                });
+            };
+            let copy = |handle: u64| {
+                cell.with(|served| match back {
+                    true => served.unpark_prefix(2, 11).map(|_| ()),
+                    false => served.park_prefix(0, 256, handle).map(|_| ()),
+                })
+            };
+
+            // refused before it began, or retired: the next words do as ever
+            for _ in 0..3 {
+                set(
+                    Some(CopyRefused::Before("a seat of no record".into())),
+                    Some(false),
+                );
+                assert!(copy(20).is_err(), "{case}");
+                set(None, None);
+                cell.with(|served| served.release_seat(2))
+                    .expect("a model that goes on");
+                let steps = cell.with(|served| {
+                    let at = served.seats().held(1) as u64;
+                    served.decode_batched(&[step(1, 3, at)], &mut [0], row)
+                });
+                assert!(steps.is_ok(), "{case}");
+            }
+            assert_eq!(cell.with(|served| served.unpark_prefix(2, 12)), Ok(128));
+            cell.with(|served| served.release_seat(2))
+                .expect("released");
+
+            // lost, in words that say nothing of it
+            let words_of_a_miss = crate::engine::NO_STATE_PAGE_ROOM;
+            set(Some(CopyRefused::Begun(words_of_a_miss.into())), Some(true));
+            let lost = copy(21);
+            assert!(
+                matches!(lost, Err(NvidiaRefusal::Driver { code: -1, .. })),
+                "{case}: {lost:?}"
+            );
+            // the engine and its queue would carry the next word
+            set(None, None);
+            let (before, bytes, seats) = cell.beside_its_words(|served| {
+                served.engine.image_banks.uncertain = false;
+                let seats: Vec<Vec<u32>> = (0..2)
+                    .map(|seat| {
+                        let count = served.seats().held_blocks(seat);
+                        served.seats().blocks_of(seat, count).expect("blocks")
+                    })
+                    .collect();
+                let bytes = kv_bytes_of(served, &seats.concat());
+                (what_words_take(served), bytes, seats)
+            });
+            assert_eq!(seats[0].len(), 16, "{case}: the source stands");
+            SETTLED_AHEAD.with(|settled| settled.borrow_mut().clear());
+            for (name, word) in words {
+                let answers = [
+                    cell.with(word),
+                    cell.with_word(WordSettle::Reads, word),
+                    cell.with_unsettled(word),
+                ];
+                for answer in answers {
+                    assert!(
+                        matches!(
+                            answer,
+                            Err(NvidiaRefusal::Driver {
+                                call: "engine-parked-copy-lost",
+                                code: -1
+                            })
+                        ),
+                        "{case}, {name}: {answer:?}"
+                    );
+                    assert_eq!(answer.unwrap_err().cross(), Status::DEVICE_LOST);
+                }
+            }
+            let settled = SETTLED_AHEAD.with(|settled| settled.borrow().len());
+            assert_eq!(settled, 0, "{case}: refused before it settles");
+
+            // the copy writes only now
+            cell.beside_its_words(|served| {
+                served.engine.run_late_copies();
+                assert_eq!(what_words_take(served), before, "{case}");
+                let now = kv_bytes_of(served, &seats.concat());
+                assert_eq!(now, bytes, "{case}: a seat is spoiled");
+                let targets = served.parked.lost_targets();
+                assert_eq!(targets.len(), if back { 16 } else { 0 }, "{case}");
+                let KvTable::Whole(table) = &served.seats().shared().table else {
+                    unreachable!()
+                };
+                assert!(targets.iter().all(|&block| table.holders(block) == 1));
+                let kept = if refuses_holder { 16 } else { 0 };
+                assert_eq!(served.seats().held_blocks(2), kept, "{case}");
+            });
+            cell.retire();
+            let gone = cell.with(|_| Ok(()));
+            assert!(
+                matches!(gone, Err(NvidiaRefusal::UnknownHandle(_))),
+                "{case}: {gone:?}"
+            );
+        }
     }
 
     /// **A state that nobody could publish is not published after a return from host memory, and one inside a prompt still

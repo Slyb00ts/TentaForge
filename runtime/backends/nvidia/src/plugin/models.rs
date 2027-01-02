@@ -400,7 +400,9 @@ impl<E: crate::plugin::serving::StepEngine> ServedCell<E> {
     }
 
     /// [`Self::with`] **leaving a step in flight on the card**: the words that observe records the host's last
-    /// collect left (ADR-0064 §2), `poll_step` and `collect_step`.
+    /// collect left (ADR-0064 §2), `poll_step` and `collect_step`. Every word comes through here, so a model whose parked copy may
+    /// still run is refused here, before the word settles or moves anything
+    /// ([`ServedModel::stands_behind_its_parked_copies`]). Only [`Self::retire`] goes past it.
     pub(crate) fn with_unsettled<T>(
         &self,
         body: impl FnOnce(&mut ServedModel<E>) -> NvidiaResult<T>,
@@ -409,6 +411,7 @@ impl<E: crate::plugin::serving::StepEngine> ServedCell<E> {
         let served = guard
             .as_mut()
             .ok_or(NvidiaRefusal::UnknownHandle(NvidiaHandleKind::Model))?;
+        served.stands_behind_its_parked_copies()?;
         let depth = WordDepth::enter();
         let answered = body(served);
         // the word's own host copies are done: the pool's jobs advance at the card's feed point where no model on the card
@@ -421,6 +424,16 @@ impl<E: crate::plugin::serving::StepEngine> ServedCell<E> {
             served.note_steps_on_the_card();
         }
         answered
+    }
+
+    /// The model as it stands, for a test that looks at one which answers no word any more.
+    #[cfg(test)]
+    pub(crate) fn beside_its_words<T>(&self, look: impl FnOnce(&mut ServedModel<E>) -> T) -> T {
+        look(
+            lock(&self.0)
+                .as_mut()
+                .expect("a model that was not released"),
+        )
     }
 
     /// Frees the model: waits for a word running on it and for a step it holds in flight, then drops its engine,
@@ -3327,8 +3340,12 @@ impl Models {
             .served
             .clone();
         if drafter.model.0.raw == 0 {
-            self.drafter_links.remove(&model);
-            return Ok(DrafterChange::Detach(served));
+            let lent = self.drafter_links.remove(&model);
+            return Ok(DrafterChange::Detach {
+                served,
+                model,
+                lent,
+            });
         }
         let Some(lent) = self.lend_drafter(model, target.security, drafter)? else {
             return Ok(DrafterChange::Unchanged);
@@ -3601,7 +3618,12 @@ struct LentDrafter {
 /// What `attach_drafter` does on the target's cell once the map lock is dropped.
 enum DrafterChange {
     Unchanged,
-    Detach(SharedServed),
+    /// `lent` is the drafter that `model` held, both raw.
+    Detach {
+        served: SharedServed,
+        model: u64,
+        lent: Option<u64>,
+    },
     /// The drafter lent to the target: `link` is (target, drafter), both raw.
     Attach {
         served: SharedServed,
@@ -3767,18 +3789,39 @@ pub(crate) fn attach_drafter(
     let change = models().plan_drafter(target, drafter)?;
     match change {
         DrafterChange::Unchanged => Ok(()),
-        DrafterChange::Detach(served) => {
-            // A target released since has nothing to take back.
-            let _ = served.with(|served| {
+        DrafterChange::Detach {
+            served,
+            model,
+            lent,
+        } => detach_lent(state(), (model, lent), || {
+            served.with(|served| {
                 served.detach_drafter();
                 Ok(())
-            });
-            Ok(())
-        }
+            })
+        }),
         DrafterChange::Attach { served, link, lent } => {
             attach_lent(state(), link, *lent, |shape, image| {
                 served.with(|served| served.attach_drafter(shape, image))
             })
+        }
+    }
+}
+
+/// **The detach of the drafter `lent` from the target `model`, outside the map lock**, its link taken out under it. A target that
+/// takes no word keeps its drafter: the link goes back, and the refusal crosses.
+fn detach_lent(
+    map: &Mutex<Models>,
+    (model, lent): (u64, Option<u64>),
+    detach: impl FnOnce() -> NvidiaResult<()>,
+) -> NvidiaResult<()> {
+    match detach() {
+        // A target released since has nothing to take back.
+        Ok(()) | Err(NvidiaRefusal::UnknownHandle(_)) => Ok(()),
+        Err(refusal) => {
+            if let Some(lent) = lent {
+                lock(map).drafter_links.entry(model).or_insert(lent);
+            }
+            Err(refusal)
         }
     }
 }
@@ -4799,5 +4842,32 @@ mod tests {
             "nothing changed"
         );
         assert!(lock(&map).drafters[&draft_model].image.is_none());
+    }
+
+    /// **A target that takes no word keeps its drafter, and the detach says so**: the link goes back, and the refusal crosses. A
+    /// target that was released since has nothing to take back, and a detach that is done leaves no link.
+    ///
+    /// **Mutation.** Answer a refused detach as done, or leave its link out: this fails.
+    #[test]
+    fn a_detach_that_the_target_refuses_keeps_the_link() {
+        const TARGET: u64 = 10;
+        const DRAFTER: u64 = 20;
+        let map = Mutex::new(Models::default());
+        let detach = |answer: NvidiaResult<()>| {
+            lock(&map).drafter_links.insert(TARGET, DRAFTER);
+            let held = lock(&map).drafter_links.remove(&TARGET);
+            let said = detach_lent(&map, (TARGET, held), || answer);
+            (said, lock(&map).drafter_links.get(&TARGET).copied())
+        };
+        let lost = NvidiaRefusal::Driver {
+            call: "engine-parked-copy-lost",
+            code: -1,
+        };
+        let (said, link) = detach(Err(lost));
+        assert!(matches!(said, Err(NvidiaRefusal::Driver { code: -1, .. })));
+        assert_eq!(link, Some(DRAFTER));
+        let released = NvidiaRefusal::UnknownHandle(NvidiaHandleKind::Model);
+        assert!(matches!(detach(Err(released)), (Ok(()), None)));
+        assert!(matches!(detach(Ok(())), (Ok(()), None)));
     }
 }

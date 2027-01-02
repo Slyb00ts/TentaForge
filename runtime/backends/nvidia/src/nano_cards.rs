@@ -8,6 +8,7 @@
 //! are the same. A group says no to those that it has no part for.
 
 use crate::driver::{Card, DeviceBuffer, GrowableBuffer, PinnedBuffer, Stream};
+use crate::engine::copy_queue::CopyRefused;
 use crate::engine::pages::PageTake;
 use crate::engine::{EngineError, PromptReturn};
 use crate::nano_arena::{
@@ -584,7 +585,7 @@ impl NanoCards {
         blocks: &[u32],
         store: (&Arc<PinnedBuffer>, usize),
         way: CopyDirection,
-    ) -> Result<(), EngineError> {
+    ) -> Result<(), CopyRefused> {
         both!(self.move_seat(seat, blocks, store, way))
     }
 }
