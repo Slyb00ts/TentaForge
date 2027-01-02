@@ -1998,6 +1998,7 @@ impl LoadedModel {
         };
         if let ResidentEngine::Nano(pair) = &self.engine {
             report.coded_prompt = Some(pair.codes_prompt());
+            report.single_prompt = pair.single_prompt();
             report.coded_decode = Some(pair.codes_steps());
         }
         report.drafter_split = matches!(

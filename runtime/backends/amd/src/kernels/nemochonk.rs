@@ -33,7 +33,7 @@
 //! - `decode` builds the packets of a step, `step` what a card decides in it in the host's place, and `round` runs the
 //!   steps, two at once at the most.
 //! - `single` has the packets of a prompt of the original release on activations of one BF16 term, which the host leads
-//!   too (ADR-0050 amendment of 2027-01-01 on the release's BF16 prompt). Only tests ask for it yet.
+//!   too (ADR-0050 amendment of 2027-01-01 on the release's BF16 prompt). A plan has to name it, and exact is the default.
 //! - `prompt` writes a call of several seats' tokens, which may stop behind a layer and go on later.
 //! - `script` is one card's submission with the turns between its packets, and `tables` what the packets read beside the
 //!   matrices. Steps and prompt blocks share both.

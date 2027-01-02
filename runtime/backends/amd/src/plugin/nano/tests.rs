@@ -1,13 +1,14 @@
 // =============================================================================
 // File: nano/tests.rs
-// Description: What a load of NemoChonk Nano is admitted with and refused by, over values and without a card.
+// Description: What a load of NemoChonk Nano is admitted with and refused by, over values and without a card, and a client that fails beside others on the cards.
 // Example: cargo test -p tenta-backend-amd --features amd --lib plugin::nano::tests
 // =============================================================================
 
 use super::*;
 use crate::kernels::nemochonk::host_tests::{made_exact_quote, made_quote};
 use crate::kernels::nemochonk::release_device_tests::manifest;
-use tenta_core_types::encoding_code::{PLAN_BF16, PLAN_MXFP4};
+use crate::plugin::precision::SINGLE_TERM;
+use tenta_core_types::encoding_code::PLAN_MXFP4;
 
 const R9700: u32 = crate::discovery::R9700_GFX_TARGET_VERSION;
 
@@ -138,8 +139,11 @@ fn a_plan_has_to_require_the_fp8_cache() {
 fn a_role_the_engine_does_not_compute_is_never_taken_silently() {
     let not_computed = [
         (role::PROMPT_ACTIVATION, PLAN_FP8_E4M3, [0; 4]),
-        // One BF16 term, which the original release's prompt has but no plan gets yet.
-        (role::PROMPT_ACTIVATION, PLAN_BF16, [1, 0, 0, 0]),
+        // Only one term is a prompt of this engine, and no step reads any.
+        (role::PROMPT_ACTIVATION, PLAN_BF16, [0; 4]),
+        (role::PROMPT_ACTIVATION, PLAN_BF16, [2, 0, 0, 0]),
+        (role::PROMPT_ACTIVATION, PLAN_BF16, [1, 1, 0, 0]),
+        (role::DECODE_ACTIVATION, PLAN_BF16, SINGLE_TERM),
         (role::DECODE_ACTIVATION, PLAN_FP8_E4M3, [0; 4]),
         (role::TENSOR_PARALLEL_EXCHANGE, PLAN_FP8_E4M3, [0; 4]),
         (role::RECURRENT_STATE, PLAN_MXFP4, [0; 4]),
@@ -286,11 +290,6 @@ fn a_file_with_bf16_matrices_codes_its_steps_only_on_demand() {
     let lanes =
         |ask: fn(u32, u32, [u64; 4]) -> Role| ask(role::VERIFY_LANES, Role::NATIVE, [8, 0, 0, 0]);
 
-    // Nothing a plan can ask for gives this release's prompt one BF16 term.
-    let half = preferred(role::PROMPT_ACTIVATION, PLAN_BF16, [1, 0, 0, 0]);
-    for entries in [&[][..], &[half], &[half, steps(required)]] {
-        assert!(!load(entries, &ample).1.single());
-    }
     let (answers, exact) = load(&[steps(preferred), lanes(preferred)], &ample);
     assert!(!exact.coded() && !exact.tries());
     for answer in &answers.unwrap()[2..] {
@@ -333,6 +332,224 @@ fn a_file_with_bf16_matrices_codes_its_steps_only_on_demand() {
     );
     let (answers, quote) = load(&[steps(preferred)], &least);
     assert!(!quote.coded() && answers.unwrap()[2].encoding == Role::NATIVE);
+}
+
+/// A prompt on one BF16 term is a plan's to ask, required or preferred, and only over the original release. It takes no byte more
+/// of either card or of the host than the exact one and leaves the seats their window, with ample room and with just enough. Any other
+/// file is told why not before a card is opened, or answers a plan that prefers it with the exact prompt. No plan gets it unasked.
+#[test]
+fn a_bf16_prompt_is_the_original_releases_on_demand() {
+    let manifest = manifest();
+    let room = |cards: [u64; 2]| NemochonkAllowance {
+        cards: cards.to_vec(),
+        weights: None,
+        host: u64::MAX,
+    };
+    let load = |entries: &[Role], room: &NemochonkAllowance| {
+        let plan = plan_with(entries);
+        let (_, answers) = resolve_plan(&plan).unwrap();
+        let quote = priced(&manifest, room, ([4, 1], 3072), (&plan, &answers)).unwrap();
+        (settled(answers, &quote).unwrap(), quote)
+    };
+    let (_, exact) = load(&[], &room([u64::MAX; 2]));
+    assert!(!exact.single());
+    let held = exact.cards().unwrap();
+    let least = [0, 1].map(|rank| held[rank].total().unwrap());
+    let bytes = |quote: &NemochonkQuote| {
+        let cards = quote.cards().unwrap();
+        let cards = cards.iter().map(|card| {
+            let parts = [card.weights, card.working, card.tables];
+            (parts, card.seats)
+        });
+        (cards.collect::<Vec<_>>(), quote.host(), quote.window())
+    };
+    for ask in [required, preferred] {
+        let single = ask(role::PROMPT_ACTIVATION, PLAN_BF16, SINGLE_TERM);
+        for room in [room([u64::MAX; 2]), room(least)] {
+            let (answers, quote) = load(&[single], &room);
+            assert!(quote.single() && !quote.units() && !quote.coded());
+            assert!(quote.arranged_as(&exact));
+            assert_eq!(bytes(&quote), bytes(&exact));
+            assert_eq!(
+                (
+                    answers[2].encoding,
+                    answers[2].parameters,
+                    answers[2].reason
+                ),
+                (PLAN_BF16, SINGLE_TERM, Role::REASON_HONOURED)
+            );
+        }
+        let (_, answers) = resolve_plan(&plan_with(&[single])).unwrap();
+        for other in [made_quote(4096), made_exact_quote(4096)] {
+            let settled = settled(answers.clone(), &other);
+            if answers[2].requirement == Role::REQUIRED {
+                let why = settled.unwrap_err();
+                assert!(why.contains("requires BF16 prompt activations"), "{why}");
+                assert!(why.contains("original release"), "{why}");
+                continue;
+            }
+            let settled = settled.unwrap();
+            assert_eq!(settled[..2], answers[..2]);
+            assert_eq!(
+                (
+                    settled[2].encoding,
+                    settled[2].parameters,
+                    settled[2].reason
+                ),
+                (Role::NATIVE, [0; 4], Role::REASON_NOT_COMPUTED)
+            );
+        }
+    }
+}
+
+/// The original release loaded over both cards as the host loads it, under a plan with `more` and seats of 2,048 positions.
+fn released(seats: u32, more: &[Role]) -> NanoResidentPair {
+    use tenta_execution_artifact::{
+        AdmittedSourceDescriptor, BindingSchemaExpectation, COMPONENT_METADATA,
+        lookup_resident_profile,
+    };
+    use tenta_serving::producer::{OriginalModelProduction, WeightBridges};
+    use tenta_serving::{ManifestProducer, ServingRefusal};
+    let path = tenta_test_models::path("NemoChonk-Nano-95B-A7B-Preview/release");
+    let schema = ManifestProducer::decoder_binding_schema().unwrap();
+    let mut original = OriginalModelProduction::prepare(
+        tenta_serving::moe_artifact::RoutedEngine::Declared,
+        tenta_serving::products::ProductTable::of_backend(
+            tenta_serving::graph::AMD_REALIZATION_ID,
+            WeightBridges::NONE,
+        ),
+    );
+    let admitted = ManifestProducer::admit_and_produce(&mut original, path.as_ref(), &schema);
+    let refusal = original.refusal().map(|cause| cause.to_string());
+    assert!(admitted, "{refusal:?}");
+    let (model, produced) = (original.model().unwrap(), original.produced().unwrap());
+    let manifest = produced.manifest();
+    let snapshot = crate::plugin::tests::snapshot_repr(&model.nano_target_snapshot().unwrap());
+    let context = ResidentMetadataContext {
+        profile: lookup_resident_profile(&manifest.profile).unwrap(),
+        manifest: Some(manifest),
+        admitted_source: &AdmittedSourceDescriptor {
+            identity: snapshot.source_artifact_hash.to_hash().unwrap(),
+            length: snapshot.source_artifact_length,
+        },
+        expected_model_snapshot: &snapshot.snapshot_hash.to_hash().unwrap(),
+        expected_binding_schema: &BindingSchemaExpectation {
+            id: manifest.binding_schema_id.clone(),
+            version: manifest.binding_schema_version,
+            hash: manifest.binding_schema_hash.clone(),
+        },
+    };
+    let cards = crate::discovery::Device::present().into_iter();
+    let cards = cards.map(|device| NativeContext::open(device).unwrap());
+    let policy = Policy {
+        pool_value: 2 << 30,
+        seats,
+        selected_context: 2048,
+        ..policy()
+    };
+    let budget = required(role::POOL_ACCOUNTING, Role::NATIVE, [1, 0, 0, 0]);
+    let mut load = NanoLoad::open(
+        cards.collect(),
+        &context,
+        &manifest.content_address().unwrap(),
+        produced.metadata(),
+        (&policy, &[]),
+        &plan_with(&[more, &[budget]].concat()),
+    )
+    .unwrap();
+    let sent = produced.upload(model, |part| {
+        if part.component != COMPONENT_METADATA {
+            load.put(part.component, part.offset, part.bytes, &part.hash)
+                .unwrap();
+        }
+        Ok::<_, ServingRefusal>(())
+    });
+    sent.unwrap();
+    load.finish().unwrap()
+}
+
+/// **A seat that meets a value that is no number in a BF16 prompt ends alone, through the words a host's calls come by.** Three
+/// clients' prompts share a call, and the state of one of them is no number. It is answered by `NaN` rows, in the call and in the
+/// step behind it, and the others by the bits they have without it. The engine goes on, and the seat is as new once emptied.
+///
+/// **Mutation caught:** a plan that loads the exact prompt, under which such a state ends the model for all clients.
+#[test]
+#[ignore = "opens /dev/kfd on both R9700s and needs the original safetensors of NemoChonk-Nano-95B-A7B-Preview"]
+fn a_client_that_fails_in_a_bf16_prompt_fails_alone() {
+    use crate::kernels::nemochonk::device_tests::{digest, story};
+    use crate::memory::MemoryKind;
+    const FIRST: usize = 256;
+    let single = required(role::PROMPT_ACTIVATION, PLAN_BF16, SINGLE_TERM);
+    let mut pair = released(3, &[single]);
+    assert!(pair.single_prompt() && !pair.codes_prompt() && !pair.codes_steps());
+    let ids = [0, 1, 2].map(|seat| {
+        let mut ids = story(700);
+        ids.rotate_left(seat);
+        ids
+    });
+    let begin = |pair: &mut NanoResidentPair| {
+        for (seat, ids) in ids.iter().enumerate() {
+            pair.empty(seat).unwrap();
+            assert_eq!(pair.acquire(seat).unwrap(), None);
+            assert_eq!(pair.reserve(seat, 1024, 0).unwrap(), None);
+            pair.run((seat, 0), &ids[..FIRST], None, false).unwrap();
+        }
+    };
+    // The rows of the rest of the three prompts in one call, and those of a step behind them.
+    let call = |pair: &mut NanoResidentPair| {
+        let chunks = [0, 1, 2].map(|seat| NanoChunk {
+            seat,
+            first: FIRST as u64,
+            tokens: &ids[seat][FIRST..],
+            last: true,
+            prompt_end: None,
+        });
+        let (prompts, _) = pair.prompt(&chunks, None).unwrap().unwrap();
+        let width = prompts.iter().flatten().next().unwrap().len();
+        let mut rows = vec![vec![0.; width]; 6];
+        for (row, prompt) in rows.iter_mut().zip(&prompts) {
+            put_prompt(&mut RowAnswer::Row(row), prompt.as_deref()).unwrap();
+        }
+        let steps = [0, 1, 2].map(|seat| NanoStep {
+            seat,
+            position: pair.position(seat),
+            token: 7 + seat as u32,
+        });
+        let mut into = rows[3..].iter_mut();
+        let mut into = std::array::from_fn::<_, 3, _>(|_| RowAnswer::Row(into.next().unwrap()));
+        pair.step(&steps, &mut into).unwrap();
+        rows
+    };
+    begin(&mut pair);
+    let known = call(&mut pair);
+    assert!(known.iter().flatten().all(|word| word.is_finite()));
+    let known = known.iter().map(|row| digest(row)).collect::<Vec<_>>();
+    for (ill, rank) in [(1, 0), (0, 1), (2, 1)] {
+        begin(&mut pair);
+        let pages = pair.held.cards.iter().zip(pair.target.record_bytes());
+        let pages = pages.map(|(card, bytes)| {
+            MemoryBuffer::allocate(card, bytes as u64, MemoryKind::HostData).unwrap()
+        });
+        let mut pages = pages.collect::<Vec<_>>();
+        let places = pages.iter().map(MemoryBuffer::va).collect::<Vec<_>>();
+        pair.target.save_record(ill, FIRST, &places).unwrap();
+        pair.target.land().unwrap();
+        pages[rank].write(0, &f32::NAN.to_le_bytes()).unwrap();
+        pair.target.load_record(ill, FIRST, &places).unwrap();
+        let rows = call(&mut pair);
+        for (at, row) in rows.iter().enumerate() {
+            if at % 3 == ill {
+                assert!(row.iter().all(|word| word.is_nan()), "row {at} of {ill}");
+            } else {
+                assert!(digest(row) == known[at], "row {at} beside seat {ill}");
+            }
+        }
+        assert!(!pair.target.failed());
+        println!("seat {ill} ended alone by card {rank}'s state");
+    }
+    begin(&mut pair);
+    let again = call(&mut pair);
+    assert!(again.iter().map(|row| digest(row)).eq(known));
 }
 
 /// **A crowd drafts whatever its seats hold**: the rows of two tokens beside each of 32 seats have room in the scratch of the
@@ -517,4 +734,57 @@ fn a_broken_engine_fences_its_model_once() {
         assert!(fencing::<()>(&mut fenced, Err(lost(&io::Error::other(cause)))).is_err());
     }
     assert_eq!(fenced.as_deref(), Some("first"));
+}
+
+/// **What a cache keeps of a BF16 prompt is never found by an exact one, nor by another kind of prompt.** The keys come from the
+/// effective plan, so this holds the plan this backend answers to the host's rule over it. A plan that prefers the BF16 prompt
+/// and gets the exact one has the exact one's key.
+///
+/// **Mutation caught:** the prompt reported as the exact one, or without the one term that makes it a composition of its own.
+#[test]
+fn a_one_term_prompt_has_cache_keys_of_its_own() {
+    use crate::kernels::catalogue::CacheStreams;
+    use crate::kernels::precision::ModelPrecision;
+    use crate::plugin::precision::{ModelReport, effective_plan};
+    use tenta_core_types::encoding_code::{PLAN_BF16 as BF16, PLAN_Q8_BLOCKS as Q8_BLOCKS};
+    use tenta_serving::composition::activation_versions;
+    use tenta_serving::prefix_cache::{PrefixScope, root_key};
+    use tenta_serving::prefix_tiers::pins_digest;
+    let base = tenta_serving::fixture::versions();
+    let nano = ModelReport {
+        coded_prompt: Some(false),
+        coded_decode: Some(false),
+        ..ModelReport::of(ModelPrecision::EXACT, &[], CacheStreams::FP8, 256)
+    };
+    let coded = ModelReport {
+        coded_prompt: Some(true),
+        ..nano
+    };
+    let single = ModelReport {
+        single_prompt: true,
+        ..nano
+    };
+    let asked = |encoding, parameters| {
+        let id = role::PROMPT_ACTIVATION;
+        [Role::request(id, Role::PREFERRED, encoding, parameters)]
+    };
+    let one = asked(BF16, SINGLE_TERM);
+    let keys = |report: &ModelReport, plan: &[Role]| {
+        // what the host answers for an AMD card: its BF16 bits are pinned to no architecture
+        let architecture = || Ok(None);
+        let pins =
+            activation_versions(&base, &effective_plan(report, plan), architecture).expect("pins");
+        let scope = PrefixScope::Context {
+            tenant: 1,
+            context: 7,
+        };
+        (root_key(&pins, scope), pins_digest(&pins, &[0; 32]))
+    };
+    let (exact, bf16) = (keys(&nano, &[]), keys(&single, &one));
+    let int8 = keys(&coded, &asked(Q8_BLOCKS, [0; 4]));
+    assert_eq!(keys(&nano, &one), exact);
+    for (left, right) in [(&exact, &bf16), (&exact, &int8), (&bf16, &int8)] {
+        assert_ne!(left.0, right.0);
+        assert_ne!(left.1, right.1);
+    }
 }

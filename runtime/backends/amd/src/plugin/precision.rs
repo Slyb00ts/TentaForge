@@ -46,6 +46,8 @@ use tenta_core_types::encoding_code::{
     PLAN_FP8_E4M3 as FP8_E4M3, PLAN_FP16 as FP16, PLAN_INT8 as INT8, PLAN_INT16 as INT16,
     PLAN_MXFP4 as MXFP4, PLAN_Q8_BLOCKS as Q8_BLOCKS,
 };
+/// The parameters of a prompt whose activations are one BF16 term each, which is a composition of its own.
+pub(super) const SINGLE_TERM: [u64; 4] = [1, 0, 0, 0];
 /// The BF16 rerank's candidates a slice (TF-P02-095 S19).
 const RERANK_CANDIDATES: u64 = 16;
 /// **The capability rows this backend answers** (ADR-0050 decision 2), roles in increasing order.
@@ -53,11 +55,12 @@ const RERANK_CANDIDATES: u64 = 16;
 pub(crate) fn capability_rows() -> Vec<Row> {
     vec![
         Row::native(role::WEIGHT_STORAGE),
-        // `Q8_BLOCKS` and `INT16` are NemoChonk Nano's alone (`super::nano`)
+        // `Q8_BLOCKS`, `BF16` and `INT16` are NemoChonk Nano's alone (`super::nano`), and `BF16` its original release's
         Row::native(role::PROMPT_ACTIVATION)
             .with(FP8_E4M3)
             .with(INT8)
-            .with(Q8_BLOCKS),
+            .with(Q8_BLOCKS)
+            .with(BF16),
         Row::native(role::DECODE_ACTIVATION)
             .with(FP8_E4M3)
             .with(INT8)
@@ -863,6 +866,9 @@ pub(crate) struct ModelReport {
     /// Whether NemoChonk Nano's prompt runs on INT8 activations with a scale a block of 32 (ADR-0050 amendment of
     /// 2026-12-23 on Nano's prompt units); none for any other model.
     pub coded_prompt: Option<bool>,
+    /// Whether NemoChonk Nano's prompt runs on activations of one BF16 term (ADR-0050 amendment of 2027-01-01 on the
+    /// release's BF16 prompt): what its engine was loaded with, never what the plan asked; false for any other model.
+    pub single_prompt: bool,
     /// Whether its steps run on INT16 activations of the same blocks (ADR-0050 amendment of 2026-12-23 on Nano's 16-bit
     /// decode); none for any other model.
     pub coded_decode: Option<bool>,
@@ -905,6 +911,7 @@ impl ModelReport {
             verify_lanes: None,
             token_int8: TokenInt8::NONE,
             coded_prompt: None,
+            single_prompt: false,
             coded_decode: None,
         }
     }
@@ -1057,12 +1064,14 @@ pub(crate) fn effective_plan(report: &ModelReport, plan: &[Role]) -> Vec<Role> {
                 // the model
                 role::PROMPT_ACTIVATION if report.coded_prompt.is_some() => {
                     // a file with a matrix no unit product reads runs the exact chain, whatever was preferred
-                    let runs = if report.coded_prompt == Some(true) {
-                        Q8_BLOCKS
+                    let (runs, parameters) = if report.single_prompt {
+                        (BF16, SINGLE_TERM)
+                    } else if report.coded_prompt == Some(true) {
+                        (Q8_BLOCKS, [0; 4])
                     } else {
-                        Role::NATIVE
+                        (Role::NATIVE, [0; 4])
                     };
-                    settle(runs, [0; 4], Role::REASON_NOT_COMPUTED)
+                    settle(runs, parameters, Role::REASON_NOT_COMPUTED)
                 }
                 role::DECODE_ACTIVATION if report.coded_decode.is_some() => {
                     let runs = if report.coded_decode == Some(true) {
@@ -2076,6 +2085,87 @@ mod tests {
             (entry.encoding, entry.reason),
             (Role::NATIVE, Role::REASON_NOT_IN_MODEL)
         );
+    }
+
+    /// **A prompt on one BF16 term is the original Nano release's alone.** The row all models share lists the code, so the plan of
+    /// every other model refuses it where it is required and answers the exact prompt, with a reason, where it is preferred. The
+    /// effective plan names it with its one term where the engine runs it, and never because a plan asked.
+    ///
+    /// **Mutation caught:** the code taken for another model's prompt, the answer without its term, which is the identity of the
+    /// answers a cache keeps, or the request echoed for a file that runs the exact prompt.
+    #[test]
+    fn a_one_term_prompt_is_the_original_nanos_alone() {
+        let row = capability_rows();
+        let row = row.iter().find(|row| row.role == role::PROMPT_ACTIVATION);
+        assert!(row.is_some_and(|row| row.computes(BF16)));
+        let asked = |requirement, parameters| {
+            [Role::request(
+                role::PROMPT_ACTIVATION,
+                requirement,
+                BF16,
+                parameters,
+            )]
+        };
+        let muse = tenta_execution_artifact::muse_glimmer_30b_block().model_shape();
+        let twelve = tenta_execution_artifact::gemma4_12b_block()
+            .and_then(|block| block.model_shape())
+            .expect("the 12B's shape");
+        for shape in [None, Some(&muse.expect("the 30B's shape")), Some(&twelve)] {
+            for parameters in [[0; 4], SINGLE_TERM, [2, 0, 0, 0]] {
+                let required = asked(Role::REQUIRED, parameters);
+                assert_eq!(
+                    voxcpm2_plan_refusal(&required),
+                    voxcpm2_plan_refusal(&[]),
+                    "VoxCPM2's own rules say nothing of it, so the rule of all models is the one that refuses"
+                );
+                let why = resolve_plan(&required, shape).expect_err("refused");
+                assert!(why.contains("requires prompt-activation"), "{why}");
+                assert!(why.contains("does not compute"), "{why}");
+                let preferred = asked(Role::PREFERRED, parameters);
+                let (planned, answers) = resolve_plan(&preferred, shape).expect("preferred");
+                assert_eq!(planned.prompt, PromptPrecision::Exact);
+                assert_eq!(
+                    (
+                        answers[0].encoding,
+                        answers[0].parameters,
+                        answers[0].reason
+                    ),
+                    (Role::NATIVE, [0; 4], Role::REASON_NOT_COMPUTED)
+                );
+            }
+        }
+        let prompt = |report: &ModelReport, plan: &[Role]| {
+            let effective = effective_plan(report, plan);
+            let entry = effective
+                .iter()
+                .find(|entry| entry.role == role::PROMPT_ACTIVATION)
+                .expect("entry");
+            (entry.encoding, entry.parameters, entry.reason)
+        };
+        let report = ModelReport::of(ModelPrecision::EXACT, &[], CacheStreams::FP8, 256);
+        for requirement in [Role::REQUIRED, Role::PREFERRED] {
+            let plan = asked(requirement, SINGLE_TERM);
+            let nano = ModelReport {
+                coded_prompt: Some(false),
+                ..report
+            };
+            let single = ModelReport {
+                single_prompt: true,
+                ..nano
+            };
+            assert_eq!(
+                prompt(&single, &plan),
+                (BF16, SINGLE_TERM, Role::REASON_HONOURED)
+            );
+            assert_eq!(
+                prompt(&nano, &plan),
+                (Role::NATIVE, [0; 4], Role::REASON_NOT_COMPUTED)
+            );
+            assert_eq!(
+                prompt(&report, &plan),
+                (Role::NATIVE, [0; 4], Role::REASON_NOT_IN_MODEL)
+            );
+        }
     }
 
     /// **The E4M3 exchange runs past a pair only for the group size its row names** (ADR-0049

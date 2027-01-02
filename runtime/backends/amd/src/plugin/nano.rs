@@ -54,7 +54,7 @@ use std::collections::VecDeque;
 use std::io;
 use std::time::{Duration, Instant};
 use tenta_core_types::ContentHash;
-use tenta_core_types::encoding_code::{PLAN_FP8_E4M3, PLAN_INT16, PLAN_Q8_BLOCKS};
+use tenta_core_types::encoding_code::{PLAN_BF16, PLAN_FP8_E4M3, PLAN_INT16, PLAN_Q8_BLOCKS};
 use tenta_device::plugin::repr::{
     GreedyPickRepr, PrecisionRoleRepr as Role, SampledPickRepr, SamplingParamsRepr,
     SpeculativePickRepr, WorkspacePolicyRepr as Policy, precision_role as role,
@@ -171,7 +171,7 @@ pub(crate) fn admit_policy(policy: &Policy) -> AmdPluginResult<()> {
 /// keys and values must not get them unasked. A prompt's linear projections read INT8 activations, a scale a stretch of 128 columns,
 /// and a step's read INT16 ones, a scale a block of 32, each where the plan asks for it and the file allows it, which
 /// [`settled`] says once the file is priced (ADR-0050 amendments of 2026-12-23 on Nano's prompt units and on its 16-bit
-/// decode). The rest of the arithmetic is the model's own. A preferred entry for anything else falls back to it and says so.
+/// decode). Over the original release a prompt's activations may be one BF16 term instead (amendment of 2027-01-01). The rest of the arithmetic is the model's own. A preferred entry for anything else falls back to it and says so.
 ///
 /// # Errors
 ///
@@ -206,7 +206,9 @@ pub(crate) fn resolve_plan(plan: &[Role]) -> Result<(ModelPrecision, Vec<Role>),
         );
         let answer = match entry.role {
             role::KV_CACHE_KEY | role::KV_CACHE_VALUE => Some(same),
-            role::PROMPT_ACTIVATION if codes_a_prompt(entry) => Some(same),
+            role::PROMPT_ACTIVATION if codes_a_prompt(entry) || rounds_a_prompt(entry) => {
+                Some(same)
+            }
             role::DECODE_ACTIVATION if codes_a_step(entry) => Some(same),
             role::POOL_ACCOUNTING => super::precision::names_one_budget(entry).then_some(same),
             role::PROMPT_PASS => {
@@ -267,6 +269,12 @@ fn codes_a_prompt(entry: &Role) -> bool {
         && (entry.encoding, entry.parameters) == (PLAN_Q8_BLOCKS, [0; 4])
 }
 
+/// Whether an entry is the prompt's activations rounded to one BF16 term. Another count of terms is another composition.
+fn rounds_a_prompt(entry: &Role) -> bool {
+    entry.role == role::PROMPT_ACTIVATION
+        && (entry.encoding, entry.parameters) == (PLAN_BF16, super::precision::SINGLE_TERM)
+}
+
 /// Whether an entry is a step's INT16 activations, a scale a block of 32.
 fn codes_a_step(entry: &Role) -> bool {
     entry.role == role::DECODE_ACTIVATION
@@ -278,8 +286,8 @@ fn verifies(entry: &Role) -> bool {
     entry.role == role::VERIFY_LANES && entry.parameters[0] > 0
 }
 
-/// The answers of [`resolve_plan`] for a load that runs its prompt on INT8 activations and its steps on INT16 ones where
-/// `quote` says so. A file with a matrix of a type that has no such product, and a pair without room for the planes of
+/// The answers of [`resolve_plan`] for a load that runs its prompt on INT8 activations or on one BF16 term, and its steps on
+/// INT16 ones, where `quote` says so. A file with a matrix of a type that has no such product, and a pair without room for the planes of
 /// one, keep the exact products, as do steps [`asks_steps`] does not ask for. Only steps on codes verify drafts, where both
 /// cards have room for the rows of one.
 ///
@@ -291,12 +299,15 @@ fn settled(answers: Vec<Role>, quote: &NemochonkQuote) -> Result<Vec<Role>, Stri
     let answers = answers.into_iter().map(|answer| {
         let (what, allowed) = match () {
             () if codes_a_prompt(&answer) && !quote.units() => ("INT8 prompt activations", units),
+            () if rounds_a_prompt(&answer) && !quote.single() => ("BF16 prompt activations", false),
             () if codes_a_step(&answer) && !quote.coded() => ("INT16 decode activations", steps),
             () if verifies(&answer) && !quote.tries() => ("verify lanes", steps),
             () => return Ok(answer),
         };
         if answer.requirement == Role::REQUIRED {
-            let why = if !allowed {
+            let why = if rounds_a_prompt(&answer) {
+                "NemoChonk Nano rounds them only over the matrices of its original release, which this file does not hold"
+            } else if !allowed {
                 "NemoChonk Nano has no kernel of that kind for a matrix type in this file"
             } else if verifies(&answer) && !quote.coded() {
                 "NemoChonk Nano verifies drafts only with INT16 decode steps, and this load runs exact ones"
@@ -441,8 +452,7 @@ fn priced(
         units: answers.iter().any(codes_a_prompt),
         coded: asks_steps(answers, manifest)?,
         tries: answers.iter().any(verifies),
-        // [`resolve_plan`] answers no plan for it yet.
-        single: false,
+        single: answers.iter().any(rounds_a_prompt),
         requested: &cache(plan),
         effective: &cache(answers),
     };
@@ -502,6 +512,8 @@ struct Held {
     fitted: Option<(DeviceMemory, u64)>,
     /// The rows of a prompt chunk the plan names.
     chunk: usize,
+    /// Whether the load was priced with a prompt on one BF16 term, which is then what its target runs.
+    single: bool,
 }
 
 /// A load whose memory is taken and whose weights are still arriving. Dropping it gives everything back.
@@ -582,6 +594,7 @@ impl NanoLoad {
             .map(|card| DispatchRunner::open_unprobed_on(card.clone()))
             .collect::<io::Result<Vec<_>>>()
             .map_err(|error| load_refusal(&error))?;
+        let single = quote.single();
         let upload = NemochonkUpload::open(runners, context, address, metadata, quote, &budgets)
             .map_err(|error| load_refusal(&error))?;
         Ok(Self {
@@ -592,6 +605,7 @@ impl NanoLoad {
                 bytes,
                 fitted,
                 chunk: precision.pass,
+                single,
             },
         })
     }
@@ -730,6 +744,11 @@ impl NanoResidentPair {
     /// Whether prompts run on INT8 activations.
     pub(crate) fn codes_prompt(&self) -> bool {
         self.target.codes_prompt()
+    }
+
+    /// Whether prompts run on activations of one BF16 term.
+    pub(crate) fn single_prompt(&self) -> bool {
+        self.held.single
     }
 
     /// Whether steps run on INT16 activations.
